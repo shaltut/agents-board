@@ -8234,8 +8234,23 @@ function judge(name, args, fed, depth, vars = new Map()) {
 // one runs. Text holding any is judged without them as well as as written, never instead: PowerShell ends a line at one
 function readings(text) {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
-  // #6675: and with PowerShell's braced variables read out, beside, never instead
-  return text.includes('${') ? [...new Set([...read, ...read.map(psBraced)])] : read;
+  // R2 on PR 516: PowerShell reads ‘ ’ ‚ ‛ as ' and “ ” „ ‟ as ", so 'x’ is a closed string there: read that way too, beside
+  if (/[‘-‟]/.test(text)) read.push(...read.map((r) => r.replace(/[‘-‛]/g, "'").replace(/[“-‟]/g, '"')));
+  // #6675: and with PowerShell's braced variables read out, beside, never instead: once as PowerShell pairs quotes, and once with every
+  // ${...} read out wherever it stands (R2: a quote psBraced reads otherwise, a curly one or one inside $( ), must not hide a pair)
+  return text.includes('${') ? [...new Set([...read, ...read.map(psBraced), ...read.map(bracedAll)])] : read;
+}
+// every ${...} written $v, quotes or not (a } a backtick escapes does not close it); a ${ with no } leaves the rest as it is. One pass
+function bracedAll(text) {
+  let out = '', i = 0;
+  for (let at; (at = text.indexOf('${', i)) >= 0;) {
+    let j = at + 2;
+    for (; j < text.length && text[j] !== '}'; j++) if (text[j] === '`') j++;
+    if (j >= text.length) break;
+    out += `${text.slice(i, at)}$v`;
+    i = j + 1;
+  }
+  return out + text.slice(i);
 }
 // #6675: a PowerShell braced variable's name is any text up to the first } that no backtick escapes, quotes, @' and line ends
 // included, so ${@'<LF>} and ${<LF>'@} are two variables, not a here-string around the statement between them. Each is written

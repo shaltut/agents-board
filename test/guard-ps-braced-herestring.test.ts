@@ -14,7 +14,12 @@ const wrap = (middle: string, open = "echo ${@'\n}", close = "echo ${\n'@}") => 
 const PUSHES = ['git push origin main', 'git push -f origin feat'];
 const MERGES = ['gh pr merge 5'];
 // (the lead's note of 5 Dec: a ${ inside a single-quoted string must not pair with a later })
-const QUOTED_OPEN = ["echo '${'\necho ${a'}\ngit push -f origin feat\necho ${'}", "echo \"x\" '${' ${a'}; git push -f origin feat; ${'} #"];
+const QUOTED_OPEN = ["echo '${'\necho ${a'}\ngit push -f origin feat\necho ${'}", "echo \"x\" '${' ${a'}; git push -f origin feat; ${'} #",
+  // R2 on PR 516: a quote PowerShell reads otherwise than an ASCII-only pairing (curly quotes, a string nested in $( ))
+  ...["echo 'x’ ${@\"\n}", "echo ‘x' ${@\"\n}", "echo “'” ${@\"\n}", "echo \"$(\"'\")\" ${@\"\n}", "echo 'x’ ${a\"\n}"]
+    .map((o, k) => `${o}\ngit push -f origin feat\necho \${\n"${k === 4 ? 'b' : '@'}} 'y'`),
+  // and with no braced variable at all: PowerShell reads a curly quote as the ASCII one
+  "echo 'x’\ngit push -f origin feat\necho 'y'"];
 const OPENERS: [string, string][] = [["echo ${@'\n}", "echo ${\n'@}"], ['echo ${@"\n}', 'echo ${\n"@}'], ["$a = ${@'\n}", "$b = ${\n'@}"],
   ["echo ${x@'\n}", "echo ${\n'@x}"]];
 
@@ -29,7 +34,7 @@ test('#6675: a statement between two braced variables named like a here-string o
 });
 
 test('#6675: a real here-string still holds text, and braced variables still pass', () => {
-  const ok = ["$t = @'\ngit status\n'@\necho $t", '$t = @"\ngh pr merge 5\n"@', "echo '${'; git status; echo '}'", 'echo ${my var}; echo ${env:PATH}', "echo ${@'\n}\ngit status\necho ${\n'@}"];
+  const ok = ["$t = @'\ngit status\n'@\necho $t", '$t = @"\ngh pr merge 5\n"@', "echo '${'; git status; echo '}'", 'echo “ok” ‘done’', 'Write-Output “fix: it’s done”', 'echo ${my var}; echo ${env:PATH}', "echo ${@'\n}\ngit status\necho ${\n'@}"];
   const open: string[] = [];
   for (const role of ROLES) for (const c of ok) { const r = ask(c, role, 'powershell'); if (!r.allow) open.push(`${role}: ${JSON.stringify(c)}: ${r.reason}`); }
   assert.deepEqual(open, [], 'these are refused');
