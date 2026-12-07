@@ -19,8 +19,9 @@ const rules = async (c: any) => (await c`select cb.supervisor_rules_of('sv') as 
 const set = (c: any, rule: string, value: unknown, actor = 'ahmed') =>
   c`select cb.supervisor_rule_set('sv', ${rule}, ${value === null ? null : JSON.stringify(value)}::text::jsonb, ${actor}) as r`;
 
-const DEFAULTS = { start: true, close: true, restore: true, restart: true,
-  close_after_min: 20, restore_every_min: 30, restart_after_min: 5, wind_down_after_min: 10 };
+const DEFAULTS = { start: true, close: true, restore: true, restart: true, paused: false,
+  close_after_min: 20, restore_every_min: 30, restart_after_min: 5, wind_down_after_min: 10,
+  nudge_after_min: 30, release_after_min: 90, pr_grace_min: 1440, architect_after_min: 15 };
 
 test('every rule has today\'s value until Ahmed changes it, and supervise_state carries them', async () => {
   const { sql, sup } = await setup();
@@ -69,4 +70,39 @@ test('a project with no squad still has its rules; an unknown project is refused
   await sql`select cb.ensure_project('bare')`;
   assert.equal((await sql`select cb.supervisor_rules_of('bare') as r`)[0].r.close_after_min.value, 20);
   await assert.rejects(sql`select cb.supervisor_rules_of('nosuch') as r`, /nosuch/);
+});
+
+// ---------------- #6857 slice 2: the supervisor's live view, one row per project, and the pause switch
+const VIEW = { paused: false, groups: [{ role: 'builder', repo: 'main', waiting: 2, live: 1, idle: 0, seats: 2 }],
+  did: ['started sv-B2@macbook'], why: [{ what: 'start', group: 'builder/main', why: '1 card waits beyond the 2 seats the squad allows' }] };
+const viewSet = (c: any, view: unknown, project = 'sv') => c`select cb.supervise_view_set(${project}, ${JSON.stringify(view)}::text::jsonb) as r`;
+const viewOf = async (c: any) => (await c`select cb.supervisor_view_of('sv') as r`)[0].r;
+
+test('#6857: only the supervisor writes the view; one row per project, replaced each tick; the page reads it with its age', async () => {
+  const { sql, sup, seat } = await setup();
+  for (const c of [sql, seat]) await assert.rejects(viewSet(c, VIEW), /only the supervisor/);
+  assert.deepEqual(await viewOf(sql), { view: null, at: null, stale: true, supervisor: false });
+  await viewSet(sup, VIEW);
+  let v = await viewOf(sql);
+  assert.deepEqual(v.view, VIEW);
+  assert.equal(v.stale, false);
+  await viewSet(sup, { ...VIEW, did: [] });
+  assert.deepEqual((await viewOf(sql)).view.did, []);
+  assert.equal((await sql`select count(*)::int as n from cb.supervisor_view`)[0].n, 1);
+  await sql`update cb.supervisor_view set at = now() - interval '4 minutes'`;
+  assert.equal((await viewOf(sql)).stale, true, 'no tick for over 3 minutes: the page says it is old');
+});
+
+test('#6857: the view is bounded: an object, at most 64 KB, of a known project', async () => {
+  const { sup } = await setup();
+  await assert.rejects(viewSet(sup, [1, 2]), /view is an object/);
+  await assert.rejects(viewSet(sup, { why: 'x'.repeat(70_000) }), /at most 64 KB/);
+  await assert.rejects(viewSet(sup, VIEW, 'nosuch'), /nosuch/);
+});
+
+test('#6857: pause is a rule, off by default; supervise_state carries it', async () => {
+  const { sql, sup } = await setup();
+  assert.equal((await sup`select cb.supervise_state('sv') as r`)[0].r.rules.paused, false);
+  await set(sql, 'paused', true);
+  assert.equal((await sup`select cb.supervise_state('sv') as r`)[0].r.rules.paused, true);
 });
