@@ -27,7 +27,7 @@ Never `dc down -v`: `-v` deletes the database volume (and gh's login).
 ## Upgrade
 
 The agent-neutral core (#4002: the per-seat relay, Stage A+B, and the unified command guard, Stage C) ships as ONE
-release. Order: vps2 (the board and its schema) first, then the PC, then the Mac, then restart `cb supervise`.
+release. Order: vps2 (the board and its schema) first, then the PC, then the Mac, then restart `cb supervise start`.
 
 A release is: the change merged to `main` (reviewed, the suite green on the PC or Mac), then:
 
@@ -126,9 +126,9 @@ Then the workers, right away, because their `cb` must match the schema:
   [Installing the guard](#installing-the-guard-on-a-machine).
   **Never copy `kit/hooks/block-dangerous.mjs` into `~/.claude/hooks/`.** It is now a thin wrapper that imports
   `../guard/core.mjs`; copied alone it cannot find it, and it blocks EVERY shell command on that machine.
-- **Restart the supervisor** (`cb supervise`, see [Supervisor](#supervisor)) after the PC has the new code.
+- **Restart the supervisor** (`cb supervise start`, see [Supervisor](#supervisor)) after the PC has the new code.
   After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` (drain it first: `cb runner --drain`, wait for its
-  exit; rule 3 under [PC job runner](#pc-job-runner)) and `cb supervise`.
+  exit; rule 3 under [PC job runner](#pc-job-runner)) and `cb supervise start`.
   Relays restart themselves once when their code changes.
 - **Claude seats need no `~/.claude` change for the relay.** The live SessionStart hook already runs
   `node <checkout>/cli/relay.ts` (the launcher). It now hands Claude's messaging socket and token to the seat relay
@@ -144,7 +144,7 @@ new columns stay (older code ignores them), and functions revert, because `db/se
 On vps2 the checkout is now detached from `vps`: the next release must first run `git checkout vps`, before its merge.
 
 For the agent-neutral release the order runs the other way: the PC and the Mac FIRST (check out the previous sha, tar
-step on the Mac, restart `cb supervise`), vps2 LAST. A new `cb` against old functions fails; an old `cb` against the
+step on the Mac, restart `cb supervise start`), vps2 LAST. A new `cb` against old functions fails; an old `cb` against the
 new columns works. The guard's own way back is one line, see below.
 
 ## Installing the guard on a machine
@@ -203,6 +203,7 @@ the seat prestart, so until this runs those seats do not start.
 node kit/guard/install.mjs --agents codex,opencode                         # per machine
 node kit/guard/install.mjs --agents agy --seat <seat folder> [--seat ...]   # per agy seat folder
 node kit/guard/install.mjs --check --agents codex,agy,opencode --seat <seat folder>
+sudo "$(command -v node)" kit/guard/install.mjs --agents cursor && node kit/guard/install.mjs --check --agents cursor   # Grok seats, root-owned
 ```
 
 Each agent's shim is copied into the installed guard folder beside `core.mjs` and probed there (ls passes;
@@ -281,6 +282,56 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   harmless: a shell search for the words `.pi/agent`, and a recursive shell search of a repo's `.pi/`. Live Pi seats
   have run on Pi `1.7.0` since 30 Nov 2026 (e.g. `claude-board` builders B5, B6 and B8 on `anthropic/claude-sonnet-5-5`);
   see [Pi seats in use](#pi-seats-in-use-4964) for squad config, keys, launch flags, moving a busy seat, and quirks.
+- **Cursor, Grok build** (`--agents cursor`, #6639): the Cursor CLI's `grok` 2.0.13 build (the same program is
+  installed as `grok`, `agent` and sometimes `cursor-agent`; seats run `grok`, herdr `--kind grok`).
+  **A seat's guard is root-owned** (Ahmed, Q4041). Run once per machine, with sudo (the installer never calls sudo; run
+  as yourself it prints this exact line and writes nothing): `sudo "<node>" "<checkout>/kit/guard/install.mjs" --agents
+  cursor`. It writes:
+  - `/etc/grok/cb-guard/`: copies of `core.mjs`, `shim-cursor.mjs` and of the node that ran the installer, probed before
+    the swap, root-owned, mode 0644/0755. The hook runs these copies, never the checkout or a node in the user's home,
+    so nothing the seat's user can write sits between Grok and the shim.
+  - `/etc/grok/managed_config.toml`: `allow_managed_hooks_only = true` at the top (meant to make only this layer's hooks
+    run, so a nested Grok, a project or a user hook cannot rewrite a call after the guard judged it. The key is in the
+    config reference that ships with Grok (`26-config-reference.md`), not in the public docs.x.ai pages, which put
+    `managed_config.toml` at the lowest layer and let `requirements.toml` pin over it: until one Grok start on a
+    machine shows the user hooks stop, treat it as not yet proven), then one `[[hooks.PreToolUse]]`
+    group, matcher `.*`, `command` the node copy, `args` the shim copy (no shell), `timeout = 30`, `failClosed = true`.
+    Grok enforces the hooks of this root-owned file: `/hooks` cannot switch them off, `~/.grok/disabled-hooks` does not
+    skip them, and they run before folder trust. The installer owns the whole file and refuses one it did not write.
+    Every file and folder of the install must be a plain one: a link is refused by `--check`.
+  - `/etc/grok/requirements.toml` (#6899): `allow_managed_hooks_only = true` (also here: Grok's docs name both files for it,
+    and it only tightens) and `[features]` `writeback = false`. Grok's `features.writeback` syncs a session's
+    history to the vendor, and a seat's session carries board messages; Grok accepts the key only in this file. Same
+    rules as `managed_config.toml`: root-owned, written only if absent or written by this installer, byte-checked.
+  `node kit/guard/install.mjs --check --agents cursor` (no sudo) checks that every file and every folder above it is
+  owned by root and not writable by group or others, that the copies match this checkout byte for byte, that the TOML is
+  exactly what this checkout writes, and runs the probes through the hook's own command. **The seat prestart runs the
+  same check and refuses to start a Grok seat when it fails**, naming the sudo line; so squad up and the supervisor never
+  start one on such a machine. It also refuses an untrusted seat folder (Grok's trust dialog would stop the seat, and the
+  repo's `AGENTS.md` is read only once trusted: `cb squad trust`, after creating `~/.grok/trusted_folders.toml` empty if
+  Grok never wrote it), a `.grok` folder in the seat's repo (a project hook may rewrite a call after the guard judged it),
+  and any `grok` but 2.0.13. Windows has no root-owned Grok layer: no Grok seats there.
+  After a guard change, run the sudo line again on each machine (the check fails on drift, so seats stop until then).
+  A Homebrew node on macOS links libraries from a folder its user owns: use the official node package for the copy.
+  **`--user`** writes the old user-level hook (`$GROK_HOME` or `~/.grok/hooks/cb-guard.json`, same shape, as JSON) for a
+  hand-run Grok only; a seat is never started on it, since its user could switch it off.
+  A seat starts with `--always-approve --no-subagents --no-plan --no-memory`, `GROK_DISABLE_AUTOUPDATER=1`, and Grok's
+  reading of Claude's and Cursor's hook and MCP files off (`GROK_CLAUDE_HOOKS_ENABLED=0` and the three like it). The
+  shim takes Grok's input in both spellings (`toolName`/`tool_name`, `toolInput`/`tool_input`), refuses a cut input
+  (`toolInputTruncated`), and in a seat refuses any tool it does not judge, MCP tools and subagents included. Captured
+  from a real 2.0.13 run: `run_terminal_command {command, description}`, `read_file {target_file}`, `search_replace
+  {file_path, old_string, new_string}`. No seat writes into any `.grok` folder, `$GROK_HOME`, `.cursor/hooks.json` or
+  `.cursor/mcp.json`, or reads Grok's `auth.json`. MCP: Grok has no per-run off for servers in `~/.grok/config.toml` or a
+  plugin, so a seat starts only with `CB_MCP_GATE_OK` naming `cursor`, once `grok mcp list` from the seat folder lists
+  none. Not yet seen on a running seat: herdr's status for a Grok pane, delivery into the TUI, and Grok's usage-limit
+  wording (no automatic backup switch for it yet). Residual: a user or project hook's `updatedInput` is applied after
+  every handler ran, so it could rewrite a call the guard allowed; the fence keeps seats out of every `.grok` folder, and
+  `allow_managed_hooks_only = true` closes it fully once one Grok start shows it works (see the caveat above), and the installer sets it in both `managed_config.toml` and
+  `requirements.toml` (#6899). The cost is machine-wide: the user and project hooks of every Grok on that machine stop,
+  the owner's own included; the installer prints that after every install.
+  **A hand-run Grok on a machine with the Claude guard**: Grok also reads `~/.claude/settings.json` hooks, and the
+  Claude shim reads Grok's shell tool as unknown; seats turn that off, a person's own Grok can set
+  `GROK_CLAUDE_HOOKS_ENABLED=0` too.
 
 **These hooks are machine-wide** (agy's excepted: it is per seat folder), so they also run in the owner's own Codex and
 OpenCode. There, with neither `CB_ROLE` nor `CB_AGENT` set, Codex and OpenCode get exactly what Claude gets outside a
@@ -399,6 +450,17 @@ or an environment value.
   and merge it before the release. A word missing from it is only masked, never leaked, so a stale file is a note,
   not a failure. `test/fault-log.test.ts` fails only when the file holds a word no longer in the source (a removed name
   must not survive) or a denied name.
+  Two branches that add different new words merge without a conflict (`.gitattributes`: `kit/fault-words.json
+  merge=union`, git's built-in driver, no setup): both sides' lines are kept, in whatever order. Union can leave a comma
+  missing where two branches both add after the last word, or where one removes the last word while the other adds before
+  it (then with a doubled word); the file may then be out of order, hold a repeat or be no valid JSON until
+  `node kit/fault-line.mjs --words` rewrites it. Run that before the release. A word that left the source still fails the
+  test, so after a merge that removed names, regenerate.
+  How it is read (`parseWords`): the whole file as one JSON array when it parses. Otherwise each line alone (trimmed, one
+  trailing comma removed): a line that is then one JSON string of letters is a word, and any other line (two words on one
+  line, a doubled comma) is skipped, which only masks more. A line is never rescanned from its middle, so no tail of a
+  damaged entry becomes a word.
+  A file that cannot be read or holds no words is said once on stderr (`kit/fault-words.json holds no words`): the fault lines are still written, with every message masked whole, and the command goes on.
 - **Read it:** `cb faults [--since 24h] [--json]`. Local files only; works with the board down.
 - **Triage it, by hand only** (Q3002: no schedule): `cb triage --dry-run` first, then `cb triage`. cb decides the
   plain groups itself (wrong use by fewer than 3 sessions, the board unreachable), searches claude-board for cards that
@@ -932,7 +994,16 @@ Set up, once, on the PC:
      `nothing ran: no test ran.`, then the counts. The runner reads counts from node:test, vitest and jest output; a
      recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
      that skips off its platform) sets `"passIfNothingRan": true`.
-3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise`: the supervisor
+   - Skipped cases among ones that ran (#6588): a recipe's `"skips"` says what they do. `"pass"` (the default) passes as
+     before; `"warn"` passes with the summary starting `PASSED WITH <n> SKIPPED.`; `"fail"` ends the job failed with exit 0,
+     `<n> cases skipped: run them under a recipe that provides what they need (a database: itest).` A test recipe with no
+     database, over files whose DB cases skip without one, should say `"fail"` or `"warn"`.
+   - A DB job waits its turn (the stack gap) before its first step, so this runner's test stacks do not start together.
+     A DB recipe whose first step only reuses its lane's running stack (and, say, clones a template database) may name a
+     check, `"stackRunning": ["node", "scripts/lane-up.mjs", "--check"]`, run with the job's environment (the lane's
+     `laneEnv` values filled in): when it exits 0 the job skips the gap and says so in its log; otherwise, or with no
+     check, it waits as before (#6913). The log ends its steps with `runner: step times: 1 (node) 4.2 s, 2 (pnpm) 51.0 s`.
+3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise start`: the supervisor
    validates runner.json with the code it loaded at start.
    Restart the runner by draining it, not by stopping it: `cb runner --drain` (the lead or the owner; it refuses any other seat, and says
    `no runner runs here` when nothing answers on the log port) stops it taking jobs, lets the running ones finish and report, then it exits;
@@ -1047,12 +1118,12 @@ It reaches the board as every worker does: with `CB_BOARD_URL` set, through the 
 another kind of key in its place, it says so and exits. The board serves a supervisor key from the release that carries
 this paragraph (#4958): **upgrade the board before you start the supervisor on a key.**
 
-Start it by hand on the PC, in a herdr tab named `supervisor`, and leave it: `cb supervise`. After any change to
-`cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` (`cb runner --drain` first, so no job is cut) and `cb supervise` (it validates runner.json with the code
+Start it by hand on the PC, in a herdr tab named `supervisor`, and leave it: `cb supervise start`. After any change to
+`cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` (`cb runner --drain` first, so no job is cut) and `cb supervise start` (it validates runner.json with the code
 it loaded at start). Only one runs at a time,
 on any machine: it holds the supervisor lease on the board (`cb.leases`, #3222 S5), taken for 180 s and renewed every
 30 s. A second says `another supervisor is running`, who holds the lease and for how long, and exits. Stopping it
-(Ctrl-C, closing its pane) gives the lease back; one killed outright leaves it to run out, at most 180 s. The board
+(Ctrl-C, closing its pane) gives the lease back (it runs out at once); one killed outright leaves it to run out, at most 180 s. The board
 saying the lease is another's ends the process. A board that does not answer does not: it keeps trying, and after
 150 s without a renewal the running tick stops. The renewal runs on its own thread, so a long seat start does not
 stop it. A supervisor that is hung (no tick and no `herdr` call for about 25 minutes) is not renewed: its lease runs
@@ -1064,6 +1135,12 @@ Check the plan first with `cb supervise --dry-run` (prints `would start ...`, `w
 no lease); `cb supervise --once` acts once and exits. Its log is `~/.claude-board/supervisor/<date>.log` (override the folder with
 `CB_SUPERVISOR_HOME`), one file a day, kept 7 days. Every start, close, restore and runner start is also a board event by actor
 `supervisor` (session names, roles and counts only).
+
+Nothing starts it again after its machine restarts. While none runs and an enabled project has a squad, the board says so where leads
+read (#6704, `cb.supervisor_down`): the first line of `cb sessions`, and of `cb pending` for a lead or the owner,
+reads `⚠ supervisor not running since HH:MMZ (how long; last run: <holder>)` (or that it never ran on this board),
+and the digest whose window the outage began in says it once, at the top (after any P0 line), as urgent (a relay never holds it). The board says nothing in the first 90 seconds after it starts (a supervisor renews its lease then), or in the first 10 minutes when no supervisor has ever run on it (a fresh deploy). The time is when its lease
+ran out or was given back: a stop now keeps the lease row, run out, under a token nobody holds.
 
 A project is supervised when its squad file says `"supervise": true` (`cb squad set`), with or without a pipeline.
 **One supervisor serves every project**, so starting it acts on all of them: it prints `acts on: a, b (winding down)`

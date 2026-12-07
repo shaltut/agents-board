@@ -3,6 +3,7 @@
 // moves past a push that fails: four Codex seats got nothing for hours behind one too-big read. So the adapters that
 // deliver through herdr (codex, agy, pi) send a long text in parts, in order, each small enough for every platform.
 // Pure: no database, no spawn.
+import { createHash } from 'node:crypto';
 import type { DeliveryResult } from './types.ts';
 
 /** The most UTF-8 bytes one herdr argument carries. A UTF-8 byte count is never below the UTF-16 length, and Windows
@@ -55,23 +56,41 @@ export class UndeliverableError extends Error {
   readonly permanent = true;
 }
 
-/** Throws UndeliverableError when herdr could not be started because its arguments were too big. The message names the
- *  system code only: never the text. */
+/** Throws UndeliverableError when herdr could not be started because the system refused its command line. The message
+ *  names the system code only, never the text, and fits the 120 characters the relay logs (cli/relay.ts). #6702: the
+ *  text already goes in parts, so this is the arguments and the environment together (Linux and macOS count both: a very
+ *  large environment variable where the relay runs can do it), not a text "too big even in parts". */
 export function refuseTooBig(r: { error?: unknown }): void {
   const code = (r.error as NodeJS.ErrnoException | undefined)?.code;
   if (code === 'E2BIG' || code === 'ENAMETOOLONG')
-    throw new UndeliverableError(`the text is too big for one herdr call (${code}), even in parts of ${PROMPT_MAX_BYTES} bytes`);
+    throw new UndeliverableError(`herdr could not start (${code}): arguments plus environment over the system limit; parts are max ${PROMPT_MAX_BYTES} bytes`);
 }
 
+/** Where a text's parts stopped when one failed (#6702). One per adapter: a relay serves one seat, and the seat is in the
+ *  key anyway. A restarted seat comes with a new relay, so with a new state. */
+export type PartResume = { key?: string; next: number; first?: DeliveryResult };
+export const partResume = (): PartResume => ({ next: 0 });
+
 /** Sends the text's parts one after another through send, which throws on a failure (the relay then keeps the lines and
- *  tries again; parts already sent go again with them: a repeat, never a loss). An unconfirmed part does not stop the
- *  rest; the first such result is returned. */
+ *  tries again). With resume, a retry of the same lines to the same seat starts at the part that failed: the parts that
+ *  went through are not sent again (a seat blocked at part 3 got parts 1 and 2 again on every poll). Other lines (new
+ *  messages came meanwhile) start at part 1: a repeat, never a loss. An unconfirmed part does not stop the rest, and it
+ *  counts as sent: it may be in the input box already, and is never pasted twice. The first such result is returned. */
 export async function sendInParts(text: string, raw: boolean | undefined,
-  send: (part: string) => DeliveryResult | Promise<DeliveryResult>): Promise<DeliveryResult> {
-  let first: DeliveryResult;
-  for (const part of promptParts(text, { raw })) {
-    const r = await send(part);
+  send: (part: string) => DeliveryResult | Promise<DeliveryResult>,
+  resume?: { state: PartResume; seat: string }): Promise<DeliveryResult> {
+  const parts = promptParts(text, { raw });
+  const key = resume && createHash('sha1').update(`${resume.seat}\n${raw ? 'raw' : 'board'}\n${text}`).digest('hex');
+  const same = resume && resume.state.key === key;
+  let k = same ? resume.state.next : 0;
+  // #6702: an unconfirmed part before the failure is kept with the place, so the retry that finishes still returns it
+  let first: DeliveryResult = same ? resume.state.first : undefined;
+  if (resume) Object.assign(resume.state, { key, next: k, first });
+  for (; k < parts.length; k++) {
+    const r = await send(parts[k]!);
     if (r?.unconfirmed && !first) first = r;
+    if (resume) Object.assign(resume.state, { next: k + 1, first });
   }
+  if (resume) Object.assign(resume.state, { key: undefined, next: 0, first: undefined });
   return first;
 }

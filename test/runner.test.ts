@@ -102,6 +102,11 @@ const recipes = {
   nofile1: { steps: [node('-e', "console.log('No test files found, exiting with code 1'); process.exit(1)")], timeout: 60 },
   mayskip: { steps: [node('-e', "console.log('      Tests  3 skipped (3)')")], timeout: 60, passIfNothingRan: true },
   mixed: { steps: [node('-e', "console.log('      Tests  5 passed (5)'); console.log('No test files found, exiting with code 0')")], timeout: 60 },
+  // #6588: some cases skipped among passes, read by a recipe that fails, warns on or passes skips
+  skipfail: { steps: [node('-e', "console.log('ℹ pass 4'); console.log('ℹ fail 0'); console.log('ℹ skipped 2')")], timeout: 60, skips: 'fail' },
+  skipwarn: { steps: [node('-e', "console.log('ℹ pass 4'); console.log('ℹ fail 0'); console.log('ℹ skipped 2')")], timeout: 60, skips: 'warn' },
+  skippass: { steps: [node('-e', "console.log('ℹ pass 4'); console.log('ℹ fail 0'); console.log('ℹ skipped 2')")], timeout: 60 },
+  noskipfail: { steps: [node('-e', "console.log('ℹ pass 4'); console.log('ℹ fail 0'); console.log('ℹ skipped 0')")], timeout: 60, skips: 'fail' },
   // #4922: the teardown says the test database was lost; printing it is all a recipe has to do
   lost: { steps: [node('fail.mjs')], timeout: 60, finally: [node('-e', "console.log('database lost: the test Postgres crashed (made up)')")] },
   // #4417: counts with nothing failing, then a non-zero exit (lefthook's program-script-tests: 542 passed, 0 failed, exit 1)
@@ -601,6 +606,22 @@ test('every test skipped, or no test file found, is not a pass; a recipe may say
   assert.equal(mixed.summary, '5 passed, 0 failed, 0 skipped.');
 });
 
+test('a recipe may fail or warn on skipped cases; by default they pass (#6588)', async () => {
+  const f = await ended(await add('skipfail'));
+  assert.equal(f.state, 'failed');
+  assert.equal(f.exit_code, 0);
+  assert.equal(f.summary, '2 cases skipped: run them under a recipe that provides what they need (a database: itest). 4 passed, 0 failed, 2 skipped.');
+  const w = await ended(await add('skipwarn'));
+  assert.equal(w.state, 'passed');
+  assert.equal(w.summary, 'PASSED WITH 2 SKIPPED. 4 passed, 0 failed, 2 skipped.');
+  const p = await ended(await add('skippass'));
+  assert.equal(p.state, 'passed');
+  assert.equal(p.summary, '4 passed, 0 failed, 2 skipped.');
+  const n = await ended(await add('noskipfail'));
+  assert.equal(n.state, 'passed', n.summary);
+  assert.equal(n.summary, '4 passed, 0 failed, 0 skipped.');
+});
+
 test('an unreachable origin is an error, not a hang', async () => {
   const id = await raw('lost', 'ok', MAIN);
   await poke();
@@ -610,9 +631,10 @@ test('an unreachable origin is an error, not a hang', async () => {
 test('the log server answers peers only', async () => {
   const id = await add('ok');
   assert.equal((await ended(id)).state, 'passed');
-  const r = await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/log?tail=1`);
+  const r = await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/log?tail=2`);
   assert.equal(r.status, 200);
-  assert.equal((await r.text()).trim(), 'ok');
+  // the step's own last line, then the step times (#6913)
+  assert.deepEqual((await r.text()).trim().split(/\r?\n/).map((l) => l.replace(/[0-9.]+ s$/, 'N s')), ['ok', 'runner: step times: 1 (node) N s']);
   assert.equal((await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/x`)).status, 404);
   assert.equal((await fetch(`http://127.0.0.1:${PORT}/jobs/999999/log`)).status, 404);
   // a malformed absolute-form target must not take the runner down
@@ -868,8 +890,26 @@ const PG_BIN = process.env.CB_PG_BIN ?? 'C:/Program Files/PostgreSQL/16/bin';
 const pgUp = (dir: string) => { try { execFileSync(join(PG_BIN, 'pg_ctl.exe'), ['-D', dir, 'status'], { stdio: 'ignore' }); return true; } catch { return false; } };
 const pgDown = (dir: string) => { try { execFileSync(join(PG_BIN, 'pg_ctl.exe'), ['-D', dir, 'stop', '-m', 'immediate', '-w'], { stdio: 'ignore' }); } catch {} };
 const slotOf = (id: number) => new RegExp(`job #${id} started in slot (\\d+)`).exec(runner.out)?.[1];
+// #6960: a test whose next job must reuse the slot of the job before runs on a one-slot runner. With two, the next job can
+// take the other slot under load: the runner writes a job's end to the board before it frees the slot, and a claim picks
+// its free slot before it asks the board for a job (cli/runner-claim.ts), so it can pick the other one while the first job runs
+const restartRunner = async () => {
+  runner.child.kill('SIGKILL'); // this process alone, by its handle: never a reused number
+  await runner.exited;
+  runner = startRunner();
+  await up(runner);
+};
+const oneSlot = async (body: () => Promise<void>) => {
+  await sql`select cb.runner_limits_set(${NAME}, 1, null, 'ahmed')`;
+  await restartRunner();
+  assert.match(runner.out, / up .*, 1 slots and /, 'the runner took the one slot');
+  try { await body(); } finally {
+    await sql`select cb.runner_limits_set(${NAME}, null, null, 'ahmed', true, true)`;
+    await restartRunner();
+  }
+};
 
-test('a Postgres a job leaves running in the slot is stopped before the next job, and only that one', { skip: !WIN && 'Windows only', timeout: 300_000 }, async () => {
+test('a Postgres a job leaves running in the slot is stopped before the next job, and only that one', { skip: !WIN && 'Windows only', timeout: 300_000 }, () => oneSlot(async () => {
   const port = await freePort(), otherPort = await freePort();
   git('checkout', '-q', '-b', 'leavepg', 'main');
   const P = commit('leavepg', { 'leavepg.mjs': `import { spawnSync } from 'node:child_process';
@@ -903,7 +943,7 @@ ${logOf(second)}`);
     pgDown(pgdata);
     pgDown(other);
   }
-});
+}));
 
 test("servesFolder: only a postmaster whose -D is that very folder", () => {
   const cmd = '"C:/Program Files/PostgreSQL/16/bin/postgres.exe"  -D "C:/r/demo-1/.pgdata" -p 5434';
@@ -916,27 +956,31 @@ test("servesFolder: only a postmaster whose -D is that very folder", () => {
   assert.ok(!servesFolder('', slot));
 });
 
-test('a non-ref file a job leaves under .git/refs starts the slot over, not a failed fetch', async () => {
+test('a non-ref file a job leaves under .git/refs starts the slot over, not a failed fetch', () => oneSlot(async () => {
   git('checkout', '-q', '-b', 'junk', 'main');
   const P = commit('junk', { 'junk.mjs': "import { writeFileSync } from 'node:fs'; writeFileSync('.git/refs/junk', 'not a ref'); console.log('planted');" });
   git('push', '-q', 'origin', 'junk');
   git('checkout', '-q', 'main');
-  const jp = await ended(await add('junkref', P));
+  const first = await add('junkref', P);
+  const jp = await ended(first);
   assert.equal(jp.state, 'passed', jp.summary);
   const id = await add('ok');
   const jq = await ended(id);
   assert.equal(jq.state, 'passed', jq.summary);
+  assert.equal(slotOf(id), slotOf(first), 'the same slot');
   assert.match(logOf(id), /git clone/); // the fetch failed, the slot was cloned again
-});
+}));
 
-test('a job that empties .git/HEAD does not fault the slot: the next job starts it over', async () => {
-  const jp = await ended(await add('headless'));
+test('a job that empties .git/HEAD does not fault the slot: the next job starts it over', () => oneSlot(async () => {
+  const first = await add('headless');
+  const jp = await ended(first);
   assert.equal(jp.state, 'passed', jp.summary);
   const id = await add('ok');
   const jq = await ended(id);
   assert.equal(jq.state, 'passed', jq.summary);
+  assert.equal(slotOf(id), slotOf(first), 'the same slot');
   assert.match(logOf(id), /git clone/); // git could not read the clone: it was cloned again
-});
+}));
 
 test('the runner reports its slots, and at start runs Ahmed\'s board setting over runner.json, beyond the old cap (#4527)', async () => {
   const row = async () => ({ ...(await sql`select slots, db_lanes from cb.runners where name = ${NAME}`)[0] });

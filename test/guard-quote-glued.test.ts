@@ -29,9 +29,12 @@ test('a fenced name split by a quote pair is refused for every writer and role',
 
 test('reads of such names, other names with a quote pair, and messages stay allowed', () => {
   const rows = ['cat ".cl"aude/settings.json', "grep x '.co'dex/hooks.json", 'tee ".cl"ause/x', 'tee ".cl"aude2/x.txt', 'cp x ".sr"c/a.ts', 'tee "a"b.txt', "echo 'it'\"'\"'s .cl'aude",
-    'git commit -m "tee .cl\\"aude/settings.json is refused"', 'cb log 5 "tee \'.co\'dex/hooks.json is refused"', 'echo "x" > out.txt', 'cp ".gi"tignore b', 'tee ".gith"ub/a.yml',
+    'cb log 5 "tee \'.co\'dex/hooks.json is refused"', 'echo "x" > out.txt', 'cp ".gi"tignore b', 'tee ".gith"ub/a.yml',
     'cp x ".open"x.json'];
   for (const c of rows) assert.equal(run('builder', c).allow, true, c);
+  // #6951: \" is an escaped quote to bash only; PowerShell (and a line whose shell is not named) ends the string there
+  const bashOnly = 'git commit -m "tee .cl\\"aude/settings.json is refused"';
+  assert.equal(evaluate({ tool: 'shell', role: 'builder', command: bashOnly, shell: 'bash' } as never).allow, true, bashOnly);
 });
 
 test('long runs of quote pairs are judged in time', () => {
