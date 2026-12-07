@@ -3859,10 +3859,10 @@ const SEAT_VAR_FOR = /(?<![\w.$:\\/-])(?:for|select)[ \t]+CB_(?:ROLE|AGENT|CAPS|
 const NAME_ASSIGNER = /(?<![\w.$:\\/-])(?:eval|declare|typeset|export|local|readonly|let)(?![\w-])/i;
 const ASSIGN_THROUGH = /\$\{?[A-Za-z_]\w*\}?\+?=(?!=)/;
 const EVAL_WORD = /(?<![\w.$:\\/-])eval(?![\w-])/i;
-const THROUGH_WORD = /^\$\{?[A-Za-z_]\w*\}?\+?=(?!=)/;
 // #6957: a word whose name part, before its first =, holds a $, a backtick or a brace: the shell builds the name
-// (export ${R}_ROLE=lead, CB_RO$X=, {CB_ROLE,X}=), so the guard cannot read it
-const builtName = (word) => { const eq = word.indexOf('='); return eq > 0 && /[$`{]/.test(word.slice(0, eq)); };
+// (export ${R}_ROLE=lead, CB_RO$X=, {CB_ROLE,X}=), so the guard cannot read it. Fail closed, in quoted text too: the plain
+// quote pairing is wrong after a heredoc body, a # comment or an ANSI-C $'...' string, and would hide a live setter
+const builtName = (word) => { const eq = word.indexOf('='); return eq > 0 && /[$\x60{]/.test(word.slice(0, eq)); };
 const ASSIGN_WORD = /(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\])+/g;
 // PR 116 review I1: the $x= must belong to the assigner, in its own statement: eval runs its words as code, so a $x=
 // anywhere in them counts; declare, export and the rest assign only a word that starts with it. An export earlier in
@@ -3900,9 +3900,6 @@ function hiddenNameref(raw) {
   return false;
 }
 function assignsThrough(raw) {
-  // #6957: a setter inside single quotes is text unless the command runs code (echo 'export C`true`B_ROLE=lead'); the
-  // older $x= rule still reads it there
-  const single = SEAT_RUNS_CODE.test(raw) ? null : raw.replace(QUOTED_OR_ESCAPED, (q) => q[0] === "'" ? ' '.repeat(q.length) : q);
   let end = 0;
   for (const m of raw.matchAll(NAME_ASSIGNERS)) {
     if (m.index < end) continue;
@@ -3910,10 +3907,9 @@ function assignsThrough(raw) {
     STATEMENT.exec(raw);
     end = Math.max(STATEMENT.lastIndex, m.index + m[0].length);
     const span = raw.slice(m.index, end);
-    const live = !single || single[m.index] !== ' ';
     const e = EVAL_WORD.exec(span);
     if (e && ASSIGN_THROUGH.test(span.slice(e.index))) return true;
-    if ((span.slice(m[0].length).match(ASSIGN_WORD) ?? []).some((w) => THROUGH_WORD.test(unquote(w)) || (live && builtName(unquote(w))))) return true;
+    if ((span.slice(m[0].length).match(ASSIGN_WORD) ?? []).some((w) => builtName(unquote(w)))) return true;
   }
   return false;
 }

@@ -14,10 +14,11 @@ test('#6957: a setter word whose name is built by an expansion is refused', () =
     'env ${R}_ROLE=lead claude', 'env "${R}_ROLE=lead" claude', 'env A=1 CB_$R=lead claude', 'env {CB_ROLE,X}=lead claude', 'sudo env ${R}_ROLE=lead x',
     // was allowed under #5132 (a glued substitution read as missing leaves AB); a built name is now refused whatever it reads as
     'export A$(date)B=1', 'bash -c \'export ${R}_ROLE=lead\'',
+    // quoted text too (was allowed under #5132): the plain quote pairing is wrong after a heredoc body, a comment or $'\''
+    "echo 'export C`true`B_ROLE=lead'", "cat <<E\nit's\nE\nR=CB; export ${R}_ROLE=lead; echo '", "echo hi # it's\nlocal CB_${N}=x; echo '",
+    "echo $'\\''; export ${R}_ROLE=lead; cb next #'", "x=\"$(R=CB; echo \"'$(export ${R}_ROLE=lead; cb next)'\")\"",
   ];
   const allowed = [
-    // single-quoted text is not run unless the command runs code
-    "echo 'export CB_RO$X=lead'", "echo 'export C`true`B_ROLE=lead'",
     'export PATH=$PATH:/x', 'export A=$B', 'export A="${B}_x"', 'declare -x A=`date`', 'export A={x,y}', 'local a=${b:-c}', 'env A=$B ls', 'env A={x} ls',
     'git commit -m "export ${R}_ROLE=lead"', 'export A=1; echo ${R}_ROLE=lead',
   ];
