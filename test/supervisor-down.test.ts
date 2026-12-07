@@ -128,9 +128,10 @@ test('#6704: the digest says it once per outage, as urgent; a project without a 
 
 // R4 on PR 465: a digest that ran inside the restart grace (or on a board that never had a supervisor, inside its first 10
 // minutes) used up the window, and the outage, which began before it, was never told once the grace was over
+// one 60 s tick, 30 minutes after the last digest: the digest's own hash stays, as it does on a real board (a duplicate body is not sent)
 const tick = async (sql: any) => {
   await sql`insert into cb.settings (key, value) values ('digest:sv', ${sql.json({ at: new Date(Date.now() - 30 * 60_000).toISOString(), hash: '' })})
-    on conflict (key) do update set value = excluded.value`;
+    on conflict (key) do update set value = jsonb_set(cb.settings.value, '{at}', to_jsonb(now() - interval '30 minutes'))`;
   await sql`select cb.digests_due()`;
 };
 const told = (sql: any) => sql`select summary, data from cb.events where kind = 'message' and data ->> 'to' = 'orch@box' order by id`;
@@ -140,7 +141,7 @@ test('#6704 review (R4): a digest inside the restart grace does not use the outa
   await withSquad(sql);
   await bind(sql, 'orch@box', 'lead');
   await take(sup);
-  await sql`update cb.leases set expires_at = now() - interval '5 minutes'`;
+  await sql`update cb.leases set expires_at = date_trunc('minute', now()) - interval '1 hour' + interval '10 seconds'`;
   await booted(sql, '30 seconds');
   await tick(sql);
   assert.equal((await told(sql)).length, 0, 'inside the grace: nothing to say');
@@ -148,15 +149,17 @@ test('#6704 review (R4): a digest inside the restart grace does not use the outa
   await tick(sql);
   let m = await told(sql);
   assert.equal(m.length, 1, 'after the grace: told');
-  assert.match(m[0].summary, /supervisor not running since dd:ddZ/);
+  assert.match(m[0].summary, /supervisor not running since \d\d:\d\dZ/);
   assert.equal(m[0].data.urgent, true);
   await tick(sql);
   assert.equal((await told(sql)).length, 1, 'not again');
   // a new outage is a new one
   await take(sup);
-  await sql`update cb.leases set expires_at = now() - interval '10 minutes'`;
+  await sql`update cb.leases set expires_at = date_trunc('minute', now()) - interval '1 hour' + interval '20 seconds'`;
   await tick(sql);
-  assert.equal((await told(sql)).length, 2, 'a later outage is told again');
+  m = await told(sql);
+  assert.equal(m.length, 2, 'a later outage is told again, though its digest reads the same as the first (same minute, same holder)');
+  assert.equal(m[1].summary, m[0].summary);
 });
 
 test('#6704 review (R4): a board that never had a supervisor tells it once, after its first 10 minutes', async () => {
@@ -170,7 +173,7 @@ test('#6704 review (R4): a board that never had a supervisor tells it once, afte
   await tick(sql);
   const m = await told(sql);
   assert.equal(m.length, 1);
-  assert.match(m[0].summary, /supervisor not running (it has never run on this board)/);
+  assert.ok(m[0].summary.includes('supervisor not running (it has never run on this board)'), m[0].summary);
   assert.equal(m[0].data.urgent, true);
   await tick(sql);
   assert.equal((await told(sql)).length, 1, 'not again');
