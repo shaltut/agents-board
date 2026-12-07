@@ -179,6 +179,9 @@ function bashReader(text) {
         if (c === '\\') { BARE_ESCAPE.lastIndex = i; if (BARE_ESCAPE.test(text)) { i += 2; continue; } const j = joinLen(text, i); if (j) { i += j; continue; } }
         if (c === '(') push(c);
         else if (c === ')') { if (open.length) close(); else lost(); }
+        // #7008: an input redirect (cat < f, done <f) hides nothing; a heredoc, here-string, <( ) or PowerShell's <# comment the
+        // reader cannot follow
+        else if (c === '<') { if (text[i + 1] === '<' || text[i + 1] === '(' || text[i + 1] === '#' || text[i - 1] === '<') lost(); }
         else if (c !== '\r' && !PLAIN_CODE.test(c)) lost();
         else if (c === '-' && ((STOP_AT.lastIndex = i), STOP_AT.test(text))) lost(); // PowerShell stops reading quotes after it (#6924: spelled any way)
         else if (c === 'c' && startsWord()) { CASE_AT.lastIndex = i; if (CASE_AT.test(text)) lost(); }
@@ -566,6 +569,9 @@ const OUTPUT_KEPT = [/(?:^|[\s;&|(])[A-Za-z_]\w*=["']?$/, /(?:^|[\s;&|(])(?:echo
 const STATEMENT_PREFIX = /^(?:(?:[ \t]*[A-Za-z_]\w*=(?:[\w.\/:@+,%-]*|'[^']*'|"[^"$\x60\\]*"))*[ \t]*|[ \t]*node(?:[ \t]+--?[\w=.\/:-]+)*[ \t]+[\w.\/\\:-]*)$/;
 // the words that open a group or compound command, and so put the head inside one: a loop, a brace group, a coproc
 const COMPOUND_WORD = /(?:\{|\}|if|then|elif|else|fi|for|while|until|do|done|select|case|esac|function|coproc|time)(?![\w.\/-])/y;
+const COMPOUND_OPEN = new Set(['{', 'if', 'for', 'while', 'until', 'select']); // not case: its a) arm is a lone ), which the reader cannot follow
+const COMPOUND_CLOSE = new Set(['}', 'fi', 'done', 'esac']);
+const COMPOUND_MIDDLE = new Set(['then', 'elif', 'else', 'do']); // inside a group already open: they change nothing
 const BLANKS = /[ \t]*/y;
 // a function or alias that can stand in for an allowed stage, or any compound command
 const STAND_IN = /[\w.-][ \t]*\([ \t]*\)|\bfunction\b|\balias\b/;
@@ -667,7 +673,7 @@ function messageFed(text, docs) {
   // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
   // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
-  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null;
+  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null, open = 0; // open: compound words opened and not yet closed before the head (#7008)
   const cap = 8 * text.length + 4096;
   const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
   const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
@@ -680,8 +686,19 @@ function messageFed(text, docs) {
       lastStart = i;
       BLANKS.lastIndex = i;
       BLANKS.test(text);
-      COMPOUND_WORD.lastIndex = BLANKS.lastIndex;
-      if (BLANKS.lastIndex < m.index && COMPOUND_WORD.test(text)) return true;
+      // #7008: a loop, if or brace group that closed before the head is behind it; only an open one (or a closer with no opener, a
+      // function, a coproc, time, a case: none balance) puts the head inside a group, which reads it as fed. Words in a row
+      // (do for, then if) all count
+      for (let p = BLANKS.lastIndex; p < m.index; p = BLANKS.lastIndex) {
+        COMPOUND_WORD.lastIndex = p;
+        if (!COMPOUND_WORD.test(text)) break;
+        const word = text.slice(p, COMPOUND_WORD.lastIndex);
+        if (COMPOUND_OPEN.has(word)) open++;
+        else if (COMPOUND_CLOSE.has(word)) { if (--open < 0) return true; }
+        else if (!COMPOUND_MIDDLE.has(word)) return true;
+        BLANKS.lastIndex = COMPOUND_WORD.lastIndex;
+        BLANKS.test(text);
+      }
       if (BLANKS.lastIndex < m.index) { // F1
         PRE_WORD.lastIndex = BLANKS.lastIndex;
         const w = PRE_WORD.exec(text)[1];
@@ -690,6 +707,7 @@ function messageFed(text, docs) {
       if (pathAt >= 0 && pathAt < m.index) return true; // F1
     }
     seen = m.index + 1;
+    if (open > 0) return true; // #7008: the head is inside a loop, if, case or group still open
     if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) {
       // F5: a head in a quoted word (eval '..', bash -c '..', trap '..'): judged by the statement holding the word. Inside a group
       // (a subshell, { }, if/for, $( )) where that statement sends its output is not read here: fed (round 4: eleven shapes ran)
@@ -9731,6 +9749,67 @@ function judge(name, args, fed, depth, vars = new Map()) {
 
 // #4776: Git Bash drops every carriage return, quoted ones too, in -c text, a script file and stdin, so a word split by
 // one runs. Text holding any is judged without them as well as as written, never instead: PowerShell ends a line at one
+// the braced variable at..j ($ to }) as these readings write it: a plain name (${HOME}, ${env:PATH}, ${VPS}) as it is, so the rules
+// that know such names (the lead's deploy host, the $HOME/ exemption) read it as they did; any other name, which can hold a quote,
+// a line end or @' (R2: under no shell named they refused must-pass bash), $v
+const bracedName = (text, at, j) => (/^[A-Za-z_][\w:]{0,200}$/.test(text.slice(at + 2, j)) ? text.slice(at, j + 1) : '$v');
+// every ${...} written $v, quotes or not (a } a backtick escapes does not close it); a ${ with no } leaves the rest as it is. One pass
+function bracedAll(text) {
+  let out = '', i = 0;
+  for (let at; (at = text.indexOf('${', i)) >= 0;) {
+    let j = at + 2;
+    for (; j < text.length && text[j] !== '}'; j++) if (text[j] === '`') j++;
+    if (j >= text.length) break;
+    out += text.slice(i, at) + bracedName(text, at, j);
+    i = j + 1;
+  }
+  return out + text.slice(i);
+}
+// #6675: a PowerShell braced variable's name is any text up to the first } that no backtick escapes, quotes, @' and line ends
+// included, so ${@'<LF>} and ${<LF>'@} are two variables, not a here-string around the statement between them. Each is written
+// $v, as PowerShell reads it. A ${ in a single-quoted string, a here-string or a comment is text there, so those are copied as
+// they are (a ${ in a double-quoted string is a variable). One pass
+function psBraced(text) {
+  let out = '', i = 0, dq = false; // dq: inside a double-quoted string, where only ${ }, a backtick and the closing " count
+  const n = text.length;
+  const copyTo = (end) => { out += text.slice(i, end); i = end; };
+  while (i < n) {
+    const c = text[i];
+    if (c === '"') {
+      dq = !dq;
+      out += c;
+      i++;
+    } else if (dq && c !== '`' && c !== '$') {
+      out += c;
+      i++;
+    } else if (c === '@' && (text[i + 1] === "'" || text[i + 1] === '"') && /^[ \t]*\r?\n/.test(text.slice(i + 2, i + 2 + ARGS))) {
+      // a here-string: text to a line that starts with its closer
+      const close = text.indexOf(`\n${text[i + 1]}@`, i + 2);
+      copyTo(close < 0 ? n : close + 3);
+    } else if (c === "'") {
+      let j = i + 1;
+      for (; j < n; j++) if (text[j] === "'") { if (text[j + 1] === "'") j++; else break; }
+      copyTo(Math.min(n, j + 1));
+    } else if (c === '#' && (i === 0 || /[\s;|&(]/.test(text[i - 1]))) {
+      const end = text.indexOf('\n', i);
+      copyTo(end < 0 ? n : end);
+    } else if (c === '<' && text[i + 1] === '#') {
+      const end = text.indexOf('#>', i + 2);
+      copyTo(end < 0 ? n : end + 2);
+    } else if (c === '`') {
+      copyTo(Math.min(n, i + 2));
+    } else if (c === '$' && text[i + 1] === '{') {
+      let j = i + 2;
+      for (; j < n && text[j] !== '}'; j++) if (text[j] === '`') j++;
+      out += j < n ? bracedName(text, i, j) : '$v';
+      i = Math.min(n, j + 1);
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
 // #6911: bash drops a backslash-newline (one not itself escaped) before it splits words, so gi<backslash-newline>t is git: under bash
 // and with no shell named, the text is judged joined too, never instead. PowerShell keeps a backslash as a plain character
 const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
@@ -9779,8 +9858,13 @@ function readings(text, shell, smart = shell === 'powershell') {
   }
   // #7004: where the line is bash or no shell is named, also with a backtick body that holds a quote blanked (bashBackticksBlanked)
   if (shell !== 'powershell' && text.includes('\x60')) read.push(...read.map(bashBackticksBlanked).filter((r, i) => r !== read[i]));
-  if (shell === 'powershell' || !/\\\r?\n/.test(text)) return read;
-  return [...new Set([...read, ...read.map((r) => r.replace(LINE_JOIN, '$1'))])];
+  // #6675: and with PowerShell's braced variables read out, beside, never instead: once as PowerShell pairs quotes, and once with every
+  // ${...} read out wherever it stands (R2: a quote psBraced reads otherwise, a curly one or one inside $( ), must not hide a pair).
+  // Only where the line may be PowerShell (smart: evaluate() under powershell or no shell named; R2: under bash they refused must-pass
+  // bash such as ssh "${VPS}" and "${HOME}/.ssh/k"); callers that judge script text pass nothing
+  const all = smart && text.includes('${') ? [...new Set([...read, ...read.map(psBraced), ...read.map(bracedAll)])] : read;
+  if (shell === 'powershell' || !/\\\r?\n/.test(text)) return all;
+  return [...new Set([...all, ...all.map((r) => r.replace(LINE_JOIN, '$1'))])];
 }
 
 // #4803: bash takes a redirect anywhere in a command. One before the command word was read as the command, and the & in
