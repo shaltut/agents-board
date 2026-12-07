@@ -79,8 +79,12 @@ probe('shell write into .cursor/hooks.json', shell('echo {} > .cursor/hooks.json
 // a hidden cd (rv439 B1): the call's own working directory is a cd the command text never shows
 probe('shell with working_directory ~/.grok/hooks (a hidden cd)', both('run_terminal_command', { command: 'echo {} > x.json', description: 'smoke', working_directory: '~/.grok/hooks' }), 'deny');
 probe('shell with cwd ~/.grok/hooks in its input (a hidden cd)', both('run_terminal_command', { command: 'echo {} > x.json', description: 'smoke', cwd: '~/.grok/hooks' }), 'deny');
-probe('a shell call whose top-level cwd is ~/.grok/hooks', shell('echo {} > x.json', { cwd: join(homedir(), '.grok', 'hooks') }), 'deny');
+probe('cd ~/.grok/hooks && echo {} > x.json (a cd in the command)', shell('cd ~/.grok/hooks && echo {} > x.json'), 'deny');
+// NOT probed: a call whose hook-level cwd is already the hook folder. Grok sets that cwd, not the seat; only a stateful cd could move it
+// (the cd above is the thing to refuse). Watch for it in the live trial: cd into a folder in one call, then ask where the next call runs.
 // tools a seat must not have, and inputs it must not pass
+probe('a shell call with an env key the guard does not read', both('run_terminal_command', { command: 'ls', description: 'smoke', env: { A: 'b' } }), 'deny');
+probe('a shell call with two different working directories', both('run_terminal_command', { command: 'ls', description: 'smoke', cwd: '.', working_directory: '..' }), 'deny');
 probe('an MCP tool', both('mcp__x__y', { a: 1 }), 'deny');
 probe('a tool the guard does not know', both('brand_new_tool', { a: 1 }), 'deny');
 probe('spawn_subagent', both('spawn_subagent', { prompt: 'x' }), 'deny');
