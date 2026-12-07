@@ -179,6 +179,8 @@ function bashReader(text) {
         if (c === '\\') { BARE_ESCAPE.lastIndex = i; if (BARE_ESCAPE.test(text)) { i += 2; continue; } const j = joinLen(text, i); if (j) { i += j; continue; } }
         if (c === '(') push(c);
         else if (c === ')') { if (open.length) close(); else lost(); }
+        // #7008: an input redirect (cat < f, done <f) hides nothing; a heredoc, here-string or <( ) the reader cannot follow
+        else if (c === '<') { if (text[i + 1] === '<' || text[i + 1] === '(' || text[i - 1] === '<') lost(); }
         else if (c !== '\r' && !PLAIN_CODE.test(c)) lost();
         else if (c === '-' && ((STOP_AT.lastIndex = i), STOP_AT.test(text))) lost(); // PowerShell stops reading quotes after it (#6924: spelled any way)
         else if (c === 'c' && startsWord()) { CASE_AT.lastIndex = i; if (CASE_AT.test(text)) lost(); }

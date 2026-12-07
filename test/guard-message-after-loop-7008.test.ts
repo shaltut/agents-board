@@ -21,6 +21,14 @@ test('#7008: a message after a closed loop, if or group is text, as without it',
     `for l in a; do for m in b; do echo; done; done; cb log 1 "${text}"`,
     `for l in a; do echo; done\ncb log 1 "${text}"`,
     `for l in a; do echo; done; git commit -m "${text}"`,
+    // R1 on 603: the card's own shape, a read loop fed from a file, and any input redirect before the message
+    `while read l; do echo; done < f; cb log 1 "${text}"`,
+    `while read l; do echo; done <f; cb log 1 "${text}"`,
+    `while read -r l; do echo "$l"; done < notes.txt\ncb log 1 "${text}"`,
+    `cat < f; cb log 1 "${text}"`,
+    `{ echo; } < f; cb log 1 "${text}"`,
+    `sort 0< f; cb log 1 "${text}"`,
+    `cb log 1 "${text}" < /dev/null`,
   ];
   const shut: string[] = [];
   for (const role of ROLES) for (const shell of SHELLS) for (const c of rows) {
@@ -43,6 +51,14 @@ test('#7008: a message still inside a group, or going on to a shell, stays read 
     `time cb log 1 "${push}" | sh`,
     `for l in a; do echo; done; cb log 1 "${push}" | sh`,
     `for l in a; do echo; done; cb log 1 "$(${push})"`,
+    // an input redirect is plain now; a heredoc, here-string or process substitution still is not
+    `while read l; do echo; done < f; cb log 1 "${push}" | sh`,
+    `while read l; do cb log 1 "${push}"; done < f | sh`,
+    `cat < f; cb log 1 "${push}" | bash`,
+    `cat < f; eval "$(cb log 1 "${push}")"`,
+    `sh < <(cb log 1 "${push}")`,
+    `bash <<< "$(cb log 1 "${push}")"`,
+    `cat < f; sh -c "$(cb log 1 "${push}")"`,
   ];
   const open: string[] = [];
   for (const role of ROLES) for (const shell of SHELLS) for (const c of rows) if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c)}`);
