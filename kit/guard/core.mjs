@@ -8625,6 +8625,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       for (const r of read.flatMap((x) => unredirected(x))) {
         const inner = innerCommands(stripMessages(r));
         if (inner.length > MAX_SPLIT_STRINGS) return `running ${p.slice(0, 120)}: ${TOO_MANY_STRINGS}`;
+        const lead = leadOnlyRules(r, role, bodyShell); // #7149
+        if (lead) return `running ${p.slice(0, 120)}, whose text is ${lead}`;
         for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
           const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps);
           if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
@@ -8704,7 +8706,13 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   }, runnerArg, aliasMaker);
   if (aliased) return aliased;
   if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
+  return leadOnlyRules(command, role, shell);
+}
+// The gh and az rules of a role that may not merge: only the lead merges, and a read-only seat changes nothing on GitHub.
+// #7149: checkRole holds a typed command to them, and the text of each script it reads before a run too
+function leadOnlyRules(command, role, shell) {
   if (can(role, 'merge')) return null;
+  const readOnly = readOnlySeat(role);
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
   // repos/{owner}/{repo}/pulls/5/merge -X PUT)
