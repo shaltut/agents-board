@@ -1,6 +1,7 @@
 {
   "slots": 2,
   "dbLanes": 2,
+  "minFreeMb": 16384,
   "laneEnv": ["TEST_STACK_PROJECT", "TEST_STACK_PG_PORT", "TEST_STACK_REDIS_PORT", "TEST_STACK_S3_PORT"],
   "log": { "host": "100.64.0.1", "port": 7600, "peers": ["100.64.0.1", "100.64.0.2"] },
   "passEnv": [],

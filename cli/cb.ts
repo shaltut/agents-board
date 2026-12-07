@@ -13,6 +13,7 @@ import { drainFile, portHeld } from './runner-drain.ts';
 import { releaseOf } from '../kit/fault-line.mjs';
 import { tick, dur, noRelayWhy, NO_RELAY_FIX, relayHead } from './tick.ts';
 import { verdictCmd, verdictsCmd } from './verdict.ts';
+import { mergeGreen } from './merge-green.ts';
 import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
 import { openBridge, seatKey } from './bridge.ts';
 import { keyCmd } from './key.ts';
@@ -24,6 +25,7 @@ import { realRun, squadUp } from './squad-up.ts';
 import { currentPane, recordMove, rememberedPane, rememberPane, seatPane, type Self } from './pane-follow.ts';
 import { squadTrust } from './squad-trust.ts';
 import { modelDrift, quotaWords, squadShow } from './squad-show.ts';
+import { backupOn, mixWarnings } from './squad-mix.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
 import { iamArgs } from './iam-args.ts';
 import { SETTLE_WINDOW_MS } from './notice-hold.ts';
@@ -38,6 +40,7 @@ import { cardBlock, formatPassReport, resumeText } from './resume-text.ts';
 import { help, unknownHelp, unknownCommand, COMMANDS, flagsOf, backWhy, reaskHint, flat, namesCommand } from './help.ts';
 import { doctorCmd } from './doctor.ts';
 import { worktreeCmd } from './worktree.ts';
+import { hostDetail, hostLine } from './host.ts';
 import { startedAs } from './started-as.ts';
 import { needAddress, updateCheck } from './update.ts';
 import { askSchema, install, rollback } from './update-install.ts';
@@ -56,7 +59,7 @@ const OPTIONS = {
   task: { type: 'string', short: 't' }, option: { type: 'string', short: 'o', multiple: true }, image: { type: 'string', short: 'i', multiple: true },
   multi: { type: 'boolean' }, blocking: { type: 'boolean' }, free: { type: 'boolean' }, to: { type: 'string' }, context: { type: 'string', short: 'c' },
   'reply-to': { type: 'string' }, restart: { type: 'boolean' }, takeover: { type: 'boolean' }, tag: { type: 'string' }, type: { type: 'string' }, force: { type: 'boolean' },
-  epic: { type: 'string' }, by: { type: 'string' }, after: { type: 'string' }, if: { type: 'string' },
+  epic: { type: 'string' }, parent: { type: 'string' }, by: { type: 'string' }, after: { type: 'string' }, if: { type: 'string' },
   area: { type: 'string' }, role: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, file: { type: 'string', short: 'f' },
   budget: { type: 'string' }, max: { type: 'string' },
   kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, drain: { type: 'boolean' },
@@ -66,7 +69,7 @@ const OPTIONS = {
   unused: { type: 'boolean' },
   train: { type: 'string' }, // #6647: cb run --train <pr,pr,...>
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
-  report: { type: 'string' },
+  report: { type: 'string' }, go: { type: 'boolean' },
 } as const;
 
 // Text like "-5% latency" is text, not a flag: only --name, --name=x and -x look like options.
@@ -327,8 +330,8 @@ function printBrief(b: any) {
     console.log(`${name} (${rows.length})`);
     for (const r of rows) console.log('  ' + fmt(r));
   };
-  if (b.wip) console.log(wipLine(b.wip)); // #6650: the review count against the WIP limit, first
   if (b.disabled) console.log(`PROJECT DISABLED: ${b.disabled}.`); // #4559: first, before its cards and questions
+  if (b.wip) console.log(wipLine(b.wip)); // #6650: the review count against the WIP limit, right after (#6889)
   sec('GOALS (their cards come right after P0)', b.goals ?? [], goalText);
   sec('IN PROGRESS', b.in_progress, withStage);
   // #4340: a staged card past build waits in Next for the lead (merge) or qa: say so, or it reads as build work
@@ -457,12 +460,16 @@ async function start(): Promise<{ out: string; json: unknown }> {
 /** After a task finishes: the tasks it held, and where each stands now (the DB released the free ones), as text and
  *  as --json (#4513) with the card's own status read back (cb.task_move normalises the word given). That read runs only
  *  under --json: a text move or done keeps its one query (a round trip each from a remote machine). */
-async function released(id: string) {
+async function released(id: string, closing: boolean) {
   const n = Number(id.replace(/^#/, ''));
   const status = o.json ? await call('task_status', { id: n }) : null;
   const rows: any[] = await call('released_by', { blocker: n });
+  // #6848 (Q4103): a parent closed with open subtasks closes; say which stay open
+  const open = closing ? (await call('task_children', { task: n }) as any[]).filter((k) => k.status !== 'done' && k.status !== 'cancelled') : [];
+  const closed = open.length > 0;
   return { text: rows.map((t: any) => t.status !== 'blocked' ? `\n#${t.id} unblocked: now ${t.status}`
-    : `\n#${t.id} still blocked${t.waits.length ? `: waits on #${t.waits.join(', #')}` : t.blocked_on ? `: on Q${t.blocked_on}` : ''}`).join(''),
+    : `\n#${t.id} still blocked${t.waits.length ? `: waits on #${t.waits.join(', #')}` : t.blocked_on ? `: on Q${t.blocked_on}` : ''}`).join('')
+    + (closed ? `\n#${n} closed with open subtasks #${open.map((k) => k.id).join(', #')}: they stay open under it` : ''),
     json: { id: n, status, released: rows.map((t: any) => ({ id: Number(t.id), status: t.status,
       blocked_on: t.blocked_on == null ? null : Number(t.blocked_on), waits_on: t.waits.map(Number) })) } };
 }
@@ -722,7 +729,20 @@ async function run(): Promise<unknown> {
         return [head, ...deaf, ...(drift ? [drift] : []),...(r.doing.length ? r.doing.map((t: any) => `  #${t.id} ${t.title} [${t.part ? `part ${t.part}: ` : ''}${t.status}]`) : ['  (nothing in progress)'])].join('\n');
       });
       const quiet = rows.length - open.length;
+      // #6867: the health of the machines these seats run on, above them (an older board has no readings: none shown)
+      const on = new Set(open.map((r: any) => r.machine));
+      const hosts = ((await call('hosts_list', {}).catch(() => [])) as any[]).filter((h) => on.has(h.machine)).map(hostLine);
+      if (hosts.length) out.unshift(hosts.join('\n'));
       return { out: (out.join('\n') || 'no sessions') + (quiet ? `\n(${quiet} quiet sessions hidden: no relay, nothing open)` : ''), json: rows };
+    }
+    case 'roles': { // #6854: the role library, read-only here (Ahmed edits it on the Roles page)
+      const lib: any[] = await call('role_library', {});
+      const row = (r: any) => `${r.name}${r.builtin ? '' : ' (added)'}  ${r.caps.length ? r.caps.join(',') : 'none: reads and reports'}  scope ${r.scope}${r.letter ? `  letter ${r.letter}` : ''}${r.agent ? `  agent ${r.agent}` : ''}  model ${r.model ?? 'opus'}`;
+      return { out: lib.map(row).join('\n'), json: lib };
+    }
+    case 'hosts': { // #6867
+      const hosts: any[] = await call('hosts_list', {});
+      return { out: hosts.map(hostDetail).join('\n') || 'no host readings yet: each relay sends one every 5 minutes', json: hosts };
     }
     case 'session': {
       need(1, 'session <name>   e.g. cb session W6@macbook');
@@ -809,16 +829,25 @@ async function run(): Promise<unknown> {
       need(2, 'add <project> "<title>" ["<body>"] [-s next] [-p P1]   e.g. cb add iris "Fix month parse" "row 8812 reads 1900" -s next');
       if (o.why && !o.stage) throw new Error('--why goes with --stage build: cb add <project> "<title>" --stage build --why "<why>"');
       const tb = titleBody('add', args.slice(1), o.body);
+      // #6848 (Q4102): with no --parent, the new card goes under the one card this seat holds in that project
+      if (o.parent !== undefined && !/^\s*(none|#?\d{1,15})\s*$/i.test(o.parent)) throw new Error(`--parent takes a card number or none, not "${o.parent}": cb add <project> "<title>" --parent 12`);
+      const auto: any = o.parent === undefined ? await call('auto_parent', { actor: actor ?? null, project: args[0] }) : null;
+      const parent = auto ? (auto.parent == null ? null : String(auto.parent)) : o.parent!;
+      const pid = parent && !/^\s*none\s*$/i.test(parent) ? Number(parent.trim().replace(/^#/, '')) : null;
       const id = await call('task_add', { project: args[0], title: tb.title, body: tb.body ?? '',
         status: o.status ?? null, priority: o.priority ?? 'P2', labels: o.labels ? o.labels.split(',') : [],
         links: links(), assignee: o.assignee ?? null, actor, ...(o.type ? { type: o.type } : {}), ...(o.epic ? { epic: o.epic } : {}),
-        ...(o.stage ? { stage: o.stage, why: o.why ?? null } : {}), ...(o.repo ? { repos: repoList(o.repo) } : {}) });
+        ...(o.stage ? { stage: o.stage, why: o.why ?? null } : {}), ...(o.repo ? { repos: repoList(o.repo) } : {}),
+        ...(pid ? { parent: String(pid) } : {}) });
       // --json (#4513): what was stored (a project alias resolved, the default status). #4559: and whether its project gets
       // work (a disabled one parks the card in its Backlog), so the filer is told
       const [t] = await call('task_filed', { id: Number(id) });
       const parked = t.words ? `#${id} filed in ${t.project}'s Backlog: ${t.words}; nobody picks it up until Ahmed enables it` : null;
-      if (!o.json) return { out: parked ?? `#${id}` };
-      return { json: { id: Number(id), project: t.project, status: t.status, stage: t.stage, ...(parked ? { disabled: t.words } : {}) } };
+      const held: number[] = auto?.held ?? [];
+      const filed = pid ? `#${id} (subtask of #${pid}${auto ? '; --parent none files it alone' : ''})`
+        : held.length > 1 ? `#${id} filed alone: you hold #${held.join(', #')} in ${t.project}; cb edit ${id} --parent <id> files it under one` : `#${id}`;
+      if (!o.json) return { out: parked ?? filed };
+      return { json: { id: Number(id), project: t.project, status: t.status, stage: t.stage, parent: pid, ...(parked ? { disabled: t.words } : {}) } };
     }
     case 'bug': {
       need(2, 'bug <project> "<title>" -b "what happened, how to reproduce, expected vs actual" [--stage build --why "<why>"] [--repo <repo,repo>]');
@@ -885,12 +914,12 @@ async function run(): Promise<unknown> {
       need(2, 'move <id> <status> ["<note>"]');
       await guard(args[0]);
       await call('task_move', { id: args[0], status: args[1], note: args.slice(2).join(' ') || null, actor });
-      return released(args[0]).then((r) => ({ out: `#${args[0].replace('#', '')} → ${args[1]}${r.text}`, json: r.json }));
+      return released(args[0], /^(done|complete|completed|closed|finished|cancel|cancel+ed|dropped)$/i.test(args[1].trim())).then((r) => ({ out: `#${args[0].replace('#', '')} → ${args[1]}${r.text}`, json: r.json }));
     case 'done':
       need(2, 'done <id> "<summary>" [--commit <sha>] [--pr <url>]   e.g. cb done 42 "Date parse fixed" --commit ab12cd3');
       await guard(args[0]);
       await call('task_done', { id: args[0], summary: args.slice(1).join(' '), links: links(), actor });
-      return released(args[0]).then((r) => ({ out: `#${args[0].replace('#', '')} done${r.text}`, json: r.json }));
+      return released(args[0], true).then((r) => ({ out: `#${args[0].replace('#', '')} done${r.text}`, json: r.json }));
     case 'block':
     case 'unblock': {
       need(1, `${cmd} <task> --by <task>   e.g. cb ${cmd} 13 --by 12`);
@@ -913,10 +942,10 @@ async function run(): Promise<unknown> {
         || 'no epics yet: Ahmed creates them on the Epics page (key 8)', json: rows };
     }
     case 'edit': {
-      need(1, 'edit <id> --title/--body/--priority/--assignee/--project/--type/--epic   e.g. cb edit 42 --priority P1');
+      need(1, 'edit <id> --title/--body/--priority/--assignee/--project/--type/--epic/--parent   e.g. cb edit 42 --priority P1');
       await guard(args[0]);
       const fields: Record<string, unknown> = {};
-      for (const k of ['title', 'body', 'priority', 'assignee', 'project', 'type', 'epic'] as const) if (o[k] !== undefined) fields[k] = o[k];
+      for (const k of ['title', 'body', 'priority', 'assignee', 'project', 'type', 'epic', 'parent'] as const) if (o[k] !== undefined) fields[k] = o[k];
       if (o.labels) fields.labels = o.labels.split(',');
       if (o.repo !== undefined) fields.repos = repoList(o.repo);
       const l = links(); if (Object.keys(l).length) fields.links = l;
@@ -1035,13 +1064,17 @@ ${body}`, json: pg };
         if (!hasVersion && now > 0 && !o.overwrite)
           throw new Error(`${args[1]}'s squad was saved as version ${now}, and this file has no version, so it could undo a newer change. Take the current squad with cb squad show ${args[1]} --json, edit that and set it again. (--overwrite replaces the current squad with this file, including any change made on the settings page.)`);
         const saved: any = await call('squad_set', { project: args[1], squad: doc, actor, base: o.overwrite || !hasVersion ? now : base, with_version: true });
-        return { out: saved.changed ? `squad saved for ${args[1]} (version ${saved.version})`
-          : `nothing changed for ${args[1]}: the squad is already this (version ${saved.version})`, json: saved };
+        // #6701: a changed squad's one-pool roles, as cb squad show prints them (a warning: the squad is saved), read from the
+        // squad as saved (models filled in), not the file as sent
+        const { version: _sv, changed: _sc, ...kept } = saved;
+        const mix = saved.changed ? mixWarnings(kept, await backupOn(call('squad_backup_on', { project: args[1] }))) : [];
+        return { out: [saved.changed ? `squad saved for ${args[1]} (version ${saved.version})`
+          : `nothing changed for ${args[1]}: the squad is already this (version ${saved.version})`, ...mix].join('\n'), json: saved };
       }
       const sq = await call('squad_get', { project: args[1], with_version: true }) as any;
       if (!sq) throw new Error(`${args[1]} has no squad yet: write one with cb squad set ${args[1]} -f <file>`);
       const { version: _v, ...plain } = sq;
-      return { out: squadShow(plain), json: sq };
+      return { out: squadShow(plain, await backupOn(call('squad_backup_on', { project: args[1] }))), json: sq };
     }
     case 'models': { // #4763: this machine's agent CLI model lists, sent for the settings page
       if (args.length > 1 || (args[0] !== undefined && args[0] !== 'report')) throw new Error('usage: cb models  |  cb models report [--machine <name>]');
@@ -1056,7 +1089,8 @@ ${body}`, json: pg };
       return { out: modelsShow(all), json: all };
     }
     case 'run':
-      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, train: o.train, params: runParams, wait: !!o.wait, json: !!o.json, actor });
+      // #6654: --agent is a cb option elsewhere (cb iam, cb relay), so the review job's agent parameter is taken from it here
+      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, train: o.train, params: o.agent !== undefined ? { ...runParams, agent: [o.agent] } : runParams, wait: !!o.wait, json: !!o.json, actor });
     case 'jobs': {
       const named = args[0] ?? o.project;
       // a card's jobs are found whatever project this session is bound to
@@ -1095,8 +1129,9 @@ ${body}`, json: pg };
     case 'runner': { // the daemon (node cli/runner.ts), run in a herdr pane on the PC
       if (o.drain) { // #6233: ask the running runner to finish its jobs and exit, so a restart cancels none
         // The runner serves every project, so like the board's pause and drain this is for the lead and the owner (no CB_ROLE) only.
-        const role = process.env.CB_ROLE?.trim();
-        if (role && role !== 'lead') throw new Error(`cb runner --drain is for the lead and the owner only: the runner serves every project, and this seat is the ${role}. Ask the lead (cb sessions names it; cb tell <name> "drain the runner: <why>").`);
+        // #6854: a pane with CB_CAPS leads by the lead capability (a library role may lead under another name)
+        const role = process.env.CB_ROLE?.trim(), caps = process.env.CB_CAPS?.trim();
+        if (role && (caps ? !caps.split(',').includes('lead') : role !== 'lead')) throw new Error(`cb runner --drain is for the lead and the owner only: the runner serves every project, and this seat is the ${role}. Ask the lead (cb sessions names it; cb tell <name> "drain the runner: <why>").`);
         // The log port, as the supervisor probes it: a drain file nobody reads would make the next start drain at once.
         const configPath = process.env.CB_RUNNER_CONFIG || join(homedir(), '.claude-board', 'runner.json');
         let log: any;
@@ -1157,11 +1192,17 @@ ${body}`, json: pg };
       const notes_total = await call('task_notes_total', { id: n });
       const hidden = notes_total > notes.length ? `, ${notes.length} of ${notes_total} shown: cb show ${n} --all for every note` : '';
       const goals: any[] = await call('task_goals', { task: n });
-      return { out: [withStage(t), parts && `parts: ${parts}`, ...goals.map((g: any) => `in goal G${g.id} ${flat(g.title)}${g.status === 'paused' ? ' [paused]' : ': comes right after P0'}`),
+      // #6848: the card it is a subtask of, and its own subtasks
+      const [up] = row.parent_id == null ? [] : await call('task_row', { id: Number(row.parent_id) });
+      const kids: any[] = await call('task_children', { task: n });
+      const fin = kids.filter((k) => k.status === 'done' || k.status === 'cancelled').length;
+      return { out: [withStage(t), up && `subtask of #${up.id} [${up.status}] ${flat(up.title)}`,
+        kids.length && [`subtasks: ${fin} of ${kids.length} finished`, ...kids.map((k) => `  #${k.id} [${k.status}] ${flat(k.title)}${k.assignee ? ` · ${k.assignee}` : ''}`)].join('\n'),
+        parts && `parts: ${parts}`, ...goals.map((g: any) => `in goal G${g.id} ${flat(g.title)}${g.status === 'paused' ? ' [paused]' : ': comes right after P0'}`),
         t.body && `\n${flat(t.body)}`, pass_report && `\n${formatPassReport(pass_report, { heading: 'PASS REPORT' })}`,
         notes.length && `\nNOTES (newest first${hidden})`,
         ...notes.map((e: any) => `  ${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')} ${e.actor}: ${flat(e.summary)}`)]
-        .filter(Boolean).join('\n'), json: { ...t, pass_report: pass_report ?? null, notes, notes_total } };
+        .filter(Boolean).join('\n'), json: { ...t, pass_report: pass_report ?? null, notes, notes_total, subtasks: kids } };
     }
     case 'search': { // #4339: is it filed already? Run before a cb bug or cb add.
       need(1, 'search [project] "<words>" [--notes] [--all]   e.g. cb search claude-board "relay drops"');
@@ -1290,11 +1331,16 @@ ${body}`, json: pg };
       return await tick(project, actor);
     }
     case 'verdict':
-      need(2, 'verdict GO|NO-GO|PASS|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]  |  cb verdict withdraw <id>   e.g. cb verdict GO 433 --sha <full head sha> -t 6643');
+      need(2, 'verdict GO|NO-GO|PASS|FAIL|LEAD|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]  |  cb verdict withdraw <id>   e.g. cb verdict GO 433 --sha <full head sha> -t 6643');
       return await verdictCmd(args[0], args[1], o, sessionProject, actor);
     case 'verdicts':
       need(1, 'verdicts <pr> [-t <card>] [--repo <owner/name>]   e.g. cb verdicts 433');
       return await verdictsCmd(args[0], o, sessionProject);
+    case 'merge-green': {
+      const project = args[0] ?? sessionProject;
+      if (!project) throw new Error('no project: say which (cb merge-green iris) or bind this session once (cb iam <name> <project>)');
+      return await mergeGreen(project, { go: !!o.go, pr: o.pr }, actor);
+    }
     case 'lock': {
       const [sub, name] = args;
       const show = (l: any) => `lock ${l.name}: ${l.holder ?? 'nobody'} holds it ${dur((Date.now() - +new Date(l.held_at)) / 60000)}${l.queue.length ? `, queue ${l.queue.join(', ')}` : ''}`;
