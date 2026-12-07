@@ -362,3 +362,11 @@ test('#6875: the Switches panel stays mounted when another settings tab is shown
   assert.doesNotMatch(page, /tab === 'switches' && <Switches/, 'Switches is unmounted with its tab: its drafts are lost');
   assert.match(page, /hidden=\{tab !== 'switches'\}[^\n]*>\s*<Switches /, 'Switches sits in a panel hidden when its tab is not shown');
 });
+
+test('#6857 2.1: Sessions links a project\'s Supervisor tab, owner only; Settings opens the tab a link names', () => {
+  const sessions = readFileSync(join(root, 'web', 'src', 'views', 'Sessions.tsx'), 'utf8');
+  assert.match(sessions, /\{owner && route\.project && \(\s*<a href=\{`\$\{href\(\{ view: 'settings', project: route\.project \}\)\}&tab=supervisor`\}/);
+  const settings = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
+  assert.match(settings, /useState<Tab>\(\(\) => TABS\.find\(\(\[id\]\) => id === new URLSearchParams\(location\.hash\.split\('\?'\)\[1\]\)\.get\('tab'\)\)\?\.\[0\] \?\? 'squad'\)/);
+  assert.match(settings, /\['supervisor', 'Supervisor'\]/);
+});
