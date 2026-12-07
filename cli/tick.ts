@@ -223,6 +223,13 @@ export async function tick(project: string, actor: string) {
         author ? `cb tell ${q(author)} ${q(`#${n} has a NO-GO at its head (verdict #${nogo.id}): fix it, then ask for a new review`)}` : null);
       continue;
     }
+    // #6738: QA's FAIL at the head cancels the PASS: the PR waits for a fix and a new PASS, whatever the GO says
+    const fail = live.filter((v) => v.kind === 'FAIL' && v.sha === pr.head).pop();
+    if (fail) {
+      add('stuck', author ?? actor, `#${n} FAIL@${short(fail.sha)} = head by ${fail.actor}`,
+        author ? `cb tell ${q(author)} ${q(`#${n} has a QA FAIL at its head (verdict #${fail.id}): fix it, then ask QA to pass it`)}` : null);
+      continue;
+    }
     if (!go) {
       const old = nogos[nogos.length - 1], gone = vs.filter((v) => v.kind === 'GO' && v.withdrawn_at).pop();
       if (!gos.length && old) {

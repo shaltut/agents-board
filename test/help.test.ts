@@ -36,7 +36,9 @@ function cb(args: string[], env: Record<string, string> = {}) {
 
 test('#6643: verdict help names the kinds, who records each, the full sha and that a stale one never counts', () => {
   const v = help('verdict')!;
-  assert.match(v, /cb verdict NO-GO\|PASS\|WORDS <pr> --sha <full sha> \[-t <card>\] \[--repo <owner\/name>\]/);
+  assert.match(v, /cb verdict NO-GO\|PASS\|FAIL\|LEAD\|WORDS <pr> --sha <full sha> \[-t <card>\] \[--repo <owner\/name>\]/);
+  assert.match(v, /LEAD \(#6738\): the project's lead seat or an architect seat, never the PR's builder; it names its card/);
+  assert.match(v, /FAIL: the same seats; it cancels every PASS at the same sha/);
   assert.match(v, /cb verdict withdraw <id>/);
   assert.match(v, /NO-GO: a reviewer seat; it cancels every GO at the same sha/);
   assert.match(v, /withdraw: the one who recorded it, or Ahmed/);
