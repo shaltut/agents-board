@@ -1055,7 +1055,16 @@ export function check(command) {
 const KILL_BY_NAME = `kill by process name: it stops every process with that name on this machine, other sessions' too (node: the board runner, supervisor and relays). A lookup by name (Get-Process node, pgrep, ps | grep, Win32_Process) feeding a stop counts too. Stop only yours, by PID: note it when you start the process (Start-Process -PassThru, or $! in bash), or list them with their command lines and pick yours (Git Bash: powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='node.exe'\\" | Format-List ProcessId, CommandLine"; in Windows PowerShell the inner command alone; from pwsh wrap it in powershell -NoProfile { ... }; Mac: pgrep -fl node), then stop it in the next command: Stop-Process -Id <pid> (Git Bash: taskkill //PID <pid>; Mac: kill <pid>). Or by the port it listens on: netstat -ano | findstr :<port> (the PID ends the LISTENING line), or on the Mac kill $(lsof -t -iTCP:<port> -sTCP:LISTEN); a port Docker publishes belongs to Docker: stop the container instead`;
 // a command word as a name: no quotes, no path, lower case, no .exe (C:\Windows\System32\taskkill.exe is taskkill)
 // (a leading ! too: herdr agent prompt w1 "!pkill node" runs pkill in that session)
-const cmdName = (raw) => raw.replace(/["']/g, '').split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|com|bat|cmd)$/, '').replace(/^!/, '');
+// Rules scan the same words repeatedly. Cache only these pure string conversions during one evaluation.
+let nameCache, unquoteCache;
+const cmdName = (raw) => {
+  const cached = nameCache?.get(raw);
+  if (cached !== undefined) return cached;
+  const base = raw.slice(Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\')) + 1);
+  const name = base.replace(/["']/g, '').toLowerCase().replace(/\.(?:exe|com|bat|cmd)$/, '').replace(/^!/, '');
+  if (nameCache && nameCache.size < 256) nameCache.set(raw, name);
+  return name;
+};
 const KILL_WORDS = new Set(['stop-process', 'spps', 'kill', 'taskkill', 'killall', 'pkill', 'remove-ciminstance', 'terminate',
   'get-process', 'gps', 'ps', 'pgrep', 'pidof', 'tasklist', 'win32_process', 'wmic', 'lsof']);
 const OTHER_TOOL = new Set(['docker', 'podman', 'nerdctl', 'kubectl', 'compose', 'pm2']); // docker ps, docker kill
@@ -1264,9 +1273,14 @@ const WORD = new RegExp(String.raw`(?:${QUOTED}|\\.|[^\s(){}"'\\])+`, 'g');
 // The regex is built once, and a word with no quote or backslash is returned as is (the replace would change nothing):
 // every scan unquotes every word, so this is most of a scan's cost on a long command.
 const UNQUOTE = new RegExp(String.raw`"((?:\\.|[^"\\])*)"|'([^']*)'|\\(.)`, 'g');
-const unquote = (w) => (/["'\\]/.test(w)
-  ? w.replace(UNQUOTE, (_all, dq, sq, esc) => (dq !== undefined ? dq.replace(/\\(["\\$`])/g, '$1') : sq ?? esc))
-  : w);
+const unquote = (w) => {
+  if (!/["'\\]/.test(w)) return w;
+  const cached = unquoteCache?.get(w);
+  if (cached !== undefined) return cached;
+  const word = w.replace(UNQUOTE, (_all, dq, sq, esc) => (dq !== undefined ? dq.replace(/\\(["\\$`])/g, '$1') : sq ?? esc));
+  if (unquoteCache && unquoteCache.size < 256) unquoteCache.set(w, word);
+  return word;
+};
 
 // Which quoted words (holding a space or a separator) a scan reads as commands, one layer of quotes off.
 // EVERY_QUOTED, for the dangerous and protected-branch scans and the role rules' main/master check: all of them (fail
@@ -1454,9 +1468,11 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (hits > MAX_COMMANDS_PER_SEGMENT) {
       throw new Error(`${hits} ${[...names].join('/')} commands in one command segment are more than the guard reads (${MAX_COMMANDS_PER_SEGMENT}): split the command`);
     }
-    const isCommand = quoted(raw, w, name, piped[k] || fed || feeds(k));
+    let isCommand;
     for (let i = 0; i < w.length; i++) {
-      const kind = /["'\\]/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i);
+      if (!/["'\\]/.test(raw[i]) || !/[\s;&|]/.test(w[i])) continue;
+      isCommand ??= quoted(raw, w, name, piped[k] || fed || feeds(k));
+      const kind = isCommand(i);
       if (kind) {
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
         let runs = w[i].slice(gluedLength(raw[i], w[i]));
@@ -9675,6 +9691,8 @@ function funsubRead(text) {
 }
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   bashOnly = req?.shell === 'bash'; // #6859
+  nameCache = new Map();
+  unquoteCache = new Map();
   try {
     const first = evaluateOne(req);
     const command = req?.command;
@@ -9683,7 +9701,7 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     if (read === command) return first;
     const second = evaluateOne({ ...req, command: read });
     return second.allow ? first : second;
-  } finally { fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear(); }
+  } finally { nameCache = unquoteCache = null; fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear(); }
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
