@@ -52,9 +52,10 @@ test('two filings of the same failure at once: the second waits for the first an
   const file = (q: any, title: string) => q`select cb.task_add(project => 'demo', title => ${title}, status => 'next', dup_check => true)`;
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
-  let firstId = 0;
-  const a = sql.begin(async (tx: any) => { firstId = Number((await file(tx, 'red: test/race.test.ts'))[0].task_add); await gate; });
-  while (!firstId) await new Promise((r) => setTimeout(r, 20));
+  let firstId = 0, filed!: () => void;
+  const inserted = new Promise<void>((r) => { filed = r; });
+  const a = sql.begin(async (tx: any) => { firstId = Number((await file(tx, 'red: test/race.test.ts'))[0].task_add); filed(); await gate; });
+  await Promise.race([inserted, a]); // a failed first filing rejects here instead of waiting forever
   let settled = false;
   const b = file(sql, 'again test/race.test.ts').then(() => 'filed', (e: any) => String(e.message)).finally(() => { settled = true; });
   await new Promise((r) => setTimeout(r, 500));
