@@ -10,6 +10,8 @@ function answer(args) {
   if (args[0] === 'agent' && args[1] === 'list')
     return success({ result: { agents: [{ name, pane_id: process.env.HERDR_PANE_ID, agent: 'pi' }] } });
   if (args[0] === 'agent' && args[1] === 'get') return success({ result: { agent: { agent_status: 'idle' } } });
+  // cb relay's herePane (#5612): the pane is where it was
+  if (args[0] === 'pane' && args[1] === 'get') return success({ result: { pane: { pane_id: args[2] } } });
   if (args[0] === 'agent' && args[1] === 'prompt' && args[2] === name) {
     appendFileSync(process.env.CB_TEST_PI_CALLS, JSON.stringify(args) + '\n');
     const mode = readFileSync(process.env.CB_TEST_PI_MODE, 'utf8').trim();

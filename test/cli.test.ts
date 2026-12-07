@@ -10,6 +10,7 @@ import { iamArgs } from '../cli/iam-args.ts';
 // On the database no server is running: the CLI talks to Postgres directly. #4934: cli-api-mode.test.ts runs this
 // file again with cb on the board's worker API.
 import { API, dbOnly, freshDb, runCb as cb } from './cb-run.ts';
+import { pathToFileURL } from 'node:url';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -228,6 +229,63 @@ test('cb sessions lists who is working on what; cb session shows one', async () 
   assert.match(d.out, /Q1 open: fire\?/);
 });
 
+test('#6704: with no supervisor running, cb sessions says so first, and cb pending tells a lead but not a builder', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('iris')`;
+  const squad = { machines: { test: { herdr: 'test', repo: '/w/iris', board: '/w/board' } }, roles: { lead: { count: 1, model: 'opus', machine: 'test' } }, areas: [] };
+  await sql`select cb.squad_set('iris', ${sql.json(squad)}, 'ahmed')`;
+  await sql`select cb.iam('test', 'w1:p1', 'W1@test', 'iris', role => 'lead')`;
+  await sql`select cb.iam('test', 'w1:p2', 'B2@test', 'iris', role => 'builder')`;
+  const DOWN = /^⚠ supervisor not running \(it has never run on this board\): no seat is started, restored or closed.*for iris until Ahmed starts it \(cb supervise\)/;
+  const s = cb(['sessions', 'iris']);
+  assert.equal(s.code, 0, s.err);
+  assert.match(s.out, DOWN);
+  assert.ok(Array.isArray(JSON.parse(cb(['sessions', 'iris', '--json']).out)), '--json stays the rows');
+  const lead = cb(['pending', 'iris']);
+  assert.equal(lead.code, 0, lead.err);
+  assert.match(lead.out, DOWN);
+  assert.match(lead.out, /no answers waiting/);
+  const builder = cb(['pending', 'iris'], { CB_ACTOR: 'B2@test' });
+  assert.equal(builder.code, 0, builder.err);
+  assert.doesNotMatch(builder.out, /supervisor/);
+  // a project without a squad is not the supervisor's business
+  await sql`select cb.ensure_project('plain')`;
+  assert.doesNotMatch(cb(['sessions', 'plain']).out, /supervisor/);
+});
+
+test('#6704: a board without cb.supervisor_down (older than this cb): cb sessions and cb pending work as before', dbOnly('drops a function'), async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('iris')`;
+  const [{ def }] = await sql`select pg_get_functiondef('cb.supervisor_down(text, text)'::regprocedure) as def`;
+  await sql`drop function cb.supervisor_down(text, text)`;
+  try {
+    for (const args of [['sessions', 'iris'], ['pending', 'iris']]) {
+      const r = cb(args);
+      assert.equal(r.code, 0, `${args[0]}: ${r.err}`);
+      assert.doesNotMatch(r.out, /supervisor/);
+    }
+  } finally { await sql.unsafe(def); }
+});
+
+test('#6689: cb sessions shows a standing quota stop with its reset time, or as a plain stop when none was read', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('iris')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'R5@devbox', 'iris')`;
+  await sql`select cb.iam('mac', 'w1:p4', 'R6@devbox', 'iris')`;
+  const until = new Date(Date.now() + 3 * 3600_000 + 15 * 60_000);
+  const note = (who: string, extra: object) => sql`insert into cb.events (actor, project, kind, summary, data)
+    values ('supervisor', 'iris', 'supervisor', 'quota', ${sql.json({ what: 'quota', session: who, note: 'herdr pane w1:p3', ...extra })})`;
+  await note('R5@devbox', { until: until.toISOString() });
+  await note('R6@devbox', {});
+  const r = cb(['sessions', 'iris']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, new RegExp(`R5@devbox .*⚠ stuck \\(quota until ~(${until.toISOString().slice(5, 10)} )?${until.toISOString().slice(11, 16)}Z\\)`));
+  assert.match(r.out, /R6@devbox .*⚠ stuck \(quota stop\)/);
+  const j = JSON.parse(cb(['sessions', 'iris', '--json']).out);
+  assert.equal(Date.parse(j.find((x: any) => x.actor === 'R5@devbox').quota_until), until.getTime());
+  assert.equal(j.find((x: any) => x.actor === 'R6@devbox').quota_until, null);
+});
+
 test('cb tell sends to one session and says whether it is live', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
@@ -326,6 +384,25 @@ test('cb ask - and -c - read Markdown from stdin: a table keeps its lines; cb re
   assert.equal(ask(['reask', `Q${q.id}`, '-'], '## Export format, v2\n').code, 0);
   const [v2] = await sql`select body from cb.questions where id = ${q.id}`;
   assert.equal(v2.body, '## Export format, v2');
+});
+
+test('#5466: -b -, --why - and --title - read their text from stdin (as cb log <id> - and -c - do); stdin holds one text', async () => {
+  const sql = await db();
+  await sql`select cb.task_add(project => 'demo', title => 'seed')`;
+  const body = ['what happened', '', '| step | result |', '|---|---|', '| 1 | cut after line one |', ''].join('\n');
+  const r = cb(['bug', 'demo', 'Multi-line body', '-b', '-'], {}, body);
+  assert.equal(r.code, 0, r.err);
+  const [t] = await sql`select id, body from cb.tasks order by id desc limit 1`;
+  assert.equal(t.body, body.trimEnd());
+  assert.equal(cb(['edit', String(t.id), '--title', '-'], {}, 'Retitled from stdin\r\n').code, 0);
+  assert.equal((await sql`select title from cb.tasks where id = ${t.id}`)[0].title, 'Retitled from stdin');
+  assert.match(cb(['help']).out, /-b -, --why -, --title -/);
+  const two = cb(['edit', String(t.id), '--title', '-', '-b', '-'], {}, 'x');
+  assert.equal(two.code, 1);
+  assert.match(two.err, /stdin holds one text/);
+  const why = cb(['stage', String(t.id), 'build', '--why', '-'], {}, '');
+  assert.equal(why.code, 1);
+  assert.match(why.err, /stdin was empty/, '--why - reads stdin too');
 });
 
 test('cb user add adds a person (Ahmed copies the link); cb ask --to and cb assign hand questions and tasks to a user', async () => {
@@ -604,9 +681,11 @@ test('cb iam --agent and $CB_AGENT store agent; default claude omits agent param
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
   const agent = async (pane: string) => (await sql`select agent from cb.sessions where pane = ${pane}`)[0]?.agent;
-  // CB_AGENT always given: a run from a pane that set it must not change what is tested
+  // CB_AGENT always given: a run from a pane that set it must not change what is tested. #5612: a codex cb iam asks herdr
+  // where its pane is; these panes are not herdr's, and no test reaches the live herdr: herdr is missing for these runs
+  const noHerdr = `--import ${pathToFileURL(resolve('test/fixtures/no-herdr.mjs')).href}`;
   const iam = (args: string[], pane: string, envAgent = '') => {
-    const r = cb(['iam', ...args], { HERDR_PANE_ID: pane, CB_ACTOR: '', CB_AGENT: envAgent, CLAUDE_CODE_MESSAGING_SOCKET: '' });
+    const r = cb(['iam', ...args], { HERDR_PANE_ID: pane, CB_ACTOR: '', CB_AGENT: envAgent, CLAUDE_CODE_MESSAGING_SOCKET: '', NODE_OPTIONS: noHerdr });
     assert.equal(r.code, 0, r.err);
     return r;
   };

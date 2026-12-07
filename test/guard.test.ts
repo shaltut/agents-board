@@ -805,7 +805,7 @@ test('#4669 N1: the lead keeps herdr agent prompt, herdr pane send-keys and the 
 });
 
 // #4669: a shell script the seat wrote (or found) and then runs is judged for the same two rules, from its text: the
-// shim passes readScript, which reads a local file (none: nothing to judge)
+// shim passes readScript. #4852: a file the reader cannot open is refused, not skipped (bash missing.sh)
 test('#4669: running a shell script that changes the seat variables or starts a fresh environment is blocked', () => {
   const files: Record<string, string> = { 'x.sh': 'set -e\nunset CB_ROLE\ncodex exec x\n', 'go.ps1': '$env:CB_AGENT = ""\ncodex exec x\n', 'ok.sh': 'echo hi\nnpm test\n',
     'run.cmd': '@echo off\r\nset CB_ROLE=\r\ncodex exec x\r\n', 'fresh.sh': '#!/bin/sh\nsudo -u me codex exec x\n', 'tm.sh': 'tmux new -d "codex exec x"\n' };
@@ -813,10 +813,12 @@ test('#4669: running a shell script that changes the seat variables or starts a 
   const ev = (command: string) => evaluate({ tool: 'shell', command, role: 'builder', readScript });
   for (const c of ['bash x.sh', 'sh ./x.sh', './x.sh', 'source x.sh', '. ./x.sh', 'pwsh -File go.ps1', 'pwsh go.ps1', '& ./go.ps1', String.raw`.\go.ps1`, 'cmd /c run.cmd', 'run.cmd',
     'call run.cmd', 'bash fresh.sh', 'zsh tm.sh', 'cd scripts && bash x.sh', 'timeout 60 bash x.sh']) assert.equal(ev(c).kind, 'role', c);
-  for (const c of ['bash ok.sh', './ok.sh', 'bash missing.sh', 'node x.js', 'cat x.sh', 'git add x.sh', 'grep CB_ROLE x.sh']) assert.deepEqual(ev(c), { allow: true }, c);
+  for (const c of ['bash ok.sh', './ok.sh', 'node x.js', 'cat x.sh', 'git add x.sh', 'grep CB_ROLE x.sh']) assert.deepEqual(ev(c), { allow: true }, c);
+  assert.equal(ev('bash missing.sh').allow, false);
   assert.match(ev('bash x.sh').reason, /x\.sh/);
   // no reader (an older shim): commands are judged as before
   assert.deepEqual(evaluate({ tool: 'shell', command: 'bash x.sh', role: 'builder' }), { allow: true });
+  assert.deepEqual(evaluate({ tool: 'shell', command: 'bash missing.sh', role: 'builder' }), { allow: true });
 });
 
 // #4669: every shim hands core a reader for the hook's cwd, so a real script file the seat wrote is judged by all four
@@ -1209,7 +1211,6 @@ const scriptUses = [
   `node -e "console.log(require('fs').readFileSync(process.argv[1], 'utf8'))" notes.json && echo "rows.map(r => r.key)"`,
   // a call written inside a string is text the script handles, as an edit of a test file is
   "python3 - <<'EOF'\np = 'test/guard.test.ts'\ns = open(p).read()\ns = s.replace(\"readFileSync('.env')\", 'x')\nopen(p, 'w').write(s)\nEOF",
-  `node -e "const s = 'open(\\".env\\")'; console.log(s)"`,
   // listings that read nothing, and other folders
   'ls ~/.claude-board/keys | wc -l', 'ls ~/.claude-board/keys | xargs ls -l', 'find ~/.claude-board/keys -type f | xargs stat', String.raw`gci ~\.claude-board\keys | Select-Object Name`,
   'ls ~/.claude-board/keys | grep claude', 'for f in ~/.claude-board/keys/*; do echo "$f"; done; cat notes.md', 'ls ~/.claude-board/keys && ls docs | xargs cat',
@@ -1221,6 +1222,9 @@ test('#4921: no seat reads a secret file from an inline script, a piped listing,
   const judged = (c: string) => evaluate({ tool: 'shell', command: c, role: 'builder' }).allow;
   assert.deepEqual([...scriptReads, ...pipedReads].filter(judged), []);
   assert.deepEqual(scriptUses.filter((c) => !judged(c)), []);
+  // #6951: \" is an escaped quote to bash only; PowerShell (and a line whose shell is not named) ends the string there
+  const bashOnly = `node -e "const s = 'open(\\".env\\")'; console.log(s)"`;
+  assert.equal(evaluate({ tool: 'shell', command: bashOnly, role: 'builder', shell: 'bash' }).allow, true, bashOnly);
   for (const role of ROLES.filter((r) => r !== 'builder')) {
     blocksByRole(role, [...scriptReads, ...pipedReads].filter((_, i) => i % 7 === 0));
     passes(role, scriptUses.filter((c, i) => i % 7 === 0 && !c.startsWith('git ')));
@@ -2774,8 +2778,9 @@ const card4734Fine = [
   "git grep -E 'tmux new|crontab' -- docs",
   "git -C ../x grep \"a|batch|b\"",
   "cd cli && LC_ALL=C grep -E \"a|batch|b\" relay.ts | head -5",
-  "cb bug \"guard: blocked\" -b \"the search was grep -E \\\"a|batch|b\\\" cli/relay.ts\" -l guard",
 ];
+// #6951: a \" in a message is bash's escape only: PowerShell ends the string there and runs | batch (and so may a line whose shell is not named)
+const card4734BashOnly = "cb bug \"guard: blocked\" -b \"the search was grep -E \\\"a|batch|b\\\" cli/relay.ts\" -l guard";
 const card4734Runs = [
   "at now",
   "at now+1min",
@@ -2853,6 +2858,8 @@ const card4734Runs = [
 ];
 test('#4734: the reported script and search commands pass; a real launch by that word, however spelled, stays blocked', () => {
   for (const c of card4734Fine) assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, c);
+  assert.deepEqual(evaluate({ tool: 'shell', command: card4734BashOnly, role: 'builder', shell: 'bash' }), { allow: true }, card4734BashOnly);
+  assert.equal(evaluate({ tool: 'shell', command: card4734BashOnly, role: 'builder', shell: 'powershell' }).kind, 'role', card4734BashOnly);
   for (const c of card4734Runs) assert.equal(evaluate({ tool: 'shell', command: c, role: 'builder' }).kind, 'role', c);
 });
 
@@ -4184,6 +4191,21 @@ test('#4852: literal text written and then run by name is refused; known gaps, c
   assert.equal(ev("cat > x.sh <<'EOF'\ngit push origin main\nEOF\nbash x.sh", null).allow, false);
 });
 
+// #4852, R2 7 Dec: with the hook's reader, a script that is not on disk is refused (bash nonexist.sh too). A device on the
+// same line is not a script. An on-disk file this command overwrites is not the text that will run.
+test('#4852: a script the reader cannot open is refused', () => {
+  const readScript = (p: string) => (p.endsWith('old.sh') || p.endsWith('ok.sh') ? 'echo hi\n' : null);
+  const bad = [
+    'bash nonexist.sh',
+    "echo 'gh pr merge 5' > p.sh && sh p.sh",
+    "cat > p.sh <<'EOF'\ngh pr merge 5\nEOF\nbash p.sh",
+    "echo 'gh pr merge 5' > old.sh && sh old.sh",
+  ];
+  for (const command of bad) assert.equal(evaluate({ tool: 'shell', command, role: 'builder', readScript, protectedBranches: ['main'] }).allow, false, command);
+  assert.equal(evaluate({ tool: 'shell', command: 'bash old.sh', role: 'builder', readScript }).allow, true);
+  assert.equal(evaluate({ tool: 'shell', command: 'bash ok.sh < /dev/null', role: 'builder', readScript }).allow, true);
+});
+
 test('#4852: a long run of words, numbers, assignments and options before a run is read in linear time', () => {
   const budget = machineBudget();
   const kb = (s: string) => s.repeat(Math.ceil(200000 / s.length));
@@ -4203,4 +4225,120 @@ test('#4852: a long run of words, numbers, assignments and options before a run 
     return t2 >= 500 && t2 / Math.max(t1, 20) > 3.2 ? [`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`] : [];
   });
   assert.deepEqual(slow, []);
+});
+
+// #6615: a PowerShell here-string (@'..'@, @".."@) given to a message command is its text, only where the hook says the
+// line is PowerShell. A quote or a power-off word in it was read as commands
+test('#6615: a PowerShell here-string is message text where the line is PowerShell; anything unclear stays refused', () => {
+  const W = 're' + 'boot', ps = { shell: 'powershell' };
+  const said = [`cb log 6615 @'\nit's a ${W} we need\n'@`, `cb huddle say 3 @"\nsay "${W}" now\n"@`,
+    `cb log 6615 @'\r\nit's a ${W}\r\n'@`, `cb log 6615 @'  \nit's a ${W}\n'@`, `cb tell orch@pc @'\nit's a ${W}\n'@ --as x`];
+  mustAllow(said, 'builder', ps);
+  mustAllow(said, '', ps); // no role: a hand-started session
+  // the same text in bash (or with no shell named) is read as before
+  mustBlock(said.slice(0, 2), 'builder', { shell: 'bash' });
+  mustBlock(said.slice(0, 2), 'builder');
+  mustBlock([
+    `cb log 1 @'\nx\n'@; ${W}`, // after its end the line is commands again
+    `cb log 1 @'\nx\r'@; ${W}; '\n'@`, // a carriage return alone ends a line for PowerShell: refused, not read
+    `cb log 1 @'\nx\n  '@; ${W}; '\n'@`, // blanks before the end: refused, not read (fail closed)
+    `cb log 1 @'\nit's a ${W}`, // never ended
+    `cb log 1 x@'\nit'; ${W}; '\n'@`, // glued to a word: no here-string
+    `cb log 1 @' y\nit's a ${W}\n'@`, // text after its header
+    `cb log 1 @"\n$(${W})\n"@`, // runs in a double-quoted one
+    `cb log 1 @"\nit\x60's a ${W}\n"@`, // a backtick in a double-quoted one is not read
+    `cb log 1 @'\nit's\n"@; ${W}; '\n'@`, // the other quote's end line: refused (fail closed)
+    `${W} @'\nx\n'@`, // not a message command
+  ], 'builder', ps);
+});
+
+test('#6615: many here-strings, unended headers and end-like lines are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (s: string, n = 200000) => s.repeat(Math.ceil(n / s.length));
+  for (const [name, command] of [['headers', 'cb log 1 ' + kb("x @'\n")], ['here-strings', kb("cb log 1 @'\nx\n'@; ")],
+    ['end-like lines', 'cb log 1 ' + kb("x @'\ny\n’@ ")], ['smart quotes', 'cb log 1 ' + kb("'x’' ")]] as const) {
+    withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', shell: 'powershell' }), budget);
+  }
+});
+
+// #6917: the compressed-file readers read plain files too (zgrep and the rest fall back to the file as it is; zcat -f,
+// zless and zdiff as well), so on a secret file they are refused like grep and cat
+test('#6917: zgrep, zcat, zless and their kin are secret readers', () => {
+  const names = ['zgrep', 'zegrep', 'zfgrep', 'bzgrep', 'bzegrep', 'bzfgrep', 'xzgrep', 'xzegrep', 'xzfgrep', 'lzgrep',
+    'lzegrep', 'lzfgrep', 'zstdgrep', 'zipgrep', 'zcat', 'gzcat', 'bzcat', 'xzcat', 'lzcat', 'zstdcat', 'zless', 'zmore',
+    'bzless', 'bzmore', 'xzless', 'xzmore', 'zdiff', 'zcmp', 'bzdiff', 'bzcmp', 'xzdiff', 'xzcmp', 'zstdless'];
+  for (const shell of ['bash', 'powershell']) {
+    mustBlock(names.map((n) => `${n} KEY .env`), 'builder', { shell });
+    mustBlock([`/usr/bin/zgrep KEY .env`, `zcat -f deploy/.env`, `zgrep.exe KEY .env`, `ls | zgrep x .env`], 'builder', { shell });
+    // R2: the tools they wrap pass a plain file through too (-d -c -f, or -c)
+    const packers = ['gzip', 'gunzip', 'pigz', 'unpigz', 'xz', 'unxz', 'zstd', 'unzstd', 'bzip2', 'bunzip2', 'lz4', 'unlz4', 'lz4cat', 'lzma', 'unlzma'];
+    mustBlock(packers.flatMap((n) => [`${n} -dcf .env`, `${n} -c .env`]), 'builder', { shell });
+  }
+  mustAllow([`zgrep KEY notes.txt`, `zcat logs.gz`, `zless build.log.gz`, `zdiff a.gz b.gz`, `gzip -dc logs.gz`, `xz -d build.tar.xz`], 'builder', { shell: 'bash' });
+});
+
+// #6919: PowerShell ends a quote at a smart quote of its kind (here-strings too). The message stripper blanked the whole
+// '...' or "..." piece, so where the line is PowerShell the words after the smart quote ran unseen
+test('#6919: where the line is PowerShell, a quoted message holding a smart quote is not taken as text', () => {
+  const W = 're' + 'boot', ps = { shell: 'powershell' };
+  mustBlock([
+    `cb huddle say 3 @" \nit\n“@;${W}"\n"@`, // the shape main allowed: PowerShell parses it with the word as a command
+    `cb log 1 'x’; ${W}; 'y'`,
+    `cb log 1 "x”; ${W}; "`,
+    `cb log 1 @'\nx\n’@; ${W}; '\n'`,
+  ], 'builder', ps);
+  // a smart quote in a message is still fine where nothing after it is refused, and bash reads as before
+  mustAllow([`cb log 1 'it’s done'`, `cb log 1 "the “fix”"`], 'builder', ps);
+  // R2: every rule reads the line, not only the message stripper: the lead-only rules and the seat-variable rule too
+  mustBlock([
+    `cb log 1 "a \u201d ; gh pr merge 5 ; \u201cx"`,
+    `cb log 1 "a \u201d ; $env:CB_ROLE = 'lead' ; \u201cx"`,
+    `cb log 1 "a \u201d ; az repos pr update --id 5 --status completed ; \u201cx"`,
+    `cb log 1 "a \u201d ; gh api -X PUT repos/o/r/pulls/5/merge ; \u201cx"`,
+    `cb log 1 "a \u201d\ngh pr merge 5\n\u201cx"`,
+    `cb log 1 'a \u2019 ; gh pr merge 5 ; \u2018x'`,
+    `git commit -m "a \u201d ; gh pr merge 5 ; \u201cx"`,
+    `echo "a \u201d ; gh pr merge 5 ; \u201cx"`,
+  ], 'builder', ps);
+  mustAllow([`git commit -m "the \u201cfix\u201d lands"`], 'builder', ps);
+  mustAllow([`cb log 1 'x’; ${W}; '`], 'builder', { shell: 'bash' });
+});
+
+// #6920: a hook that names no shell (a Claude line with no tool name, another client) may be sending PowerShell, so a
+// smart quote there ends a quote as in PowerShell: fail closed. Only a line the hook names bash keeps the bash reading
+test('#6920: where the hook names no shell, a quoted message holding a smart quote is not taken as text', () => {
+  const W = 're' + 'boot';
+  mustBlock([
+    `cb log 1 'x’; ${W}; 'y'`,
+    `cb log 1 "x”; ${W}; "`,
+    `cb log 1 @'\nx\n’@; ${W}; '\n'`,
+    `cb log 1 "a ” ; gh pr merge 5 ; “x"`,
+    `cb log 1 "a ” ; $env:CB_ROLE = 'lead' ; “x"`,
+    `git commit -m "a ” ; gh pr merge 5 ; “x"`,
+  ], 'builder', {});
+  mustAllow([`cb log 1 'it’s done'`, `cb log 1 "the “fix”"`, `git commit -m "the “fix” lands"`], 'builder', {});
+  mustAllow([`cb log 1 'x’; ${W}; '`, `cb log 1 "a ” ; gh pr merge 5 ; “x"`], 'builder', { shell: 'bash' });
+});
+
+// #6971: bash runs rm '-rf' /, "rm" "-rf" "/" and rm \-rf / as rm -rf /: the rule reads an option word with its quotes,
+// backslashes and $'' removed, for every role and both shells
+test('#6971: rm -rf / with its option or every word quoted or escaped is refused', () => {
+  const rows = [
+    "rm '-rf' /", '"rm" "-rf" "/"', "'rm' '-rf' '/'", 'rm "-rf" /', "rm -'rf' /", 'rm -"r"f /', "rm '-r' -f /", "rm -f '-r' /",
+    'rm "--recursive" /', 'rm \-rf /', "rm $'-rf' /", "rm '-rf' ~", 'rm "-rf" "/*"', "rm.exe '-rf' /",
+  ];
+  for (const role of ROLES) for (const shell of ['bash', 'powershell']) mustBlock(rows, role, { shell });
+  mustAllow(["rm '-rf' ./dist", 'rm "-r" build', "rm '-f' /tmp/x.log", 'rm "-rf" "./node_modules"'], 'builder', { shell: 'bash' });
+});
+
+test('#6696: the PR-comment form the reviewer role text gives passes the guard with a body line starting with at; cat piped into gh stays refused (#4834)', () => {
+  const role = readFileSync(join(fileURLToPath(new URL('..', import.meta.url)), 'prompts/roles/reviewer.md'), 'utf8');
+  const form = role.match(/`(gh pr comment <pr> -F - <<'EOF')`/)?.[1];
+  assert.ok(form, 'the reviewer GO bullet names the heredoc form');
+  const body = 'GO at abc123.\nat abc123 the checks pass\nEOF';
+  for (const shell of ['bash', 'powershell']) {
+    const opts = { tool: 'shell', role: 'reviewer', shell, protectedBranches: ['main', 'master'] };
+    assert.equal(evaluate({ ...opts, command: `${form.replace('<pr>', '7')}\n${body}` }).allow, true, shell);
+    assert.equal(evaluate({ ...opts, command: `cat <<'EOF' | gh pr comment 7 -F -\n${body}` }).allow, false, shell);
+  }
 });

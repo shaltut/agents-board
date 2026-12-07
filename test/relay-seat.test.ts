@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { herdrNameForPane, namelessDead, watchdogStep, START_GRACE_MS } from '../cli/relay-seat.ts';
+import { herdrNameForPane, nameForUnnamed, namelessDead, unnamedAgentInPane, watchdogStep, START_GRACE_MS } from '../cli/relay-seat.ts';
 import { seatKey } from '../cli/bridge.ts';
+import { herdrName } from '../cli/squad-up.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { main } from '../cli/agents/seat-prestart.ts';
 
@@ -75,10 +76,10 @@ test('seat prestart check: a ready seat starts its relay (pane and agent), a ref
 
 // Review 98 I1 and L3: relay.ts itself, with a non-Claude agent whose seat never comes up in herdr (a pane no herdr agent
 // is in). agy's own isAlive says alive with no herdr name, so before the fix this relay heartbeated forever. Now it
-// leaves once the start grace (shortened here) ends, and never writes a row for its pane.
+// leaves once the start grace (shortened here) ends. Its first session row is the down mark from relay_exit (#6798).
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-test('relay.ts: an agy relay whose agent never registers leaves after the start grace, with no heartbeat row', { timeout: 60_000 }, async () => {
+test('relay.ts: an agy relay whose agent never registers records only its exit after the start grace', { timeout: 60_000 }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const M = 'testbox', pane = `p-agy-ghost-${process.pid}`, key = seatKey(M, pane);
   const files = ['pid', 'log'].map((x) => join(tmpdir(), `cb-relay-${key}.${x}`));
@@ -92,9 +93,31 @@ test('relay.ts: an agy relay whose agent never registers leaves after the start 
     const log = fs.existsSync(files[1]!) ? fs.readFileSync(files[1]!, 'utf8') : '';
     assert.notEqual(code, 'still running', log);
     assert.match(log, /agent gone; exiting/, log);
-    assert.equal((await sql`select count(*)::int as n from cb.sessions where machine = ${M} and pane = ${pane}`)[0].n, 0, 'no ghost row');
+    const [row] = await sql`select started_at = relay_exit_at as created_on_exit, last_seen > now() - interval '90 seconds' as live
+                              from cb.sessions where machine = ${M} and pane = ${pane}`;
+    assert.deepEqual({ ...row }, { created_on_exit: true, live: false });
   } finally {
     if (relay.exitCode === null) relay.kill();
     for (const f of files) fs.rmSync(f, { force: true });
   }
+});
+
+// #6177: a codex typed by hand has no herdr name; the relay names it instead of reading the name an earlier relay kept
+test('unnamedAgentInPane and nameForUnnamed (#6177)', () => {
+  const list = { result: { agents: [{ pane_id: 'w7:pJ', agent: 'codex' }, { name: 'w1', pane_id: 'w7:pG', agent: 'codex' },
+    { pane_id: 'w7:pK', agent: 'claude' }, { name: '', pane_id: 'w7:pL', agent: 'codex' }] } };
+  assert.equal(unnamedAgentInPane(list, 'w7:pJ', 'codex'), true);
+  assert.equal(unnamedAgentInPane(list, 'w7:pL', 'codex'), true, 'an empty name is no name');
+  assert.equal(unnamedAgentInPane(list, 'w7:pG', 'codex'), false, 'a named agent');
+  assert.equal(unnamedAgentInPane(list, 'w7:pJ', 'agy'), false, 'another kind');
+  assert.equal(unnamedAgentInPane(list, 'w7:pK', 'codex'), false, 'a Claude agent is not a codex seat');
+  assert.equal(unnamedAgentInPane(list, 'w9:p9', 'codex'), false);
+  assert.equal(unnamedAgentInPane(null, 'w7:pJ', 'codex'), false);
+  assert.equal(nameForUnnamed(list, 'w3', herdrName('W3@dev-vps')), 'w3', 'the name an earlier relay kept');
+  assert.equal(nameForUnnamed(list, undefined, herdrName('W3@dev-vps')), 'w3-dev-vps', 'else the name squad-up gives the seat: the supervisor finds it by that');
+  assert.equal(nameForUnnamed(list, undefined, herdrName('Ihop B1.x@dev-vps')), 'ihop-b1-x-dev-vps', 'in herdr\'s alphabet');
+  assert.equal(nameForUnnamed(list, 'w1', herdrName('W3@dev-vps')), 'w3-dev-vps', 'a kept name a live agent holds is skipped');
+  assert.equal(nameForUnnamed(list, 'w1', 'w1'), null, 'nothing free: the relay cannot name it');
+  assert.equal(nameForUnnamed(list, '9bad', herdrName('9@x')), null, 'a name must start with a letter');
+  assert.equal(nameForUnnamed(list, undefined, undefined), null);
 });

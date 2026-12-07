@@ -221,7 +221,7 @@ test('digests go every 15 minutes, at once on a P0, and never empty', async () =
   assert.equal(at, true, 'and the time is still recorded');
 });
 
-test('pipeline projects stop sending the lead per-event copies', async () => {
+test('no project sends the lead per-event answer copies; pipeline projects also skip the other copies (#5935)', async () => {
   const { sql, age } = await setup();
   await sql`select cb.ensure_project('old')`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p5','orch@pc2','old',null), ('mac','p6','W2@mac','old',null)`;
@@ -229,8 +229,8 @@ test('pipeline projects stop sending the lead per-event copies', async () => {
   const dq = await q('demo', 'B1@mac'), oq = await q('old', 'W2@mac');
   await sql`select cb.answer(${String(dq)}, 'yes')`; await sql`select cb.answer(${String(oq)}, 'yes')`;
   const box = async (m: string, p: string) => (await sql`select cb.inbox(${m}, ${p}, 0) as i`)[0].i;
-  assert.equal((await box('pc', 'p4')).answer_copies.length, 0, 'pipeline: no copy');
-  assert.equal((await box('pc', 'p5')).answer_copies.length, 1, 'plain project: still a copy');
+  assert.equal('answer_copies' in await box('pc', 'p4'), false, 'pipeline: no copy');
+  assert.equal('answer_copies' in await box('pc', 'p5'), false, 'plain project: no copy either');
   // a pinged staged card asks its holder only
   await age(120);
   await sql`select cb.task_ping_set('1', true, 'ahmed')`;
@@ -441,4 +441,38 @@ test('digest group 10 uses cb._expected_model and matches wantList seat keys (#4
   await sql`insert into cb.sessions (machine, pane, actor, project, role, model, agent) values
     ('mac','q1','W1@mac','plain','builder','gpt-6.1-sol','codex'), ('mac','q2','W2@mac','plain','builder','opus','claude')`;
   assert.deepEqual(await wrong('plain'), ['W2@mac is a builder on opus; the role runs sonnet: restart it with --model sonnet']);
+});
+
+// #6857 slice 1b: the nudge, the release and the PR grace follow the project's rules (defaults: 30, 90, 24 h)
+test('#6857: Ahmed\'s nudge and release minutes move the timers; the nudge says when it goes back', async () => {
+  const { sql, age, nudges, due } = await setup();
+  const rule = (k: string, v: number) => sql`select cb.supervisor_rule_set('demo', ${k}, ${String(v)}::text::jsonb, 'ahmed')`;
+  await rule('nudge_after_min', 60); await rule('release_after_min', 180);
+  await age(45);
+  assert.equal(await due(), 0, 'not yet: nudge at 60');
+  await age(61);
+  assert.equal(await due(), 1);
+  assert.match((await nudges())[0].summary, /no update for 1h 1m at Building\. .* or it goes back to the queue in 2 hours\./);
+  await age(150);
+  await sql`update cb.stage_nudges set nudged_at = now() - interval '119 minutes'`;
+  assert.equal(await due(), 0, 'the nudge waits release - nudge = 120 minutes');
+  await sql`update cb.stage_nudges set nudged_at = now() - interval '121 minutes'`;
+  assert.equal(await due(), 0, 'and the card is quiet only 150 of 180');
+  await age(181);
+  await sql`update cb.stage_nudges set nudged_at = now() - interval '121 minutes'`;
+  assert.equal(await due(), 2);
+  assert.equal((await sql`select assignee from cb.tasks where id = 1`)[0].assignee, null);
+});
+
+test('#6857: a shorter PR grace lets a build with a PR be nudged and freed sooner', async () => {
+  const { sql, age, nudges, due } = await setup();
+  await sql`update cb.tasks set links = links || '{"pr": "https://github.com/o/r/pull/7"}' where id = 1`;
+  await sql`select cb.supervisor_rule_set('demo', 'pr_grace_min', '120'::jsonb, 'ahmed')`;
+  await age(100);
+  assert.equal(await due(), 1, 'the mild PR nudge, inside the grace');
+  assert.match((await nudges())[0].summary, /has PR #7 linked/);
+  await age(130);
+  await sql`update cb.stage_nudges set nudged_at = now() - interval '30 minutes'`; // the PR nudge was sent at 100
+  assert.equal(await due(), 1, 'past the 2 h grace: the real nudge');
+  assert.match((await nudges())[1].summary, /goes back to the queue in an hour/);
 });
