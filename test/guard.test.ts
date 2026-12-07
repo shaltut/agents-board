@@ -53,6 +53,13 @@ test('#7009: helpers with runtime input require a fixed program', () => {
     command: 'function Get-Note { param($note) pwsh -Command $note }' }).allow, false);
 });
 // One hook run. The bulk of the rows call runClaudeShim in this process: a real run now starts a judge child process
+test('#7019: a completed helper does not extend its body to later commands', () => {
+  const allowed = (command: string) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command }).allow;
+  assert.equal(allowed('note() { printf "%s" "$1"; }; note hello; bash -c "ls $HOME"'), true);
+  assert.equal(allowed('note() { printf "%s" "$1"; bash -c "ls $HOME"; }; note hello'), false);
+  assert.equal(allowed('note() { printf "%s" "$1"; }; other() { bash -c "ls $HOME"; }'), false);
+});
+
 // (#5208, core.runGuarded), and thousands of those do not fit the runner's deadline. A copied or other file, and real: true,
 // run for real: exit 0 and JSON on stdout (an empty stdout would be an allow, so JSON.parse failing fails the test).
 // The real shim, its bound and its crash rows are pinned in test/guard-shim-limits.test.ts for all five shims.
