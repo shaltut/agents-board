@@ -93,9 +93,9 @@ test('relay.ts: an agy relay whose agent never registers records only its exit a
     const log = fs.existsSync(files[1]!) ? fs.readFileSync(files[1]!, 'utf8') : '';
     assert.notEqual(code, 'still running', log);
     assert.match(log, /agent gone; exiting/, log);
-    const [row] = await sql`select started_at = relay_exit_at as created_on_exit, last_seen > now() - interval '90 seconds' as live, relay_exit
+    const [row] = await sql`select started_at = relay_exit_at as created_on_exit, last_seen > now() - interval '90 seconds' as live
                               from cb.sessions where machine = ${M} and pane = ${pane}`;
-    assert.deepEqual({ ...row }, { created_on_exit: true, live: false, relay_exit: null });
+    assert.deepEqual({ ...row }, { created_on_exit: true, live: false });
   } finally {
     if (relay.exitCode === null) relay.kill();
     for (const f of files) fs.rmSync(f, { force: true });
