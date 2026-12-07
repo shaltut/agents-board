@@ -5718,7 +5718,8 @@ function scriptLangAt(text) {
 // The strings of one reading of the text: each literal as a string (raw and decoded), each run joined by + . .. or nothing, and
 // each comma list of them as a command of quoted words. Calls itself on each string, depth levels down; room bounds the work.
 // line: the reading is one line, whose strings are also read joined by blanks (os.system("git push" + chr(32) + "-f ..."))
-function scriptStringsOf(text, depth, out, room, line = false) {
+// js: [from, to) of this text that is a node, deno or bun body read as written (#7077), or null
+function scriptStringsOf(text, depth, out, room, line = false, js = null) {
   room.left -= text.length;
   if (room.left < 0) return false;
   const groups = []; // a list: { strings: [..] } per comma-separated run
@@ -5771,6 +5772,7 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     if (to < 0 || to >= text.length) to = text.length; // never closed: the rest is its text
     let raw = text.slice(from, to);
     if (/f/i.test(prefix)) raw = raw.replace(F_FIELD, '$X');
+    if (quote === '\x60' && js && m.index >= js[0] && m.index < js[1]) raw = raw.replace(INTERPOLATION, JS_FIELD);
     raw = raw.replace(INTERPOLATION, '$X');
     const decoded = codeEscapes(raw); // a raw string's text is raw itself, read too
     const gap = end < 0 ? null : text.slice(end, m.index);
@@ -5814,10 +5816,30 @@ function scriptPayloads(command, shell) {
   const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000 };
-  if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'))) return null;
-  if (text.includes('\n')) for (const r of text.split('\n')) if (!scriptStringsOf(r, 3, out, room, true)) return null;
+  const js = jsBody(text);
+  if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js)) return null;
+  let at = 0;
+  if (text.includes('\n')) for (const r of text.split('\n')) {
+    if (!scriptStringsOf(r, 3, out, room, true, js && [js[0] - at, js[1] - at])) return null;
+    at += r.length + 1;
+  }
   out.delete(text);
   return [...out];
+}
+// #7077: node, deno or bun reading its script from a quoted heredoc on the command's first line (#4949's header) gets the body as
+// written, so a backtick there opens a JS template: data, whose ${...} fields the script fills in, not a shell. Such a field is
+// marked JS_FIELD in the strings read; the judge reads it as a filled word ($X) for every rule but the unread-variable one (a
+// program word the script computes is no more readable than g + " push", which is not read either). Ruby and perl run a
+// backtick string as a shell command, and a bare delimiter lets bash run the backticks: neither is marked. Only the first
+// heredoc is placed; a text that holds the mark character already is never marked
+const JS_FIELD = '';
+const JS_HEADER = new RegExp(String.raw`^[ \t]*(?:cd[ \t]+${LITERAL_PATH}[ \t]*&&[ \t]*)?(?:node|deno|bun)(?:\.exe)?(?![\w.-])`);
+function jsBody(text) {
+  if (text.includes(JS_FIELD) || !text.includes('\x60')) return null;
+  const split = scriptBody(text);
+  if (!split || !JS_HEADER.test(split.header)) return null;
+  const from = text.indexOf('\n') + 1;
+  return [from, from + split.body.length];
 }
 // flat: the second reading. It follows the same strings as the first, since after a lost quote count only it sees them.
 // A string it follows gets the second reading only, so the readings never multiply from one level to the next
@@ -10764,15 +10786,24 @@ function evaluateOne(req) {
       if (fromScript) return null;
       const scripted = scriptPayloads(command, shell);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
-      const alone = scripted.filter((s) => !STANDS_ALONE(s));
-      if (alone.length > SCRIPT_ALONE_MAX) return block('input', SCRIPT_UNREADABLE);
-      const lines = scripted.filter(STANDS_ALONE);
-      for (const payload of lines.length ? [...alone, lines.join('\n')] : alone) {
-        const why = judge(payload, depth + 1, true);
-        if (!why) continue;
-        // the string itself, or the one line of the joined text that is refused alone (only on the way to a refusal)
-        const named = alone.includes(payload) ? payload : lines.find((l) => judge(l, depth + 1, true)) ?? payload;
-        return { ...why, reason: `${why.reason} (a string the script here may hand to a shell: ${JSON.stringify(named.slice(0, 80))})` };
+      // #7077: a string with a JS template's field is judged twice: with the field as a filled word, $X, by every rule but the
+      // unread-variable one (its verdict is dropped), and with the field as a plain word by every rule
+      const filled = scripted.filter((s) => s.includes(JS_FIELD));
+      const strings = (list, field) => list.map((s) => s.replaceAll(JS_FIELD, field));
+      for (const [list, unread] of [[strings(scripted, 'x'), true], [strings(filled, '$X'), false]]) {
+        if (!list.length) continue;
+        const alone = list.filter((s) => !STANDS_ALONE(s));
+        if (alone.length > SCRIPT_ALONE_MAX) return block('input', SCRIPT_UNREADABLE);
+        const lines = list.filter(STANDS_ALONE);
+        for (const payload of lines.length ? [...alone, lines.join('\n')] : alone) {
+          const was = unreadVar;
+          const why = judge(payload, depth + 1, true);
+          if (!unread) unreadVar = was;
+          if (!why) continue;
+          // the string itself, or the one line of the joined text that is refused alone (only on the way to a refusal)
+          const named = alone.includes(payload) ? payload : lines.find((l) => judge(l, depth + 1, true)) ?? payload;
+          return { ...why, reason: `${why.reason} (a string the script here may hand to a shell: ${JSON.stringify(named.slice(0, 80))})` };
+        }
       }
       return null;
       };
