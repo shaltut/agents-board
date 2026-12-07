@@ -241,6 +241,12 @@ test('#6628: & or . of a variable the line sets is judged as the program it name
     `'gh' | & { process { & $input pr merge 5 } }`,
     `if ('gh' -match '(.+)') { & $Matches[1] pr merge 5 }`,
     `function f($p) { & $PSBoundParameters.p pr merge 5 }; f gh`,
+    // R2 round 6: & calls wherever it stands outside quotes
+    `function f { return & $args[0] pr merge 5 }; f gh`,
+    `$g, $h = 'gh', 'x'; return & $g pr merge 5`,
+    `foreach ($x in & $args[0] pr merge 5) {}`,
+    `& { param($g) & $g pr merge 5 } gh`,
+    `function f { return . $args[0] pr merge 5 }; f gh`,
     `$g = 'g'; & "$($g)h" pr merge 5`,
     `$g = 'g'; & "\${g}h" pr merge 5`,
   ]) {
