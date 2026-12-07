@@ -1418,12 +1418,17 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 // fed (#6353): the string is the inside of a word whose command's output goes to a shell (eval '..' | sh, { bash -c '..'; } | sh), so
 // what it prints runs: its quoted words are read as code, as they are where a message command stands bare before the pipe
 const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|script|source|(?:^|[\s;&|(){}])\.(?=\s|$)/i;
+let lastSegments;
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
   const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
   // #6937: after PowerShell's --% a quote opens nothing, so the lines after it are statements of their own: a text with the word is cut at every
   // ; & | and newline, quotes or not, as the flat reading of the fresh-environment rules does
-  const matches = [...text.matchAll(STOP_WORD.test(text) ? STOP_SEGMENTS : SEGMENT)];
+  const matches = lastSegments?.text === text ? lastSegments.matches : [...text.matchAll(STOP_WORD.test(text) ? STOP_SEGMENTS : SEGMENT)];
+  if (nameCache && text.length >= 4096) lastSegments = { text, matches };
+  const parsed = new Map();
   const segs = matches.map((m) => {
+    const cached = parsed.get(m[0]);
+    if (cached) return cached;
     const raw = m[0].match(WORD) ?? [], grouped = new Set();
     // #6928: a word right after a ( is (the start of) a PowerShell expression, whose value the shell passes: the words drop the ( so it
     // is marked here, in one pass (only the blanks between a word and the ( before it are read again), when the segment has a (
@@ -1436,7 +1441,9 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         n++;
       }
     }
-    return { start: m.index, end: m.index + m[0].length, raw, grouped, name: raw.map((x) => scannedName(x, names)) };
+    const segment = { raw, grouped, name: raw.map((x) => scannedName(x, names)) };
+    if (parsed.size < 128) parsed.set(m[0], segment);
+    return segment;
   });
   // #6353 round 2: every statement before a stage that a shell runs on a pipe is fed to it, whatever group, loop or branch holds it
   // ({ eval '..';} | sh, if .. fi | sh, a CRLF), so no spelling of a closer decides it; the same reading the bare message command gets
@@ -1452,13 +1459,14 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   const piped = segs.map(() => false);
   const into = segs.map(() => false);
   for (let k = segs.length - 1; k >= 0; k--) {
-    const gap = k + 1 < segs.length ? text.slice(segs[k].end, segs[k + 1].start) : null;
+    const m = matches[k];
+    const gap = k + 1 < segs.length ? text.slice(m.index + m[0].length, matches[k + 1].index) : null;
     into[k] = segs[k].name.some((n) => PIPE_RUNNERS.has(n)) || (segs[k].raw.length === 0 && /^\n+$/.test(gap ?? '') && into[k + 1]) ||
       // a brace ends a segment, not the stage: xargs -I{} bash -c {}
       (/^[{}]+$/.test(gap ?? '') && into[k + 1]);
     if (gap === null) continue;
     if (/^\|&?\n*$/.test(gap)) piped[k] = into[k + 1] || piped[k + 1];
-    else if (gap === '&' && /[<>]$/.test(text.slice(segs[k].start, segs[k].end))) piped[k] = piped[k + 1];
+    else if (gap === '&' && /[<>]$/.test(m[0])) piped[k] = piped[k + 1];
   }
   for (const [k, { raw, name, grouped }] of segs.entries()) {
     const w = raw.map(unquote);
@@ -9702,7 +9710,7 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     if (read === command) return first;
     const second = evaluateOne({ ...req, command: read });
     return second.allow ? first : second;
-  } finally { nameCache = unquoteCache = null; fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear(); }
+  } finally { lastSegments = nameCache = unquoteCache = null; fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear(); }
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
