@@ -6516,8 +6516,8 @@ function positionalCode(text, script = false, scope = null) {
   const segments = [...command.matchAll(SEGMENT)];
   if (generated && segments.some(([seg]) => sourcesInput(seg))) return ARG_CODE;
   if (!script && !definition) return null;
-  // Outside a helper, unrelated setup in a script can use its own variables.
-  const input = definition || CALLER_BINDING.test(command) ? ARG_VALUE : CALLER_ARG;
+  // Every part of a loaded script with a definition inherits its whole-script input rule.
+  const input = definition || (script && scope !== null) || CALLER_BINDING.test(command) ? ARG_VALUE : CALLER_ARG;
   if (command.includes('|') || command.includes('<<<')) {
     // The xargs replacement word can contain braces which SEGMENT reads as group boundaries.
     for (const text of command.includes('{}') ? [command, command.replaceAll('{}', '__item__')] : [command]) {
