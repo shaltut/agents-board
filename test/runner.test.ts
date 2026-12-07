@@ -869,6 +869,9 @@ const PG_BIN = process.env.CB_PG_BIN ?? 'C:/Program Files/PostgreSQL/16/bin';
 const pgUp = (dir: string) => { try { execFileSync(join(PG_BIN, 'pg_ctl.exe'), ['-D', dir, 'status'], { stdio: 'ignore' }); return true; } catch { return false; } };
 const pgDown = (dir: string) => { try { execFileSync(join(PG_BIN, 'pg_ctl.exe'), ['-D', dir, 'stop', '-m', 'immediate', '-w'], { stdio: 'ignore' }); } catch {} };
 const slotOf = (id: number) => new RegExp(`job #${id} started in slot (\\d+)`).exec(runner.out)?.[1];
+// #6960: the runner writes a job's end to the board before it frees the slot, so a job added as soon as the board shows the
+// end can take the other slot. Its own end line comes just before the slot is freed, with no I/O between: wait for that
+const freed = (id: number) => until(`the runner to free job #${id}'s slot`, () => new RegExp(`job #${id} (?:passed|failed)\\b`).test(runner.out) || undefined, 20_000, 50);
 
 test('a Postgres a job leaves running in the slot is stopped before the next job, and only that one', { skip: !WIN && 'Windows only', timeout: 300_000 }, async () => {
   const port = await freePort(), otherPort = await freePort();
@@ -887,6 +890,7 @@ console.log('left one running');
   const slot = slotOf(first)!, pgdata = join(TMP, 'r', `demo-${slot}`, '.pgdata'), other = join(TMP, 'other', '.pgdata');
   try {
     assert.ok(pgUp(pgdata), 'the job left its cluster running');
+    await freed(first);
     const second = await add('ok');
     const j2 = await ended(second);
     assert.equal(slotOf(second), slot, 'the same slot');
@@ -922,20 +926,26 @@ test('a non-ref file a job leaves under .git/refs starts the slot over, not a fa
   const P = commit('junk', { 'junk.mjs': "import { writeFileSync } from 'node:fs'; writeFileSync('.git/refs/junk', 'not a ref'); console.log('planted');" });
   git('push', '-q', 'origin', 'junk');
   git('checkout', '-q', 'main');
-  const jp = await ended(await add('junkref', P));
+  const first = await add('junkref', P);
+  const jp = await ended(first);
   assert.equal(jp.state, 'passed', jp.summary);
+  await freed(first);
   const id = await add('ok');
   const jq = await ended(id);
   assert.equal(jq.state, 'passed', jq.summary);
+  assert.equal(slotOf(id), slotOf(first), 'the same slot');
   assert.match(logOf(id), /git clone/); // the fetch failed, the slot was cloned again
 });
 
 test('a job that empties .git/HEAD does not fault the slot: the next job starts it over', async () => {
-  const jp = await ended(await add('headless'));
+  const first = await add('headless');
+  const jp = await ended(first);
   assert.equal(jp.state, 'passed', jp.summary);
+  await freed(first);
   const id = await add('ok');
   const jq = await ended(id);
   assert.equal(jq.state, 'passed', jq.summary);
+  assert.equal(slotOf(id), slotOf(first), 'the same slot');
   assert.match(logOf(id), /git clone/); // git could not read the clone: it was cloned again
 });
 
