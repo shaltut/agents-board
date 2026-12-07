@@ -282,7 +282,7 @@ async function mineLines(rows: any[], who: string, indent: string) {
 }
 
 // #4593 review 100 F3: a card's tags, a for:<agent> label in plain words ("for a Codex seat"), never the raw tag
-const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'agy', pi: 'Pi' };
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'agy', pi: 'Pi', cursor: 'Cursor' };
 function tagWords(labels: string[] | undefined): string {
   if (!labels?.length) return '';
   const agents = labels.map((l) => /^for:(.+)$/i.exec(l.trim())?.[1]?.toLowerCase()).filter((a): a is string => !!a && a in AGENT_NAMES).sort();
