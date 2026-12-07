@@ -31,8 +31,9 @@ export async function boardStackGap(board: Board, name: string, say: (m: string)
  *  merged on the current main itself, never GitHub's merge ref (a board gives a PR job only to a runner that says so). #6438: 'fresh'
  *  (cb run --pr --fresh) is still said, so a --fresh job is taken: a localmerge runner always builds on the current main, so it has
  *  nothing to fail. #6647: 'train' merges several PR heads onto main and runs the recipe once (cb run --train; a runner whose git is
- *  below 2.38 ends such a job saying so). */
-const RUNNER_CAPS = ['pr', 'localmerge', 'fresh', 'train'];
+ *  below 2.38 ends such a job saying so). #6654: 'review' runs the built-in review job
+ *  (a reviewer agent on a PR). */
+const RUNNER_CAPS = ['pr', 'localmerge', 'fresh', 'train', 'review'];
 
 export async function boardHello(board: Board, name: string, logUrl: string, text: string, file: RunnerConfig,
   say: (m: string) => void): Promise<{ cfg: RunnerConfig; ended: number; fromBoard: boolean }> {
