@@ -14,13 +14,19 @@ const BODY = ['Found while checking `main`: gh pr merge 5 and gh -R o/r pr merge
   'gh alias set m pr merge, gh extension install o/x, gh event list, gh --badopt x pr merge.'].join('\n');
 const doc = (head: string, tail = '', body = BODY) => `${head} <<'EOF'${tail}\n${body}\nEOF`;
 
+// Q4040 (#7064): a read-only seat runs gh only by its allowlist of reads plus its verdict, so these heads are refused there whatever
+// the body says; the body is text for every seat that may run them
+const READ_ONLY = ['reviewer', 'qa', 'investigator'];
 test('#6657: a quoted heredoc fed to gh pr edit or gh issue create/comment/edit as the body is text', () => {
   const open: string[] = [];
+  assert.deepEqual(READ_ONLY.filter((r) => !ROLES.includes(r)), []);
   for (const shell of [undefined, 'bash', 'powershell']) for (const role of ROLES) for (const h of HEADS) {
     const c = doc(h), r = ask(c, role, shell);
-    if (!r.allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 60)}: ${r.reason}`);
+    if (READ_ONLY.includes(role)) {
+      if (r.allow || !/is not a gh read/.test(r.reason ?? '')) open.push(`${role}/${shell} not refused as no gh read: ${JSON.stringify(c).slice(0, 60)}: ${r.reason}`);
+    } else if (!r.allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 60)}: ${r.reason}`);
   }
-  assert.deepEqual(open, [], 'these are refused');
+  assert.deepEqual(open, [], 'misjudged');
 });
 
 test('#6657: the same heads with a body read as code stay refused', () => {
