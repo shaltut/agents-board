@@ -5751,6 +5751,9 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     const raw = (at < 0 ? rest : rest.slice(0, at)).replace(INTERPOLATION, '$X');
     groups.push({ raw, decoded: codeEscapes(raw) });
   }
+  // #7003: executable="/usr/bin/git" names the program of the list beside it, and the list's first element is only argv[0]: the
+  // program joins the front of the rest, wherever the keyword stands (shortcut: any list in this text, at most 8 keywords)
+  const executables = [...text.matchAll(EXECUTABLE_KW)].slice(0, 8).map((m) => codeEscapes(m[2]));
   let list = [], run = null, end = -1;
   const close = () => {
     if (run) list.push(run);
@@ -5758,6 +5761,7 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     if (list.length > 1) {
       if (!list.some((r) => r.repeatsPath)) out.add(list.map((r) => shellWord(r.decoded)).join(' '));
       if (list.some((r) => r.argvZero)) out.add(list.filter((r) => !r.argvZero).map((r) => shellWord(r.decoded)).join(' '));
+      for (const path of executables) out.add([path, ...list.slice(1).map((r) => r.decoded)].map(shellWord).join(' '));
     }
     for (const r of list) groups.push(r);
     list = [];
@@ -5805,6 +5809,7 @@ function scriptStringsOf(text, depth, out, room, line = false) {
   }
   return true;
 }
+const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1)[^\\\n]|\\.)*)\1/g;
 // the strings a command's scripts may hand to a shell, each to be judged as typed; [] when the command runs no script that can
 // start a process; null when there are too many to judge
 function scriptPayloads(command, shell) {
