@@ -13,11 +13,11 @@ const step = (key: string, kind: string, cap: string | null, o: { not_by?: strin
 const FLOW = [step('spec', 'page', 'design'), step('ok', 'approve', null, { on_fail: 'spec' }), step('make', 'change', 'build'),
   step('look', 'verdict', 'review', { not_by: ['make', 'spec'], on_fail: 'make' }), step('ship', 'merge', 'merge'),
   step('try', 'check', 'qa', { not_by: ['make'], on_fail: 'make' })];
-async function setup() {
+async function setup(steps = FLOW) {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.project_pipeline('demo', true, 'ahmed')`;
-  await sql`insert into cb.flows (project, version, steps, updated_by) values ('demo', 2, ${sql.json(FLOW as any)}, 'ahmed')`;
+  await sql`insert into cb.flows (project, version, steps, updated_by) values ('demo', 2, ${sql.json(steps as any)}, 'ahmed')`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values
     ('mac', 'p1', 'B1@mac', 'demo', 'builder'), ('mac', 'p2', 'R1@mac', 'demo', 'reviewer'), ('mac', 'p3', 'Q1@mac', 'demo', 'qa'),
     ('pc', 'p4', 'orch@pc', 'demo', null)`;
@@ -32,6 +32,15 @@ const card = async (sql: any, stage: string, holder: string | null) => {
 const fail = async (sql: any, id: number, actor: string, to: string | null = null) =>
   (await sql`select cb.stage_fail(${String(id)}, 'wrong', ${to}, ${actor}) as r`)[0].r;
 const row = async (sql: any, id: number) => (await sql`select stage, assignee from cb.tasks where id = ${id}`)[0];
+
+test('a failed verdict can return an open card to a change step keyed done', async () => {
+  const sql = await setup([step('done', 'change', 'build'), step('look', 'verdict', 'review', { on_fail: 'done' })]);
+  const id = await card(sql, 'look', 'R1@mac');
+  await sql`update cb.tasks set crew = '{"done": "B1@mac"}' where id = ${id}`;
+  await fail(sql, id, 'R1@mac');
+  assert.deepEqual({ ...(await sql`select stage, status, assignee from cb.tasks where id = ${id}`)[0] },
+    { stage: 'done', status: 'next', assignee: 'B1@mac' });
+});
 
 test('5b-2: a verdict or check step sends the card to its on_fail step, back to whoever did that step', async () => {
   const sql = await setup();
