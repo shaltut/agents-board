@@ -480,6 +480,7 @@ drop function if exists cb.tasks_history cascade;
 drop function if exists cb.notify cascade;
 drop function if exists cb.sessions_bind_notify cascade;
 drop function if exists cb.task_add cascade;
+drop function if exists cb._dup_keys cascade;
 drop function if exists cb.norm_tag cascade;
 drop function if exists cb.task_tag cascade;
 drop function if exists cb.task_move cascade;
@@ -1052,10 +1053,19 @@ create function cb._waits_on(tid bigint) returns bigint[] language sql stable as
                 where b.task = $1 and x.status not in ('done', 'cancelled') order by b.blocker)
 $$;
 
+-- #6756: what makes two reports one failure: a test file's name (test/x.test.ts and x.test.ts alike) or a runner job
+-- (job #N, runner #N). Leftmost-longest matching starts a name after its last / and reads each number whole
+create function cb._dup_keys(t text) returns text[] language sql immutable as $$
+  select array(select distinct k from (
+    select lower(m[1]) k from regexp_matches(coalesce(t, ''), '([A-Za-z0-9_.-]+\.test\.[cm]?[jt]sx?)', 'g') m
+    union select 'job #' || m[1] from regexp_matches(coalesce(t, ''), '\m(?:jobs?|runner)\s*#(\d+)', 'gi') m) s)
+$$;
+
 create function cb.task_add(project text, title text, body text default '', status text default null,
                             priority text default 'P2', labels jsonb default '[]', links jsonb default '{}',
                             assignee text default null, actor text default null, type text default null, epic text default null,
-                            stage text default null, why text default null, repos jsonb default null, parent text default null)
+                            stage text default null, why text default null, repos jsonb default null, parent text default null,
+                            dup_check boolean default false)
 returns bigint language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); p text := cb.ensure_project(project); new_id bigint;
@@ -1068,8 +1078,25 @@ declare a text := cb.set_actor(actor); p text := cb.ensure_project(project); new
                   else cb.norm_status(coalesce(status, 'backlog')) end;
   -- #6848: the card it is a subtask of (none: no parent); cb.tasks_parents checks the link
   pid bigint := case when lower(trim(coalesce(parent, ''))) in ('', 'none') then null else cb.norm_id(parent) end;
+  keys text[]; dup cb.tasks;
 begin
   if coalesce(trim(title), '') = '' then raise exception 'title is required'; end if;
+  -- #6756: cb add and cb bug ask (the pollers and the dashboard do not): an open card of the project that names the same
+  -- test file or job is the same failure. Only open cards are read, each card's keys once
+  if dup_check then
+    keys := cb._dup_keys(title || ' ' || coalesce(body, ''));
+    if cardinality(keys) > 0 then
+      -- two seats filing the same failure at once: the second waits for the first to commit, then sees its card (a
+      -- statement of its own, so the lookup's snapshot is taken after the wait)
+      perform pg_advisory_xact_lock(hashtextextended('cb.dup-card:' || p, 0));
+      select * into dup from cb.tasks t where t.project = p and t.status not in ('done', 'cancelled')
+        and cb._dup_keys(t.title || ' ' || t.body) && keys
+        order by t.id limit 1;
+      if found then
+        raise exception 'looks like #% (%): add a note there (cb log % "..."), or pass --new if it is different', dup.id, dup.title, dup.id;
+      end if;
+    end if;
+  end if;
   if pid is not null and not exists (select 1 from cb.tasks t where t.id = pid) then raise exception 'task #% not found', pid; end if;
   -- #4559 (Q3020): an archived project takes nothing new, from anyone. A disabled one takes the card but parks it in its
   -- Backlog with no holder and no stage jump, so a filer in another project (cb bug, cb triage) is never broken; Ahmed's
