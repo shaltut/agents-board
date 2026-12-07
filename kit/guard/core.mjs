@@ -5262,6 +5262,33 @@ function scriptLangAt(text) {
   }
   return false;
 }
+// POSIX shlex.split with its default comments=False. Quoted empty strings are arguments too.
+function shlexWords(value) {
+  const words = [];
+  let word = '', quote = '', started = false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (!quote && /[ \t\r\n]/.test(c)) {
+      if (started) words.push(word);
+      word = ''; started = false;
+      continue;
+    }
+    started = true;
+    if (quote && c === quote) quote = '';
+    else if (!quote && (c === '"' || c === "'")) quote = c;
+    else if (c === '\\' && quote !== "'") {
+      if (++i === value.length) return null;
+      const next = value[i];
+      word += quote && next !== quote && next !== '\\' ? '\\' + next : next;
+    } else word += c;
+  }
+  if (quote) return null;
+  if (started) words.push(word);
+  return words;
+}
+const LIST_PLUS_SPLIT = /^\s*(?:,\s*)?\]\s*\+\s*(?:(shlex)\s*\.\s*split\s*\(\s*)?$/;
+const SPLIT_SUFFIX = /\s*\.\s*split\s*\(\s*\)/y;
+const SHLEX_CLOSE = /\s*\)/y;
 // The strings of one reading of the text: each literal as a string (raw and decoded), each run joined by + . .. or nothing, and
 // each comma list of them as a command of quoted words. Calls itself on each string, depth levels down; room bounds the work.
 // line: the reading is one line, whose strings are also read joined by blanks (os.system("git push" + chr(32) + "-f ..."))
@@ -5305,11 +5332,11 @@ function scriptStringsOf(text, depth, out, room, line = false) {
   const close = () => {
     if (run) list.push(run);
     run = null;
-    const tail = list.slice(1).map((r) => r.decoded);
+    const tail = list.slice(1).flatMap((r) => r.words ?? [r.decoded]);
     const dashedExe = list.length > 0 && executables.some((p) => gitArgvSub(p, list[0].decoded));
     if (list.length > 1 || list[0]?.gitSub || dashedExe) {
       const head = list[0];
-      const words = head.gitSub ? [head.decoded, head.gitSub, ...tail] : list.map((r) => r.decoded);
+      const words = head.gitSub ? [head.decoded, head.gitSub, ...tail] : [head.decoded, ...tail];
       if (words.length > 1) out.add(words.map(shellWord).join(' '));
       // executable= drops argv[0]; when that name is git-<command> it is the command, put back after the program (#7012)
       for (const path of executables) {
@@ -5333,6 +5360,21 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     raw = raw.replace(INTERPOLATION, '$X');
     const decoded = codeEscapes(raw); // a raw string's text is raw itself, read too
     const gap = end < 0 ? null : text.slice(end, m.index);
+    end = Math.min(text.length, to + quote.length);
+    const joined = run && gap && LIST_PLUS_SPLIT.exec(gap);
+    if (joined) {
+      const suffix = joined[1] ? SHLEX_CLOSE : SPLIT_SUFFIX;
+      suffix.lastIndex = end;
+      if (suffix.test(text)) {
+        const value = /r/i.test(prefix) ? raw : decoded;
+        const words = joined[1] ? shlexWords(value) : value.split(/[\p{White_Space}\x1c-\x1f]+/u).filter(Boolean);
+        if (!words || words.length > SCRIPT_STRINGS_MAX) return false;
+        list.push(run);
+        run = { raw, decoded, words };
+        LITERAL_OPEN.lastIndex = end = suffix.lastIndex;
+        continue;
+      }
+    }
     // the code argument itself (python -c '...', node -e "..."): the script, whose own strings are read, not a string of it
     if (!prefix && CODE_FLAG_BEFORE.test(text.slice(Math.max(0, m.index - 24), m.index))) {
       close();
@@ -5351,7 +5393,6 @@ function scriptStringsOf(text, depth, out, room, line = false) {
       else if (run) list.push(run);
       run = { raw, decoded, execPath: execPaths.has(m.index) };
     }
-    end = Math.min(text.length, to + quote.length);
     LITERAL_OPEN.lastIndex = end;
     if (out.size > SCRIPT_STRINGS_MAX) return false;
   }

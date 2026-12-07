@@ -14,6 +14,24 @@ const misjudged = (allowed: string[], refused: string[], roles: string[], shell?
 ]);
 const PUSH_F = 'git push -f origin feat';
 
+test('#7024: the guard sees the script filename in a joined Python argument list', () => {
+  for (const [call, filename] of [
+    ['subprocess.run(["bash"] + "-e layout-reader.sh".split())', 'layout-reader.sh'],
+    ['subprocess.run(["bash",] + "  -e   layout-reader.sh  ".split())', 'layout-reader.sh'],
+    ['subprocess.run(["display"] + "-e layout-reader.sh".split(), executable="/bin/bash")', 'layout-reader.sh'],
+    ['os.execv("/bin/bash", ["display"] + "-e layout-reader.sh".split())', 'layout-reader.sh'],
+    [`subprocess.run(["bash"] + shlex.split("-e 'layout reader.sh'"))`, 'layout reader.sh'],
+  ] as const) {
+    const reads: string[] = [];
+    const result = evaluate({ tool: 'shell', shell: 'bash', role: 'builder',
+      command: call.includes("'") ? "python3 - <<'PY'\nimport subprocess, os, shlex\n" + call + '\nPY'
+        : "python3 -c 'import subprocess, os, shlex; " + call + "'",
+      readScript(path: string) { reads.push(path); return ''; } });
+    assert.equal(result.allow, true, call);
+    assert.ok(reads.includes(filename), call);
+  }
+});
+
 test('#6629: exec and spawn judge the actual executable independently of argv zero', () => {
   for (const [command, allow] of [[PUSH_F, false], ['git status --short', true]] as const) {
     const [program, ...args] = command.split(' ');
