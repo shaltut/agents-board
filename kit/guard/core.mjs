@@ -2399,7 +2399,7 @@ const BRIDGE_NAME = String.raw`cb-relay${NAME_REST}(?:\.bridge|(?<!${OTHER_RELAY
 // a glob that starts before either name is spelled out (cb*, cb-*, cb-r*): what stands before it must be able to start
 // cb-relay or cb-seat, so cbor* and cb-job-7* are other files (PR 203 second review)
 const SHORT_NAME = String.raw`cb(?:-(?:r(?:e(?:la?)?)?|s(?:ea?)?)?)?(?=[*?[])${NAME_REST}(?:\.json|\.bridge|(?<!${OTHER_RELAY_FILE})${ENDING_STAR})`;
-const SECRET_NAME_BODY = String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END;
+const SECRET_NAME_BODY = String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.grok\.*[\\/]+(?:auth\.json|unified-install-secret)|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END;
 const SECRET_NAME = new RegExp(SECRET_LEAD + SECRET_NAME_BODY, 'i');
 const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'grep', 'egrep',
   'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'awk', 'gawk', 'sed', 'cut', 'sort', 'uniq', 'paste', 'strings',
@@ -2815,10 +2815,10 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 // whole, whatever follows: any use of the value, read by its opening alone ($X, ${X...}, $env:X, ${env:X}, %X...% and
 // !X...!), so no fallback, trim or rewrite form needs listing
 // #5076: the folder PI_CODING_AGENT_DIR names (Pi's settings, extensions and keys) is held the same way
-const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR)(?!\w)/i;
+const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|GROK_HOME)(?!\w)/i;
 const OPENCODE_FOLDER_AT = String.raw`(?:\$\{?(?:env:)?(?:APPDATA|PROGRAMDATA)\}?|%(?:APPDATA|PROGRAMDATA)%|AppData[\\/]+Roaming|ProgramData|Application Support|[\\/]etc)[\\/]+opencode\.*`;
 const OPENCODE_UI = String.raw`tui\.jsonc?\.*|(?:\.?opencode\.*|openco~\d)[\\/]+(?:cli|config)\.jsonc?\.*|` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]+[^\s"';&|)>]*)?`;
-const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
+const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d|\.grok\.*|grok~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.cursor\.*|cursor~\d)[\\/]+(?:hooks|mcp)\.json\.*|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // #4551 (review 68-m3): bash's $USERPROFILE (Git Bash has it) and PowerShell's ${env:USERPROFILE} too
 const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%|[\\/](?:Users|home)[\\/]+[^\\/\s"';&|)>]+|[\\/]root)[\\/]+`;
 // #4964: a hidden-folder glob under a home folder that hides Pi's name (~/.?i, ~/.[p]i, ~/.*) with agent behind it
@@ -2946,7 +2946,8 @@ const claudeListedOne = (command) => (/\.claude/i.test(command) && pipedOn(dequo
 const DATA_VAR = String.raw`(?:\$\{?(?:env:)?(?:ProgramData|ALLUSERSPROFILE)\}?|%(?:ProgramData|ALLUSERSPROFILE)%|!(?:ProgramData|ALLUSERSPROFILE)!)`;
 // by name: ProgramData, its short name, its All Users link, the macOS folder; /etc only where a path starts
 const DATA_NAMED = String.raw`(?:(?<![\w-])(?:programdata|progra~\d|all\\? users)\.*|library[\\/]+application\\? support\.*|(?<![^\s"'=:(>\x60])[\\/]+etc\.*)`;
-const SYSTEM_OPENCODE = String.raw`(?:opencode\.*|openco~\d)`;
+// #6639: Grok's root-owned folder (/etc/grok: the enforced hook and its guard copy) by the same names
+const SYSTEM_OPENCODE = String.raw`(?:opencode\.*|openco~\d|grok\.*)`;
 // the folder and all in it; after a variable also as the next word (Join-Path $env:ProgramData opencode, New-Item -Name)
 const SYSTEM_FENCE = new RegExp(String.raw`(?:${DATA_VAR}["')]{0,3}(?:[\\/]+|\s+(?:-(?:ChildPath|Name)\s+)?)|${DATA_NAMED}["']?[\\/]+)["']?${SYSTEM_OPENCODE}(?:[\\/]+[^\s"';&|)>]*)?` + FENCE_END, 'i');
 const SYSTEM_ABOVE = new RegExp(String.raw`(?:${DATA_VAR}|${DATA_NAMED})`, 'i');
@@ -3105,7 +3106,7 @@ const renamesToOpencode = (seg, here) => {
 const IN_BOARD_DIR = /(?:^|[\\/~])\.claude-board\.*(?:[\\/]|$)/i;
 const IS_CLAUDE_DIR = /(?:^|[\\/~])(?:\.claude\.*|claude~\d)[\\/]*$/i;
 // or another agent's config folder: a .codex or .opencode folder, ~/.gemini, ~/.config/opencode
-const IS_AGENT_DIR = /(?:^|[\\/~])(?:(?:\.codex\.*|codex~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d)(?:[\\/]|$)|(?:\.agents\.*|agents~\d)(?:[\\/]*$|[\\/]+skills?\.*(?:[\\/]|$)))/i;
+const IS_AGENT_DIR = /(?:^|[\\/~])(?:(?:\.codex\.*|codex~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d|\.grok\.*|grok~\d)(?:[\\/]|$)|(?:\.agents\.*|agents~\d)(?:[\\/]*$|[\\/]+skills?\.*(?:[\\/]|$)))/i;
 const IS_HOME_AGENT_DIR = new RegExp(HOME + String.raw`(?:\.gemini\.*|gemini~\d|\.config\.*[\\/]+opencode\.*)(?:[\\/]|$)`, 'i');
 const IS_OPENCODE_DIR = new RegExp(String.raw`(?:^|[\\/\s=:(])` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]|$)|^[\\/]etc[\\/]+opencode\.*(?:[\\/]|$)`, 'i');
 // #4590: the cd's redirects go first (cd ~/.claude 2>/dev/null still enters the fence)
@@ -5471,7 +5472,7 @@ export function scriptReader(cwd, fs) {
 
 const SEAT_VARS_CHANGE = 'changing CB_ROLE or CB_AGENT (assigning, unsetting or removing either, or clearing the environment with env -i or the like): those two variables are what make this pane a seat, so a command or a child CLI (codex exec, opencode run, claude -p, agy) started without them runs with the dangerous-command rules only, and the guard installer would run. Reading them is fine (echo $CB_ROLE). CB_CAPS (the seat\'s capabilities, #6854) and CB_OPENCODE2_ACTIVE, the mark of a running OpenCode 2.x seat, are held the same way. A test that needs other values sets them in its own child\'s env inside the test file. Only changing the text of a file? Use your file editing tool: a script run from the shell is judged as code, its quoted strings too, so an ordinary word there (unset, env:) can read as this. A change to your seat: cb ask';
 const SEAT_VARS_IN_SCRIPT = 'a script body was read as shell: the guard judges an inline script (a python or node heredoc, -c or -e) as commands, its quoted strings too, and words in this one (unset, export, set, del, env: and the like) read as changing the variables that make this pane a seat, though the command names neither. Nothing ran. Only changing the text of a file? Use your file editing tool. A script that must change its environment: cb ask';
-const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
+const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder, any .grok folder, the one $GROK_HOME names and /etc/grok, .cursor/hooks.json and .cursor/mcp.json) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
 // a hidden spelling as plain text: quote pairs and a backslash between letters go (only ever an extra test: the
 // original is tested too, so a Windows path keeps its separators)
 const unhide = (t) => t.replace(/""|''/g, '').replace(/(?<=[a-z])\\(?=[a-z])/gi, '');
@@ -5545,7 +5546,7 @@ function redirects(seg, anyTarget, also = null) {
 // ($ before a quote is bash's locale quoting and a backtick is PowerShell's escape: both sit inside a name too)
 const HINT_GAP = String.raw`[\x22\x27\\$\x60]*`; // any number: linear, since a letter or a ~ follows every gap
 const splitName = (name) => [...name].join(HINT_GAP);
-const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
+const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d|\.${HINT_GAP}g${HINT_GAP}r|grok~\d|GROK_HOME|${splitName('grok')}`, 'i');
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening
