@@ -332,7 +332,9 @@ const MESSAGE_ARG = new RegExp(String.raw`(?:^|[;&|(][ \t]*)(?:${MESSAGE_HEAD})[
 // reading: their stdin is text wherever their output goes. A cat's body is its output, which such a redirect can send on
 // (cat >&1 | bash, cat > f >&2 |& bash). &> stays a split: sh reads it as & and then >
 const FD_DUP = /(?<=>)&(?=(?:\d+|-)(?:[ \t<>]|$))/g;
-const MESSAGE_READER = /^[ \t]*(?:cb[ \t]|git[ \t]+commit\b.*-F[ \t]+-)/;
+// #6877: gh pr create, comment and review read their text from stdin with --body-file - (or -F -), as git commit does (a line with the PowerShell
+// stop-parsing word --% is never text: writesText; gh pr edit has its own rule)
+const MESSAGE_READER = /^[ \t]*(?:cb[ \t]|git[ \t]+commit\b.*-F[ \t]+-|gh[ \t]+pr[ \t]+(?:create|comment|review)\b.*(?:-F|--body-file)(?:[ \t]+|=)-(?=[ \t]|$))/;
 
 // #4834: a cat's body is its output: text only when that goes to a file. A device may be the pipe itself (/dev/stdout,
 // /proc/self/fd/1), and a command piped on may hand the body to a shell, whatever the target is called ($OUT)
@@ -340,10 +342,24 @@ const CAT = /^[ \t]*cat(?![\w-])/;
 const DEVICE_TARGET = />>?[ \t]*\/+(?:\.\/+)*(?:dev|proc)\/+(?!null(?![\w./-]))/;
 const PIPED_ON = /^[^;&|]*\|(?!\|)/;
 
+// #6877: a ( ; & or | inside a quoted word starts no command (--title "feat(board): x (#6857)"): the start is the last one outside quotes
+function segmentStart(before) {
+  let from = 0, quote = '';
+  for (let i = 0; i < before.length; i++) {
+    const c = before[i];
+    if (quote) {
+      if (c === '\\' && quote === '"') i++;
+      else if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === '\\') i++;
+    else if (c === ';' || c === '&' || c === '|' || c === '(') from = i + 1;
+  }
+  return quote ? Math.max(...[';', '&', '|', '('].map((c) => before.lastIndexOf(c))) + 1 : from;
+}
 // the command segment holding the << at `at`, and where in the line it starts
 function heredocSegment(line, at) {
   const before = line.slice(0, at);
-  const from = Math.max(...[';', '&', '|', '('].map((c) => before.lastIndexOf(c))) + 1;
+  const from = segmentStart(before);
   const after = line.slice(at).search(/[;&|]/);
   return { from, text: before.slice(from) + (after < 0 ? line.slice(at) : line.slice(at, at + after)) };
 }
@@ -352,6 +368,9 @@ function heredocSegment(line, at) {
 // where the shell starts a command (startsAt, #4834): the words after a quoted ; are part of some other command
 function writesText(line, startsAt) {
   if (line.split('<<').length !== 2) return false; // two heredocs on one line: strip neither
+  // PowerShell stops reading at --% in any command of the line and takes it spelled with quotes or a backtick inside (--'%', -"-%", --`%, curly
+  // quotes): with those marks gone the word is --%, and the heredoc mark opens nothing
+  if (line.replace(/[\x22\x27\x60\u2018-\u201f]/g, '').includes('--%')) return false;
   const at = line.indexOf('<<');
   const before = line.slice(0, at);
   if (SUBST_CAT.test(before)) { // "$(cat <<'EOF' in a message arg
