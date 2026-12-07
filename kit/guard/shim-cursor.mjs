@@ -167,7 +167,7 @@ export function runCursorShim(raw, env = process.env, platform = process.platfor
         }
       }
     }
-    const v = core.evaluate({ tool: p.tool, command, shell: platform === 'win32' ? 'powershell' : 'bash', role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths, cwd: p.tool === 'shell' ? cwd : p.cwd ?? undefined,
+    const v = core.evaluate({ tool: p.tool, command, shell: platform === 'win32' ? 'powershell' : 'bash', role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths, cwd: p.tool === 'shell' ? cwd : p.cwd ?? undefined,
       readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS, listing: p.listing === true });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';

@@ -5,7 +5,7 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { liveOnly, useProjects } from '@/lib/api'
 import { go, href } from '@/lib/route'
 import { ProjectDot } from './Chips'
-import { StatePill } from './projects/ProjectsList'
+import { StatePill } from './projects/StatePill'
 
 /** settings: the viewer gets Project settings (the owner): a gear beside the switcher opens the shown project's
  *  settings, or the project chooser on All projects (#4332). Not on a phone: it would squeeze the project name, and the

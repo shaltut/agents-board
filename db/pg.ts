@@ -259,8 +259,24 @@ export function testDbUrl(db = process.env.CB_TEST_DB ?? 'claude_board_test', ro
 
 /** Starts the test cluster: a worktree's own (never another's), else the board's as before (ownsPg). */
 export function ensureTestPg(url: string, root = ROOT): void {
-  if (ownTestPg(root)) ensurePg(join(root, '.pgdata'), Number(new URL(url).port), false);
-  else if (ownsPg(url)) ensurePg();
+  if (ownTestPg(root)) {
+    ensurePg(join(root, '.pgdata'), Number(new URL(url).port), false);
+    touchTestPg(root);
+    reapEvery(root);
+  } else if (ownsPg(url)) ensurePg();
+}
+
+/** #6897: every test run's setup stops the other worktrees' clusters that went unused, at most once in REAP_EVERY_MIN
+ *  minutes on this PC (one stamp file, shared by all worktrees). Never fails the run it rides on. */
+const REAP_EVERY_MIN = 10;
+function reapEvery(root: string): void {
+  try {
+    const stamp = join(tmpdir(), 'cb-pg-reap-stamp');
+    if (Date.now() - (statSync(stamp, { throwIfNoEntry: false })?.mtimeMs ?? 0) < REAP_EVERY_MIN * 60_000) return;
+    writeFileSync(stamp, String(Date.now()));
+    const r = reapIdle(root, Number(process.env.CB_TEST_PG_IDLE_MIN) || IDLE_MIN);
+    for (const t of r.stopped) console.error(`stopped the unused test Postgres of ${t} (restarts at its next test run)`);
+  } catch (e: any) { console.error(`idle test clusters not checked: ${String(e?.message ?? e).slice(0, 200)}`); }
 }
 
 // #4922: when a server process dies, the postmaster logs this, ends every connection and recovers; whatever runs
@@ -299,4 +315,69 @@ export function stopTestPg(root = ROOT): { ok: boolean; message: string } {
   if (!running(dir)) return { ok: true, message: say(`no test cluster running in ${dir}`) };
   const r = spawnWithin(pgCtl, ['-D', dir, 'stop', '-w'], { encoding: 'utf8' }, START, `pg_ctl stop in ${dir}`);
   return { ok: r.status === 0, message: say((r.stdout || r.stderr || r.error?.message || '').trim()) };
+}
+
+// #6897: a worktree's test cluster runs until someone stops it; 36 of them (216 processes) ran at once on one night. Each
+// probe is a parameter so the rule is tested without a Postgres.
+export const IDLE_MIN = 30;
+export type ClusterProbe = {
+  worktrees: () => string[];
+  isMain: (tree: string) => boolean;
+  running: (tree: string) => boolean;
+  port: (tree: string) => number;
+  /** client connections now, or null when they cannot be counted */
+  clients: (tree: string, port: number) => number | null;
+  /** when the cluster was last started or used by a test run, ms */
+  lastUsed: (tree: string) => number;
+  stop: (tree: string) => boolean;
+};
+export type ClusterRow = { tree: string; port: number; clients: number | null; idleMin: number };
+
+const usedFile = (tree: string) => join(tree, '.pgdata', 'cb-last-used');
+/** Marks a test run on this checkout's cluster (test/helpers.ts, at every freshDb). */
+export function touchTestPg(root = ROOT): void {
+  if (ownTestPg(root)) try { writeFileSync(usedFile(root), String(Date.now())); } catch { /* a read-only folder: the start time still counts */ }
+}
+
+const real: ClusterProbe = {
+  worktrees: () => ownWorktrees(ROOT),
+  // the main checkout's .git is a folder: its 5434 cluster is the board's dev one, never ours to stop
+  isMain: (t) => !(statSync(join(t, '.git'), { throwIfNoEntry: false })?.isFile() ?? false),
+  running: (t) => existsSync(join(t, '.pgdata', 'postmaster.pid')) && running(join(t, '.pgdata')),
+  port: (t) => Number(readFileSync(join(t, '.pgdata', 'postmaster.pid'), 'utf8').split(/\r?\n/)[3]),
+  clients: (t, port) => {
+    const dir = join(t, '.pgdata');
+    const as = askServer(dir, port).as;
+    if (!as) return null;
+    const r = psql(port, "select count(*) from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid()", as);
+    const n = Number(String(r.stdout ?? '').trim());
+    return r.status === 0 && Number.isInteger(n) ? n : null;
+  },
+  lastUsed: (t) => Math.max(...['cb-last-used', 'postmaster.pid'].map((f) => statSync(join(t, '.pgdata', f), { throwIfNoEntry: false })?.mtimeMs ?? 0)),
+  stop: (t) => spawnWithin(pgCtl, ['-D', join(t, '.pgdata'), 'stop', '-w'], { stdio: 'ignore' }, START, `pg_ctl stop in ${t}`).status === 0,
+};
+
+/** The running test clusters of this repository's worktrees other than `root` and the main checkout. idleMin is 0 while a
+ *  client is connected or the clients cannot be counted: a cluster is never judged idle on a guess. */
+export function clusterReport(root: string, p: ClusterProbe = real, now = Date.now()): ClusterRow[] {
+  const rows: ClusterRow[] = [];
+  for (const tree of p.worktrees()) {
+    if (p.isMain(tree) || samePath(tree, root) || !p.running(tree)) continue;
+    const port = p.port(tree), clients = p.clients(tree, port);
+    rows.push({ tree, port, clients, idleMin: clients === 0 ? Math.max(0, Math.floor((now - p.lastUsed(tree)) / 60_000)) : 0 });
+  }
+  return rows;
+}
+
+/** Stops every cluster of clusterReport that has had no client and no test run for `limitMin` minutes. dryRun: only says
+ *  which. A stopped cluster restarts by itself at the next test run there (about 5-40 s). */
+export function reapIdle(root: string, limitMin = IDLE_MIN, p: ClusterProbe = real, now = Date.now(), dryRun = false) {
+  if (!(limitMin >= 1)) throw new Error('the idle limit is at least 1 minute: a shorter one would stop a cluster a test run is about to use');
+  const out = { stopped: [] as string[], failed: [] as string[], kept: [] as ClusterRow[] };
+  for (const row of clusterReport(root, p, now)) {
+    if (row.idleMin < limitMin) out.kept.push(row);
+    else if (dryRun || p.stop(row.tree)) out.stopped.push(row.tree);
+    else out.failed.push(row.tree);
+  }
+  return out;
 }
