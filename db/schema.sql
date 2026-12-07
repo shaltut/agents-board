@@ -10052,7 +10052,7 @@ on conflict do nothing;
 -- builders, now or before (cb.part_builders).
 create function cb._pr_builders(repo text, pr int, proj text, card bigint) returns text[] language sql stable as $$
   -- #6739: the few linked cards first, then each one's history through events_task (cross join lateral): a join or an
-  -- uncorrelated subplan read every event on the board (2 s a GO at board size); offset 0 keeps the planner from
+  -- uncorrelated subplan read every event on the board (cost grows with the board); offset 0 keeps the planner from
   -- flattening them back into one
   with t as materialized (
     select t.id, t.assignee, t.crew, t.labels, t.title from cb.tasks t
