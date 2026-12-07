@@ -25,6 +25,11 @@ test('#6968: a backtick-escaped quote outside a string does not hide the stateme
     `echo ${T}' x ; gh pr merge 5 ; echo 'y' # it's`,
     `echo ${T}' x ; gh pr merge 5 ; echo 'y' <# it's #>`,
     `echo ${T}' x # it's\ngh pr merge 5 ; echo 'y'`,
+    // PR 589 review: a here-string is text up to its closing line, so a lone quote in it opens nothing
+    `echo @"\nsay "hi\n"@ ; echo ${T}' x ; gh pr merge 5 ; echo 'y'`,
+    `echo @'\nit's\n'@ ; echo ${T}' x ; gh pr merge 5 ; echo 'y'`,
+    // in argument mode a=# is one word (no comment); after an operator = it starts one: read both ways
+    `echo a=#${T}' x ; gh pr merge 5 ; echo 'y'`,
   ]) {
     for (const shell of ['powershell', undefined]) {
       for (const role of ['builder', 'reviewer']) if (ask(c, shell, role).allow) open.push(`${shell ?? 'unnamed'} ${role}: ${c}`);

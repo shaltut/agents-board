@@ -8954,11 +8954,25 @@ const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
 // bash pairs them with the next quote and hides the statements between. One pass: in '...' a backtick is plain
 const PS_ESCAPED_QUOTE = /\x60['"\u2018-\u201f]/;
 const PS_SQ = /['\u2018-\u201b]/, PS_DQ = /["\u201c-\u201f]/;
-function psEscapedQuotes(text) {
+// eqComment: whether a # right after = starts a comment. It does after the operator ($x =#...), not inside an argument word (a=#...),
+// and a scan cannot tell the two apart, so readings() reads both ways (PR 589 review)
+function psEscapedQuotes(text, eqComment = true) {
   let out = '', from = 0, q = null;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (q === "'") { if (PS_SQ.test(c)) q = null; continue; }
+    // a here-string (@' or @" where a token starts, then only blanks to the line end) is text up to a line that starts with '@ or "@:
+    // a lone quote in it opens nothing (PR 589 review). None closing it is a parse error there: nothing runs, bash's reading is enough
+    if (q === null && c === '@' && (text[i + 1] === "'" || text[i + 1] === '"') && (i === 0 || /[\s;|&(){},=]/.test(text[i - 1]))) {
+      let e = i + 2;
+      while (text[e] === ' ' || text[e] === '\t' || text[e] === '\r') e++;
+      if (text[e] === '\n') {
+        const close = text.indexOf(`\n${text[i + 1]}@`, e);
+        if (close < 0) return text;
+        i = close + 2;
+        continue;
+      }
+    }
     if (c === '\x60') {
       if (PS_SQ.test(text[i + 1] ?? '') || PS_DQ.test(text[i + 1] ?? '')) { out += text.slice(from, i) + '__'; from = i + 2; }
       i++;
@@ -8966,7 +8980,7 @@ function psEscapedQuotes(text) {
     }
     if (q === '"') { if (PS_DQ.test(c)) q = null; continue; }
     // a comment's quotes are no quotes (# it's): # where a token starts runs to the line's end, <# to #>
-    if (c === '#' && (i === 0 || /[\s;|&(){},=]/.test(text[i - 1]))) { i = text.indexOf('\n', i); if (i < 0) break; continue; }
+    if (c === '#' && (i === 0 || /[\s;|&(){},]/.test(text[i - 1]) || (eqComment && text[i - 1] === '='))) { i = text.indexOf('\n', i); if (i < 0) break; continue; }
     if (c === '<' && text[i + 1] === '#') { i = text.indexOf('#>', i + 2); if (i < 0) break; i++; continue; }
     if (PS_SQ.test(c)) q = "'"; else if (PS_DQ.test(c)) q = '"';
   }
@@ -8998,7 +9012,10 @@ function readings(text, shell, smart = shell === 'powershell') {
     read.push(...ended);
   }
   // #6968: and with each backtick-escaped quote outside a single-quoted string spelled as two plain characters
-  if (smart && PS_ESCAPED_QUOTE.test(text)) read.push(...new Set(read.map(psEscapedQuotes)));
+  if (smart && PS_ESCAPED_QUOTE.test(text)) {
+    const more = new Set(read.flatMap((r) => [psEscapedQuotes(r), psEscapedQuotes(r, false)]));
+    read.push(...[...more].filter((r) => !read.includes(r)));
+  }
   if (shell === 'powershell' || !/\\\r?\n/.test(text)) return read;
   return [...new Set([...read, ...read.map((r) => r.replace(LINE_JOIN, '$1'))])];
 }
