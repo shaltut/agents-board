@@ -171,13 +171,13 @@ test('close sequence: an idle 21-minute squad session is sent /exit and its pane
   assert.notEqual((await sql`select closing_at from cb.sessions where actor = 'sv-B1@macbook'`)[0].closing_at, null); // fenced until it lapses or the name binds again
 });
 
-test('#4806: with no stages the supervisor restores a down holder and closes a dropped seat, and starts nothing for a card', async () => {
+test('#4806: with no stages the supervisor restores a down holder and closes a dropped seat; an idle seat takes the waiting card', async () => {
   const { sql, sup } = await setup();
   await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 4, model: 'sonnet', machine: 'macbook' } } })}, 'ahmed')`;
   await sql`select cb.squad_set('sv', ${sql.json(SQUAD)}, 'ahmed')`;
   await sql`select cb.project_pipeline('sv', false, 'ahmed')`;
   await card(sql); // nobody holds it
-  await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 21 }); // a seat the squad names: stays open
+  await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 21 }); // a seat the squad names: idle, and the card waits for it
   await session(sql, 'sv-B2@macbook', 'builder', { live: false });
   await card(sql, { assignee: 'sv-B2@macbook', status: 'in_progress' });
   await session(sql, 'sv-B3@macbook', 'builder', { startedMin: 21 }); // dropped from the squad: closed
@@ -972,6 +972,33 @@ test('#6689: a quota note without a reset is a plain stop; the reset is checked 
   await assert.rejects(call('supervise_log', { project: 'sv', what: 'start', session: 'R5@devbox', note: null, retry_s: 60 }, sup), /retry_s/);
 });
 
+test('#6689 review: a seat on a machine no squad file names, seen stopped at two checks in a row in a supervised squad with automatic backup on, is only told: no close, start or switch', async () => {
+  const { sql, sup } = await setup(); // SQUAD: supervise true
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, fallback: [HAIKU] } } })}, 'ahmed')`;
+  await sql`select cb.project_auto_backup('sv', true, 'ahmed')`;
+  await session(sql, 'orch@macbook', 'lead');
+  await handSession(sql, 'R5@devbox', 'devbox', 'w5:p1N');
+  await card(sql, { assignee: 'R5@devbox', status: 'in_progress' });
+  const h = handHerdr({ macbook: [{ name: 'orch-macbook', pane_id: 'orch@macbook', agent: 'claude', agent_status: 'idle' }],
+    devbox: [{ name: 'r5', pane_id: 'w5:p1N', agent: 'agy', agent_status: 'done' }] }, ['devbox/w5:p1N']);
+  const d = deps(sup, h.run);
+  const first = await agyTick(d);
+  assert.equal(d.memory.sighted.get('R5@devbox'), 'w5:p1N', `the banner stands where agy prints it: ${first.join('\n')}`);
+  const second = await agyTick(d);
+  assert.equal(d.memory.sighted.get('R5@devbox'), 'w5:p1N', 'seen again at the next check, in the same pane');
+  const out = [...first, ...second].join('\n');
+  assert.deepEqual((await events(sql, 'quota')).map((e: any) => e.data.session), ['R5@devbox'], out);
+  assert.equal((await tells(sql)).length, 1, 'the lead is told once');
+  assert.deepEqual([exits(h.calls), starts(h.calls).length], [[], 0], out);
+  // not even tried: a close begins with herdr's agent get, and says what it did or skipped
+  assert.deepEqual(h.calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'get'), [], out);
+  assert.ok(![...first, ...second].some((l) => /\b(clos\w*|switch\w*)\b/i.test(l)), out);
+  assert.ok(!h.calls.some((c) => c.args[0] === 'pane' && c.args[1] === 'close'), 'no pane is closed');
+  assert.deepEqual([(await events(sql, 'switch')).length, (await events(sql, 'close')).length, (await events(sql, 'start')).length], [0, 0, 0], out);
+  assert.equal((await sql`select count(*)::int as n from cb.seat_backups`)[0].n, 0);
+  assert.equal((await sql`select count(*)::int as n from cb.sessions where closing_at is not null`)[0].n, 0, 'never marked closing');
+});
+
 // ---------------- #4787 (Q3157): the switch to a backup, where Ahmed turned it on
 const HAIKU = { agent: 'claude', model: 'haiku' }, OPUS = { agent: 'claude', model: 'opus' };
 async function switchSetup(fallback: object[] = [HAIKU], on = true) {
@@ -1611,4 +1638,77 @@ test('#6857 review: closing off still lets a seat on an old model restart (a res
   const out = await tick(deps(sup, h.run));
   assert.ok(has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
   assert.deepEqual((await events(sql, 'restart')).map((e) => e.summary), ['restart sv-B1@macbook (opus to sonnet)']);
+});
+
+// #6857 slice 2: every tick writes the project's view; paused plans and shows but acts on nothing
+const viewOf = async (sql: any) => (await sql`select cb.supervisor_view_of('sv') as r`)[0].r;
+
+test('#6857: a tick writes what it planned and why into the project view', async () => {
+  const { sql, sup } = await setup();
+  await card(sql); await card(sql); await card(sql); await card(sql);
+  const h = fakeHerdr();
+  await tick(deps(sup, h.run));
+  const v = await viewOf(sql);
+  assert.equal(v.stale, false);
+  assert.equal(v.view.paused, false);
+  assert.deepEqual(v.view.planned, ['start sv-B1@macbook', 'start sv-B2@macbook'], JSON.stringify(v.view));
+  assert.deepEqual(v.view.groups.find((g: any) => g.role === 'builder'), { role: 'builder', repo: 'main', waiting: 4, live: 0, idle: 0, seats: 2 });
+  assert.ok(v.view.why.some((w: any) => w.what === 'start' && w.why === '2 cards wait beyond the 2 seats the squad allows'), JSON.stringify(v.view.why));
+});
+
+test('#6857: a paused project is planned and shown, never acted on', async () => {
+  const { sql, sup } = await setup();
+  await sql`select cb.supervisor_rule_set('sv', 'paused', 'true'::jsonb, 'ahmed')`;
+  await card(sql);
+  const h = fakeHerdr();
+  const out = await tick(deps(sup, h.run));
+  assert.ok(!h.calls.some((c) => c.args[0] === 'agent' && c.args[1] === 'start'), out.join('\n'));
+  assert.ok(out.includes('sv: paused: would start sv-B1@macbook'), out.join('\n'));
+  assert.equal((await events(sql, 'start')).length, 0);
+  const v = await viewOf(sql);
+  assert.equal(v.view.paused, true);
+  assert.deepEqual(v.view.planned, ['start sv-B1@macbook']);
+});
+
+test('#6857: a dry run writes no view', async () => {
+  const { sql, sup } = await setup();
+  await card(sql);
+  await tick(deps(sup, fakeHerdr().run, { dryRun: true }));
+  assert.equal((await viewOf(sql)).view, null);
+});
+
+test('#6857 (Q4113): with no stages a free Next card starts a builder, and an idle one closes once nothing waits', async () => {
+  const { sql, sup } = await setup();
+  await sql`select cb.project_pipeline('sv', false, 'ahmed')`;
+  const id = await card(sql, { stage: null as any });
+  const h = fakeHerdr();
+  const out = await tick(deps(sup, h.run));
+  assert.ok(h.calls.some((c) => c.args[0] === 'agent' && c.args[1] === 'start' && c.args[2] === 'sv-b1-macbook'), out.join('\n'));
+  await sql`update cb.tasks set status = 'done' where id = ${id}`;
+  await session(sql, 'sv-B2@macbook', 'builder', { startedMin: 21 });
+  const h2 = fakeHerdr();
+  h2.live.set('sv-b2-macbook', 'w1:p9');
+  const again = await tick(deps(sup, h2.run));
+  assert.ok(again.includes('closed sv-B2@macbook'), again.join('\n'));
+});
+
+// R1 LOW on 492: a paused project's quota switch is not carried out, so it must not use up another project's starts
+test('#6857: a switch a paused project plans leaves this tick\'s starts to the next project', async () => {
+  const { sql, sup } = await setup(['sv', 'sw']);
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder');
+  await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' });
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, fallback: [HAIKU] } } })}, 'ahmed')`;
+  await sql`select cb.project_auto_backup('sv', true, 'ahmed')`;
+  await sql`select cb.supervisor_rule_set('sv', 'paused', 'true'::jsonb, 'ahmed')`;
+  await sql`select cb.squad_set('sw', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, count: 3 } } })}, 'ahmed')`;
+  const h = fakeHerdr({ read: (pane) => ({ status: 0, stdout: pane === 'w1:p1' ? '> ' : BANNER, stderr: '' }) });
+  running(h);
+  const d = deps(sup, h.run);
+  await tick(d); // first sighting of the stop: no switch yet
+  for (let i = 0; i < 3; i++) await card(sql, { project: 'sw' });
+  const out = await tick(d);
+  assert.ok(out.includes('sv: paused: would switch sv-B1@macbook to its backup 1'), out.join('\n'));
+  assert.deepEqual(exits(h.calls), [], out.join('\n'));
+  assert.deepEqual(starts(h.calls).map((c) => c.args[2]).sort(), ['sw-b1-macbook', 'sw-b2-macbook', 'sw-b3-macbook'], out.join('\n'));
 });

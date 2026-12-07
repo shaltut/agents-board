@@ -404,7 +404,10 @@ or an environment value.
   plain groups itself (wrong use by fewer than 3 sessions, the board unreachable), searches claude-board for cards that
   may hold the rest, and makes one `claude -p --model opus` call with Read, Grep and Glob only (no shell, no MCP
   servers, no settings or hooks, an allow-listed environment) in a temporary copy of the tracked code (never the
-  checkout's `.env`). The whole card as filed (the judge's text and cb's facts) passes the redaction check, or the
+  checkout's `.env`). It runs with `--permission-mode dontAsk` and `blockReadsOutsideWorkingDirectories`, so it
+  reads only that copy; the runner's review job (`cb run review`, #6654) runs the same way. Both need claude 2.1.302
+  or newer on that machine (`claude --version`): an older one could start a headless run in auto mode, which reads
+  outside the folder unasked. The whole card as filed (the judge's text and cb's facts) passes the redaction check, or the
   group is held. Bugs and misleading messages pass a
   redaction check and are filed as P2 bugs on claude-board ending `fault:ft-…`, or noted on the open card that carries
   that marker, under `pg_advisory_xact_lock` on the template: two machines never file one fault twice. Nothing else is
@@ -519,7 +522,7 @@ dc exec -e PGAPPNAME=cb-web db psql -U cb -d claude_board -c "select cb.key_revo
 never into a card, a message, a file in the repo or a chat. To replace a key, issue the new one, install it, then revoke
 the old one (two may be live). A revoked key is refused from its next request, and its open event streams end within
 25 s. Lost or leaked: revoke it. What a key did: `select * from cb.events where client = '<id>' order by id`, and
-`dc logs board | grep 'worker api: key <id>'`. `CB_API_RATE` in `.env` changes the limit of 1200 requests a minute per
+`dc logs board | grep 'worker api: key <id>'`. `CB_API_RATE` in `.env` changes the limit of 3600 requests a minute per
 key.
 
 From a machine with the database, `cb keys` prints the same list, one line a key. No worker key may list keys.
@@ -642,9 +645,9 @@ supervisor reach the board through its API with a per-machine key. **Every step 
 - **The worker API under one machine key** (all the seats of a machine share it, and so its limits). The load test
   (card #4931) has reported: with the relay reading at most about once a second under a steady stream of changes
   (#4935), eight relays with a steady change every 300 ms peaked at **657 calls a minute with no rate-limit refusal**,
-  so the limits stay at 1200 a minute and 8 at once. That was on one machine's loopback with a nearly empty test
-  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: about 20 busy seats
-  could use the whole limit (computed, not measured). **Run its long scenarios once on the release before the
+  so the limits stayed at 1200 a minute and 8 at once (raised to 3600 a minute by #6669, below). That was on one machine's loopback with a nearly empty test
+  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: at 3600 a minute, about 60
+  busy seats could use the whole limit on reads alone, about 40 once their commands are counted too (computed, not measured). **Run its long scenarios once on the release before the
   cut-over** (`cb run test --sha <release sha> --files test/load-key.test.ts`, and read the `LOAD` lines: the run
   fails only if a line never arrives), and watch the board's log for 429s afterwards.
 
@@ -789,7 +792,7 @@ a new volume and a restore, never just a new image tag.
 | db won't start: "cannot assign requested address" | Tailscale wasn't up when Docker started, so `CB_PG_BIND` doesn't exist yet | `sudo systemctl enable tailscaled`; `dc up -d db` |
 | A worker's `cb` says "board unreachable at 100.x.y.z" | the VPS, Tailscale or Postgres is down, or the URL/password is wrong | `tailscale ping vps2`; `dc ps`; check the worker's URL |
 | The worker API answers 401 "unknown or revoked worker key" | a mistyped or revoked key | `cb.keys_list()` (Worker keys): issue a new one |
-| The worker API answers 429 "too many requests with this key" or "in flight" or "open streams" | one key made over 1200 requests in a minute, or holds too much at once ([README.md](README.md#security-in-one-place)) | the log names the key id; find what loops, or raise `CB_API_RATE` |
+| The worker API answers 429 "too many requests with this key" or "in flight" or "open streams" | one key made over 3600 requests in a minute, or holds too much at once ([README.md](README.md#security-in-one-place)) | the log names the key id; find what loops, or raise `CB_API_RATE` |
 | The worker API answers 429 "too many failed sign-ins from this address" | something there keeps sending a revoked or mistyped key, so a newly installed one is not looked up | stop it (the log's 401 lines name the key id); it clears within a minute |
 | The worker API answers 413 to `cb ask` with pictures | over 16 MB for the request | fewer or smaller pictures |
 | `cb runner` exits: "this machine's runner key is ... and this runner is ..." | the installed key was issued for another runner name or kind | issue one for this runner's name and install it ([the runner on the worker API](#the-job-runner-on-the-worker-api-3222)) |
@@ -855,6 +858,20 @@ Set up, once, on the PC:
      runner.json's counts. On Windows it also reads the excluded port ranges (`netsh int ipv4 show excludedportrange
      protocol=tcp`) once at start and gives no job to a lane with a port in one, saying so in its pane. Keep lane ports
      off the old single-stack ports (55432, 56379, 59000) and any stack you start by hand.
+   - `minFreeMb` (#6673; whole MB, 0-1048576) is the free memory a DB job's stack needs to start. Below it the runner
+     claims no DB job (plain jobs go on), so another runner takes them; `cb jobs` names it on the runner line ("no DB
+     job starts there: 9.6 GB of memory free, it keeps 16 GB free") and the Runners page on its waiting DB jobs. Absent:
+     16384 (16 GB), or a quarter of the machine's memory when that is less; 0 turns the check off; a runner with no DB
+     recipe never checks. While the check is on, a claim round takes one DB job at most, and memory is read again in each
+     DB job's stack turn, as jobs claimed together all saw the same number: under the minimum there, the job goes back to
+     the queue for another runner (its lane is not set aside). Such a hand-back is not one of the job's 3 hand-backs, so
+     low memory never ends a job as an error. Once DB jobs are held, they start again only 1 GB over the minimum, so memory
+     sitting at it does not start and hand back a job every round. A DB job that has waited 30 minutes while its runner
+     held DB jobs that long, with no other live runner for it, tells its requester once. Free memory is the OS's own measure:
+     MemAvailable on Linux, the total less Activity Monitor's used memory on macOS (`vm_stat`), the available physical
+     memory on Windows. Containers' memory is already counted there (on Windows and macOS, Docker Desktop's VM holds it),
+     but a Docker Desktop VM's own memory limit is a separate ceiling the runner does not read. Add the key only once the
+     runner and the supervisor run code that knows it: older code refuses an unknown key in runner.json.
    - Keep lane ports below 32768 (#4417). Docker Desktop binds a published port inside its Linux VM, where 32768-60999
      is the range the kernel hands to outgoing connections, so a fixed port in it is sometimes held by a connection at
      the moment a lane's `up` binds it: `failed to bind host port 0.0.0.0:<port>/tcp: address already in use`, and the
@@ -862,9 +879,13 @@ Set up, once, on the PC:
      Docker Desktop starts (it copies them to the VM's reserved ports then), so one added later protects nothing there
      until Docker Desktop restarts. Check the VM's view with
      `docker run --rm --network host redis:7 cat /proc/sys/net/ipv4/ip_local_port_range /proc/sys/net/ipv4/ip_local_reserved_ports`.
-   - With `dbLanes` above 1, `laneEnv` names those env values. Every DB recipe must set each of them with `{lane}`,
-     and all DB recipes must write each one the same way, so lane n is one stack whichever recipe runs in it. The
-     runner refuses to start otherwise.
+   - With `dbLanes` above 1, `laneEnv` names those env values. Every DB recipe must set each of them with `{lane}`.
+     Recipes may write them differently (#6883: a long-lived template-database lane beside the per-job compose lanes),
+     but every value must be its own: a stack name or host port may come from one lane number only (two recipes writing
+     the same value for the same lane is fine: one job holds a lane), and a host port is never two values' or two
+     lanes'. A template lane keeps its ports while another recipe's job runs in the same lane number, so write
+     different ports for it. A lane whose port any DB recipe cannot bind (a Windows excluded port range) is set aside
+     for all of them. The runner refuses to start otherwise, naming both values.
    - A DB recipe's first step brings its test stack up (#4710). The runner starts its stacks 30 s apart (the board's
      `cb.runners.stack_gap_set`, 0-300 s, read at the runner's start; no page control yet), because Postgres containers
      that initialise together miss compose's health deadline (27 Nov: 9 lanes claimed at once after a restart all died
@@ -984,9 +1005,13 @@ session, `cb relay --restart`) exits and its log says `not started:`: that seat 
 the key before the address. A replaced key needs no restart.
 
 **One key per machine, shared by all its seats.** The limits are per key ([README.md](README.md#security-in-one-place)):
-1200 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
-seats can reach both. A relay sends a refused call again for up to 10 s, then reads again within 30 s, so a refused
-read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
+3600 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
+seats can reach both. #6669: about 40 seats on dev-vps filled the old 1200 a minute (their commands alone made 180-290 calls
+a minute, and each relay reads up to about 60 times a minute under steady change), so the default is 3600, which fits about
+40 busy seats. A 429 says when to come back (Retry-After): a relay waits that plus a random spread of up to half of it
+again and 1 s, so a machine's relays refused together do not return together, and its log says `board busy (429 ...)`,
+not `check failed`. A refused read is tried again within 10 s, then read again when the 429 said (else within 30 s), so a
+refused read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
 still refused then has the same lines pushed again. What the load test measured, and what it did not, is in the
 [cut-over](#cut-over-workers-off-the-database-3222-s7), "Before the day". If the board's log shows many 429s for a
 machine key, raise `CB_API_RATE` (it moves the per-minute limit only).
@@ -1501,7 +1526,11 @@ Never on the VPS. The suite truncates whatever database it is given and expects 
 run it on the PC or the Mac against their own test databases (`CB_TEST_DB=claude_board_test`). On the PC each worktree
 tests on its own cluster and port (#4413); stop it (`node db/setup.ts --test --stop` in the worktree) before removing
 the worktree, or its Postgres keeps running and holds the folder (a forced delete under it crashes that cluster). Put
-that step in any worktree clean-up a squad or brief runs. Changing the code is
+that step in any worktree clean-up a squad or brief runs. A cluster nobody uses is also stopped (#6897): every test
+run's setup, at most once in 10 minutes per PC, stops the other worktrees' clusters with no client connected and no test
+run for 30 minutes (`CB_TEST_PG_IDLE_MIN` changes the 30); the next run there starts it again. `node db/setup.ts --test
+--list` shows every running worktree cluster with its idle time; `--reap [minutes] [--dry]` stops the unused ones now.
+The main checkout's 5434 cluster and a runner job's are never touched. Changing the code is
 in [CLAUDE.md](../../CLAUDE.md).
 
 ### The password of the PC's clusters (#4946)

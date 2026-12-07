@@ -2,6 +2,7 @@
 import { herdrName, launchFor, runsOn, seatSpec, wantList, type Launch, type Squad, type Want } from './squad-up.ts';
 import type { AgentKind } from './agents/index.ts';
 import { MAC_CAP } from './squad-limits.ts';
+import { leads, roleDef, type LibRole } from './roles.ts';
 
 export type Session = { actor: string; role: string; area: string | null; repo: string; machine: string | null; pane: string | null; live: boolean;
   holds: number; questions: number; jobs: number; asks: number; last_event: string | null; closing: boolean; last_restore: string | null;
@@ -31,10 +32,11 @@ export type State = { project: string; squad: Squad; supervised: boolean;
   // #4593 review 100 F1: of the waiting cards, those kept for an agent (for: labels), by the agents named ("codex",
   // "agy,codex"); shaped as waiting. Absent (an older board): none kept
   kept?: { builder?: Record<string, Kept>; reviewer?: Record<string, Kept>; qa?: Kept; investigator?: Kept; architect?: Kept; owner?: Record<string, Kept> };
-  sessions: Session[] };
+  sessions: Session[];
+  library?: LibRole[] }; // #6854: the role library; waiting and kept then also hold each custom role's counts, shaped by its scope
 export type Kept = Record<string, number>;
 /** #6857: the supervisor's rules a project may set (cb._supervisor_rule_defs): on/off switches and minutes. */
-export type Rules = Partial<{ start: boolean; close: boolean; restore: boolean; restart: boolean;
+export type Rules = Partial<{ start: boolean; close: boolean; restore: boolean; restart: boolean; paused: boolean;
   close_after_min: number; restore_every_min: number; restart_after_min: number; wind_down_after_min: number }>;
 // launched: names this supervisor run started or restored that the board has not yet seen live
 // herdrStatus: herdr's agent_status per herdr name (idle, working, blocked, done, unknown); only READY may be closed
@@ -57,8 +59,12 @@ export type Leaving = { session: string; why: 'busy' | 'down' | 'machine' | 'emp
 // setting (bound again on it, by the restart or by hand): forgotten, so a later change back to that setting is acted on
 export type Restart = { launch: Launch; from: string; to: string };
 export type Refused = { session: string; to: string; why: string };
+// #6857: why (the live view): what was not done, and why; a seat's or a role group's (role/area or role/repo). groups:
+// each role group's counts, as the planner saw them
+export type Why = { what: 'start' | 'close' | 'restore' | 'restart'; seat?: string; group?: string; why: string };
+export type Group = { role: string; area?: string; repo: string; waiting: number; live: number; idle: number; seats: number };
 export type TickPlan = { restore: Launch[]; start: Launch[]; close: string[]; notes: { what: 'down_again'; session: string }[]; leaving: Leaving[];
-  restart: Restart[]; refused: Refused[]; settled: string[]; capacity?: string };
+  restart: Restart[]; refused: Refused[]; settled: string[]; capacity?: string; why: Why[]; groups: Group[] };
 
 /** #4559 (Q3018): how long a seat of a project that gets no work is quiet before it is closed. */
 export const WIND_DOWN_AFTER = 10 * 60_000;
@@ -95,14 +101,14 @@ export function onOldSetting(s: Pick<Session, 'agent' | 'model' | 'effort'>, wan
 export function pastSeatNames(project: string, squads: unknown[]): Set<string> {
   const names = new Set<string>();
   for (const sq of squads) {
-    try { for (const w of wantList(project, sq as Squad)) if (w.role !== 'lead') names.add(w.name); } catch {}
+    try { for (const w of wantList(project, sq as Squad)) if (!leads(w.role)) names.add(w.name); } catch {}
   }
   return names;
 }
 /** Whether a tick needs pastSeats: a live or holding non-lead session the squad does not want now. */
 export function mayBeLeaving(state: State, herdrLive: Set<string>): boolean {
   const now = new Set(wantList(state.project, state.squad).map((w) => w.name));
-  return state.sessions.some((s) => s.role !== 'lead' && !now.has(s.actor) && (s.live || s.holds > 0 || herdrLive.has(herdrName(s.actor))));
+  return state.sessions.some((s) => !leads(s.role) && !now.has(s.actor) && (s.live || s.holds > 0 || herdrLive.has(herdrName(s.actor))));
 }
 
 /** #4787: whether a project's seats are checked for a quota stop: it gets work. Its pipeline and supervise switches do
@@ -120,7 +126,7 @@ export function quotaChecks(state: State, herdrStatus: Record<string, string>, h
   const mine = new Set(wantList(state.project, state.squad).map((w) => w.name));
   return state.sessions.filter((s) => {
     const status = statusOf(s) ?? '';
-    return (mine.has(s.actor) || s.role === 'lead' || s.live) && (!s.bound || s.bound === state.project) && !s.closing
+    return (mine.has(s.actor) || leads(s.role) || s.live) && (!s.bound || s.bound === state.project) && !s.closing
       && !herdrDown.has(seatMachine(s)) && (READY.has(status) || status === 'blocked');
   });
 }
@@ -168,19 +174,26 @@ export function nextBackup(project: string, squad: Squad, w: Want, s: Pick<Sessi
 
 export function planTick(i: TickInput): TickPlan {
   const { state, herdrLive, herdrDown, now } = i;
-  const plan: TickPlan = { restore: [], start: [], close: [], notes: [], leaving: [], restart: [], refused: [], settled: [] };
+  const plan: TickPlan = { restore: [], start: [], close: [], notes: [], leaving: [], restart: [], refused: [], settled: [], why: [], groups: [] };
   if (!state.supervised && !state.winding_down) return plan;
   const { squad, project } = state;
   const r = state.rules ?? {}, on = (k: 'start' | 'close' | 'restore' | 'restart') => r[k] !== false;
   const closeAfter = minutes(r.close_after_min, CLOSE_AFTER), restoreEvery = minutes(r.restore_every_min, RESTORE_EVERY);
   const restartAfter = minutes(r.restart_after_min, RESTART_AFTER);
   const by = new Map(state.sessions.map((s) => [s.actor, s]));
+  const mins = (since: string | number) => Math.floor((now - (typeof since === 'number' ? since : Date.parse(since))) / 60_000);
+  const say = (what: Why['what'], where: { seat?: string; group?: string }, why: string) => {
+    if (!plan.why.some((w) => w.what === what && w.seat === where.seat && w.group === where.group && w.why === why)) plan.why.push({ what, ...where, why });
+  };
+  const off = (what: string) => `${what} is off for this project`;
   const machineOf = (n: string) => n.split('@')[1];
   const isMac = (n: string) => machineOf(n) === MAC || squad.machines[machineOf(n)]?.herdr === MAC;
   const isLive = (n: string) => !!by.get(n)?.live || herdrLive.has(herdrName(n));
   const failed = (n: string) => now - (i.failedAt.get(n) ?? -Infinity) < RETRY_AFTER;
   const ok = (n: string) => !herdrDown.has(machineOf(n)) && !failed(n);
   const safe = (n: string) => !by.get(n)?.refused_told && (i.safeToClose ? i.safeToClose[n] === true : READY.has(i.herdrStatus[herdrName(n)] ?? ''));
+  const notSafe = (n: string) => by.get(n)?.refused_told ? 'stuck on a provider refusal'
+    : i.safeToClose ? 'its agent is not at a safe point' : `herdr shows it ${i.herdrStatus[herdrName(n)] || 'not running'}`;
   let startsLeft = i.startsLeft, macRoom = MAC_CAP - i.macLive;
   const take = (n: string) => { startsLeft--; if (isMac(n)) macRoom--; };
   const room = (n: string) => {
@@ -191,7 +204,7 @@ export function planTick(i: TickInput): TickPlan {
     }
     return true;
   };
-  const wanted = wantList(project, squad).filter((w) => w.role !== 'lead');
+  const wanted = wantList(project, squad).filter((w) => !leads(w.role));
   // #4559 slice 3 (Q3018): a project that gets no work only closes. Its squad's seats (this version's and earlier
   // ones'), never the lead, whom nothing would start again, or a hand-started session. A seat is closed once herdr shows
   // it ready and it has been quiet 10 minutes, with the cards it holds (Q3017); its own running job waits for its end,
@@ -200,7 +213,7 @@ export function planTick(i: TickInput): TickPlan {
   if (state.winding_down) {
     const mine = new Set(wanted.map((w) => w.name));
     for (const s of state.sessions) {
-      if (s.role === 'lead' || !(mine.has(s.actor) || i.pastSeats?.has(s.actor))) continue;
+      if (leads(s.role) || !(mine.has(s.actor) || i.pastSeats?.has(s.actor))) continue;
       if (s.bound && s.bound !== project) continue; // it moved to another project and only holds a card here
       if (isLive(s.actor) && !s.closing && !s.jobs_running && !herdrDown.has(machineOf(s.actor)) && safe(s.actor)
         && windDownQuiet(s, state.state_at, now, r)) plan.close.push(s.actor);
@@ -214,17 +227,22 @@ export function planTick(i: TickInput): TickPlan {
   // once idle whatever waits (the work is the new seats'), at most 2 a tick. Busy, or down holding work, it stays and is
   // listed. A hand-started name no squad version generated is never leaving; a dead row holding nothing: ignored
   const wantedNames = new Set(wanted.map((w) => w.name));
-  const leaving = new Set(state.sessions.filter((s) => s.role !== 'lead' && !wantedNames.has(s.actor) && !!i.pastSeats?.has(s.actor)
+  const leaving = new Set(state.sessions.filter((s) => !leads(s.role) && !wantedNames.has(s.actor) && !!i.pastSeats?.has(s.actor)
     && (isLive(s.actor) || s.holds > 0)).map((s) => s.actor));
 
-  for (const w of on('restore') ? wanted : []) {
+  for (const w of wanted) {
     const s = by.get(w.name);
     if (!s || !s.holds || isLive(w.name) || herdrDown.has(machineOf(w.name))) continue;
-    if (s.down_again_since_bind) continue; // down again after a restore: a person restores it; no loop until it binds again
+    const seat = { seat: w.name };
+    if (!on('restore')) { say('restore', seat, off('restoring')); continue; }
+    // down again after a restore: a person restores it; no loop until it binds again
+    if (s.down_again_since_bind) { say('restore', seat, 'down again after a restore: restore it by hand'); continue; }
     const since = s.last_restore ? now - Date.parse(s.last_restore) : Infinity;
-    if (s.last_restore_failed) { if (since < RETRY_AFTER) continue; } // it never started: tried again after 10 minutes
-    else if (since < restoreEvery) {
+    if (s.last_restore_failed) { // it never started: tried again after 10 minutes
+      if (since < RETRY_AFTER) { say('restore', seat, `its last restore did not start; tried again after ${RETRY_AFTER / 60_000} min`); continue; }
+    } else if (since < restoreEvery) {
       if (!s.down_again_logged) plan.notes.push({ what: 'down_again', session: w.name });
+      say('restore', seat, `restored ${mins(s.last_restore!)} min ago; at most every ${restoreEvery / 60_000}`);
       continue;
     }
     if (!ok(w.name) || !room(w.name)) continue;
@@ -233,16 +251,15 @@ export function planTick(i: TickInput): TickPlan {
     take(w.name);
   }
 
-  // one want group per role (owners: one per area; builders and reviewers: one per repo)
-  const perRepo = (role: string): role is 'builder' | 'reviewer' => role === 'builder' || role === 'reviewer';
+  // one want group per role (an area role: one per area; a repo role: one per repo), by its library scope (#6854)
+  const perRepo = (role: string) => roleDef(role).scope === 'repo', perArea = (role: string) => roleDef(role).scope === 'area';
+  const W = state.waiting as Record<string, any>, K = (state.kept ?? {}) as Record<string, any>;
   const groups = new Map<string, { role: string; area?: string; repo: string; waiting: number; kept: Kept; names: typeof wanted }>();
   for (const w of wanted) {
     const key = `${w.role}/${w.area ?? ''}/${w.repo}`;
-    const waiting = w.role === 'owner' ? state.waiting.owner[w.area!] ?? 0
-      : perRepo(w.role) ? state.waiting[w.role][w.repo] ?? 0
-      : state.waiting[w.role as 'qa' | 'investigator' | 'architect'] ?? 0;
-    const k = state.kept, kept = (w.role === 'owner' ? k?.owner?.[w.area!] : perRepo(w.role) ? k?.[w.role]?.[w.repo]
-      : k?.[w.role as 'qa' | 'investigator' | 'architect']) ?? {};
+    const sub = perArea(w.role) ? w.area! : perRepo(w.role) ? w.repo : null;
+    const waiting: number = (sub === null ? W[w.role] : W[w.role]?.[sub]) ?? 0;
+    const kept: Kept = (sub === null ? K[w.role] : K[w.role]?.[sub]) ?? {};
     (groups.get(key) ?? groups.set(key, { role: w.role, area: w.area, repo: w.repo, waiting, kept, names: [] }).get(key)!).names.push(w);
   }
   // #4593 review 100 F1: kept work counts only for seats of an agent it names ("agy,codex": either)
@@ -268,6 +285,9 @@ export function planTick(i: TickInput): TickPlan {
     for (const s of mine.filter(idle)) cover(s.agent ?? 'claude');
     for (const w of pending) cover(wantAgent(w));
     let n = g.names.length - liveCount;
+    const key = `${g.role}/${g.area ?? g.repo}`;
+    plan.groups.push({ role: g.role, ...(g.area !== undefined ? { area: g.area } : {}), repo: g.repo, waiting: g.waiting, live: liveCount,
+      idle: mine.filter(idle).length, seats: g.names.length });
     const startable = (w: (typeof wanted)[number]) => on('start') && !isLive(w.name) && !restored.has(w.name) && !by.get(w.name)?.holds && ok(w.name) && room(w.name)
       && !plan.start.some((l) => l.name === w.name);
     const start = (w: (typeof wanted)[number]) => { plan.start.push(launchFor(project, squad, w)); take(w.name); n--; };
@@ -279,14 +299,33 @@ export function planTick(i: TickInput): TickPlan {
       if (n <= 0 || anyLeft <= 0) break;
       if (startable(w)) { start(w); anyLeft--; }
     }
-    // #4806: with no stages the board cannot say what waits for a seat, and nothing would start it again: it stays open
-    if (state.pipeline === false || !on('close')) continue;
+    // #6857: work still waiting after the starts: why no more seats came up
+    const waitsStill = anyLeft + Object.values(left).reduce((a, b) => a + b, 0);
+    if (waitsStill > 0) {
+      const group = { group: key };
+      if (!on('start')) say('start', group, off('starting'));
+      else if (n <= 0) say('start', group, `${waitsStill} ${waitsStill === 1 ? 'card waits' : 'cards wait'} beyond the ${g.names.length} seat${g.names.length === 1 ? '' : 's'} the squad allows`);
+      else for (const w of g.names) {
+        if (isLive(w.name) || restored.has(w.name) || by.get(w.name)?.holds || plan.start.some((l) => l.name === w.name)) continue;
+        if (failed(w.name)) say('start', { seat: w.name }, `it failed to start ${mins(i.failedAt.get(w.name)!)} min ago; tried again after ${RETRY_AFTER / 60_000}`);
+        else if (herdrDown.has(machineOf(w.name))) say('start', group, `herdr on ${machineOf(w.name)} did not answer`);
+        else if (startsLeft <= 0) say('start', group, 'this tick\'s starts are used up; next tick');
+        else if (isMac(w.name) && macRoom <= 0) say('start', group, `the Mac is at its cap of ${MAC_CAP} sessions`);
+      }
+    }
+    // #6857 (Q4113): with no stages the board counts free Next cards as builder work, so idle seats close as in a pipeline
     // a seat stays open while work it could take waits; kept work for another agent does not keep it
     const wanted4 = (agent: string) => anyWait || Object.keys(keptWait).some((k) => fits(agent, k));
     for (const w of g.names) {
       const s = by.get(w.name);
-      if (s && !wanted4(s.agent ?? 'claude') && !herdrDown.has(machineOf(w.name)) && idle(s) && safe(w.name)
-        && s.last_event && now - Date.parse(s.last_event) >= closeAfter) plan.close.push(w.name);
+      if (!s || !idle(s)) continue;
+      const seat = { seat: w.name };
+      if (!on('close')) say('close', seat, off('closing'));
+      else if (wanted4(s.agent ?? 'claude')) say('close', seat, 'work for its role waits');
+      else if (herdrDown.has(machineOf(w.name))) say('close', seat, `herdr on ${machineOf(w.name)} did not answer`);
+      else if (!safe(w.name)) say('close', seat, notSafe(w.name));
+      else if (!s.last_event || now - Date.parse(s.last_event) < closeAfter) say('close', seat, `idle ${s.last_event ? mins(s.last_event) : 0} of ${closeAfter / 60_000} min`);
+      else plan.close.push(w.name);
     }
   }
   let closesLeft = on('close') ? LEAVING_CLOSES : 0;
@@ -313,14 +352,17 @@ export function planTick(i: TickInput): TickPlan {
     // the setting's words, also what restartTried keys on: a later effort is another setting
     const to = runsOn(spec) + (spec.effort || moved ? ` effort ${spec.effort ?? 'default'}` : '');
     if (!onOldSetting(s, spec)) { if (i.restartTried?.has(w.name)) plan.settled.push(w.name); continue; }
-    if (!on('restart')) continue; // #6857: off: no restart and no refusal said; a seat seen settled is still forgotten
+    const agent = s.agent ?? 'claude';
+    const from = (s.model ? runsOn({ agent, model: s.model }) : agent) + (moved ? ` effort ${s.effort}` : '');
+    const held = (why: string) => say('restart', { seat: w.name }, `on ${from}, its seat says ${to}: ${why}`);
+    if (!on('restart')) { held(off('restarting')); continue; } // #6857: off: no restart and no refusal said; a settled seat is still forgotten
     if (closing.has(w.name) || i.restartTried?.get(w.name) === to) continue;
     const l = launchFor(project, squad, w), why = i.startProblem?.(l) ?? null;
     if (why) { plan.refused.push({ session: w.name, to, why }); continue; }
-    if (restartsLeft <= 0 || startsLeft <= 0 || !idle(s) || !safe(w.name) || !ok(w.name) || i.launched.has(w.name)
-      || !s.last_event || now - Date.parse(s.last_event) < restartAfter) continue;
-    const agent = s.agent ?? 'claude';
-    const from = (s.model ? runsOn({ agent, model: s.model }) : agent) + (moved ? ` effort ${s.effort}` : '');
+    if (!idle(s)) { held('waits until it is idle'); continue; }
+    if (!s.last_event || now - Date.parse(s.last_event) < restartAfter) { held(`quiet ${s.last_event ? mins(s.last_event) : 0} of ${restartAfter / 60_000} min`); continue; }
+    if (!safe(w.name)) { held(notSafe(w.name)); continue; }
+    if (restartsLeft <= 0 || startsLeft <= 0 || !ok(w.name) || i.launched.has(w.name)) { held('restarts this tick are used up; next tick'); continue; }
     plan.restart.push({ launch: l, from, to });
     restartsLeft--; startsLeft--; // its close frees its own machine slot: no Mac room taken
   }

@@ -38,6 +38,7 @@ import { cardBlock, formatPassReport, resumeText } from './resume-text.ts';
 import { help, unknownHelp, unknownCommand, COMMANDS, flagsOf, backWhy, reaskHint, flat, namesCommand } from './help.ts';
 import { doctorCmd } from './doctor.ts';
 import { worktreeCmd } from './worktree.ts';
+import { hostDetail, hostLine } from './host.ts';
 import { startedAs } from './started-as.ts';
 import { needAddress, updateCheck } from './update.ts';
 import { askSchema, install, rollback } from './update-install.ts';
@@ -327,8 +328,8 @@ function printBrief(b: any) {
     console.log(`${name} (${rows.length})`);
     for (const r of rows) console.log('  ' + fmt(r));
   };
-  if (b.wip) console.log(wipLine(b.wip)); // #6650: the review count against the WIP limit, first
   if (b.disabled) console.log(`PROJECT DISABLED: ${b.disabled}.`); // #4559: first, before its cards and questions
+  if (b.wip) console.log(wipLine(b.wip)); // #6650: the review count against the WIP limit, right after (#6889)
   sec('GOALS (their cards come right after P0)', b.goals ?? [], goalText);
   sec('IN PROGRESS', b.in_progress, withStage);
   // #4340: a staged card past build waits in Next for the lead (merge) or qa: say so, or it reads as build work
@@ -726,7 +727,15 @@ async function run(): Promise<unknown> {
         return [head, ...deaf, ...(drift ? [drift] : []),...(r.doing.length ? r.doing.map((t: any) => `  #${t.id} ${t.title} [${t.part ? `part ${t.part}: ` : ''}${t.status}]`) : ['  (nothing in progress)'])].join('\n');
       });
       const quiet = rows.length - open.length;
+      // #6867: the health of the machines these seats run on, above them (an older board has no readings: none shown)
+      const on = new Set(open.map((r: any) => r.machine));
+      const hosts = ((await call('hosts_list', {}).catch(() => [])) as any[]).filter((h) => on.has(h.machine)).map(hostLine);
+      if (hosts.length) out.unshift(hosts.join('\n'));
       return { out: (out.join('\n') || 'no sessions') + (quiet ? `\n(${quiet} quiet sessions hidden: no relay, nothing open)` : ''), json: rows };
+    }
+    case 'hosts': { // #6867
+      const hosts: any[] = await call('hosts_list', {});
+      return { out: hosts.map(hostDetail).join('\n') || 'no host readings yet: each relay sends one every 5 minutes', json: hosts };
     }
     case 'session': {
       need(1, 'session <name>   e.g. cb session W6@macbook');
@@ -1069,7 +1078,8 @@ ${body}`, json: pg };
       return { out: modelsShow(all), json: all };
     }
     case 'run':
-      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, train: o.train, params: runParams, wait: !!o.wait, json: !!o.json, actor });
+      // #6654: --agent is a cb option elsewhere (cb iam, cb relay), so the review job's agent parameter is taken from it here
+      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, train: o.train, params: o.agent !== undefined ? { ...runParams, agent: [o.agent] } : runParams, wait: !!o.wait, json: !!o.json, actor });
     case 'jobs': {
       const named = args[0] ?? o.project;
       // a card's jobs are found whatever project this session is bound to
@@ -1108,8 +1118,9 @@ ${body}`, json: pg };
     case 'runner': { // the daemon (node cli/runner.ts), run in a herdr pane on the PC
       if (o.drain) { // #6233: ask the running runner to finish its jobs and exit, so a restart cancels none
         // The runner serves every project, so like the board's pause and drain this is for the lead and the owner (no CB_ROLE) only.
-        const role = process.env.CB_ROLE?.trim();
-        if (role && role !== 'lead') throw new Error(`cb runner --drain is for the lead and the owner only: the runner serves every project, and this seat is the ${role}. Ask the lead (cb sessions names it; cb tell <name> "drain the runner: <why>").`);
+        // #6854: a pane with CB_CAPS leads by the lead capability (a library role may lead under another name)
+        const role = process.env.CB_ROLE?.trim(), caps = process.env.CB_CAPS?.trim();
+        if (role && (caps ? !caps.split(',').includes('lead') : role !== 'lead')) throw new Error(`cb runner --drain is for the lead and the owner only: the runner serves every project, and this seat is the ${role}. Ask the lead (cb sessions names it; cb tell <name> "drain the runner: <why>").`);
         // The log port, as the supervisor probes it: a drain file nobody reads would make the next start drain at once.
         const configPath = process.env.CB_RUNNER_CONFIG || join(homedir(), '.claude-board', 'runner.json');
         let log: any;
@@ -1309,7 +1320,7 @@ ${body}`, json: pg };
       return await tick(project, actor);
     }
     case 'verdict':
-      need(2, 'verdict GO|NO-GO|PASS|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]  |  cb verdict withdraw <id>   e.g. cb verdict GO 433 --sha <full head sha> -t 6643');
+      need(2, 'verdict GO|NO-GO|PASS|FAIL|LEAD|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]  |  cb verdict withdraw <id>   e.g. cb verdict GO 433 --sha <full head sha> -t 6643');
       return await verdictCmd(args[0], args[1], o, sessionProject, actor);
     case 'verdicts':
       need(1, 'verdicts <pr> [-t <card>] [--repo <owner/name>]   e.g. cb verdicts 433');

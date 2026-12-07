@@ -32,7 +32,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
     broadcast_seen iam_check inbox_ping job_add job_cancel job_cancel_many job_get job_hold job_log_url job_move job_retry jobs_ended
     refusal_targets relay_exit relay_fault relay_hold resume_for_pane schema_check seat_code seat_cwd seat_model seat_move stage_words_for usage_report
     usage_summary verdict_add verdict_list verdict_withdraw work_still_open
-    wip project_wip_set
+    wip project_wip_set host_report
   `),
   // a seat's, which the supervisor calls too
   ...list({ kinds: ['machine', 'supervisor'] }, 'jobs_list tell'),
@@ -46,17 +46,17 @@ export const OPS: Record<string, Op> = Object.fromEntries([
     answers_pending ask_parent ask_relay bug_filed held_parts_of huddle_lines huddle_member_names huddle_row mine
     my_questions question_state questions_brief released_by session_binding session_events session_questions
     session_tasks start_projects task_claim task_filed task_goals task_notes task_children task_queue task_row task_words
-    tell_delivery users_overview
+    tell_delivery users_overview hosts_list
   `),
   // users, sign-ins and the GitHub watch are the owner's: never over the worker API
   ...list(never, 'github_mute github_watch_add github_watch_remove keys_list user_add user_password user_set_role'),
   ...list({ ...never, ...rows }, 'user_show'),
   // the runner's own. Each that writes names its runner as `runner`, which the API holds to the key's: one without that
   // argument must not be listed here (test/worker-api.test.ts checks). The two reads give counts and cancelled ids.
-  ...list(runner, 'job_claim job_finish job_requeue job_set_merge job_supersede runner_beat runner_docker runner_hello runner_reconcile_held runner_settings'),
+  ...list(runner, 'job_claim job_finish job_note job_requeue job_set_merge job_supersede runner_beat runner_docker runner_hello runner_memory runner_reconcile_held runner_settings'),
   ...list({ ...runner, ...rows }, 'jobs_cancelled'),
   // the supervisor's own (#4958); in two of its writes the actor is the session acted on
-  ...list(supervisor, 'board_now lease_release lease_renew lease_take supervise_log supervise_state'),
+  ...list(supervisor, 'board_now lease_release lease_renew lease_take supervise_log supervise_state supervise_view_set'),
   ...list({ ...supervisor, actorTarget: true }, 'seat_switch supervise_mark'),
   ...list({ ...supervisor, ...rows }, 'sessions_live squad_history supervised_projects'),
 ]);

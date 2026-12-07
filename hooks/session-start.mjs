@@ -8,7 +8,6 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 const BUDGET_MS = 2000; // everything after node's own start: stdin, the board, the write
-const ROLES = ['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']; // cb.role_text's list
 // The re-injected block; the hint and the guard line always print whole. The cards keep at least RESUME_KEEP, so the
 // role gets CAP - RESUME_KEEP: the longest board-wide text plus the longest project addition and ask-first line fits
 // uncut (#4525; test/role-text-size.test.ts reads these two lines). Kept here, not imported: a hook never fails to load.
@@ -94,7 +93,8 @@ if (process.env.HERDR_PANE_ID) {
       // review I1: until the board answers, and if it never does, the hint names the two commands to run by hand (the
       // role from the pane's CB_ROLE, which squad up sets, when it is one); a pane the board says is not bound: the hint
       const base = context;
-      const role = ROLES.includes(process.env.CB_ROLE ?? '') ? process.env.CB_ROLE : '<your role>';
+      // #6854: any role name of the library's shape, not only a built-in
+      const role = /^[a-z][a-z0-9-]{0,23}$/.test(process.env.CB_ROLE ?? '') ? process.env.CB_ROLE : '<your role>';
       context += `\nAfter this ${source} the board did not answer in time: if you hold a seat, run \`cb resume\` and \`cb role ${role}\` yourself.`;
       const block = await reinject(process.env.HERDR_PANE_ID, source, left());
       if (block !== null) context = block ? `${base}\n\n${block}` : base;
