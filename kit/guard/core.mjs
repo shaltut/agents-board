@@ -1431,7 +1431,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     }
     for (let i = 0; i < w.length; i++) {
       if (!found[i]) continue;
-      const hit = fn(w, i);
+      const hit = fn(w, i, raw);
       if (hit) return hit;
     }
   }
@@ -5011,6 +5011,23 @@ const TEXT_FILTERS = new Set(['awk', 'gawk', 'mawk', 'nawk', 'sed']);
 const FILTER_UNREAD = 'awk or sed may run a shell command the guard cannot read: write the literal command out';
 const AWK_ARGS = { val: 'Fv', code: 'ef', lval: ['--assign', '--field-separator'], lcode: ['--source', '--file'] };
 const AWK_LITERAL = /\s*\(\s*"([^"\\\n]*)"\s*\)/y;
+// Require the entire action so concatenation, escapes, or a second statement cannot change a pipe endpoint.
+function awkPipePayload(program, out) {
+  if (!program.replaceAll('||', '').includes('|')) return true;
+  const action = program.trim().replace(/^(?:BEGIN|END)\s*/, '');
+  if (!action.startsWith('{') || !action.endsWith('}')) return false;
+  const body = action.slice(1, -1).trim().replace(/;$/, '').trimEnd();
+  const source = /^"([^"\\\r\n]+)"\s*\|&?\s*getline(?:[ \t]+[A-Za-z_]\w*)?$/.exec(body);
+  if (source) {
+    if (namesShell(source[1]) || SCRIPT_LANG.test(source[1])) return false;
+    out.push(source[1]);
+    return true;
+  }
+  const sink = /^printf?[ \t]+"[^"\\\r\n]*"\s*\|&?\s*"([a-z]+)((?:[ \t]+-[a-zA-Z]+)*)"$/.exec(body);
+  if (!sink || !SHOWS_ONLY.test(sink[1])) return false;
+  out.push(sink[1] + sink[2]);
+  return true;
+}
 // GNU sed executes the pattern space for a bare e or an e substitution flag. Input may supply any part of it.
 function sedPayload(script, out) {
   if (!script.includes('e')) return true;
@@ -5025,7 +5042,7 @@ function sedPayload(script, out) {
 function filterPayloads(command) {
   if (!/(?:awk|sed)/i.test(command.replace(/["'\\\x60^]/g, ''))) return [];
   const out = [];
-  const unread = scanCommands(command, TEXT_FILTERS, (words, i) => {
+  const unread = scanCommands(command, TEXT_FILTERS, (words, i, raw) => {
     if (!isCommandWord(words, i)) return null;
     const sed = cmdName(words[i]) === 'sed', programs = [], args = words.slice(i + 1);
     const spec = sed ? PASS_ARGS.sed : AWK_ARGS;
@@ -5034,12 +5051,14 @@ function filterPayloads(command) {
       const name = arg.split('=', 1)[0];
       return name !== flag && flag.startsWith(name);
     }))) return FILTER_UNREAD;
-    const { pos, code } = passOperands(spec, args, (flag, value) =>
-      programs.push(flag === 'f' || flag === '--file' ? null : value));
-    if (!code && pos.length) programs.push(pos[0]);
-    for (const program of programs) {
+    const { pos, code, firstPos } = passOperands(spec, args, (flag, value, at) =>
+      programs.push([flag === 'f' || flag === '--file' ? null : value, at]));
+    if (!code && pos.length) programs.push([pos[0], firstPos]);
+    for (const [program, at] of programs) {
+      if (sed && /^\$[dp]$/.test(program) && /^(?:-[a-zA-Z]*e|--expression=)?'\$[dp]'$/.test(raw[i + 1 + at])) continue;
       if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
       if (sed) { if (!sedPayload(program, out)) return FILTER_UNREAD; continue; }
+      if (!awkPipePayload(program, out)) return FILTER_UNREAD;
       for (const m of program.matchAll(/\bsystem\b/g)) {
         AWK_LITERAL.lastIndex = m.index + m[0].length;
         const literal = AWK_LITERAL.exec(program);
@@ -5234,7 +5253,10 @@ function scriptStringsOf(text, depth, out, room, line = false) {
   const close = () => {
     if (run) list.push(run);
     run = null;
-    if (list.length > 1) out.add(list.map((r) => shellWord(r.decoded)).join(' '));
+    if (list.length > 1) {
+      if (!list.some((r) => r.repeatsPath)) out.add(list.map((r) => shellWord(r.decoded)).join(' '));
+      if (list.some((r) => r.argvZero)) out.add(list.filter((r) => !r.argvZero).map((r) => shellWord(r.decoded)).join(' '));
+    }
     for (const r of list) groups.push(r);
     list = [];
   };
@@ -5256,8 +5278,9 @@ function scriptStringsOf(text, depth, out, room, line = false) {
       groups.push({ raw, decoded, code: true });
     } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
     else if (run?.execPath && /^\s*(?:,\s*[[(]?|})\s*$/.test(gap)) {
-      // exec/spawn select the executable separately. argv[0] is its display name, not an argument.
-      run.execPath = false;
+      // The name can also denote a user function that consumes every argument. Keep both readings for a distinct argv[0].
+      list.push(run);
+      run = { raw, decoded, argvZero: true, repeatsPath: decoded === run.decoded };
     }
     else {
       // one comma, with brackets around it: the same argument list (execFileSync("git", ["push", "-f"]))
@@ -8848,16 +8871,16 @@ const PASS_ARGS = {
 PASS_ARGS.egrep = PASS_ARGS.grep; PASS_ARGS.fgrep = PASS_ARGS.grep;
 function passOperands(spec, args, onCode) {
   const pos = [];
-  let code = false;
+  let code = false, firstPos = -1;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--') { pos.push(...args.slice(i + 1)); break; }
+    if (a === '--') { if (firstPos < 0) firstPos = i + 1; pos.push(...args.slice(i + 1)); break; }
     if (spec.count && /^[-+]\d+$/.test(a)) continue; // head -5, tail +5
     if (a.startsWith('--')) {
       const n = a.split('=')[0];
       if (spec.lcode.includes(n)) {
         code = true;
-        onCode?.(n, a.includes('=') ? a.slice(n.length + 1) : args[i + 1]);
+        onCode?.(n, a.includes('=') ? a.slice(n.length + 1) : args[i + 1], a.includes('=') ? i : i + 1);
       }
       if ((spec.lval.includes(n) || spec.lcode.includes(n)) && !a.includes('=')) i++;
       continue;
@@ -8868,15 +8891,16 @@ function passOperands(spec, args, onCode) {
         if (ch === spec.suffix) break; // sed -i.bak: the rest is the suffix
         if (spec.code.includes(ch)) {
           code = true;
-          onCode?.(ch, a.slice(c + 1) || args[i + 1]);
+          onCode?.(ch, a.slice(c + 1) || args[i + 1], c + 1 < a.length ? i : i + 1);
         }
         if (spec.val.includes(ch) || spec.code.includes(ch)) { if (c === a.length - 1) i++; break; }
       }
       continue;
     }
+    if (firstPos < 0) firstPos = i;
     pos.push(a);
   }
-  return { pos, code };
+  return { pos, code, firstPos };
 }
 function passReads(name, args) {
   if (name === 'tee' || name === 'tr') return true;
