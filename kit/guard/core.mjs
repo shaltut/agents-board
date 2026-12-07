@@ -5205,11 +5205,15 @@ function scriptStringsOf(text, depth, out, room, line = false) {
       close();
       groups.push({ raw, decoded, code: true });
     } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
+    else if (run?.execPath && /^\s*,\s*[[(]\s*$/.test(gap) && (decoded === run.decoded || decoded === run.decoded.split('/').pop())) {
+      // execv(path, argv) repeats the program name at argv[0]. Passing it as argv[1] invents a shell script to read.
+      run.execPath = false;
+    }
     else {
       // one comma, with brackets around it: the same argument list (execFileSync("git", ["push", "-f"]))
       if (gap === null || !/^[\s[\]()]*,[\s[\]()]*$/.test(gap)) close();
       else if (run) list.push(run);
-      run = { raw, decoded };
+      run = { raw, decoded, execPath: /\bos\.execvp?\(\s*$/.test(text.slice(Math.max(0, m.index - 40), m.index)) };
     }
     end = Math.min(text.length, to + quote.length);
     LITERAL_OPEN.lastIndex = end;
