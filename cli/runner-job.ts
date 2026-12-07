@@ -670,7 +670,9 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   const cwd = jobCwd(dir, recipe, params);
   // #4710: a DB job brings its stack up in its turn, before its deadline starts (the last of 9 lanes waits minutes)
   // #6913: a recipe whose first step only reuses the lane's running stack (and clones a template database) starts none:
-  // its check says so, and it does not wait. The check's own lines stay out of the log
+  // its check says so, and it does not wait. The check's stdout is captured; its command line and stderr go to the log.
+  // The check and the first step are not one step: a stack that stops between them is cold-started with no gap (rare:
+  // one job per lane)
   const running = recipe.db && o.stackTurn && recipe.stackRunning
     ? await run(expand(recipe.stackRunning, params), { cwd, env, io, ms: DOCKER_MS, stop, capture: true }) : null;
   if (stop.aborted) return null;
