@@ -437,6 +437,8 @@ export const grokSystemPaths = (etc = GROK_SYSTEM_DIR) => {
 /** #6899: the whole requirements.toml. Grok's features.writeback syncs a session's history to the vendor, and a seat's session
  *  carries board messages: off. Grok accepts the key only in this file (the lead's read of 26-config-reference.md), not in
  *  managed_config.toml; like it, the file is root-owned and --check compares every byte. */
+/** Said after every install: allow_managed_hooks_only is machine-wide, so it stops the owner's own Grok hooks too (R2 on #6899). */
+export const GROK_HOOKS_NOTE = 'allow_managed_hooks_only is set: the user and project hooks of every Grok on this machine stop (yours too); only the hooks of /etc/grok run';
 export const grokRequirementsToml = () => `${GROK_MARK}\n# Do not edit: --check compares every byte. Session history stays on this machine.\nallow_managed_hooks_only = true\n[features]\nwriteback = false\n`;
 /** The whole managed_config.toml: one catch-all PreToolUse group, node with the shim as its one argument (no shell). */
 export function grokSystemToml(etc = GROK_SYSTEM_DIR) {
@@ -476,7 +478,7 @@ export function installGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, node = proces
   chmodSync(p.config, 0o644);
   writeIfChanged(p.requirements, grokRequirementsToml(), changed);
   chmodSync(p.requirements, 0o644);
-  return { ok: true, changed, problems };
+  return { ok: true, changed, problems, note: GROK_HOOKS_NOTE };
 }
 
 // Ownership as the check reads it: uid and mode of the path itself (never through a link), and whether it is one (a link is refused)
@@ -735,6 +737,7 @@ if (main) {
       if (r.needsRoot) console.error(`the Grok seat guard is a root-owned file in ${GROK_SYSTEM_DIR}: run this once (nothing was written):\n${r.command}`);
       for (const f of r.changed) console.log(`wrote: ${f}`);
       if (r.ok && !r.changed.length) console.log('Grok seat guard: already installed, nothing changed');
+      if (r.note) console.log(`note: ${r.note}`);
       if (r.ok) console.log(`then check it as yourself: node ${INSTALLER} --check --agents cursor`);
       for (const p of r.problems) console.error(`NOT installed: ${p}`);
       process.exitCode = r.ok ? 0 : 1;

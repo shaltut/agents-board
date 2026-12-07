@@ -35,6 +35,8 @@ test('as root: a root-owned guard copy, a node copy and managed_config.toml that
   const etc = etcDir(t);
   const r = installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' });
   assert.ok(r.ok, r.problems.join('\n'));
+  // #6899 R2: the pin is machine-wide, so the installer says what it costs: the owner's own Grok hooks stop too
+  assert.match(r.note, /user and project hooks of every Grok on this machine stop/);
   const p = grokSystemPaths(etc);
   for (const f of [p.node, p.shim, join(p.dir, 'core.mjs'), p.config]) assert.ok(existsSync(f), f);
   const toml = readFileSync(p.config, 'utf8');
