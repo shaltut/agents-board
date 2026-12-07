@@ -9642,7 +9642,29 @@ function passOperands(spec, args, onCode) {
 }
 
 const SED = new Set(['sed']);
-// sed takes a w/W filename through the end of the line, including after substitution flags.
+// Consume simple addresses, substitutions and commands before looking for a writer.
+const SED_TOKEN = /[ \t{};,!$\d~+]+|\/(?:[^/\\\n\[]|\\.)*\/[IMim]*|[sy]([^\w\s\\])(?:(?!\1)[^\\\n\[]|\\.)*\1(?:(?!\1)[^\\\n]|\\.)*\1[\dgpIiMm]*|[pPdDgGhHnNxz=]/y;
+function sedLineWrites(line, target) {
+  if (!/[wW]/.test(line)) return false;
+  let at = 0;
+  while (at < line.length) {
+    SED_TOKEN.lastIndex = at;
+    if (!SED_TOKEN.test(line)) break;
+    at = SED_TOKEN.lastIndex;
+  }
+  // The filename or text of these commands extends to the end of the line.
+  if (at === line.length || 'rRaic#'.includes(line[at])) return false;
+  if ('wW'.includes(line[at])) return target(` ${line.slice(at + 1).trimStart()}`);
+  // Unknown syntax: check every possible destination, bounded by the line length.
+  let budget = 8 * line.length + 256;
+  for (const m of line.slice(at).matchAll(/[wW][ \t]*/g)) {
+    const from = at + m.index + m[0].length;
+    budget -= line.length - from;
+    if (budget < 0 || target(` ${line.slice(from)}`)) return true;
+  }
+  return false;
+}
+
 function sedWritesTo(text, target) {
   if (!/sed/i.test(text.replace(/["'\\`^]/g, ''))) return false;
   return scanCommands(text, SED, (words, i) => {
@@ -9653,21 +9675,9 @@ function sedWritesTo(text, target) {
     });
     if (!code && pos.length) scripts.push(pos.shift());
     if (inPlace && pos.some((file) => target(` ${file}`))) return true;
-    const program = scripts.join('\n').replace(/\\\r?\n/g, '');
-    if (!/[wW]/.test(program)) return null;
-    // A single read or comment consumes its entire line as data.
-    if (/^[ \t]*(?:\d+(?:,\d+)?|\$)?[ \t]*[rR#][^\r\n]*$/.test(program)) return null;
-    if (/^\/(?:[^/\\\n\[]|\\.)*\/[IpdMm]*$/.test(program)
-      || /^s([^\w\s\\])(?:(?!\1)[^\\\n\[]|\\.)*\1(?:(?!\1)[^\\\n]|\\.)*\1[\dgpIiMm]*$/.test(program)) return null;
-    for (const line of program.split(/\r?\n/)) {
-      let budget = 8 * line.length + 256;
-      for (const m of line.matchAll(/[wW][ \t]*/g)) {
-        const from = m.index + m[0].length;
-        budget -= line.length - from;
-        if (budget < 0 || target(` ${line.slice(from)}`)) return true;
-      }
-    }
-    return null;
+    const program = scripts.join('\n');
+    return [program, program.replace(/\\\r?\n/g, '')].some((view, i) =>
+      (!i || view !== program) && view.split(/\r?\n/).some((line) => sedLineWrites(line, target))) || null;
   }, runnerArg);
 }
 function passReads(name, args) {
