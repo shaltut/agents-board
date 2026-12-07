@@ -8232,7 +8232,56 @@ function judge(name, args, fed, depth, vars = new Map()) {
 
 // #4776: Git Bash drops every carriage return, quoted ones too, in -c text, a script file and stdin, so a word split by
 // one runs. Text holding any is judged without them as well as as written, never instead: PowerShell ends a line at one
-function readings(text) { return text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text]; }
+function readings(text) {
+  const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
+  // #6675: and with PowerShell's braced variables read out, beside, never instead
+  return text.includes('${') ? [...new Set([...read, ...read.map(psBraced)])] : read;
+}
+// #6675: a PowerShell braced variable's name is any text up to the first } that no backtick escapes, quotes, @' and line ends
+// included, so ${@'<LF>} and ${<LF>'@} are two variables, not a here-string around the statement between them. Each is written
+// $v, as PowerShell reads it. A ${ in a single-quoted string, a here-string or a comment is text there, so those are copied as
+// they are (a ${ in a double-quoted string is a variable). One pass
+function psBraced(text) {
+  let out = '', i = 0, dq = false; // dq: inside a double-quoted string, where only ${ }, a backtick and the closing " count
+  const n = text.length;
+  const copyTo = (end) => { out += text.slice(i, end); i = end; };
+  while (i < n) {
+    const c = text[i];
+    if (c === '"') {
+      dq = !dq;
+      out += c;
+      i++;
+    } else if (dq && c !== '`' && c !== '$') {
+      out += c;
+      i++;
+    } else if (c === '@' && (text[i + 1] === "'" || text[i + 1] === '"') && /^[ \t]*\r?\n/.test(text.slice(i + 2, i + 2 + ARGS))) {
+      // a here-string: text to a line that starts with its closer
+      const close = text.indexOf(`\n${text[i + 1]}@`, i + 2);
+      copyTo(close < 0 ? n : close + 3);
+    } else if (c === "'") {
+      let j = i + 1;
+      for (; j < n; j++) if (text[j] === "'") { if (text[j + 1] === "'") j++; else break; }
+      copyTo(Math.min(n, j + 1));
+    } else if (c === '#' && (i === 0 || /[\s;|&(]/.test(text[i - 1]))) {
+      const end = text.indexOf('\n', i);
+      copyTo(end < 0 ? n : end);
+    } else if (c === '<' && text[i + 1] === '#') {
+      const end = text.indexOf('#>', i + 2);
+      copyTo(end < 0 ? n : end + 2);
+    } else if (c === '`') {
+      copyTo(Math.min(n, i + 2));
+    } else if (c === '$' && text[i + 1] === '{') {
+      let j = i + 2;
+      for (; j < n && text[j] !== '}'; j++) if (text[j] === '`') j++;
+      out += '$v';
+      i = Math.min(n, j + 1);
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
 
 // #4803: bash takes a redirect anywhere in a command. One before the command word was read as the command, and the & in
 // one (2>&1, &>log) cut the command in two. Text holding a redirect is judged without them too, never instead. << (a
