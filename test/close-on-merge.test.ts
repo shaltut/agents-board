@@ -76,6 +76,9 @@ test('_pr_own_cards: the branch <prefix>/<card>-word, or a body line that is onl
   assert.deepEqual(await own(null, '```\nFixes #1\n```md\nFixes #8'), [], 'a marker with trailing text does not close');
   // #6682, R4 NO-GO #971: the tail is only what follows that same-character run, so ```~ does not close ```.
   assert.deepEqual(await own(null, '```\n```~\nFixes #123\n```\nFixes #8'), [8], 'a tilde after the backtick run does not close');
+  // #6682, R4 NO-GO #977: an inline span is not a fence, and a tab is four columns so it is not a delimiter.
+  assert.deepEqual(await own(null, '```sample```\n```\nFixes #123\n```\nFixes #8'), [8], 'an inline code span does not open a fence');
+  assert.deepEqual(await own(null, '```\n\t```\nFixes #123\n```\nFixes #8'), [8], 'a tab before a fence does not close it');
   // a lone CR is a line ending. Deleting it would join the next line on (Fixes #1<CR>2 would close 12).
   assert.deepEqual(await own(null, 'Fixes #1\r2'), [1], 'a CR-only break does not join the next line');
   assert.deepEqual(await own(null, 'Fixes #66\r44'), [66], 'digits after a CR are not part of the card');
