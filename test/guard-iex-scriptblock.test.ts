@@ -47,6 +47,7 @@ const UNKNOWN = [
   `iex "\${s}"`,
   `& ([scriptblock]::Create($s))`,
   `[scriptblock]::Create($s).Invoke()`,
+  `$s = 'x'; $s += '; git push -f origin feat'; iex $s`,
   `$s = 'x'; $s +='; git push -f origin feat'; iex $s`,
   `Set-Variable s '${P}'; iex $s`,
   `$s = "x; $t"; iex $s`,
