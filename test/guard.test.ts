@@ -4136,3 +4136,23 @@ test('#6919: where the line is PowerShell, a quoted message holding a smart quot
   mustAllow([`git commit -m "the \u201cfix\u201d lands"`], 'builder', ps);
   mustAllow([`cb log 1 'x’; ${W}; '`], 'builder', { shell: 'bash' });
 });
+
+// #6945: a statement before a message command whose program is a variable (the hash, eval or enable that may change what
+// the message command runs) keeps the message read as code. A program word in one pair of double quotes with a / outside its
+// $NAME references names a file, never such a builtin: R2's script run before a cb tell no longer makes the note's text a
+// seat-variable change
+test('#6945: a quoted script path before a message command does not make the message read as code', () => {
+  const note = 'two skips: (2) a heredoc word <<\\"E\\"X is read as E, also inside a plain \\$( ). Fix: a; read \\$x';
+  const shapes = [
+    `S="/tmp/scratch"; cd "$S"; "$S/gopost.sh" 545 6938 f.md NO-GO 2>&1 | tail -1 | cut -c1-100; cb tell B1@pc "R2: ${note}" 2>&1 | tail -1`,
+    '"$S/x.sh"; cb tell B "a; read \\$(" | tail -1',
+    '"${S}/x.sh"; cb tell B "a; read $x"',
+  ];
+  for (const shell of [undefined, 'powershell']) mustAllow(shapes, 'reviewer', { shell });
+  // the program may still be a builtin: a bare variable, a / only inside an expansion, an unquoted word bash splits
+  mustBlock(['"$S"; cb tell B "a; read $x"', '"${S:-/x}"; cb tell B "a; read $x"', '$S/x; cb tell B "a; read $x"',
+    '"$1/x"; cb tell B "a; read $x"'], 'reviewer');
+  // real seat-variable changes stay refused
+  mustBlock(['read CB_ROLE', 'read $(echo CB_ROLE)', 'x | read CB_ROLE', 'echo b | read -r CB_ROLE; cb tell B "x"', '"$S/x.sh"; read $x',
+    '"$S/x.sh"; cb tell B x; read $y', '"$S/x.sh"; export CB_ROLE=lead'], 'reviewer');
+});
