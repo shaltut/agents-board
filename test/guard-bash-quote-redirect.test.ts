@@ -1,10 +1,15 @@
 // #7046: a bash script was also judged with PowerShell's reading of \", so a backslash before a quote
 // disappeared, the quotes slipped, and a later redirect looked unended. The word eval then made that
-// count as reaching a shell. Bash keeps the backslash: the redirect ends where it was written.
-// Pure: the string is only asked of the guard, never run. Reduced from the script, not copied.
+// count as reaching a shell. A script bash runs is bash text whatever shell the hook named, including
+// none. Pure: nothing here is executed. Reduced from the script, not copied.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { evaluate } from '../kit/guard/core.mjs';
+import { runClaudeShim } from '../kit/guard/shim-claude.mjs';
+import { runCodexShim } from '../kit/guard/shim-codex.mjs';
 
 const ask = (command: string, shell?: string) => evaluate({
   tool: 'shell', command: 'bash run.sh', role: 'builder', shell, protectedBranches: ['main'],
@@ -24,10 +29,39 @@ test('#7046: bash keeps an escaped quote, so a closed redirect after eval is not
   }
 });
 
-test('#7046: with no shell named, \" still ends the string and the redirect stays refused', () => {
-  for (const got of [ask(SHAPE), typed(SHAPE)]) {
-    assert.equal(got.allow, false);
-    assert.match(got.reason ?? '', /cannot find where a redirect's target ends/);
+test('#7046: a script bash runs is bash text when no shell is named, and when the outer shell is powershell', () => {
+  for (const shell of [undefined, 'powershell']) {
+    const got = ask(SHAPE, shell);
+    assert.equal(got.allow, true, `${shell ?? 'none'}: ${got.reason}`);
+  }
+  const shebang = evaluate({
+    tool: 'shell', command: './run.sh', role: 'builder', protectedBranches: ['main'],
+    readScript: (p: string) => (p.endsWith('run.sh') ? '#!/bin/bash\n' + SHAPE : null),
+  }) as { allow: boolean; reason?: string };
+  assert.equal(shebang.allow, true, shebang.reason);
+});
+
+test('#7046: the same text typed, with no shell named, still refuses', () => {
+  const got = typed(SHAPE);
+  assert.equal(got.allow, false);
+  assert.match(got.reason ?? '', /cannot find where a redirect's target ends/);
+});
+
+test('#7046: the shims allow bash script.sh redirected to a log, including when Claude names no shell', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cb-7046-'));
+  const file = join(dir, 'run.sh');
+  writeFileSync(file, '#!/bin/bash\n' + SHAPE);
+  const command = `bash ${file} > /tmp/x.log 2>&1`;
+  const env = { CB_ROLE: 'builder', CB_PROTECTED_BRANCHES: 'main' };
+  try {
+    const claude = runClaudeShim(JSON.stringify({ cwd: dir, tool_input: { command } }), env);
+    assert.deepEqual(claude, {}, claude.reason);
+    const named = runClaudeShim(JSON.stringify({ tool_name: 'Bash', cwd: dir, tool_input: { command } }), env);
+    assert.deepEqual(named, {}, named.reason);
+    const codex = runCodexShim(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: dir, tool_input: { command } }), { ...env, CB_AGENT: 'codex' }, 'linux');
+    assert.deepEqual(codex, {}, JSON.stringify(codex));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
