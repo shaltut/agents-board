@@ -1563,7 +1563,8 @@ const GIT = new Set(['git']);
 //     refuses the command for every role, unless the whole command is the plain print (git --exec-path alone, with global options or an
 //     output redirect). --exec-path=<dir> is not exempt. A word that only holds it later (-S--exec-path, a quoted message) is no hit.
 // (2) any word that names a git-core or libexec/git folder (either slash, any case) refuses the command, wherever it sits, an
-//     assignment's value included.
+//     assignment's value included. A search pattern (grep, egrep, fgrep, rg, git grep) and a quoted cb message are data (#7014):
+//     the name there is not a program. A file operand, an echo, an assignment or ls of the folder still is.
 // (3) a path whose last part starts with git- and holds a variable, a backtick or a glob refuses (git-r*te-https, git-$n-pack).
 // The accepted cost, named in the PR body: echo, cb log or man text with a word that starts --exec, git grep -- --exec-path, and ls or
 // reading of git-core. Each test is over one word, or over the text once: linear
@@ -1612,6 +1613,135 @@ function isExecPathPrint(plain) {
   return rest.length === 0 || (rest.length === 1 && /^[12]?>>?\S+$|^2>&1$/.test(rest[0])) || (rest.length === 2 && /^[12]?>>?$/.test(rest[0]));
 }
 const PLUMBING_NAME = /git-(?:remote-|receive-pack|http-push|send-pack|daemon|svn|lfs)|remote-(?:https?|ftps?|ext|fd)|(?:receive|send)-pack|http-push/i;
+// #7014: a search tool's pattern is data. Only a pattern we can see is dropped; a pattern the shell fills in, a file operand
+// and an option we do not know stay, so a program path there is still refused. One pass over the words.
+const SEARCH_TOOL = new Set(['grep', 'egrep', 'fgrep', 'rg']);
+const GREP_FLAG = new Set('EFGPivwxnHhrRlLcoqszaIVZUby');
+const GREP_ARG = new Set('efmABCDd');
+const RG_FLAG = new Set('ivnHhlcoqszaIFNLSwxSuz.');
+const RG_ARG = new Set('efgtTMmABCdr');
+const GIT_GREP_FLAG = new Set('EFivwxnHhrRlLcoqszaIPG');
+const GIT_GREP_ARG = new Set('efABCO');
+const GIT_LONG_FLAG = new Set(['--no-pager', '--paginate', '--bare', '--no-replace-objects', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs', '--no-optional-locks', '--version', '--help']);
+const GIT_LONG_ARG = new Set(['--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--exec-path', '--super-prefix', '--list-cmds']);
+const SEARCH_LONG_ARG = new Set(['--regexp', '--file', '--max-count', '--after-context', '--before-context', '--context', '--include', '--exclude', '--exclude-dir', '--exclude-from', '--label', '--binary-files', '--devices', '--directories', '--group-separator', '--color', '--colour', '--glob', '--iglob', '--type', '--type-not', '--max-columns', '--max-depth', '--replace', '--encoding', '--threads', '--open-files-in-pager']);
+const SEARCH_LONG_FLAG = new Set(['--ignore-case', '--invert-match', '--word-regexp', '--line-regexp', '--fixed-strings', '--basic-regexp', '--extended-regexp', '--perl-regexp', '--line-number', '--with-filename', '--no-filename', '--recursive', '--files-with-matches', '--files-without-match', '--count', '--only-matching', '--quiet', '--silent', '--no-messages', '--null', '--text', '--binary', '--heading', '--no-heading', '--smart-case', '--case-sensitive', '--column', '--hidden', '--no-ignore', '--follow', '--json', '--vimgrep', '--pcre2', '--multiline', '--version', '--help', '--passthru', '--stats', '--files', '--untracked', '--cached', '--no-index', '--full-name', '--null']);
+const BARE_WORDS = (text) => text.replace(/\\\r?\n/g, '').replace(/["']/g, '').split(/[\s;&|()]+/);
+// a pattern whose text cannot run: a single-quoted word, or one with no $ ` or (
+const patternIsData = (raw) => raw.startsWith("'") ? raw.endsWith("'") && raw.indexOf("'", 1) === raw.length - 1
+  : raw.startsWith('"') ? raw.endsWith('"') && !/[$`\\]/.test(raw.slice(1, -1))
+  : !/[$`(]/.test(raw);
+function commandWords(text) {
+  const words = [];
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === ' ' || c === '\t' || c === '\r') { i++; continue; }
+    if (c === ';' || c === '\n' || c === '(' || c === ')' || c === '|' || c === '&') {
+      let end = i + 1;
+      if ((c === '|' && text[end] === '|') || (c === '&' && text[end] === '&')) end++;
+      words.push({ sep: true, at: i, end });
+      i = end;
+      continue;
+    }
+    const at = i;
+    if (c === "'") { const end = text.indexOf("'", i + 1); i = end < 0 ? text.length : end + 1; }
+    else if (c === '"') {
+      i++;
+      while (i < text.length) {
+        if (text[i] === '\\' && i + 1 < text.length) { i += 2; continue; }
+        if (text[i] === '"') { i++; break; }
+        i++;
+      }
+    } else while (i < text.length && !/[\s;&|\n()'"]/.test(text[i])) i++;
+    words.push({ sep: false, at, end: i, raw: text.slice(at, i) });
+  }
+  return words;
+}
+function gitGrepAt(words, i) {
+  for (let j = i + 1; j < words.length && !words[j].sep; j++) {
+    const bare = unquote(words[j].raw);
+    if (bare === '--') continue;
+    if (bare.startsWith('-')) {
+      const eq = bare.indexOf('='), long = bare.startsWith('--') ? bare.slice(0, eq < 0 ? undefined : eq) : null;
+      if (long) {
+        if (!GIT_LONG_FLAG.has(long) && !GIT_LONG_ARG.has(long)) return -1;
+        if (GIT_LONG_ARG.has(long) && eq < 0) j++;
+      } else if (GIT_OPT_ARG.has(bare)) j++;
+      else if (!/^-[A-Za-z]+$/.test(bare)) return -1;
+      continue;
+    }
+    return bare === 'grep' ? j : -1;
+  }
+  return -1;
+}
+// spans of pattern words to drop (null: an option this reading does not know, so blank nothing), and the first word
+// not read. The caller continues there, so a segment is walked once (#7014 review)
+function searchPatterns(words, j, flagL, argL) {
+  const spans = [];
+  let positional = true;
+  for (; j < words.length && !words[j].sep; j++) {
+    const w = words[j], bare = unquote(w.raw);
+    if (bare === '--') continue;
+    if (bare.startsWith('-') && bare !== '-') {
+      if (bare.startsWith('--')) {
+        const eq = bare.indexOf('='), name = eq < 0 ? bare : bare.slice(0, eq);
+        if (name === '--regexp' && eq >= 0) { if (patternIsData(bare.slice(eq + 1))) spans.push(w); positional = false; continue; }
+        if (!SEARCH_LONG_FLAG.has(name) && !SEARCH_LONG_ARG.has(name)) return { spans: null, at: j };
+        if (SEARCH_LONG_ARG.has(name) && eq < 0) {
+          j++;
+          if (j >= words.length || words[j].sep) break;
+          if (name === '--regexp' && patternIsData(words[j].raw)) spans.push(words[j]);
+          positional = name === '--regexp' ? false : positional;
+        }
+        if (name === '--regexp') positional = false;
+        continue;
+      }
+      let take = null;
+      for (let k = 1; k < bare.length; k++) {
+        const c = bare[k];
+        if (argL.has(c)) { take = { letter: c, rest: bare.slice(k + 1) }; break; }
+        if (!flagL.has(c)) return { spans: null, at: j };
+      }
+      if (!take) continue;
+      if (take.letter === 'e') positional = false;
+      if (take.rest) { if (take.letter === 'e' && patternIsData(take.rest) && !/["']/.test(w.raw)) spans.push({ at: w.end - take.rest.length, end: w.end }); continue; }
+      j++;
+      if (j >= words.length || words[j].sep) break;
+      if (take.letter === 'e' && patternIsData(words[j].raw)) spans.push(words[j]);
+      continue;
+    }
+    if (positional) {
+      positional = false;
+      if (patternIsData(w.raw)) spans.push(w);
+    }
+  }
+  return { spans, at: j };
+}
+function blankSearchPatterns(text) {
+  if (!/grep|\brg\b/i.test(text)) return text;
+  const words = commandWords(text), spans = [];
+  let i = 0;
+  while (i < words.length) {
+    if (words[i].sep) { i++; continue; }
+    const name = cmdName(words[i].raw);
+    let tool = SEARCH_TOOL.has(name) ? (name === 'rg' ? 'rg' : 'grep') : null, from = i;
+    if (name === 'git') {
+      const sub = gitGrepAt(words, i);
+      if (sub < 0) { i++; continue; }
+      tool = 'gitgrep';
+      from = sub;
+    }
+    if (!tool) { i++; continue; }
+    const found = searchPatterns(words, from + 1, tool === 'rg' ? RG_FLAG : tool === 'gitgrep' ? GIT_GREP_FLAG : GREP_FLAG, tool === 'rg' ? RG_ARG : tool === 'gitgrep' ? GIT_GREP_ARG : GREP_ARG);
+    if (found.spans) spans.push(...found.spans);
+    i = found.at;
+  }
+  if (!spans.length) return text;
+  spans.sort((a, b) => a.at - b.at);
+  let out = '', at = 0;
+  for (const s of spans) { out += text.slice(at, s.at) + "''"; at = s.end; }
+  return out + text.slice(at);
+}
 function execPathProgram(command) {
   {
     // (the print is the plain spelling only: git -""-exec-path is the same print, but a quote or a backslash in the flag is how the helper is spelled)
@@ -1619,10 +1749,15 @@ function execPathProgram(command) {
     if ((plainWords(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsKept(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsGone(command).some((w) => w.toLowerCase().startsWith('--exec'))) && !isExecPathPrint(plain)) return '--exec-path';
   }
   if (/git-core|libexec[\\/]git|git-/i.test(command)) {
-    // one test per word, each over that word alone: linear
-    for (const word of command.replace(/\\\r?\n/g, '').replace(/["']/g, '').split(/[\s;&|()]+/)) {
+    // one test per word, each over that word alone: linear. The folder name is read with message text and search patterns
+    // taken out (#7014); a git-* glob is read on the command as written, so a pattern cannot hide one
+    const folder = BARE_WORDS(blankSearchPatterns(stripMessages(command)));
+    for (const word of folder) {
       if (word.length < 5) continue;
       if (/git-core|libexec[\\/]git/i.test(word)) return word.slice(0, 60);
+    }
+    for (const word of BARE_WORDS(command)) {
+      if (word.length < 5) continue;
       const last = word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1);
       if (/^git-/i.test(last) && /[$`*?\[]/.test(last)) return word.slice(0, 60);
     }
