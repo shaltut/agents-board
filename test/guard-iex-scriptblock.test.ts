@@ -235,6 +235,12 @@ test('#6628: & or . of a variable the line sets is judged as the program it name
     `$ExecutionContext.SessionState.PSVariable.Set('g', 'gh'); & $g pr merge 5`,
     `'gh' | % { & $_ pr merge 5 }`,
     `switch ('gh') { default { & $PSItem pr merge 5 } }`,
+    // R2 round 5: automatic variables the engine fills from what the line passes
+    `function f { & $args[0] pr merge 5 }; f gh`,
+    `& { & $args[0] pr merge 5 } gh`,
+    `'gh' | & { process { & $input pr merge 5 } }`,
+    `if ('gh' -match '(.+)') { & $Matches[1] pr merge 5 }`,
+    `function f($p) { & $PSBoundParameters.p pr merge 5 }; f gh`,
     `$g = 'g'; & "$($g)h" pr merge 5`,
     `$g = 'g'; & "\${g}h" pr merge 5`,
   ]) {

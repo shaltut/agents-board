@@ -8976,6 +8976,9 @@ const PS_CALL_VAR = /(?<=^|[\s;({|])[&.][ \t]*(?=\$(?:\{|[\w:]))/g;
 const PS_CALL_STR = /(?<=^|[\s;({|])[&.][ \t]*(?=")/g;
 // a variable set through the engine's API, by a name the guard may not see
 const PS_SETS_BY_API = /psvariable|sessionstate|getvariable|setvariable/i;
+// automatic variables the engine fills from what the line passes (pipeline items, arguments, matches, events): as a called program, unread
+const PS_FILLED_AUTO = new Set(['_', 'psitem', 'args', 'input', 'matches', 'this', 'psboundparameters', 'foreach', 'switch', 'myinvocation',
+  'event', 'eventargs', 'eventsubscriber', 'sender', 'psdebugcontext', 'pscmdlet']);
 // a call operator whose program is an expression or a lookup (& ('ie'+'x') $s, &(gcm i?x) $s): a carrier the guard cannot name
 const PS_CALL_EXPR = /(?<=^|[\s;({|])[&.][ \t]*\$?\(/g;
 // a statement that is one plain assignment (export, local or readonly may stand before a bash one), and what may stand before a carrier
@@ -9197,7 +9200,7 @@ function psCodeStrings(text) {
     // R2 round 4: only when the name stands nowhere else outside strings (no foreach ($g in ..), $g, $h = .., $g ??= ..), no setter by name
     // or API is in the line, and it is no pipeline item ($_, $PSItem)
     if (kind === 'prog' || kind === 'progq') {
-      if (key === '_' || key === 'psitem') return PS_UNREAD;
+      if (PS_FILLED_AUTO.has(key)) return PS_UNREAD;
       const alone = !setsNames && !(shAssigns.get(key) ?? 0) && !(bare.get(key) ?? 0) && !byApi
         && (seen.get(key) ?? 0) === (assigns.get(key) ?? 0) + (progCount.get(key) ?? 0);
       if (alone && (!assigns.get(key) || blocks.get(key))) continue;
