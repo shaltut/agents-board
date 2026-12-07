@@ -4741,9 +4741,14 @@ function sameLinesOnce(text) {
   return [...new Set(lines)].join('\n');
 }
 const PRINTF_STAGE = /^[\s({]*(?:(?:[A-Za-z_]\w*=\S*|builtin|command)\s+)*printf(?![\w-])/;
+// #6474: a redirect into a process substitution (> >(sh), >>(bash), 2> >(sh), &> >(sh), tee >(sh)) hands the output to the
+// command inside it, as a pipe does: read as | ( ... ), so a shell there is fed like | sh. Only adds a reading
+const PROC_SUB_OUT = /(?:&>>?|\d*>>?|>\|)?[ \t]*>\(/g;
+const procSubPiped = (text) => text.replace(PROC_SUB_OUT, ' | (');
 function fedPayloads(command) {
   // (stripping only removes text, so a command with none of these marks has none after it: the strip is the costly step)
-  const typed = String(command ?? '');
+  const given = String(command ?? '');
+  const typed = given.includes('>(') ? procSubPiped(given) : given;
   if (!typed.includes('|') && !typed.includes('<<<')) return [];
   const raw = blankComments(stripMessages(typed));
   if (!raw.includes('|') && !raw.includes('<<<')) return [];
@@ -8232,7 +8237,11 @@ function judge(name, args, fed, depth, vars = new Map()) {
 
 // #4776: Git Bash drops every carriage return, quoted ones too, in -c text, a script file and stdin, so a word split by
 // one runs. Text holding any is judged without them as well as as written, never instead: PowerShell ends a line at one
-function readings(text) { return text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text]; }
+// #6474: text with a redirect into a process substitution is also read with it as a pipe (procSubPiped)
+function readings(text) {
+  const out = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
+  return text.includes('>(') ? [...out, ...out.map(procSubPiped)] : out;
+}
 
 // #4803: bash takes a redirect anywhere in a command. One before the command word was read as the command, and the & in
 // one (2>&1, &>log) cut the command in two. Text holding a redirect is judged without them too, never instead. << (a

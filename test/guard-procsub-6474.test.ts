@@ -1,0 +1,32 @@
+// #6474: a redirect into a process substitution that runs a shell (> >(sh), tee >(bash)) feeds that shell, as | sh does: the
+// text it hands over is judged as typed. Pure: only asked of the guard, never run.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const ask = (command: string, role: string) => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+const Q = "'";
+
+test('#6474: text sent into >(sh) is judged as a command the shell runs', () => {
+  const rows: [string, string[]][] = [
+    [`echo ${Q}git push -f origin x${Q} > >(sh)`, ['builder', 'reviewer', 'lead']],
+    [`eval ${Q}git commit -m "x; git push -f origin x"${Q} > >(sh)`, ['builder', 'reviewer', 'lead']],
+    [`echo ${Q}git push -f origin x${Q} >>(bash)`, ['builder', 'reviewer', 'lead']],
+    [`echo ${Q}git push -f origin x${Q} > >(bash -s)`, ['builder', 'reviewer', 'lead']],
+    [`printf "%s\\n" ${Q}git push -f origin x${Q} 1> >(sh)`, ['builder', 'reviewer', 'lead']],
+    [`echo ${Q}git push -f origin x${Q} &> >(sh)`, ['builder', 'reviewer', 'lead']],
+    [`echo ${Q}git push -f origin x${Q} | tee >(sh)`, ['builder', 'reviewer', 'lead']],
+    [`echo ${Q}git push -f origin x${Q} | tee log.txt >(sh) >/dev/null`, ['builder', 'reviewer', 'lead']],
+    [`echo ${Q}git push origin main${Q} > >(sh)`, ['builder', 'reviewer']],
+    [`echo ${Q}gh pr merge 1${Q} > >(sh)`, ['builder', 'reviewer']],
+  ];
+  const wrong = rows.flatMap(([c, roles]) => roles.filter((r) => ask(c, r).allow).map((r) => `${r} must refuse: ${c}`));
+  assert.deepEqual(wrong, []);
+});
+
+test('#6474: a process substitution that runs no shell, or a harmless line into one, stays allowed', () => {
+  const allowed = [`echo ${Q}git status${Q} > >(sh)`, `echo hi > >(tee log.txt)`, `make 2> >(grep -v warn >&2)`, `diff <(git show HEAD:a) a`,
+    `echo ${Q}git push -f origin x${Q} > >(cat)`, `echo "a >(sh) b"`];
+  const wrong = ['builder', 'reviewer', 'lead'].flatMap((r) => allowed.filter((c) => !ask(c, r).allow).map((c) => `${r} must allow: ${c} :: ${ask(c, r).reason}`));
+  assert.deepEqual(wrong, []);
+});
