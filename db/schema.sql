@@ -8501,10 +8501,12 @@ $$;
 -- one named) has a squad, since nothing waits on it then. Else {since, holder, projects}: since is when its lease ran out
 -- or was given back (null: it never ran on this board), holder the one that held it last, projects those with a squad.
 -- With an actor (cb pending), only the owner and a project's lead are told, of their projects; without (cb sessions,
--- the digest), anyone
+-- the digest), anyone. A board that has just started says nothing: 90 s for a supervisor to renew a lease that ran out
+-- while the board was down, 10 minutes for a first run (board_started_at, written when the schema is applied)
 create function cb.supervisor_down(project text default null, actor text default null) returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
 declare p text := case when project is null then null else cb.read_project(project) end; ps jsonb; l cb.leases;
+  up timestamptz := (select (st.value #>> '{}')::timestamptz from cb.settings st where st.key = 'board_started_at');
 begin
   if cb._supervisor_up() then return null; end if;
   select jsonb_agg(pr.slug order by pr.slug) into ps from cb.projects pr
@@ -8512,6 +8514,9 @@ begin
      and (actor is null or cb.ahmed_like(actor) or cb._is_lead(actor, pr.slug));
   if ps is null then return null; end if;
   select * into l from cb.leases x where x.name = 'supervisor';
+  -- review: a board that has just started gives the supervisor time: 90 s to renew a lease that ran out while the board was down
+  -- (its first renewal), 10 minutes to take one for the first time (a fresh deploy has no row yet). An older board: no grace
+  if up is not null and up > now() - (case when l.name is null then interval '10 minutes' else interval '90 seconds' end) then return null; end if;
   return jsonb_build_object('since', l.expires_at, 'holder', l.holder, 'projects', ps);
 end $$;
 
@@ -10714,3 +10719,8 @@ create function cb.hosts_list() returns table(machine text, at timestamptz, stat
   select h.machine, h.at, h.state, h.state_since, h.level, h.pending, h.reading, coalesce(h.at < now() - interval '15 minutes', true)
     from cb.hosts h order by h.machine
 $$;
+
+-- #6704 review: when this board last started (the schema is applied on every start): cb.supervisor_down gives a supervisor
+-- time to take or renew its lease before it calls it down
+insert into cb.settings (key, value) values ('board_started_at', to_jsonb(now()))
+  on conflict (key) do update set value = excluded.value;

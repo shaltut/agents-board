@@ -1124,7 +1124,7 @@ no lease); `cb supervise --once` acts once and exits. Its log is `~/.claude-boar
 Nothing starts it again after its machine restarts. While none runs and an enabled project has a squad, the board says so where leads
 read (#6704, `cb.supervisor_down`): the first line of `cb sessions`, and of `cb pending` for a lead or the owner,
 reads `⚠ supervisor not running since HH:MMZ (how long; last run: <holder>)` (or that it never ran on this board),
-and the digest whose window the outage began in says it once, at the top (after any P0 line), as urgent (a relay never holds it). The time is when its lease
+and the digest whose window the outage began in says it once, at the top (after any P0 line), as urgent (a relay never holds it). The board says nothing in the first 90 seconds after it starts (a supervisor renews its lease then), or in the first 10 minutes when no supervisor has ever run on it (a fresh deploy). The time is when its lease
 ran out or was given back: a stop now keeps the lease row, run out, under a token nobody holds.
 
 A project is supervised when its squad file says `"supervise": true` (`cb squad set`), with or without a pipeline.

@@ -13,11 +13,10 @@ async function setup() {
   const sql = await freshDb(); clients.push(sql);
   const sup = postgres(TEST_URL, { max: 1, onnotice: () => {}, connection: { application_name: 'cb-supervisor/test' } }); clients.push(sup);
   for (const p of ['sv', 'plain']) { await sql`select cb.ensure_project(${p})`; await sql`select cb.project_pipeline(${p}, true, 'ahmed')`; }
-  await booted(sql, '1 day');
   return { sql, sup };
 }
-// when the board last started (the schema is applied on every start): a test board starts long ago unless it says otherwise
-const booted = (sql: any, ago: string) => sql`update cb.settings set value = to_jsonb(now() - ${ago}::interval) where key = 'board_started_at'`;
+// when the board last started (the schema is applied on every start; a test board is emptied after it, so it has no such row: an old board)
+const booted = (sql: any, ago: string) => sql`insert into cb.settings (key, value) values ('board_started_at', to_jsonb(now() - ${ago}::interval)) on conflict (key) do update set value = excluded.value`;
 const withSquad = (sql: any, p = 'sv') => sql`select cb.squad_set(${p}, ${sql.json(SQUAD)}, 'ahmed')`;
 const down = async (sql: any, project: string | null = null, actor: string | null = null) =>
   (await sql`select cb.supervisor_down(${project}, ${actor}) as d`)[0].d;
