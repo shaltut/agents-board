@@ -96,6 +96,7 @@ const recipes = {
   // through an intermediary that is not libuv (as the pnpm shim, git.exe, docker.exe are): its child outlives it
   wrapped: { steps: [WIN ? ['cmd.exe', '/c', 'node', 'slow.mjs'] : ['sh', '-c', 'node slow.mjs']], timeout: 60 },
   zero: { steps: [node('-e', "console.log('ℹ pass 0'); console.log('ℹ fail 0')")], timeout: 60 },
+  silentheader: { steps: [node('-e', '/*\n$ pass 0\n*/')], timeout: 60 },
   quotedzero: { steps: [node('-e', "console.log('nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.'); process.exitCode = 1")], timeout: 60 },
   longworkspace: { steps: [node('-e', "console.log('a:test: Tests 2 passed (2)'); console.log('ordinary output '.repeat(80000)); console.log('b:test: Tests 3 skipped (3)')")], timeout: 60 },
   // #6697: vitest that skipped every test (no DATABASE_URL), vitest with passWithNoTests that found no file, and a recipe that may
@@ -585,6 +586,13 @@ test('a row written around job_add is refused', async () => {
   await poke();
   for (const id of ids) assert.equal((await ended(id)).summary, 'error: bad job row', `job #${id}`);
   assert.equal((await ended(await add('ok'))).state, 'passed');
+});
+
+test('a silent successful step ignores reporter-shaped lines in multiline argv', async () => {
+  const j = await ended(await add('silentheader'));
+  assert.equal(j.state, 'passed', j.summary);
+  assert.equal(j.summary, '(no output)');
+  assert.equal(j.nothing_ran, false);
 });
 
 test('zero tests is not a pass', async () => {

@@ -177,6 +177,15 @@ test('a job\'s own output never speaks as the board: exact runner phrases, on th
   assert.deepEqual(result({ ...diagnostic, summary: "nothing ran: no test file was found (check the file names and the recipe's folder). No test files found, exiting with code 0" }),
     { said: "Nothing ran: no test file was found (check the file names and the recipe's folder).", output: 'No test files found, exiting with code 0' });
   const identical = 'nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.';
+  const sha = 'abcd'.repeat(10);
+  for (const metadata of [
+    `PR #658 merge ${sha} = base ${sha} + head ${sha} (the head merged on origin/main by the runner). `,
+    'train PR #647, #659 on main abcd1234abcd: merge abcd5678abcd (heads #647 abcd0000abcd, #659 abcd1111abcd). ',
+  ]) {
+    const summary = metadata + identical;
+    assert.deepEqual(result({ ...diagnostic, summary }), { said: metadata + 'Nothing ran: no test ran.', output: '0 passed, 0 failed, 0 skipped.' });
+    assert.deepEqual(result({ ...diagnostic, nothing_ran: false, summary }), { said: 'Failed.', output: summary });
+  }
   assert.deepEqual(result({ ...diagnostic, summary: identical }), { said: 'Nothing ran: no test ran.', output: '0 passed, 0 failed, 0 skipped.' });
   assert.deepEqual(result({ state: 'failed', summary: identical }), { said: 'Failed.', output: identical });
   // what a job printed itself
