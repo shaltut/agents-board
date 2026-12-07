@@ -27,6 +27,8 @@ export const TABLE_KEYS: Record<string, string[]> = {
   memories: ['memories'],
   // the Runners page (#4527): the stream's own queue event (channel cb_queue), never a change event; a hidden tab waits
   jobs: ['runners'],
+  // the server's Telegram outbox (host alerts, #6966): its notify wakes the poller (server/main.ts); no page shows it
+  telegram_notes: [],
 }
 
 /** The query keys to re-fetch for a batch of changed tables, or 'all' ('listen' = the stream reconnected). */
