@@ -521,7 +521,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     let fetched = false;
     if (u.code === 0) {
       copyFileSync(join(gitDir, 'config'), saved);
-      const f = await git(['fetch', '--prune', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
+      const f = await git(['fetch', '--write-commit-graph', '--prune', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
       if (stop.aborted) return null;
       fetched = f.code === 0;
     }
@@ -697,7 +697,15 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   // 5. steps under one deadline; 6. finally steps always run once steps have started, even after a throw
   const cwd = jobCwd(dir, recipe, params);
   // #4710: a DB job brings its stack up in its turn, before its deadline starts (the last of 9 lanes waits minutes)
-  if (recipe.db && o.stackTurn) {
+  // #6913: a recipe whose first step only reuses the lane's running stack (and clones a template database) starts none:
+  // its check says so, and it does not wait. The check's stdout is captured; its command line and stderr go to the log.
+  // The check and the first step are not one step: a stack that stops between them is cold-started with no gap (rare:
+  // one job per lane)
+  const running = recipe.db && o.stackTurn && recipe.stackRunning
+    ? await run(expand(recipe.stackRunning, params), { cwd, env, io, ms: DOCKER_MS, stop, capture: true }) : null;
+  if (stop.aborted) return null;
+  if (running && !running.startFailed && running.code === 0) writeSync(io.fd, "runner: this lane's test stack already runs: no stack gap\n");
+  else if (recipe.db && o.stackTurn) {
     const waited = await o.stackTurn(stop);
     if (stop.aborted) return null;
     if (waited) writeSync(io.fd, `runner: waited ${Math.ceil(waited / 1000)} s so this runner's test stacks do not start together\n`);
@@ -718,11 +726,15 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   const from = fstatSync(io.fd).size;
   const deadline = Date.now() + recipe.timeout * 1000;
   let out: Draft | undefined, retried = false, view: string | undefined, testRetries = 0;
+  // #6913: each step's time, to compare recipes step by step (its place and program only, as in the failure text); written
+  // once the steps are over, so it is never in a step's own last lines
+  const times: string[] = [];
   try {
     for (const [i, argv] of recipe.steps.entries()) {
       const a = expand(argv, params);
       const before = view ?? tail(from);
       let at = fstatSync(io.fd).size; // where this step's own output starts
+      const stepAt = Date.now();
       const step = () => run(a, { cwd, env, io, ms: Math.max(0, deadline - Date.now()), stop });
       let r: Ran;
       if (i === 0 && recipe.db) { // the stack-up step: one more try when only a container's health check ran out
@@ -752,6 +764,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       }, () => stop.aborted);
       r = tests.r;
       testRetries += tests.retried.length;
+      times.push(`${i + 1} (${basename(a[0]!)}) ${((Date.now() - stepAt) / 1000).toFixed(1)} s`);
       if (view !== undefined || tests.retried.length) view = (before + '\n' + tests.out).slice(-TAIL);
       if (r.stopped) { out = null; break; }
       if (r.startFailed) { out = err(`error: could not start ${a[0]}`); break; }
@@ -778,9 +791,14 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       // #6697: every test skipped (a DB test without DATABASE_URL), no test file found, or no test at all is not a pass, unless the
       // recipe says such a run is fine (runner.json passIfNothingRan)
       const none = recipe.passIfNothingRan ? null : nothingRan(s);
-      out = none ? { state: 'failed', exit_code: 0, text: `${none} ${s.text}` } : { state: 'passed', exit_code: 0, text: s.text };
+      // #6588: skipped cases among the rest, as the recipe says (runner.json skips); first in the text, ahead of the board's 1000-char cut
+      const skipped = !none && s.skipped > 0 ? recipe.skips : 'pass';
+      out = none ? { state: 'failed', exit_code: 0, text: `${none} ${s.text}` }
+        : skipped === 'fail' ? { state: 'failed', exit_code: 0, text: `${s.skipped} cases skipped: run them under a recipe that provides what they need (a database: itest). ${s.text}` }
+        : { state: 'passed', exit_code: 0, text: skipped === 'warn' ? `PASSED WITH ${s.skipped} SKIPPED. ${s.text}` : s.text };
     }
   } finally {
+    if (times.length) writeSync(io.fd, `runner: step times: ${times.join(', ')}\n`);
     await down();
   }
   if (out?.requeue) return stop.aborted ? null : out; // handed back untouched: the board's reason is its own text

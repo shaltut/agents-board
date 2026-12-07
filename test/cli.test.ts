@@ -229,6 +229,44 @@ test('cb sessions lists who is working on what; cb session shows one', async () 
   assert.match(d.out, /Q1 open: fire\?/);
 });
 
+test('#6704: with no supervisor running, cb sessions says so first, and cb pending tells a lead but not a builder', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('iris')`;
+  const squad = { machines: { test: { herdr: 'test', repo: '/w/iris', board: '/w/board' } }, roles: { lead: { count: 1, model: 'opus', machine: 'test' } }, areas: [] };
+  await sql`select cb.squad_set('iris', ${sql.json(squad)}, 'ahmed')`;
+  await sql`select cb.iam('test', 'w1:p1', 'W1@test', 'iris', role => 'lead')`;
+  await sql`select cb.iam('test', 'w1:p2', 'B2@test', 'iris', role => 'builder')`;
+  const DOWN = /^⚠ supervisor not running \(it has never run on this board\): no seat is started, restored or closed.*for iris until Ahmed starts it \(cb supervise start\)/;
+  const s = cb(['sessions', 'iris']);
+  assert.equal(s.code, 0, s.err);
+  assert.match(s.out, DOWN);
+  assert.ok(Array.isArray(JSON.parse(cb(['sessions', 'iris', '--json']).out)), '--json stays the rows');
+  const lead = cb(['pending', 'iris']);
+  assert.equal(lead.code, 0, lead.err);
+  assert.match(lead.out, DOWN);
+  assert.match(lead.out, /no answers waiting/);
+  const builder = cb(['pending', 'iris'], { CB_ACTOR: 'B2@test' });
+  assert.equal(builder.code, 0, builder.err);
+  assert.doesNotMatch(builder.out, /supervisor/);
+  // a project without a squad is not the supervisor's business
+  await sql`select cb.ensure_project('plain')`;
+  assert.doesNotMatch(cb(['sessions', 'plain']).out, /supervisor/);
+});
+
+test('#6704: a board without cb.supervisor_down (older than this cb): cb sessions and cb pending work as before', dbOnly('drops a function'), async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('iris')`;
+  const [{ def }] = await sql`select pg_get_functiondef('cb.supervisor_down(text, text)'::regprocedure) as def`;
+  await sql`drop function cb.supervisor_down(text, text)`;
+  try {
+    for (const args of [['sessions', 'iris'], ['pending', 'iris']]) {
+      const r = cb(args);
+      assert.equal(r.code, 0, `${args[0]}: ${r.err}`);
+      assert.doesNotMatch(r.out, /supervisor/);
+    }
+  } finally { await sql.unsafe(def); }
+});
+
 test('#6689: cb sessions shows a standing quota stop with its reset time, or as a plain stop when none was read', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('iris')`;
