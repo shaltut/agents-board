@@ -65,7 +65,7 @@ test('#6714: verdict help names the builder rule\'s exceptions; the cb verdict u
   assert.match(v, /a part's holder at build/);
   assert.match(v, /any spelling of the PR link/);
   const src = readFileSync('cli/verdict.ts', 'utf8');
-  assert.match(src, /usage: cb verdict GO <pr> --sha <full sha> -t <card>/);
+  assert.match(src, /usage: cb verdict GO\|LEAD <pr> --sha <full sha> -t <card>/);
 });
 
 test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve', () => {
