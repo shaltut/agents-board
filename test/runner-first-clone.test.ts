@@ -159,7 +159,14 @@ test('a cache that cannot be cloned from is dropped and the slot clones from ori
 test('a fresh slot indexes branch history and extends the commit graph after a fetch', async () => {
   const base = join(TMP, 'graph');
   const c = cfg(base);
-  const chain = join(base, 'demo-1', '.git', 'objects', 'info', 'commit-graphs', 'commit-graph-chain');
+  const slot = join(base, 'demo-1');
+  const chain = join(slot, '.git', 'objects', 'info', 'commit-graphs', 'commit-graph-chain');
+  const tips = [];
+  for (let i = 0; i < 16; i++) {
+    git('commit', '--allow-empty', '-qm', `tip ${i}`);
+    tips.push(`${git('rev-parse', 'HEAD')}:refs/heads/topic-${i}`);
+  }
+  git('push', '-q', 'origin', ...tips);
   const first = await one(c, 910090, 1);
   assert.equal(first?.state, 'passed', first?.summary);
   const initial = readFileSync(chain, 'utf8');
@@ -168,4 +175,6 @@ test('a fresh slot indexes branch history and extends the commit graph after a f
   const next = await one(c, 910091, 1);
   assert.equal(next?.state, 'passed', next?.summary);
   assert.notEqual(readFileSync(chain, 'utf8'), initial);
+  const refs = git('-C', slot, 'for-each-ref', '--contains', SHA, '--format=%(refname)', 'refs/remotes/origin/topic-*');
+  assert.equal(refs.split('\n').length, tips.length);
 });
