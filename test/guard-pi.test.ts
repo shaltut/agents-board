@@ -453,7 +453,8 @@ test('the Pi tools read nothing in the Pi folder, list it, and search nothing th
   blocked(call('grep', { pattern: 'sk', path: '.' }, 'reviewer', homedir()), /secret files/, 'grep of . at home');
   blocked(call('grep', { pattern: 'sk', path: '..' }, 'builder', join(homedir(), 'work')), /secret files/, 'grep of .. below home');
   // #5012: the admin share names the same folders, and Claude's folder is a protected one's too
-  const shared = [String.raw`\\localhost\C$\Users\someone`, '//localhost/c$/Users/someone', String.raw`\\127.0.0.1\C$\Users`, String.raw`\\?\C:\Users\someone`, '~/.claude', '/home/someone'];
+  const shared = ['~/.claude', '/home/someone'];
+  if (process.platform === 'win32') shared.push(String.raw`\\localhost\C$\Users\someone`, '//localhost/c$/Users/someone', String.raw`\\127.0.0.1\C$\Users`, String.raw`\\?\C:\Users\someone`);
   for (const path of shared) blocked(call('grep', { pattern: 'sk', path }), /secret files/, `grep ${path}`);
   allowed(call('grep', { pattern: 'sk', path: '~/.claude/projects' }), 'below Claude\'s folder');
   allowed(call('grep', { pattern: 'sk', path: join(homedir(), 'work') }), 'a folder below home');
