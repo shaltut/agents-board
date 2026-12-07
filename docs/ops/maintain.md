@@ -1123,7 +1123,7 @@ Start it by hand on the PC, in a herdr tab named `supervisor`, and leave it: `cb
 it loaded at start). Only one runs at a time,
 on any machine: it holds the supervisor lease on the board (`cb.leases`, #3222 S5), taken for 180 s and renewed every
 30 s. A second says `another supervisor is running`, who holds the lease and for how long, and exits. Stopping it
-(Ctrl-C, closing its pane) gives the lease back; one killed outright leaves it to run out, at most 180 s. The board
+(Ctrl-C, closing its pane) gives the lease back (it runs out at once); one killed outright leaves it to run out, at most 180 s. The board
 saying the lease is another's ends the process. A board that does not answer does not: it keeps trying, and after
 150 s without a renewal the running tick stops. The renewal runs on its own thread, so a long seat start does not
 stop it. A supervisor that is hung (no tick and no `herdr` call for about 25 minutes) is not renewed: its lease runs
@@ -1135,6 +1135,12 @@ Check the plan first with `cb supervise --dry-run` (prints `would start ...`, `w
 no lease); `cb supervise --once` acts once and exits. Its log is `~/.claude-board/supervisor/<date>.log` (override the folder with
 `CB_SUPERVISOR_HOME`), one file a day, kept 7 days. Every start, close, restore and runner start is also a board event by actor
 `supervisor` (session names, roles and counts only).
+
+Nothing starts it again after its machine restarts. While none runs and an enabled project has a squad, the board says so where leads
+read (#6704, `cb.supervisor_down`): the first line of `cb sessions`, and of `cb pending` for a lead or the owner,
+reads `⚠ supervisor not running since HH:MMZ (how long; last run: <holder>)` (or that it never ran on this board),
+and the digest whose window the outage began in says it once, at the top (after any P0 line), as urgent (a relay never holds it). The board says nothing in the first 90 seconds after it starts (a supervisor renews its lease then), or in the first 10 minutes when no supervisor has ever run on it (a fresh deploy). The time is when its lease
+ran out or was given back: a stop now keeps the lease row, run out, under a token nobody holds.
 
 A project is supervised when its squad file says `"supervise": true` (`cb squad set`), with or without a pipeline.
 **One supervisor serves every project**, so starting it acts on all of them: it prints `acts on: a, b (winding down)`
@@ -1302,12 +1308,14 @@ show --json` + `cb squad set`, close the Codex lead's pane, and run `cb squad up
 
 ## Squad file: herdr workspace
 
-A machine may name the herdr workspace its squad sessions open in: `"macbook": {"herdr": "macbook", "board": "...",
-"workspace": "Iris Squad"}` (the workspace's label, 1 to 64 characters). `cb squad up` and the supervisor then open each
-new session as a tab there (two per tab, as before), and make the workspace when herdr has none by that label; its first
-pane takes the first session. Without `workspace` a session opens in whichever workspace is focused on that machine.
+`cb squad up` and the supervisor open one tab per seat in `<prefix>-<agent>-<role>-<effort>` on every machine.
+The prefix defaults to the project name. Set the optional top-level field `"workspace_prefix": "board"` to use
+labels such as `board-codex-builder-med` while keeping the seat's full board identity.
+For example, the builder seats in `demo-codex-builder-med` have tabs such as `b1` and `b2`.
+Medium effort is written `med`. An unspecified effort is `default`. The first seat creates the workspace if needed.
+This placement also applies to older squad files with a machine-level `workspace` label.
 Sessions already running stay where they are: move them with `herdr pane move <pane> --new-tab --workspace <id>`.
-Card #3719.
+Card #7018.
 
 ## Model lists (`cb models report`)
 
