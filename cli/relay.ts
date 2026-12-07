@@ -15,11 +15,11 @@ import { appendFileSync, readFileSync, renameSync, rmSync, statSync, utimesSync,
 import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { databaseUrl, machine } from '../server/db.ts';
+import { machine } from '../server/db.ts';
 import { seatKey, seatLockHolder, serveBridge } from './bridge.ts';
 import { call } from './board.ts';
 import { reportHost } from './host.ts';
-import { followStream, openRelayBoard, ownSeatName, pingVouch, restartFor } from './relay-board.ts';
+import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, refusedWords, restartFor } from './relay-board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
@@ -851,12 +851,14 @@ async function check(repairReceipt = false) {
     if (e === STOPPED || leaving || lockPid() !== process.pid) { log('check stopped: relay leaving or seat lock taken'); return; }
     // #6667: said once when it failed (cannotDeliver), and no early retry: the same lines would fail the same way
     if (e === UNDELIVERABLE || e?.permanent === true) return;
-    // board asleep or inbox busy: the next notify or poll retries. 42883: the board has no such function yet
-    log(`check failed: ${e?.message}${e?.code === '42883' ? ' (the board is older than this code: deploy the board first)' : ''}`);
-    // #4942: and sooner than the 30 s poll, after 2, 4, 8 and 16 s. Never once a push began: each retry would send it again
+    // #4942: and sooner than the 30 s poll, after 2, 4, 8 and 16 s. Never once a push began: each retry would send it again.
+    // #6669: a 429 that said when is read again then, with a random spread, and logged as the board being busy
     if (!failed++) failedSince = Date.now();
+    const wait = nextRead(e, failed);
+    // board asleep or inbox busy: the next notify or poll retries. 42883: the board has no such function yet
+    log(refusedWords(e, wait) ?? `check failed: ${e?.message}${e?.code === '42883' ? ' (the board is older than this code: deploy the board first)' : ''}`);
     clearTimeout(retryTimer);
-    if (!sending && failed <= 4) retryTimer = setTimeout(() => { check(); }, 1000 * 2 ** failed);
+    if (!sending && (failed <= 4 || e?.retryAfter > 0)) retryTimer = setTimeout(() => { check(); }, wait);
   } finally {
     busy = false;
     checkPushing = false;
@@ -958,7 +960,7 @@ setInterval(() => {
 const HOST_CWD = (() => { try { return process.cwd(); } catch { return homedir(); } })();
 setInterval(() => {
   if (leaving || restarting || stopping) return;
-  void reportHost({ machine: M, board: via.mode === 'api' ? via.url : databaseUrl(), cwd: HOST_CWD, send: (reading) => call('host_report', { machine: M, reading }, board) })
+  void reportHost({ machine: M, board: own.url, cwd: HOST_CWD, send: (reading) => call('host_report', { machine: M, reading }, board) })
     .then((r) => { if (r.startsWith('not sent')) log(`host reading ${r}`); }).catch(() => {});
 }, 60_000);
 
