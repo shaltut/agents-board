@@ -161,7 +161,8 @@ The guard is `kit/guard/` (`core.mjs`, `shim-claude.mjs`, `install.mjs`). The ol
    node that exists and a matcher covering Bash (and PowerShell on Windows), and the 6 probes pass through that exact
    hook command (#4348). Each problem prints one `hook:` line saying what to change. A herdr seat whose wiring is off
    hears one `Guard:` line at session start. Also checked: `disableAllHooks` is not set in that file, the hook is a
-   `command` hook, and any `timeout` is 15 s or more (a hook that times out counts as allow). Git Bash forms
+   `command` hook, and any `timeout` is 35 s or more (a hook that times out counts as allow; the shim may take up to 30 s
+   to start its judge on a loaded machine, #6412). Git Bash forms
    (`/c/...`, `$HOME/...`, `~/...`) count as the same paths. On Windows the probes run through Git Bash, as Claude
    Code runs hooks (`CLAUDE_CODE_GIT_BASH_PATH`, else `%ProgramFiles%\Git\bin\bash.exe`; cmd.exe only with neither).
    Only this one settings file is read: `settings.local.json`, project settings and managed policy are not.
