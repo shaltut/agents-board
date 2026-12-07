@@ -54,6 +54,13 @@ async function session(t: { after: (f: () => Promise<void>) => void }, commands:
     XDG_CONFIG_HOME: config, XDG_DATA_HOME: dir('data'), XDG_STATE_HOME: dir('state'), XDG_CACHE_HOME: dir('cache') };
   for (const k of Object.keys(env)) if (/^(ANTHROPIC|OPENAI|CLAUDE|OPENCODE|CB_)/i.test(k)) delete env[k];
   Object.assign(env, { OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_SERVER_PASSWORD: password, CB_ROLE: 'builder', CB_AGENT: 'opencode' });
+  // #6941: the first request to a folder makes the server `npm install @opencode-ai/plugin` into the seat's config folder, and
+  // that is the whole of the ~170 s seen on the PC runner (the server itself answers /global/health in 2-6 s). npm audits and
+  // asks for funding after an install, and with a fresh npm cache per run it fetched every package again: ~130 s here on a slow
+  // network. Audit and fund off and a cache that outlives the run (content-addressed, safe to share) bring the first request to
+  // 10-60 s (measured 8 Dec: 130 s -> 55 s with audit and fund off; 10-16 s with a warm cache too). The test still starts a real server
+  // and sends a real request: nothing the guard sees changes
+  Object.assign(env, { npm_config_audit: 'false', npm_config_fund: 'false', npm_config_prefer_offline: 'true', npm_config_cache: join(tmpdir(), 'cb-oc1-npm-cache') });
 
   assert.ok(installGuard(SRC, target, { agents: ['opencode'] }).ok);
   assert.ok(wireAgents(target, { agents: ['opencode'], env: env as NodeJS.ProcessEnv, home }).ok);
