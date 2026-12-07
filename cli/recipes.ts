@@ -5,7 +5,8 @@ import { resolve, sep } from 'node:path';
 export type Param = { pattern: string; min: number; max: number; paths: boolean };
 // passIfNothingRan (#6697): a run whose tests all skip, or that finds no test file, passes (a smoke that skips off its platform);
 // otherwise the runner ends it failed, "nothing ran"
-export type Recipe = { steps: string[][]; finally: string[][]; cwd: string; env: Record<string, string>; timeout: number; db: boolean; params: Record<string, Param>; passIfNothingRan: boolean };
+export type Recipe = { steps: string[][]; finally: string[][]; cwd: string; env: Record<string, string>; timeout: number; db: boolean; params: Record<string, Param>; passIfNothingRan: boolean;
+  stackRunning: string[] | null }; // #6913: exits 0 when the lane's test stack already runs: no stack gap then
 // #6654: a repo's review block: the read-only reviewer agents a review job may run (an allow-list), their model, the cap on one
 // run's spend and its time limit. It becomes the built-in recipe review.
 export type Review = { agents: string[]; model: string; budgetUsd: number; timeout: number };
@@ -87,7 +88,7 @@ function argvList(v: unknown, path: string, params: Record<string, Param>, requi
 
 function loadRecipe(raw: unknown, path: string, dbLanes: number, laneEnv: string[]): Recipe {
   if (!isObj(raw)) fail(path, 'must be an object');
-  only(raw, path, ['params', 'cwd', 'steps', 'finally', 'env', 'timeout', 'db', 'passIfNothingRan']);
+  only(raw, path, ['params', 'cwd', 'steps', 'finally', 'env', 'timeout', 'db', 'passIfNothingRan', 'stackRunning']);
   const params: Record<string, Param> = {};
   if (raw.params !== undefined && !isObj(raw.params)) fail(`${path}.params`, 'must be an object');
   for (const [n, pr] of Object.entries(raw.params ?? {})) {
@@ -115,6 +116,7 @@ function loadRecipe(raw: unknown, path: string, dbLanes: number, laneEnv: string
   if (!isObj(env) || Object.values(env).some((x) => typeof x !== 'string')) fail(`${path}.env`, 'must be an object of strings');
   if (raw.db !== undefined && typeof raw.db !== 'boolean') fail(`${path}.db`, 'must be true or false');
   if (raw.passIfNothingRan !== undefined && typeof raw.passIfNothingRan !== 'boolean') fail(`${path}.passIfNothingRan`, 'must be true or false');
+  if (raw.stackRunning !== undefined && raw.db !== true) fail(`${path}.stackRunning`, 'is for DB recipes only');
   const lane = Object.values(env).some((x) => hasLane(x as string));
   if (lane && raw.db !== true) fail(`${path}.env`, `${LANE} is for DB recipes only`);
   // with lanes, every laneEnv value (the test stack's name and ports) holds {lane}: one shared value is enough for
@@ -129,6 +131,7 @@ function loadRecipe(raw: unknown, path: string, dbLanes: number, laneEnv: string
     cwd, env: env as Record<string, string>,
     timeout: int(raw.timeout, `${path}.timeout`, 1, 7200),
     db: raw.db === true, params, passIfNothingRan: raw.passIfNothingRan === true,
+    stackRunning: raw.stackRunning === undefined ? null : argvList([raw.stackRunning], `${path}.stackRunning`, params, true)[0]!,
   };
 }
 
@@ -152,7 +155,7 @@ function loadReview(raw: unknown, path: string): Review {
 
 /** The built-in review recipe: no steps of its own (the runner runs the agent), one agent parameter that only the allow-list matches. */
 function reviewRecipe(r: Review): Recipe {
-  return { steps: [], finally: [], cwd: '.', env: {}, timeout: r.timeout, db: false,
+  return { steps: [], finally: [], cwd: '.', env: {}, timeout: r.timeout, db: false, stackRunning: null,
     params: { agent: { pattern: `^(?:${r.agents.map(escapeRe).join('|')})$`, min: 1, max: 1, paths: false } } };
 }
 
