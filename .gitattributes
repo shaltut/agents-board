@@ -1,2 +1,5 @@
 * text=auto eol=lf
 *.cmd text eol=crlf
+# the generated vocabulary: one word per line, so two branches that add different words merge by keeping both (git's built-in
+# union driver, no setup). The order and a repeat do not matter to readers; node kit/fault-line.mjs --words rewrites it sorted
+kit/fault-words.json merge=union

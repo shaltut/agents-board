@@ -26,7 +26,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
     goals_list huddle_add huddle_close huddle_open huddle_say huddles_list iam lock_queue lock_release lock_take log
     machine_models_set merge_check merge_green_candidates merge_green_lock merge_green_note mem_find mem_list mem_pack mem_retire mem_rule mem_show mem_supersede next_empty_words next_step
     page_get page_set project_state_preview question_assign read_project resolve resume role_text seat_backup_clear
-    seat_effort session_project_of sessions_overview squad_backup_on squad_get squad_options squad_set stage_fail stage_pass stage_set
+    seat_effort session_project_of sessions_overview pr_builders squad_backup_on squad_get squad_options squad_set stage_fail stage_pass stage_set
     start_words task_add task_block task_done task_find task_finish_line task_move task_notes_total task_project
     task_status task_tag task_unblock task_update tick withdraw
     broadcast_seen iam_check inbox_ping job_add job_cancel job_cancel_many job_get job_hold job_log_url job_move job_retry jobs_ended

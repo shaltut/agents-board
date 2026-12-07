@@ -3362,7 +3362,8 @@ begin
       from cb.tasks t where t.status = 'review' and (p is null or t.project = p) and not off and cb._live(t.project)
        -- a staged card in review is an approval card: the pipeline reviews it, not a "Review #N" card
        and not (t.stage is not null and cb._pipeline(t.project))
-       and not cb._is_review(t.labels, t.title) and not cb._has_reviewer(t)
+       -- #6739: cb._reviewed_ids once, not cb._has_reviewer per card (a scan of the project's cards each: 4 of tick's 6 s)
+       and not cb._is_review(t.labels, t.title) and t.id not in (select i.id from cb._reviewed_ids(p) i(id))
        -- held by Ahmed, a user or a lead, "review" means waiting on a person, not on a code review. Any lead (cb._role, as
        -- misheld below, #3746 C10): a lead holds cards of the projects it led before it was bound to another one. "is
        -- distinct from": cb._role is null for a worker with no role, and that row must stay
@@ -3419,7 +3420,8 @@ begin
         'stage', case when cb._pipeline(t.project) then t.stage end, 'finish', case when cb._pipeline(t.project) and t.stage is not null then cb._finish_line(t) end,
         'review', cb._is_review(t.labels, t.title),
         'reviewed', case when t.status = 'done' and not cb._is_review(t.labels, t.title) then rd.id is not null end,
-        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO', 'verdict', case when nw.newest then v.summary end)
+        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO' and v.summary !~* 'withdr[ae]w', 'verdict', case when nw.newest then v.summary end,
+        'verdict_by', v.actor, 'verdict_at', v.at)
         order by t.id)
       from cb.tasks t
       -- the newest finished review of each PR link, by done_at to the millisecond (a tie keeps every tied one)
@@ -3429,7 +3431,7 @@ begin
                     and x.status = 'done' and cb._is_review(x.labels, x.title)
                     and x.updated_at > now() - interval '7 days') nw on nw.id = t.id
       left join (select i.id from cb._reviewed_ids(p) i(id)) rd on rd.id = t.id
-      left join lateral (select e.summary from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
+      left join lateral (select e.summary, e.actor, e.at from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
                           order by e.id desc limit 1) v on true
      where (p is null or t.project = p) and not off and cb._live(t.project) and cb._pr_no(t.links) is not null
        and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')
@@ -4790,7 +4792,70 @@ alter table cb.projects add column if not exists pipeline boolean not null defau
 alter table cb.projects add column if not exists squad jsonb;
 
 alter table cb.tasks add column if not exists stage text;
-select cb._ensure_check('cb.tasks', 'tasks_stage_check', $c$stage is null or stage in ('design','approval','build','review','merge','qa')$c$);
+-- #6857 slice 5a: a project's pipeline is a flow of steps. The stage check became the trigger tasks_stage below: a
+-- card's stage must be a step key of its project's flow. With the default flow it allows exactly what the check did.
+alter table cb.tasks drop constraint if exists tasks_stage_check;
+-- versions of a project's flow (Ahmed saves them, slice 6). None saved: the default flow (cb._default_flow) is version 1.
+-- Each step: {key, label, kind, cap, optional_for: [card types], not_by: [step keys], on_fail: step key}; the kind gives
+-- the step its SQL meaning (page, approve, change, verdict, merge, check)
+create table if not exists cb.flows (
+  project    text not null references cb.projects(slug) on delete cascade,
+  version    int not null check (version > 1),
+  steps      jsonb not null,
+  updated_by text not null,
+  updated_at timestamptz not null default now(),
+  primary key (project, version)
+);
+drop function if exists cb._default_flow cascade;
+drop function if exists cb.flow_of cascade;
+drop function if exists cb.flows_before cascade;
+drop function if exists cb.tasks_stage cascade;
+-- today's six stages: their caps (#6854), crew rules (not_by), returns (on_fail) and the bug/chore skip (optional_for)
+create function cb._default_flow() returns jsonb language sql immutable as $$
+  select jsonb_build_array(
+    jsonb_build_object('key', 'design', 'label', 'Design', 'kind', 'page', 'cap', 'design', 'optional_for', jsonb_build_array('bug', 'chore'), 'not_by', '[]'::jsonb, 'on_fail', null),
+    jsonb_build_object('key', 'approval', 'label', 'Approval', 'kind', 'approve', 'cap', null, 'optional_for', jsonb_build_array('bug', 'chore'), 'not_by', '[]'::jsonb, 'on_fail', 'design'),
+    jsonb_build_object('key', 'build', 'label', 'Build', 'kind', 'change', 'cap', 'build', 'optional_for', '[]'::jsonb, 'not_by', '[]'::jsonb, 'on_fail', null),
+    jsonb_build_object('key', 'review', 'label', 'Review', 'kind', 'verdict', 'cap', 'review', 'optional_for', '[]'::jsonb, 'not_by', jsonb_build_array('build', 'design'), 'on_fail', 'build'),
+    jsonb_build_object('key', 'merge', 'label', 'Merge', 'kind', 'merge', 'cap', 'merge', 'optional_for', '[]'::jsonb, 'not_by', '[]'::jsonb, 'on_fail', null),
+    jsonb_build_object('key', 'qa', 'label', 'QA', 'kind', 'check', 'cap', 'qa', 'optional_for', '[]'::jsonb, 'not_by', jsonb_build_array('build'), 'on_fail', 'build'))
+$$;
+-- the project's flow now: {version, steps, saved}. saved false: no version saved, the default
+create function cb.flow_of(project text) returns jsonb language plpgsql stable as $$
+declare p text := (select pr.slug from cb.projects pr where pr.slug = project); f cb.flows;
+begin
+  if p is null then raise exception 'no project %', project; end if;
+  select * into f from cb.flows fl where fl.project = p order by fl.version desc limit 1;
+  if f.project is null then return jsonb_build_object('version', 1, 'steps', cb._default_flow(), 'saved', false); end if;
+  return jsonb_build_object('version', f.version, 'steps', f.steps, 'saved', true);
+end $$;
+-- a saved flow is a non-empty list of steps with unique non-empty keys, each of the six kinds
+create function cb.flows_before() returns trigger language plpgsql as $$
+begin
+  if jsonb_typeof(new.steps) is distinct from 'array' or jsonb_array_length(new.steps) = 0
+     or exists (select 1 from jsonb_array_elements(new.steps) s
+                 where jsonb_typeof(s) is distinct from 'object'
+                    -- R4: a string, before ->> reads it: [] or 5 would pass as text and the readers would disagree on its type
+                    or jsonb_typeof(s -> 'key') is distinct from 'string' or trim(s ->> 'key') = ''
+                    or jsonb_typeof(s -> 'kind') is distinct from 'string' or s ->> 'kind' not in ('page', 'approve', 'change', 'verdict', 'merge', 'check'))
+     or (select count(distinct s ->> 'key') from jsonb_array_elements(new.steps) s) <> jsonb_array_length(new.steps) then
+    raise exception 'flow_steps: a flow is a non-empty list of steps, each with its own key and a kind of page, approve, change, verdict, merge or check'
+      using errcode = 'check_violation';
+  end if;
+  return new;
+end $$;
+create or replace trigger flows_before before insert or update on cb.flows for each row execute function cb.flows_before();
+create function cb.tasks_stage() returns trigger language plpgsql as $$
+declare keys text[];
+begin
+  if new.stage is null then return new; end if;
+  select array_agg(s ->> 'key') into keys from jsonb_array_elements(cb.flow_of(new.project) -> 'steps') s;
+  if not new.stage = any(keys) then
+    raise exception 'stage % is not a step of %''s flow (%)', new.stage, new.project, array_to_string(keys, ', ') using errcode = 'check_violation';
+  end if;
+  return new;
+end $$;
+create or replace trigger tasks_stage before insert or update of stage, project on cb.tasks for each row execute function cb.tasks_stage();
 -- crew: who designs, builds and reviews this card (keys design, build, review: actor names)
 alter table cb.tasks add column if not exists crew jsonb not null default '{}';
 alter table cb.tasks add column if not exists stage_since timestamptz;
@@ -10104,22 +10169,27 @@ on conflict do nothing;
 -- never was anything else (#6714: a build card relabelled or retitled as a review keeps its builders). Also a part's
 -- builders, now or before (cb.part_builders).
 create function cb._pr_builders(repo text, pr int, proj text, card bigint) returns text[] language sql stable as $$
-  with c as (
-    select t.id, t.assignee, t.crew,
-           cb._is_review(t.labels, t.title)
-             and not exists (select 1 from cb.events r where r.task_id = t.id and r.data -> 'review' ->> 'from' = 'false') as review
-      from cb.tasks t
+  -- #6739: the few linked cards first, then each one's history through events_task (cross join lateral): a join or an
+  -- uncorrelated subplan read every event on the board (cost grows with the board); offset 0 keeps the planner from
+  -- flattening them back into one
+  with t as materialized (
+    select t.id, t.assignee, t.crew, t.labels, t.title from cb.tasks t
      where t.id = _pr_builders.card or cb._is_pr_link(t.links ->> 'pr', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
         or t.id in (select e.task_id from cb.events e join cb.tasks x on x.id = e.task_id
                      where e.data ? 'pr_link'
-                       and cb._is_pr_link(e.data -> 'pr_link' ->> 'from', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, x.project)))
+                       and cb._is_pr_link(e.data -> 'pr_link' ->> 'from', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, x.project))),
+  c as materialized (
+    select t.id, t.assignee, t.crew,
+           cb._is_review(t.labels, t.title) and not r.was_build as review
+      from t cross join lateral (select exists (select 1 from cb.events r where r.task_id = t.id and r.data -> 'review' ->> 'from' = 'false' offset 0) as was_build) r)
   select coalesce(array_agg(distinct b) filter (where b is not null), '{}') from (
     select unnest(array[case when not c.review then c.assignee end, c.crew ->> 'build', c.crew ->> 'design']) b from c
     union all
-    select e.data -> 'assignee' ->> 'from' from cb.events e join c on c.id = e.task_id where not c.review and e.data ? 'assignee'
+    select e.b from c cross join lateral (select e.data -> 'assignee' ->> 'from' as b from cb.events e
+                                            where e.task_id = c.id and e.data ? 'assignee' offset 0) e where not c.review
     union all
-    select unnest(array[e.data -> 'crew_from' ->> 'build', e.data -> 'crew_from' ->> 'design']) from cb.events e join c on c.id = e.task_id
-     where e.data ? 'crew_from'
+    select unnest(array[e.data -> 'crew_from' ->> 'build', e.data -> 'crew_from' ->> 'design'])
+      from c cross join lateral (select e.data from cb.events e where e.task_id = c.id and e.data ? 'crew_from' offset 0) e
     union all
     -- qualified: a part's own repo and pr columns would win over the arguments of the same names
     select unnest(array[p.crew ->> 'build', case when p.stage = 'build' then p.assignee end])
@@ -10133,7 +10203,14 @@ create function cb._pr_builders(repo text, pr int, proj text, card bigint) retur
                                     and cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)))) x
 $$;
 
--- Record a verdict. The owner (his dashboard) records any kind; every other actor is a seat of the verdict's project
+-- #6671 (rv462, rv460): the builders of one PR, asked by cb tick only for a PR it is stuck on (cb.tick itself calls cb._pr_builders for none:
+-- at 10k cards it cost about 0.1 s a PR). project: the PR link's bare #N is read in it.
+drop function if exists cb.pr_builders cascade;
+create function cb.pr_builders(repo text, pr int, project text default null) returns text[] language sql stable as $$
+  select coalesce(cb._pr_builders(lower(trim($1)), $2, $3, null), '{}')
+$$;
+
+-- Record a verdict. The actor is a seat of the verdict's project
 -- (the card's, else the seat's own) and: GO a reviewer seat that did not build the PR and names its card (-t), NO-GO a
 -- reviewer seat, PASS a qa seat, WORDS the
 -- project's words seat (area words, or named WORDS@<machine>: there is no words role). repo null: the card's PR link.
@@ -10175,7 +10252,8 @@ begin
       raise exception '% is a qa seat''s or the QA architect''s (an architect seat bound with --area qa); % is %', k, a, coalesce('a ' || rl || ' seat', 'no seat with a role');
     elsif k = 'LEAD' and not cb._role_can(rl, 'lead') and not cb._role_can(rl, 'steer') then
       raise exception 'LEAD is the project lead''s or an architect seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
-    elsif k = 'WORDS' and not (coalesce(cb._area(a), '') = 'words' or lower(split_part(a, '@', 1)) = 'words') then
+    -- #6671: exactly a seat (a session row) bound with --area words, or one named WORDS@<machine> (one @, upper case)
+    elsif k = 'WORDS' and not (cb.session_project_of(a) is not null and (coalesce(cb._area(a), '') = 'words' or a ~ '^WORDS@[^@]+$')) then
       raise exception 'WORDS is the words seat''s (bound with --area words, or named WORDS@<machine>); % is not it', a;
     end if;
     -- #6670: a GO counts toward a merge, so it is tied to a card: its project is the card's, and the card's holders are known
