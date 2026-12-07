@@ -4109,3 +4109,30 @@ test('#4923, #5061: long runs of search words, quotes and separators are read in
     withinBudget(`${name}, judged`, (again) => evaluate({ tool: 'shell', command: small + ' '.repeat(again), role: 'builder', shell: 'bash' }), budget);
   }
 });
+
+// #6919: PowerShell ends a quote at a smart quote of its kind (here-strings too). The message stripper blanked the whole
+// '...' or "..." piece, so where the line is PowerShell the words after the smart quote ran unseen
+test('#6919: where the line is PowerShell, a quoted message holding a smart quote is not taken as text', () => {
+  const W = 're' + 'boot', ps = { shell: 'powershell' };
+  mustBlock([
+    `cb huddle say 3 @" \nit\n“@;${W}"\n"@`, // the shape main allowed: PowerShell parses it with the word as a command
+    `cb log 1 'x’; ${W}; 'y'`,
+    `cb log 1 "x”; ${W}; "`,
+    `cb log 1 @'\nx\n’@; ${W}; '\n'`,
+  ], 'builder', ps);
+  // a smart quote in a message is still fine where nothing after it is refused, and bash reads as before
+  mustAllow([`cb log 1 'it’s done'`, `cb log 1 "the “fix”"`], 'builder', ps);
+  // R2: every rule reads the line, not only the message stripper: the lead-only rules and the seat-variable rule too
+  mustBlock([
+    `cb log 1 "a \u201d ; gh pr merge 5 ; \u201cx"`,
+    `cb log 1 "a \u201d ; $env:CB_ROLE = 'lead' ; \u201cx"`,
+    `cb log 1 "a \u201d ; az repos pr update --id 5 --status completed ; \u201cx"`,
+    `cb log 1 "a \u201d ; gh api -X PUT repos/o/r/pulls/5/merge ; \u201cx"`,
+    `cb log 1 "a \u201d\ngh pr merge 5\n\u201cx"`,
+    `cb log 1 'a \u2019 ; gh pr merge 5 ; \u2018x'`,
+    `git commit -m "a \u201d ; gh pr merge 5 ; \u201cx"`,
+    `echo "a \u201d ; gh pr merge 5 ; \u201cx"`,
+  ], 'builder', ps);
+  mustAllow([`git commit -m "the \u201cfix\u201d lands"`], 'builder', ps);
+  mustAllow([`cb log 1 'x’; ${W}; '`], 'builder', { shell: 'bash' });
+});
