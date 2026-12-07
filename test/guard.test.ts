@@ -35,6 +35,21 @@ test('#7009: an argument cannot supply the program text for a shell', () => {
   assert.equal(allowed('helper() { printf "%s" "$1"; }'), true);
   assert.equal(allowed('sh -c \'printf "%s" "$1"\' _ hello'), true);
 });
+
+test('#7009: helpers with runtime input require a fixed program', () => {
+  const allowed = (body: string) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder',
+    command: `helper() { ${body}; }` }).allow;
+  for (const body of [
+    'local note=hello; sh -c "$note"',
+    'printf "%s" "$note" | sh',
+    'sh <<< "$note"',
+    'printf "%s" "$note" | xargs sh -c',
+    'python3 -c "print(\'$note\')"',
+  ]) assert.equal(allowed(body), false, body);
+  assert.equal(allowed('printf "%s" "$note" | wc -c'), true);
+  assert.equal(evaluate({ tool: 'shell', shell: 'powershell', role: 'builder',
+    command: 'function Get-Note { param($note) pwsh -Command $note }' }).allow, false);
+});
 // One hook run. The bulk of the rows call runClaudeShim in this process: a real run now starts a judge child process
 // (#5208, core.runGuarded), and thousands of those do not fit the runner's deadline. A copied or other file, and real: true,
 // run for real: exit 0 and JSON on stdout (an empty stdout would be an allow, so JSON.parse failing fails the test).
