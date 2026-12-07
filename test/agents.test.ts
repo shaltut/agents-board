@@ -81,7 +81,8 @@ test("buildLaunch: today's claude args, trailing slashes stripped", () => {
 // is never started on one. Checked on this checkout's copy (the seat's own path may be on another machine).
 test('buildLaunch refuses a role with no permission file, or one that is malformed or lacks the fence', () => {
   const input: LaunchInput = { name: 'demo-B1@m', role: 'builder', repo: 'main', agent: 'claude', model: 'sonnet', board: '/b', cwd: '/x' };
-  assert.throws(() => claudeAdapter.buildLaunch({ ...input, role: 'no-such-role' }), /refusing to start a no-such-role seat: .*no-such-role\.json/);
+  // #6854: a role not in the role library is refused by name before any settings file is chosen
+  assert.throws(() => claudeAdapter.buildLaunch({ ...input, role: 'no-such-role' }), /role no-such-role is not in the role library/);
   const dir = join(tmpdir(), `cb-perm-${process.pid}`);
   mkdirSync(dir, { recursive: true });
   try {

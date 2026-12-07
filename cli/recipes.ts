@@ -9,7 +9,8 @@ export type Recipe = { steps: string[][]; finally: string[][]; cwd: string; env:
 export type Repo = { git: string; lockfile: string; install: string[]; installTimeout: number; recipes: Record<string, Recipe> };
 // a flat project in runner.json (git, lockfile, ... at its top) is one repo, main (#3703)
 export type Project = { base: string; repos: Record<string, Repo> };
-export type RunnerConfig = { name?: string; slots: number; dbLanes: number; laneEnv: string[]; log: { host: string; port: number; peers: string[] }; passEnv: string[]; projects: Record<string, Project> };
+// minFreeMb (#6673): no DB-lane job starts while free memory is under it (cli/free-memory.ts); absent: the runner's default
+export type RunnerConfig = { name?: string; slots: number; dbLanes: number; minFreeMb?: number; laneEnv: string[]; log: { host: string; port: number; peers: string[] }; passEnv: string[]; projects: Record<string, Project> };
 
 const NAME = /^[a-z][a-z0-9-]*$/;
 // {name} is a parameter placeholder; {{ and }} are literal braces (#3773).
@@ -164,7 +165,7 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (e) { throw new Error(`runner.json: not valid JSON (${(e as Error).message})`); }
   if (!isObj(raw)) fail('runner.json', 'must be an object');
-  only(raw, 'runner.json', ['name', 'slots', 'dbLanes', 'laneEnv', 'log', 'passEnv', 'projects']);
+  only(raw, 'runner.json', ['name', 'slots', 'dbLanes', 'minFreeMb', 'laneEnv', 'log', 'passEnv', 'projects']);
   if (!isObj(raw.log)) fail('log', 'is required: { host, port, peers }');
   only(raw.log, 'log', ['host', 'port', 'peers']);
   const log = { host: str(raw.log.host, 'log.host'), port: int(raw.log.port, 'log.port', 1, 65535), peers: strList(raw.log.peers, 'log.peers') };
@@ -208,6 +209,7 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
   if (dbLanes > 1) checkLanePorts(projects, laneEnv, dbLanes, platform);
   return {
     ...(raw.name === undefined ? {} : { name: str(raw.name, 'name') }),
+    ...(raw.minFreeMb === undefined ? {} : { minFreeMb: int(raw.minFreeMb, 'minFreeMb', 0, 1048576) }),
     slots, dbLanes, laneEnv, log, passEnv: strList(raw.passEnv, 'passEnv', []), projects,
   };
 }

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Server } from 'lucide-react'
 import { ago } from '@/lib/format'
-import { capacity, dockerWords, modeWords, type Queue, type Runner } from '@/lib/runners'
+import { capacity, dockerWords, gb, modeWords, type Queue, type Runner } from '@/lib/runners'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { fieldClass } from '@/components/settings/bits'
@@ -39,6 +39,9 @@ export function RunnerCard({ r, q, owner, now }: { r: Runner; q: Queue; owner: b
           {dbWaiting > 0 && <span className="text-xs text-muted-foreground">({dbWaiting} database {dbWaiting === 1 ? 'job is' : 'jobs are'} waiting for a lane)</span>}
           {lanes.plan && <span className="text-xs text-lamp-ink">{lanes.plan}</span>}
           {docker && <span className="basis-full text-xs text-lamp-ink">{docker}</span>}
+          {r.db_held_free_mb != null && r.db_held_min_mb != null && (
+            <span className="text-xs text-lamp-ink">No new database job starts: {gb(r.db_held_free_mb)} GB of memory free, it keeps {gb(r.db_held_min_mb)} GB free</span>
+          )}
         </dd>
       </dl>
       {owner && (
