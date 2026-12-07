@@ -253,8 +253,10 @@ export function literals(src, sql = false, bad = null) {
   const out = [];
   let i = 0, depth = [], opens = [];
   // last: the last code char read (comments, spaces skipped; a string, template or regex counts as its end), so what
-  // comes before a / is known across a comment; parens: per open (, whether it ends an if/while/for/with header
-  let last = -1, ctlClose = -1;
+  // comes before a / is known across a comment; ws, wb, pw: the word being read starts at ws, wb is the code char before it
+  // (a . makes it a property, comments between them skipped) and pw the word before it; parens: per open (, whether it
+  // ends an if/while/for/with header
+  let last = -1, ctlClose = -1, ws = 0, wb = -1, pw = '';
   const parens = [], n = src.length;
   while (i < n) {
     const c = src[i], d = src[i + 1];
@@ -271,8 +273,9 @@ export function literals(src, sql = false, bad = null) {
     if (!sql && c === '`') { i = tpl(i + 1); last = i - 1; continue; }
     // #6659: a regex literal is skipped whole, so a quote or backtick inside it opens no string
     if (!sql && c === '/' && regexStarts()) { const e = regexEnd(i + 1); if (e > 0) { i = e; last = e - 1; continue; } }
-    if (!sql && c === '(') parens.push(CONTROL.has(wordEnding(last)));
+    if (!sql && c === '(') { const x = word(); parens.push(CONTROL.has(x) || (x === 'await' && pw === 'for')); }
     else if (!sql && c === ')' && parens.pop()) ctlClose = i;
+    if (/[\w$]/.test(c) && (last !== i - 1 || !/[\w$]/.test(src[last]))) { pw = word(); ws = i; wb = last; } // a new word starts
     if (!/\s/.test(c)) last = i;
     i++;
   }
@@ -287,14 +290,13 @@ export function literals(src, sql = false, bad = null) {
     if (p === ')') return last === ctlClose;
     if ((p === '+' || p === '-') && src[last - 1] === p) return false;
     if (/[(,=:[!&|?{};+\-*%<>~^]/.test(p)) return true;
-    return REGEX_AFTER.has(wordEnding(last));
+    return REGEX_AFTER.has(word());
   }
-  // the name ending at index b, '' when it is a property (after a .) or b is no name char
-  function wordEnding(b) {
-    if (b < 0 || !/[A-Za-z_$]/.test(src[b])) return '';
-    let a = b;
-    while (a > 0 && /[A-Za-z0-9_$]/.test(src[a - 1])) a--;
-    return /[.\w$]/.test(src[a - 1] ?? '') ? '' : src.slice(a, b + 1);
+  // the name ending at last, '' when it is a property (a . before it, across comments) or no name
+  function word() {
+    if (last < ws || !/[\w$]/.test(src[last])) return '';
+    const t = src.slice(ws, last + 1);
+    return /^[A-Za-z_$][\w$]*$/.test(t) && src[wb] !== '.' ? t : '';
   }
   // the index after the regex body and its flags, or -1 when the line ends first (then it was a division after all)
   function regexEnd(j) {

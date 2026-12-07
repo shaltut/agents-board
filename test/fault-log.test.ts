@@ -275,6 +275,13 @@ test('literals: a regex after the ) of if/while/for, after a comment, after expo
   assert.deepEqual(read("export default /'/\nf('seven')\n"), ['seven']);
   // still divisions: ) of a call or a plain group, a name called if, a property named default
   assert.deepEqual(read("a = f(x) / 2; b = (y) / 3; c = o.if / 4; d = o.default / 5; e('eight')\n"), ['eight']);
+  // R4 on PR 649: a property named if or default stays a property across a comment, and for await ( ) is a header
+  assert.deepEqual(read("const n = obj. /* comment */ default / f('kept') / 2;\n"), ['kept']);
+  assert.deepEqual(read("obj. /* comment */ if(x) / f('kept') / 2;\n"), ['kept']);
+  assert.deepEqual(read("obj.\n// comment\n default / f('kept') / 2;\n"), ['kept']);
+  assert.deepEqual(read("a?.default / f('kept') / 2; b = o?.\n if(x) / f('kept2') / 2;\n"), ['kept', 'kept2']);
+  assert.deepEqual(read("async function g() { for await (const x of xs) /'/.test(x); f('nine') }\n"), ['nine']);
+  assert.deepEqual(read("async function g() { for /* c */ await (const x of xs) /`/.test(x); f('ten') }\n"), ['ten']);
 });
 
 // rv457's net: a / the scanner reads the wrong way (regex for division, or the reverse) leaves a quote string or a
