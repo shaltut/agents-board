@@ -247,7 +247,7 @@ test('#6628: & or . of a variable the line sets is judged as the program it name
     const r = ask(c, 'builder', ps);
     if (r.allow) open.push(`${c} -> allowed`);
   }
-  for (const c of ['& $exe status', '& "$env:ProgramFiles\\Git\\bin\\git.exe" status', `$exe = 'git'; & $exe status`, '. $PSScriptRoot/x.ps1', '& $env:ComSpec /c dir']) {
+  for (const c of ['& $exe status', 'jq -s . $HOME/a.json $HOME/b.json', '$v = & $exe --version','& "$env:ProgramFiles\\Git\\bin\\git.exe" status', `$exe = 'git'; & $exe status`, '. $PSScriptRoot/x.ps1', '& $env:ComSpec /c dir']) {
     const r = ask(c, 'builder', ps);
     if (!r.allow) open.push(`${c} -> ${r.reason}`);
   }
