@@ -28,13 +28,13 @@ test('#6961: where the line is PowerShell, a backslash before $( in a double-quo
 test('#6961: bash still reads \\$( as text, and plain PowerShell messages stay allowed', () => {
   const shut: string[] = [];
   for (const [c, shell] of [
-    [`cb tell X "a ${B}$(gh pr merge 5) b"`, undefined],
+    [`cb tell X "a ${B}$(gh pr merge 5) b"`, 'bash'],
     [`cb tell X "a ${B}$(date) b"`, 'powershell'],
     [`cb tell X "path C:${B}work${B}x is fine"`, 'powershell'],
     [`cb tell X "costs ${B}$5"`, 'powershell'],
   ] as const) {
     const r = ask(c, shell);
-    if (!r.allow) shut.push(`${shell ?? 'bash'}: ${c} -> ${r.reason}`);
+    if (!r.allow) shut.push(`${shell}: ${c} -> ${r.reason}`);
   }
   assert.deepEqual(shut, []);
 });
