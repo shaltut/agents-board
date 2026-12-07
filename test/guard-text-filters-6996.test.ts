@@ -32,6 +32,8 @@ test('#6996: awk pipes run commands and quoted sed last-line addresses are liter
       assert.equal(allowed(`awk 'BEGIN {"${command}" | getline line}'`), allowed(command));
     }
     for (const command of [`awk '{print "x" > "file"}'`, `awk '{print "x" | "wc -l"}'`,
+      `awk '/foo|bar/ {print $1}' input`, `awk 'BEGIN {FS="|"} {print $1}' input`,
+      `awk '{split($0, fields, "|"); print fields[1]}' input`, `awk '{print $1 | "sort"}' input`,
       "sed '$d' file", "sed -n '$p' file", "sed --expression='$d' file"]) assert.equal(allowed(command), true, command);
   }
 });
