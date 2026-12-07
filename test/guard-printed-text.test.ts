@@ -88,6 +88,18 @@ test('a real ssh, at or filled command beside printed text is still refused', ()
     ['BASH_ALIASES[echo]=eval; echo "x $(true); gh pr merge 5"'],
     ['declare -fx echo; echo "x $(true); gh pr merge 5"'],
     ['echo() { eval "$*"; }; echo "\\$(at now <<< y)"', 'bash'],
+    // R2 round 4: anything else on the line (a DEBUG trap, shopt, a function of another name) ends the text reading
+    [`trap 'eval "\${BASH_COMMAND//\\"/}"' DEBUG; echo "x $(true); gh pr merge 5"`],
+    [`trap -- 'eval "\${BASH_COMMAND#echo }"' DEBUG; echo "x $(true); gh pr merge 5"`],
+    [`trap 'eval "\${BASH_COMMAND#echo }"' DEBUG; echo "\\$(at now <<< y)"`, 'bash'],
+    ['command_not_found_handle() { eval "$*"; }; echo "x $(true); gh pr merge 5"'],
+    ['echo()(eval "$*"); echo "x $(true); gh pr merge 5"'],
+    ['echo\t() { eval "$*"; }; echo "x $(true); gh pr merge 5"'],
+    ['enable -f x.so echo; echo "x $(true); gh pr merge 5"'],
+    ['set -T; echo "x $(true); gh pr merge 5"'],
+    ['BASH_CMDS[echo]=/bin/bash; echo "x $(true); gh pr merge 5"'],
+    ['"$S/g.sh"; echo "x $(true); gh pr merge 5"'],
+    ['a=1 gh pr view 5; echo "x $(true); gh pr merge 5"'],
     // with bash, an escaped substitution is text only on a line that writes nowhere a shell may read it
     ['echo "\\$(at now <<< y)" > s.sh; bash s.sh', 'bash'],
     ['echo "\\$(ssh localhost x)" >> ~/.bashrc', 'bash'],
