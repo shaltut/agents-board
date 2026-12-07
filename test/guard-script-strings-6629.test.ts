@@ -17,6 +17,9 @@ const PUSH_F = 'git push -f origin feat';
 test('#7024: the guard sees the script filename in a joined Python argument list', () => {
   for (const [call, filename] of [
     ['subprocess.run(["bash"] + "-e layout-reader.sh".split())', 'layout-reader.sh'],
+    ['subprocess.run(["bash"] + "-e layout-reader.sh".split(" "))', 'layout-reader.sh'],
+    ['subprocess.run(["bash"] + "-e,layout reader.sh".split(","))', 'layout reader.sh'],
+    ['subprocess.run(["bash"] + "-e   layout-reader.sh".split(None))', 'layout-reader.sh'],
     ['subprocess.run(["bash",] + "  -e   layout-reader.sh  ".split())', 'layout-reader.sh'],
     ['subprocess.run(["display"] + "-e layout-reader.sh".split(), executable="/bin/bash")', 'layout-reader.sh'],
     ['os.execv("/bin/bash", ["display"] + "-e layout-reader.sh".split())', 'layout-reader.sh'],
@@ -29,6 +32,12 @@ test('#7024: the guard sees the script filename in a joined Python argument list
       readScript(path: string) { reads.push(path); return ''; } });
     assert.equal(result.allow, true, call);
     assert.ok(reads.includes(filename), call);
+  }
+});
+
+test('#7024: unreadable split arguments refuse a joined argument list', () => {
+  for (const arg of ['separator', '" ", 1', '""']) {
+    assert.equal(ask(`python3 -c 'import subprocess; subprocess.run(["echo"] + "hello world".split(${arg}))'`).allow, false, arg);
   }
 });
 

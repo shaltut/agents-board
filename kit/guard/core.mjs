@@ -5306,7 +5306,8 @@ function shlexWords(value) {
   return words;
 }
 const LIST_PLUS_SPLIT = /^\s*(?:,\s*)?\]\s*\+\s*(?:(shlex)\s*\.\s*split\s*\(\s*)?$/;
-const SPLIT_SUFFIX = /\s*\.\s*split\s*\(\s*\)/y;
+const SPLIT_OPEN = /\s*\.\s*split\s*\(/y;
+const SPLIT_ARGUMENT = /\s*(?:(?:None|"([^"\\\r\n]+)"|'([^'\\\r\n]+)')\s*,?\s*)?\)/y;
 const SHLEX_CLOSE = /\s*\)/y;
 // The strings of one reading of the text: each literal as a string (raw and decoded), each run joined by + . .. or nothing, and
 // each comma list of them as a command of quoted words. Calls itself on each string, depth levels down; room bounds the work.
@@ -5384,11 +5385,16 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     end = Math.min(text.length, to + quote.length);
     const joined = run && gap && LIST_PLUS_SPLIT.exec(gap);
     if (joined) {
-      const suffix = joined[1] ? SHLEX_CLOSE : SPLIT_SUFFIX;
-      suffix.lastIndex = end;
-      if (suffix.test(text)) {
+      SPLIT_OPEN.lastIndex = end;
+      if (joined[1] || SPLIT_OPEN.test(text)) {
+        const suffix = joined[1] ? SHLEX_CLOSE : SPLIT_ARGUMENT;
+        suffix.lastIndex = joined[1] ? end : SPLIT_OPEN.lastIndex;
+        const argument = suffix.exec(text);
+        if (!argument) return false;
         const value = /r/i.test(prefix) ? raw : decoded;
-        const words = joined[1] ? shlexWords(value) : value.split(/[\p{White_Space}\x1c-\x1f]+/u).filter(Boolean);
+        const separator = argument[1] ?? argument[2];
+        const words = joined[1] ? shlexWords(value) : separator !== undefined ? value.split(separator)
+          : value.split(/[\p{White_Space}\x1c-\x1f]+/u).filter(Boolean);
         if (!words || words.length > SCRIPT_STRINGS_MAX) return false;
         list.push(run);
         run = { raw, decoded, words };
