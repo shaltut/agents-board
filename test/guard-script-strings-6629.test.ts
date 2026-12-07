@@ -86,6 +86,11 @@ const ALLOWED = [
   `node -e ${Q}const fs = require("fs"); fs.writeFileSync("out.txt", "hello, it is fine")${Q}`,
   `perl -ne ${Q}print if /push/${Q} notes.txt`,
   'python3 x.py --name feat',
+  // the -c / -e code is the script, not a string of it (#4734's row: the word at in JS)
+  'node -e "for (const k of a) {\n  if (at === -1) continue;\n  at = k;\n}"',
+  `python3 -c ${Q}import os; at = 1; screen = os.getcwd()${Q}`,
+  // a language word that is no program (a message's words, run by bash -c): no script here (#6276's row)
+  `bash -c ${Q}cb log 1 "pkill node"${Q} | tail -1`,
   // #6375's python heredoc that writes TypeScript: data, no process
   "python3 - <<'E'\np = 'a.test.ts'\ns = open(p).read()\nn = '''  before(async () => {\n    process.env[FLAG] = \"false\";\n'''\ns = s.replace('x', n)\nopen(p, 'w').write(s)\nE",
 ];

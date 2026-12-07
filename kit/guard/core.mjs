@@ -4850,6 +4850,27 @@ const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
 // perl's and ruby's quote operators (q qq qx qw, %q %Q %w %x %(...)): no quote character marks them
 const QUOTE_OP = /(?<![\w$@%&])(?:qq|qx|qw|q|%[qQwWxi]?)[ \t]*([(\[{<\/|!#])/g;
 const QUOTE_CLOSE = { '(': ')', '[': ']', '{': '}', '<': '>' };
+const STRING_HEREDOC = /<<(?:[~-]|<[ \t]*)?(\x22|\x27|\x60)?([A-Za-z_]\w*)\1?/g;
+// a code flag right before a quote: python -c, node -e/-p/--eval, perl -e/-pe/-E, ruby -e, php -r, pwsh -Command
+const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[ \t]+$/i;
+// a script language as a program: the word starts a command (after a separator, an opening quote or a wrapper word such as
+// env, sudo or xargs and their options), not a word of a message (cb log 1 "pkill node")
+const SCRIPT_LANG_ALL = new RegExp(SCRIPT_LANG.source, 'gi');
+const LANG_WRAPPER = /^(?:sudo|exec|env|time|nice|nohup|command|xargs|-\S*|[A-Za-z_]\w*=\S*)$/;
+function scriptLangAt(text) {
+  for (const m of text.matchAll(SCRIPT_LANG_ALL)) {
+    let k = m.index;
+    for (let hops = 0; hops < 8; hops++) {
+      while (k > 0 && (text[k - 1] === ' ' || text[k - 1] === '\t')) k--;
+      if (k === 0 || /[;&|(){}\n\x60\x22\x27=]/.test(text[k - 1])) return true;
+      let w = k;
+      while (w > 0 && !/\s/.test(text[w - 1])) w--;
+      if (!LANG_WRAPPER.test(text.slice(w, k))) break;
+      k = w;
+    }
+  }
+  return false;
+}
 // The strings of one reading of the text: each literal as a string (raw and decoded), each run joined by + . .. or nothing, and
 // each comma list of them as a command of quoted words. Calls itself on each string, depth levels down; room bounds the work.
 // line: the reading is one line, whose strings are also read joined by blanks (os.system("git push" + chr(32) + "-f ..."))
@@ -4869,6 +4890,18 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     const raw = text.slice(from, to).replace(INTERPOLATION, '$X');
     groups.push({ raw, decoded: codeEscapes(raw) });
     after = Math.min(text.length, to + 1);
+  }
+  // inside a string (a -c / -e code argument), a here-document of the code (ruby <<~C, perl <<"C", php <<<EOT): its lines are
+  // a string. Not at the top, where << is the shell's own here-document, the script itself. room bounds the scans
+  if (depth < 3) for (const m of text.matchAll(STRING_HEREDOC)) {
+    const start = text.indexOf('\n', m.index);
+    if (start < 0) continue;
+    const rest = text.slice(start + 1);
+    room.left -= rest.length;
+    if (room.left < 0) return false;
+    const at = rest.search(new RegExp(String.raw`^[ \t]*${m[2]}\b`, 'm'));
+    const raw = (at < 0 ? rest : rest.slice(0, at)).replace(INTERPOLATION, '$X');
+    groups.push({ raw, decoded: codeEscapes(raw) });
   }
   let list = [], run = null, end = -1;
   const close = () => {
@@ -4890,7 +4923,11 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     raw = raw.replace(INTERPOLATION, '$X');
     const decoded = codeEscapes(raw); // a raw string's text is raw itself, read too
     const gap = end < 0 ? null : text.slice(end, m.index);
-    if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
+    // the code argument itself (python -c '...', node -e "..."): the script, whose own strings are read, not a string of it
+    if (!prefix && CODE_FLAG_BEFORE.test(text.slice(Math.max(0, m.index - 24), m.index))) {
+      close();
+      groups.push({ raw, decoded, code: true });
+    } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
     else {
       // one comma, with brackets around it: the same argument list (execFileSync("git", ["push", "-f"]))
       if (gap === null || !/^[\s[\]()]*,[\s[\]()]*$/.test(gap)) close();
@@ -4902,11 +4939,12 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     if (out.size > SCRIPT_STRINGS_MAX) return false;
   }
   close();
-  if (line && groups.length > 1) out.add(groups.map((g) => g.decoded).join(' '));
+  if (line && groups.filter((g) => !g.code).length > 1) out.add(groups.filter((g) => !g.code).map((g) => g.decoded).join(' '));
   for (const g of groups) {
-    for (const s of new Set([g.raw, g.decoded, g.decoded.replace(FORMAT_FIELD, '$X')])) if (/\S/.test(s)) out.add(s);
+    if (!g.code) for (const s of new Set([g.raw, g.decoded, g.decoded.replace(FORMAT_FIELD, '$X')])) if (/\S/.test(s)) out.add(s);
     // the strings inside it, once: from the decoded text, which holds what the raw one does
-    if (depth > 0 && /[\x22\x27\x60]/.test(g.decoded) && !scriptStringsOf(g.decoded, depth - 1, out, room)) return false;
+    // (a code argument always: its quote operators and here-documents hold strings with no quote character)
+    if (depth > 0 && (g.code || /[\x22\x27\x60]|<</.test(g.decoded)) && !scriptStringsOf(g.decoded, depth - 1, out, room)) return false;
     if (out.size > SCRIPT_STRINGS_MAX) return false;
   }
   return true;
@@ -4914,8 +4952,10 @@ function scriptStringsOf(text, depth, out, room, line = false) {
 // the strings a command's scripts may hand to a shell, each to be judged as typed; [] when the command runs no script that can
 // start a process; null when there are too many to judge
 function scriptPayloads(command, shell) {
+  // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
+  if (!SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
-  if (!SCRIPT_LANG.test(text.replace(/[\x22\x27\\\x60^]/g, '')) || !scriptsMayStart(text)) return [];
+  if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000 };
   if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'))) return null;
   if (text.includes('\n')) for (const r of text.split('\n')) if (!scriptStringsOf(r, 3, out, room, true)) return null;
