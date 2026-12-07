@@ -214,6 +214,22 @@ for (const [runner, lines] of Object.entries({
     assert.equal(summarize(lines.find(l => l.includes('No test files'))!).none, true);
   });
 }
+
+test('#6737: interleaved node:test totals keep both packages’ cancelled and todo counts', () => {
+  const lines = ['a:test: # pass 1', 'b:test: # pass 2', 'a:test: # fail 0', 'b:test: # fail 0',
+    'a:test: # cancelled 1', 'b:test: # cancelled 2', 'a:test: # skipped 0', 'b:test: # skipped 0',
+    'a:test: # todo 3', 'b:test: # todo 4'];
+  const result = summarize(lines.join('\n'));
+  assert.equal(result.ran, 3);
+  assert.equal(result.failed, 3);
+  assert.match(result.text, /7 todo/);
+});
+
+test('#6737: keep the package name on an error after its counts', () => {
+  const text = 'packages/a test:       Tests  2 passed (2)\npackages/a test: post-test failed';
+  assert.equal(summary.afterCounts(text), 'packages/a test: post-test failed');
+  assert.equal(summarize('app:lint: no matching files').text, 'app:lint: no matching files');
+});
 // #6730: the count blocks add up, within a tool and across tools, so mixed output never reads as "nothing ran"
 test('count blocks add up: two node:test blocks, two vitest runs, node:test then vitest, vitest then jest (#6730)', () => {
   const node2 = 'ℹ pass 2\nℹ fail 0\nℹ skipped 0\nok\nℹ pass 0\nℹ fail 0\nℹ skipped 3';
