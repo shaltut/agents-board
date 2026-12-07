@@ -647,6 +647,38 @@ const fenceReads = [
   'cat ~/.claude/settings.json 2>&1 | grep x', 'cat ~/.claude/settings.json >&2', 'cat ~/.claude/settings.json 1>&-',
   String.raw`Push-Location $HOME\.claude; Get-Content settings.json`,
 ];
+test('#6998: shell startup files are fenced for shell writes and edits', () => {
+  for (const path of ['~/.profile', '~/.bashrc', '~/.bash_aliases', '~/.bash_profile', '~/.bash_login',
+    '~/.zprofile', '~/.zshenv', '~/.zshrc', '~/.zlogin', '~/.zlogout',
+    '~/.config/powershell/profile.ps1', 'Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1',
+    '/opt/microsoft/powershell/7/profile.ps1', '$PSHOME/profile.ps1', '$unknown/profile.ps1',
+    '~someone/.bash_aliases', 'C:/Windows/System32/WindowsPowerShell/v1.0/profile.ps1']) {
+    const request = { role: 'builder', shell: 'bash' };
+    assert.equal(evaluate({ ...request, tool: 'shell', command: 'echo comment >> ' + path }).allow, false, path);
+    assert.equal(evaluate({ ...request, tool: 'edit', paths: [path] }).allow, false, path);
+    assert.equal(evaluate({ ...request, tool: 'shell', command: 'cat ' + path }).allow, true, path);
+  }
+  mustBlock(['Add-Content $PROFILE comment', 'Set-Content $PROFILE.CurrentUserAllHosts comment'], 'builder', { shell: 'powershell' });
+  mustAllow(['echo note > .profile.example', 'echo note > bashrc.txt'], 'builder', { shell: 'bash' });
+  for (const path of ['fixtures/.bashrc', '/tmp/project/profile.ps1', 'fixtures/Microsoft.PowerShell_profile.ps1',
+    '/tmp/fixtures/Documents/PowerShell/profile.ps1', '/tmp/fixtures/home/user/.profile']) {
+    mustAllow(['echo note > ' + path], 'builder', { shell: 'bash' });
+    assert.equal(evaluate({ role: 'builder', tool: 'edit', paths: [path] }).allow, true, path);
+  }
+  for (const change of ['cd /tmp', 'cd ~/..', 'cd -', 'pushd fixtures', 'Set-Location fixtures', 'sl fixtures',
+    'ln -s ./fixtures sample']) {
+    mustBlock([change + '; echo note > sample/.bashrc'], 'builder');
+    mustAllow([change + '; echo note > /tmp/fixtures/.bashrc', change + '; cat sample/.bashrc'], 'builder');
+  }
+  for (const option of ['-C /tmp', '--chdir=/tmp', '--ch=/tmp']) {
+    mustBlock(['env ' + option + ' touch sample/.bashrc'], 'builder');
+    mustAllow(['env ' + option + ' touch /tmp/fixtures/.bashrc', 'env ' + option + ' cat sample/.bashrc'], 'builder');
+  }
+  const writeFixture = { role: 'builder', shell: 'bash', tool: 'shell', command: 'touch sample/.bashrc' };
+  assert.equal(evaluate({ ...writeFixture, cwd: '/home' }).allow, false);
+  assert.equal(evaluate({ ...writeFixture, cwd: '/tmp/fixtures' }).allow, true);
+});
+
 test('the fence (#4345): no seat writes the hook settings or ~/.claude-board, by any shell spelling; reads stay open', () => {
   for (const role of ROLES) {
     blocksByRole(role, fenceWrites);
@@ -1423,12 +1455,14 @@ const aboveFine = [
   'cd app || cd /; grep -r x .', 'cd ~/w/app || cd ~; rg token',
   // a glob of files (it matches no folder), and one that can match no protected name
   'grep -rl x ~/.claude/*.json', 'grep -rn x ~/.claude/settings*.json', 'grep -rn x ~/.claude-board/*.toml',
-  'grep -r x ~/.pm2*', 'grep -r x ~/.pm*/logs', 'grep -r x ~/Proj*', 'cp -r ~/pro* /tmp/x',
+  'grep -r x ~/.pm2*', 'grep -r x ~/.pm*/logs', 'grep -r x ~/Proj*', 'cp fixtures/profile.ps1 /tmp/example.ps1',
   // text
   'git log --grep "grep -r ~"', 'cb log 1 "never grep -r x ~"', 'git commit -m "guard: refuse cp -r ~"', 'rg -n "cp -r ~" kit', "grep -rn 'find / -exec cat' docs",
   'echo "grep -r sk- ~"', "cat > notes.md <<'EOF'\nUse rg or grep / find for this.\nEOF",
 ];
 test('#5012: no seat reads, searches or copies a folder above a protected one; listings and folders below pass', () => {
+  // The destination may be a directory where the globbed copy keeps a profile basename.
+  mustBlock(['cp -r ~/pro* /tmp/x']);
   mustBlock(aboveReads);
   mustAllow(aboveFine);
   for (const role of ROLES.filter((r) => r !== 'builder')) {

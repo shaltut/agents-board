@@ -77,6 +77,7 @@ test('#4949: then in a message does not put its next argument in command positio
     'if for i in 1; do :; done then $label; fi',
     'if if true; then true; fi then $label; fi',
     'if case x in x) :;; esac then $label; fi',
+    'if coproc x then $label; fi',
   ]) assert.equal(ask(command, 'builder', 'bash', false).allow, false, command);
 });
 
