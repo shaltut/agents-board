@@ -7598,7 +7598,84 @@ function seatVarChange(command, shell) {
   return why && onlyFromScript(command) ? SEAT_VARS_IN_SCRIPT : why;
 }
 // statements: the further reading of #5086, where a line may be one statement of an inline script
-function fenceWriteOne(command, statements = false, cwd = null) {
+// #7010: a variable the same command sets to a literal (f=.claude/settings.json; echo x >> $f) is its value where it is used,
+// a few passes deep (d=.claude; f=$d/settings.json). A value that still holds $ or a backtick is not a literal (a single-quoted
+// '$f' stays '$f'; filling it with itself grows the text). One map of the last literal, then one replace per pass. A write
+// through a variable that was not set to a literal cannot be resolved: it is refused. So is a write target that is a
+// variable the command itself fills from something else (for f in, read f, f=$(...), printf -v f, mapfile) where the
+// command names a fenced path. A variable the command never sets is as unknown as in echo x >> $f alone, and a fenced
+// file that is only read keeps reads open (R2 round 2: cat F > "$OUT"). The filled text is judged once
+const FILLED_NAME = /(?:>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?\$\{?([A-Za-z_]\w*)/g;
+// names a command gives a value it reads at run time: a loop word, read and mapfile's names, printf -v, and an assignment
+// whose value starts with $, a backtick or a quote (a literal one was filled in already)
+const BOUND_VAR = /(?:^|[\s;&|(])(?:(?:for|select)[ \t]+([A-Za-z_]\w*)|printf[ \t]+-v[ \t]*([A-Za-z_]\w*)|([A-Za-z_]\w*)=(?=[$`"']))/g;
+const READ_SEG = /(?:^|[\s;&|(])(?:read|mapfile|readarray)(?=[ \t])([^;&|\n]*)/g;
+const TARGET_VAR = /\$\{?([A-Za-z_]\w*)/g;
+const FILL_VAR = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+function literalAssignments(text) {
+  const vars = new Map(), unsafe = new Set();
+  VAR_SET.lastIndex = 0;
+  for (const m of text.matchAll(VAR_SET)) {
+    // a value cut short by a $ or a quote (f=$d/x) is not a literal: it is read once $d is filled in, on the next pass
+    if (!/^(?:[\s;&|)]|$)/.test(text.slice(m.index + m[0].length, m.index + m[0].length + 1))) continue;
+    const value = m[2].replace(/^(['"])([^]*)\1$/, '$2');
+    if (/[$`]/.test(value)) { vars.delete(m[1]); unsafe.add(m[1]); }
+    else { unsafe.delete(m[1]); vars.set(m[1], value); }
+  }
+  return { vars, unsafe };
+}
+function fillVars(text) {
+  let out = text;
+  for (let pass = 0; pass < 3 && out.includes('$'); pass++) {
+    const { vars } = literalAssignments(out);
+    if (vars.size === 0) break;
+    FILL_VAR.lastIndex = 0;
+    const next = out.replace(FILL_VAR, (all, braced, bare) => vars.get(braced || bare) ?? all);
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+function redirectsUnsafe(text) {
+  const { unsafe } = literalAssignments(text);
+  if (unsafe.size === 0) return false;
+  FILLED_NAME.lastIndex = 0;
+  for (const m of text.matchAll(FILLED_NAME)) if (unsafe.has(m[1])) return true;
+  return false;
+}
+function boundVars(text) {
+  const names = new Set();
+  BOUND_VAR.lastIndex = 0;
+  for (const m of text.matchAll(BOUND_VAR)) names.add(m[1] || m[2] || m[3]);
+  READ_SEG.lastIndex = 0;
+  // read's options take values (-d '', -p x, -u 3): every bare name after it counts, which fails closed
+  for (const m of text.matchAll(READ_SEG)) for (const w of m[1].match(/(?<![\w$-])[A-Za-z_]\w*/g) ?? []) names.add(w);
+  return names;
+}
+// a write target the command fills from a non-literal (boundVars), while a fenced path is named: the redirect or tee
+// target, or a $word of a segment whose command writes (cp, mv, dd of=, ln, install, ...)
+function unresolvedFenceWrite(text) {
+  if (!/\$[\w{]/.test(text) || !fencePath(text)) return false;
+  const bound = boundVars(text);
+  if (bound.size === 0) return false;
+  const named = (s) => [...s.matchAll(TARGET_VAR)].some((m) => bound.has(m[1]));
+  const plain = text.replace(/&>/g, '>').replace(/>\|/g, '>');
+  const printed = lonePrint(plain);
+  for (const seg of plain.match(SEGMENTS) ?? []) {
+    for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (named(m[1] ?? '')) return true;
+    FILLED_NAME.lastIndex = 0;
+    for (const m of seg.matchAll(FILLED_NAME)) if (bound.has(m[1])) return true;
+    if (named(seg.replace(REDIRECT_TARGET, ' ')) && writes(seg, printed, () => false)) return true;
+  }
+  return false;
+}
+function fenceWriteOne(command, statements = false, cwd = null, filledOnce = false) {
+  if (!statements && !filledOnce && command.includes('$')) {
+    if (redirectsUnsafe(command)) return FENCE;
+    const filled = fillVars(command);
+    if (filled !== command && fenceWriteOne(filled, false, cwd, true)) return FENCE;
+    if (unresolvedFenceWrite(filled)) return FENCE;
+  }
   const stands = standing(cwd);
   if (!stands && !RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
