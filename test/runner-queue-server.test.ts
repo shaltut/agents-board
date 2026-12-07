@@ -81,6 +81,26 @@ test('managing the queue from the web is Ahmed\'s: another admin gets 403 before
   assert.equal(retry.status, 200, await retry.clone().text());
 });
 
+test('#6903: a supervisor view change reaches open pages as a view event (never a change event, which an older page reads as everything)', async () => {
+  await setup();
+  const res = await app.request('/api/stream');
+  const reader = res.body!.getReader();
+  const seen: string[] = [];
+  const pump = (async () => {
+    const dec = new TextDecoder();
+    for (;;) { const { value, done } = await reader.read(); if (done) break; seen.push(dec.decode(value)); }
+  })();
+  const text = () => seen.join('');
+  for (let i = 0; i < 100 && !text().includes('event: hello'); i++) await new Promise((r) => setTimeout(r, 20));
+  const sql = postgres(TEST_URL, { onnotice: () => {} }); clients.push(sql);
+  await sql`select pg_notify('cb_view', 'demo')`;
+  for (let i = 0; i < 100 && !text().includes('event: view'); i++) await new Promise((r) => setTimeout(r, 30));
+  assert.match(text(), /event: view\ndata: supervisor_view/);
+  assert.ok(!/event: change\ndata: supervisor_view/.test(text()));
+  await reader.cancel();
+  await pump.catch(() => {});
+});
+
 test('a job change reaches open pages as one queue event a second, under its own name (never a change event)', async () => {
   await setup();
   const res = await app.request('/api/stream');

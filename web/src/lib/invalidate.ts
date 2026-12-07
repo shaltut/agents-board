@@ -27,6 +27,8 @@ export const TABLE_KEYS: Record<string, string[]> = {
   memories: ['memories'],
   // the Runners page (#4527): the stream's own queue event (channel cb_queue), never a change event; a hidden tab waits
   jobs: ['runners'],
+  // #6903: the Supervisor section (its own stream event, view, sent only when what it shows changes)
+  supervisor_view: ['supervisor-view'],
 }
 
 /** The query keys to re-fetch for a batch of changed tables, or 'all' ('listen' = the stream reconnected). */
