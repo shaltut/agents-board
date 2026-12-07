@@ -6901,29 +6901,56 @@ function seatVarChange(command, shell) {
 }
 // statements: the further reading of #5086, where a line may be one statement of an inline script
 // #7010: a variable the same command sets to a literal (f=.claude/settings.json; echo x >> $f) is its value where it is used,
-// a few passes deep (d=.claude; f=$d/settings.json). A write target filled from a variable the command does not set cannot be
-// resolved: where the command names a fenced path anywhere, it is refused (fail closed)
-const VAR_NAMED = (name) => new RegExp(String.raw`\$(?:\{${name}\}|${name}(?!\w))`, 'g');
+// a few passes deep (d=.claude; f=$d/settings.json). A value that still holds $ or a backtick is not a literal (a single-quoted
+// '$f' stays '$f'; filling it with itself grows the text). One map of the last literal, then one replace per pass. A write
+// through a variable that was not set to a literal cannot be resolved: it is refused, and so is any writer target still
+// holding a $ where the command names a fenced path. The filled text is judged once
 const FILLED_TARGET = /(?:>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?\$[\w{]/;
+const FILLED_NAME = /(?:>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?\$\{?([A-Za-z_]\w*)/g;
+const FILL_VAR = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+function literalAssignments(text) {
+  const vars = new Map(), unsafe = new Set();
+  VAR_SET.lastIndex = 0;
+  for (const m of text.matchAll(VAR_SET)) {
+    // a value cut short by a $ or a quote (f=$d/x) is not a literal: it is read once $d is filled in, on the next pass
+    if (!/^(?:[\s;&|)]|$)/.test(text.slice(m.index + m[0].length, m.index + m[0].length + 1))) continue;
+    const value = m[2].replace(/^(['"])([^]*)\1$/, '$2');
+    if (/[$`]/.test(value)) { vars.delete(m[1]); unsafe.add(m[1]); }
+    else { unsafe.delete(m[1]); vars.set(m[1], value); }
+  }
+  return { vars, unsafe };
+}
 function fillVars(text) {
   let out = text;
   for (let pass = 0; pass < 3 && out.includes('$'); pass++) {
-    let next = out;
-    for (const m of out.matchAll(VAR_SET)) {
-      // a value cut short by a $ or a quote (f=$d/x) is not a literal: it is read once $d is filled in, on the next pass
-      if (!/^(?:[\s;&|)]|$)/.test(out.slice(m.index + m[0].length, m.index + m[0].length + 1))) continue;
-      next = next.replace(VAR_NAMED(m[1]), () => m[2].replace(/^(['"])([^]*)\1$/, '$2'));
-    }
+    const { vars } = literalAssignments(out);
+    if (vars.size === 0) break;
+    FILL_VAR.lastIndex = 0;
+    const next = out.replace(FILL_VAR, (all, braced, bare) => vars.get(braced || bare) ?? all);
     if (next === out) break;
     out = next;
   }
   return out;
 }
-function fenceWriteOne(command, statements = false, cwd = null) {
-  if (!statements && command.includes('$')) {
+function redirectsUnsafe(text) {
+  const { unsafe } = literalAssignments(text);
+  if (unsafe.size === 0) return false;
+  FILLED_NAME.lastIndex = 0;
+  for (const m of text.matchAll(FILLED_NAME)) if (unsafe.has(m[1])) return true;
+  return false;
+}
+// a $ the fill could not resolve, in a segment that writes, while a fenced path is named anywhere in the command
+function unresolvedFenceWrite(text) {
+  if (!/\$[\w{]/.test(text) || !fencePath(text)) return false;
+  const printed = lonePrint(text);
+  return (text.match(SEGMENTS) ?? []).some((seg) => /\$[\w{]/.test(seg) && writes(seg, printed, () => false));
+}
+function fenceWriteOne(command, statements = false, cwd = null, filledOnce = false) {
+  if (!statements && !filledOnce && command.includes('$')) {
+    if (redirectsUnsafe(command)) return FENCE;
     const filled = fillVars(command);
-    if (filled !== command && fenceWriteOne(filled, false, cwd)) return FENCE;
-    if (FILLED_TARGET.test(filled) && fencePath(filled)) return FENCE;
+    if (filled !== command && fenceWriteOne(filled, false, cwd, true)) return FENCE;
+    if ((FILLED_TARGET.test(filled) && fencePath(filled)) || unresolvedFenceWrite(filled)) return FENCE;
   }
   const stands = standing(cwd);
   if (!stands && !RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
