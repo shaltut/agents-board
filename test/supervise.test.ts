@@ -1695,7 +1695,11 @@ test('#6902: a restarted supervisor does not retry a start that failed minutes a
   h.live.clear();
   const out = await tick(deps(sup, h.run, { now: Date.now() + 60_000 })); // a fresh memory: a new supervisor process
   assert.equal(h.calls.filter((c) => c.args[1] === 'start' && c.args[2] === 'sv-b1-macbook').length, 1, out.join('\n'));
-  assert.ok('sv-B1@macbook' in (await viewOf(sql)).view.memory.failedAt); // B2 took the card instead
+  const [row] = await sql`select view from cb.supervisor_view where project = 'sv'`;
+  assert.ok('sv-B1@macbook' in row.view.memory.failedAt); // B2 took the card instead
+  // the memory names seats of every project the supervisor runs: the web's read of the view never carries it
+  const v = (await viewOf(sql)).view;
+  assert.ok(v.why && !('memory' in v), JSON.stringify(v));
 });
 
 test('#6902: a restarted supervisor does not refuse the same restart again', async () => {
