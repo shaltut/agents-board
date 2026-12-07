@@ -8956,8 +8956,9 @@ const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
 // #6951: a quoted run as bash pairs it; one left open runs to the end (the closing quote optional), so no quote restarts a scan
 const DQ_OR_SQ = /'[^']*'?|"(?:\\[\s\S]|[^"\\])*"?/g;
 // #7004: bash ends a backtick substitution at the next unescaped backtick, whatever quote is open inside it: in a `'` b the
-// substitution fails on its lone quote and the line still runs, as do the lines after. Read with each such body (one holding a
-// quote, outside single quotes) blanked, so a quote in it no longer pairs with one on a later line. One pass: linear
+// substitution fails on its lone quote and the line still runs, as do the lines after. Read with each such substitution (one
+// holding a quote, outside single quotes) spelled as a plain word of its length, so a quote in it no longer pairs with one on a
+// later line. A word, not an empty substitution: that reads as a name the shell fills in (#6622, #5161 rows). One pass: linear
 function bashBackticksBlanked(text) {
   let out = '', from = 0, q = '';
   for (let i = 0; i < text.length; i++) {
@@ -8968,7 +8969,7 @@ function bashBackticksBlanked(text) {
       let j = i + 1;
       while (j < text.length && text[j] !== '\x60') j += text[j] === '\\' ? 2 : 1;
       if (j >= text.length) break; // never closed: bash refuses the line
-      if (/['"]/.test(text.slice(i + 1, j))) { out += text.slice(from, i + 1) + text.slice(i + 1, j).replace(/[^\n]/g, ' '); from = j; }
+      if (/['"]/.test(text.slice(i + 1, j))) { out += text.slice(from, i) + text.slice(i, j + 1).replace(/[^\n]/g, '_'); from = j + 1; }
       i = j;
       continue;
     }
