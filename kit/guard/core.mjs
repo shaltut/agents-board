@@ -5352,6 +5352,211 @@ function fedPayloads(command) {
   }
   return out;
 }
+// #6629: a script body (a heredoc or a -c / -e string) whose code can start a process hands its strings to a shell or to a
+// program: os.system("git push -f origin feat"), subprocess.run(["git", "push", "-f"]), execSync(`...`), perl's system LIST.
+// No list of call names is kept (spawn, execFile, IO.popen, Deno.Command, getattr ...: too many spellings): every string
+// literal in such a command is judged as a typed command instead, by every rule, as a fed payload is. A literal is read
+// with its escapes decoded too (\x2d, -, octal), strings joined by +, . or .. (or set side by side) as one, and a
+// list or argument list of literals (["git", "push"], system("git", "push")) as one command of quoted words. An
+// interpolation (f"{g}", ${g}, #{g}) reads as a filled word, $X, so the filled-program rule sees it. Each literal is read
+// again for the literals inside it (a -c string holds the code's own), a few levels down. The text is read whole and one
+// line at a time, so a quote in a comment that pairs wrongly in one reading is right in the other.
+// shortcut: a string the code computes (chr, base64, a name built at run time, getattr(os, "sys" + "tem")) is not read,
+// nor a script file (python3 x.py) or code fed on a pipe; the danger is the literal command, which these readings catch.
+// Upgrade to a real parse per language if a seat is seen building commands to get past this.
+const SCRIPT_LANG = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*|ipython[\d.]*|node|nodejs|deno|bun|ruby|perl|php|lua|luajit|rscript|julia|osascript)(?:\.exe)?(?![\w.\\/-])/i;
+const PY_WORD = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*)(?:\.exe)?(?![\w.\\/-])/i;
+// a python -c string, as bash or PowerShell quotes it (other options may come first)
+const PY_C_ARG = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*)(?:\.exe)?["']?(?:[ \t]+-[A-Za-z0-9]+)*?[ \t]+-[A-Za-z]*c[ \t]*(\x22(?:[^\x22\\\x60]|[\\\x60][\s\S])*\x22|\x27[^\x27]*\x27)/gi;
+// Python code that can start no process (the test #6375's skip of a body as data uses too): the statements (cut at ; and line
+// ends) that import come before every other one (an import word anywhere else, if x: import y or inside a string, counts as a
+// late import), every import is of a module below, and no word reaches another module or code (os, also as pathlib.os;
+// sys.modules; a dunder; getattr; eval; a frame's f_builtins ...). sys only as a plain import sys, and only its argv, exit and
+// standard streams. help() and license() start a pager. A coding cookie or a byte order mark: python decodes the source by it
+// (UTF-7 spells import os as +AGkAbQBwAG8AcgB0ACAAbwBz-), so it counts as able. Node, deno, bun, ruby, perl and the rest are
+// always able: JS reaches Function by too many spellings for a list of words to hold.
+// (main's #6375 pyRunsNothing is the same check, with its review C2 rule for characters outside printable ASCII)
+const pyStartsNothing = (code) => pyRunsNothing(code);
+// whether the command's scripts may start a process: any script language but python does; python does unless every python
+// body found (each heredoc whose header names python and no other language, each -c string) starts nothing. A command that names
+// python but none of whose bodies are found is held able: its code is somewhere the guard did not place
+// every python word of a header (python3 - <<'PY': the delimiter PY is no second language)
+const PY_WORDS = new RegExp(PY_WORD.source, 'gi');
+function scriptsMayStart(text) {
+  const bodies = [];
+  let other = false;
+  replaceHeredocs(text, (all, line, id) => {
+    if (SCRIPT_LANG.test(line.replace(PY_WORDS, ' '))) other = true;
+    else if (PY_WORD.test(line)) bodies.push(all.slice(line.length + 1, Math.max(line.length + 1, all.length - id.length)));
+    return all;
+  });
+  if (other || SCRIPT_LANG.test(text.replace(new RegExp(PY_WORD.source, 'gi'), ' '))) return true;
+  // the whole text too: a body cut wrongly from a quoting the guard misreads must not pass for one that starts nothing
+  // (an import line's own names are checked by pyStartsNothing: import pathlib, sys names sys as a module, not its reach)
+  if (PY_REACH.test(text.replace(/^[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])[^\n;]*/gm, '')) || PY_COOKIE.test(text)) return true;
+  for (const m of text.matchAll(PY_C_ARG)) bodies.push(m[1].slice(1, -1).replace(/[\\\x60](?=[\x22\\\x60$])/g, ''));
+  // an unquoted heredoc whose body the reader above does not follow (a quote in the body): #6375's scriptBody takes it when the
+  // body holds no $( or backtick, so the shell fills in nothing that runs
+  if (!bodies.length) {
+    const split = scriptBody(text, true);
+    if (split && PY_WORD.test(split.header) && !SCRIPT_LANG.test(split.header.replace(PY_WORDS, ' '))) bodies.push(split.body);
+  }
+  return bodies.length === 0 || !bodies.every(pyStartsNothing);
+}
+const SCRIPT_UNREADABLE = 'a script here can start a process and holds more strings than the guard reads, so it cannot see the commands it may run: write the command out, or split the script';
+// strings in all (each is short work: the room bounds their text), and strings judged one by one: those with a quote, a
+// backslash, a here-document, a substitution or an open bracket, which could carry into a neighbour. The rest cannot, and are
+// judged together as the lines of one text (a 200-line edit script holds some 600)
+const SCRIPT_STRINGS_MAX = 20000;
+const SCRIPT_ALONE_MAX = 512;
+const STANDS_ALONE = (s) => !/[\x22\x27\x60\\\n]|<<|\$\(/.test(s) && (s.match(/\(/g)?.length ?? 0) === (s.match(/\)/g)?.length ?? 0)
+  && (s.match(/\{/g)?.length ?? 0) === (s.match(/\}/g)?.length ?? 0);
+// one opening quote: perhaps a python prefix (r, b, f, u and pairs), then a triple or single quote, or a backtick. A quote right
+// after a word opens too (ruby and perl take system"..." and system'...')
+const LITERAL_OPEN = /(?:(?<![A-Za-z0-9_])([rRbBuUfF]{1,2}))?(\x22\x22\x22|\x27\x27\x27|\x22|\x27|\x60)/g;
+// printf's escapes (#4859), and JS's \u{...}
+const codeEscapes = (s) => decodeEscapes(s.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_all, h) => `\\U${h.padStart(8, '0')}`));
+// an interpolation is a word the shell fills in, as far as the rules go
+const INTERPOLATION = /\$\{[^}\n]{0,200}\}|#\{[^}\n]{0,200}\}/g;
+const F_FIELD = /\{[^{}\n]{0,200}\}/g;
+// a format's fields ("git push {} origin x".format("-f"), "%s push" % g) read as filled words too
+const FORMAT_FIELD = /\{[^{}\n]{0,200}\}|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
+const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
+// perl's and ruby's quote operators (q qq qx qw, %q %Q %w %x %(...)): no quote character marks them
+const QUOTE_OP = /(?<![\w$@%&])(?:qq|qx|qw|q|%[qQwWxi]?)[ \t]*([(\[{<\/|!#])/g;
+const QUOTE_CLOSE = { '(': ')', '[': ']', '{': '}', '<': '>' };
+const STRING_HEREDOC = /<<(?:[~-]|<[ \t]*)?(\x22|\x27|\x60)?([A-Za-z_]\w*)\1?/g;
+// a code flag right before a quote: python -c, node -e/-p/--eval, perl -e/-pe/-E, ruby -e, php -r, pwsh -Command
+const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[ \t]+$/i;
+// a script language as a program: the word starts a command (after a separator, an opening quote or a wrapper word such as
+// env, sudo or xargs and their options), not a word of a message (cb log 1 "pkill node")
+const SCRIPT_LANG_ALL = new RegExp(SCRIPT_LANG.source, 'gi');
+const LANG_WRAPPER = /^(?:sudo|exec|env|time|nice|nohup|command|xargs|-\S*|[A-Za-z_]\w*=\S*)$/;
+function scriptLangAt(text) {
+  for (const m of text.matchAll(SCRIPT_LANG_ALL)) {
+    let k = m.index;
+    if (k && /[\\/]/.test(text[k - 1])) {
+      // A quoted executable path may contain spaces. A path too long to place is conservatively read as a program.
+      if (/["']/.test(text[k + m[0].length] ?? '')) return true;
+      const limit = Math.max(0, k - 4096);
+      while (k > limit && !/[\s;&|(){}\x60\x22\x27=]/.test(text[k - 1])) k--;
+      if (limit && k === limit) return true;
+    }
+    for (let hops = 0; hops < 8; hops++) {
+      while (k > 0 && (text[k - 1] === ' ' || text[k - 1] === '\t')) k--;
+      if (k === 0 || /[;&|(){}\n\x60\x22\x27=]/.test(text[k - 1])) return true;
+      let w = k;
+      while (w > 0 && !/\s/.test(text[w - 1])) w--;
+      const wrapper = text.slice(w, k);
+      if (!LANG_WRAPPER.test(wrapper) && cmdName(wrapper) !== 'env') break;
+      k = w;
+    }
+  }
+  return false;
+}
+// The strings of one reading of the text: each literal as a string (raw and decoded), each run joined by + . .. or nothing, and
+// each comma list of them as a command of quoted words. Calls itself on each string, depth levels down; room bounds the work.
+// line: the reading is one line, whose strings are also read joined by blanks (os.system("git push" + chr(32) + "-f ..."))
+function scriptStringsOf(text, depth, out, room, line = false) {
+  room.left -= text.length;
+  if (room.left < 0) return false;
+  const groups = []; // a list: { strings: [..] } per comma-separated run
+  const execPaths = new Set();
+  for (const m of text.matchAll(/\b(?:exec[lv]p?e?\s*\(|spawn[lv]p?e?\s*\(\s*[\w.]+\s*,|(?:exec|system)\s*\{)\s*(?=["'])/g)) {
+    execPaths.add(m.index + m[0].length);
+  }
+  // each operator's text runs to its closing mark (pairs nest); the next one is looked for after it, so the walk stays linear
+  for (let m, after = 0; (QUOTE_OP.lastIndex = after), (m = QUOTE_OP.exec(text)); ) {
+    const open = m[1], shut = QUOTE_CLOSE[open] ?? open, from = m.index + m[0].length;
+    let to = from;
+    for (let nest = 0; to < text.length; to++) {
+      if (text[to] === '\\') { to++; continue; }
+      if (text[to] === shut && nest-- === 0) break;
+      if (open !== shut && text[to] === open) nest++;
+    }
+    const raw = text.slice(from, to).replace(INTERPOLATION, '$X');
+    groups.push({ raw, decoded: codeEscapes(raw) });
+    after = Math.min(text.length, to + 1);
+  }
+  // inside a string (a -c / -e code argument), a here-document of the code (ruby <<~C, perl <<"C", php <<<EOT): its lines are
+  // a string. Not at the top, where << is the shell's own here-document, the script itself. room bounds the scans
+  if (depth < 3) for (const m of text.matchAll(STRING_HEREDOC)) {
+    const start = text.indexOf('\n', m.index);
+    if (start < 0) continue;
+    const rest = text.slice(start + 1);
+    room.left -= rest.length;
+    if (room.left < 0) return false;
+    const at = rest.search(new RegExp(String.raw`^[ \t]*${m[2]}\b`, 'm'));
+    const raw = (at < 0 ? rest : rest.slice(0, at)).replace(INTERPOLATION, '$X');
+    groups.push({ raw, decoded: codeEscapes(raw) });
+  }
+  let list = [], run = null, end = -1;
+  const close = () => {
+    if (run) list.push(run);
+    run = null;
+    if (list.length > 1) {
+      if (!list.some((r) => r.repeatsPath)) out.add(list.map((r) => shellWord(r.decoded)).join(' '));
+      if (list.some((r) => r.argvZero)) out.add(list.filter((r) => !r.argvZero).map((r) => shellWord(r.decoded)).join(' '));
+    }
+    for (const r of list) groups.push(r);
+    list = [];
+  };
+  LITERAL_OPEN.lastIndex = 0;
+  for (let m; (m = LITERAL_OPEN.exec(text)); ) {
+    const [, prefix = '', quote] = m, from = m.index + m[0].length;
+    let to;
+    if (quote.length === 3) to = text.indexOf(quote, from);
+    else for (to = from; to < text.length && text[to] !== quote; to++) if (text[to] === '\\') to++;
+    if (to < 0 || to >= text.length) to = text.length; // never closed: the rest is its text
+    let raw = text.slice(from, to);
+    if (/f/i.test(prefix)) raw = raw.replace(F_FIELD, '$X');
+    raw = raw.replace(INTERPOLATION, '$X');
+    const decoded = codeEscapes(raw); // a raw string's text is raw itself, read too
+    const gap = end < 0 ? null : text.slice(end, m.index);
+    // the code argument itself (python -c '...', node -e "..."): the script, whose own strings are read, not a string of it
+    if (!prefix && CODE_FLAG_BEFORE.test(text.slice(Math.max(0, m.index - 24), m.index))) {
+      close();
+      groups.push({ raw, decoded, code: true });
+    } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
+    else if (run?.execPath && /^\s*(?:,\s*[[(]?|})\s*$/.test(gap)) {
+      // The name can also denote a user function that consumes every argument. Keep both readings for a distinct argv[0].
+      list.push(run);
+      run = { raw, decoded, argvZero: true, repeatsPath: decoded === run.decoded };
+    }
+    else {
+      // one comma, with brackets around it: the same argument list (execFileSync("git", ["push", "-f"]))
+      if (gap === null || !/^[\s[\]()]*,[\s[\]()]*$/.test(gap)) close();
+      else if (run) list.push(run);
+      run = { raw, decoded, execPath: execPaths.has(m.index) };
+    }
+    end = Math.min(text.length, to + quote.length);
+    LITERAL_OPEN.lastIndex = end;
+    if (out.size > SCRIPT_STRINGS_MAX) return false;
+  }
+  close();
+  if (line && groups.filter((g) => !g.code).length > 1) out.add(groups.filter((g) => !g.code).map((g) => g.decoded).join(' '));
+  for (const g of groups) {
+    if (!g.code) for (const s of new Set([g.raw, g.decoded, g.decoded.replace(FORMAT_FIELD, '$X')])) if (/\S/.test(s)) out.add(s);
+    // the strings inside it, once: from the decoded text, which holds what the raw one does
+    // (a code argument always: its quote operators and here-documents hold strings with no quote character)
+    if (depth > 0 && (g.code || /[\x22\x27\x60]|<</.test(g.decoded)) && !scriptStringsOf(g.decoded, depth - 1, out, room)) return false;
+    if (out.size > SCRIPT_STRINGS_MAX) return false;
+  }
+  return true;
+}
+// the strings a command's scripts may hand to a shell, each to be judged as typed; [] when the command runs no script that can
+// start a process; null when there are too many to judge
+function scriptPayloads(command, shell) {
+  // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
+  if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
+  const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
+  if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
+  const out = new Set(), room = { left: 16 * text.length + 4000 };
+  if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'))) return null;
+  if (text.includes('\n')) for (const r of text.split('\n')) if (!scriptStringsOf(r, 3, out, room, true)) return null;
+  out.delete(text);
+  return [...out];
+}
 // flat: the second reading. It follows the same strings as the first, since after a lost quote count only it sees them.
 // A string it follows gets the second reading only, so the readings never multiply from one level to the next
 function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
@@ -9923,7 +10128,7 @@ function evaluateOne(req) {
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
-      const judge = (command, depth) => {
+      const judge = (command, depth, fromScript = false) => {
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
       const spellings = readings(command, shell, shell !== 'bash').flatMap((r) => unredirected(r)); // #4776, #4803
@@ -9977,6 +10182,21 @@ function evaluateOne(req) {
         if (--budget.left < 0) return block('input', FED_TOO_DEEP);
         const why = judge(payload, depth + 1);
         if (why) return why;
+      }
+      // #6629: the strings a script that can start a process may hand to a shell. They are read a few levels down already, so a
+      // string is judged without reading its own strings again
+      if (fromScript) return null;
+      const scripted = scriptPayloads(command, shell);
+      if (scripted === null) return block('input', SCRIPT_UNREADABLE);
+      const alone = scripted.filter((s) => !STANDS_ALONE(s));
+      if (alone.length > SCRIPT_ALONE_MAX) return block('input', SCRIPT_UNREADABLE);
+      const lines = scripted.filter(STANDS_ALONE);
+      for (const payload of lines.length ? [...alone, lines.join('\n')] : alone) {
+        const why = judge(payload, depth + 1, true);
+        if (!why) continue;
+        // the string itself, or the one line of the joined text that is refused alone (only on the way to a refusal)
+        const named = alone.includes(payload) ? payload : lines.find((l) => judge(l, depth + 1, true)) ?? payload;
+        return { ...why, reason: `${why.reason} (a string the script here may hand to a shell: ${JSON.stringify(named.slice(0, 80))})` };
       }
       return null;
       };
