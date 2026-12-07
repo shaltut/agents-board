@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { BookMarked, CalendarClock, Columns3, Gauge, History, ListOrdered, MessagesSquare, Milestone, Radio, Server, Settings, Target, Users, type LucideIcon } from 'lucide-react'
+import { BookMarked, CalendarClock, FileText, Columns3, Gauge, History, ListOrdered, MessagesSquare, Milestone, Radio, Server, Settings, Target, Users, type LucideIcon } from 'lucide-react'
 
-export type View = 'today' | 'board' | 'backlog' | 'sessions' | 'huddles' | 'history' | 'people' | 'epics' | 'memory' | 'goals' | 'runners' | 'usage' | 'settings' | 'questions'
+export type View = 'today' | 'board' | 'backlog' | 'sessions' | 'huddles' | 'history' | 'people' | 'epics' | 'memory' | 'goals' | 'runners' | 'usage' | 'settings' | 'questions' | 'pages'
 
 export type Group = 'work' | 'team' | 'knowledge' | 'machines' | 'settings'
 export const GROUPS: readonly { id: Group; label: string }[] = [
@@ -26,6 +26,8 @@ export const PAGES: readonly Page[] = [
   { view: 'huddles', label: 'Huddles', icon: MessagesSquare, group: 'team', digit: '5', g: 'h' },
   { view: 'people', label: 'Users', icon: Users, group: 'team', digit: '7', g: 'u' },
   { view: 'memory', label: 'Memory', icon: BookMarked, group: 'knowledge', digit: '9', g: 'm' },
+  // every card design page and area page (#6858); d for docs (p is Projects)
+  { view: 'pages', label: 'Pages', icon: FileText, group: 'knowledge', g: 'd' },
   { view: 'history', label: 'History', icon: History, group: 'knowledge', digit: '6', g: 'y' }, // h is Huddles
   { view: 'runners', label: 'Runners', icon: Server, group: 'machines', g: 'r' },
   { view: 'usage', label: 'Usage', icon: Gauge, group: 'machines', g: 'a', owner: true }, // u is Users, s Sessions
@@ -54,18 +56,18 @@ export function navGroups(pages: readonly Page[], view: View) {
   }).filter((g) => g.pages.length > 0)
 }
 
-/** Open a page fresh: no task panel, session, huddle, epic or goal carried over from the last one. */
-export const openPage = (view: View) => go({ view, task: undefined, actor: undefined, huddle: undefined, epic: undefined, goal: undefined })
+/** Open a page fresh: no task panel, session, huddle, epic, goal or page carried over from the last one. */
+export const openPage = (view: View) => go({ view, task: undefined, actor: undefined, huddle: undefined, epic: undefined, goal: undefined, page: undefined })
 
-export interface Route { view: View; project?: string; task?: number; tag?: string; type?: string; actor?: string; huddle?: number; epic?: number; goal?: number }
+export interface Route { view: View; project?: string; task?: number; tag?: string; type?: string; actor?: string; huddle?: number; epic?: number; goal?: number; page?: string }
 
-/** Hash routes: #/board?p=<project>&t=<task id>&g=<tag>&k=<type>, #/epics?e=<epic id>, #/goals?goal=<goal id>. The task panel opens over whatever view is showing. */
+/** Hash routes: #/board?p=<project>&t=<task id>&g=<tag>&k=<type>, #/epics?e=<epic id>, #/goals?goal=<goal id>, #/pages?pg=<card id or area:name>. The task panel opens over whatever view is showing. */
 export function parse(hash = location.hash): Route {
   const [path, query = ''] = hash.replace(/^#\/?/, '').split('?')
   const p = new URLSearchParams(query)
   const view = (path === 'questions' || PAGES.some((p) => p.view === path) ? path : 'today') as View
   const t = Number(p.get('t'))
-  return { view, project: p.get('p') || undefined, task: t > 0 ? t : undefined, tag: p.get('g') || undefined, type: p.get('k') || undefined, actor: p.get('a') || undefined, huddle: Number(p.get('h')) || undefined, epic: Number(p.get('e')) || undefined, goal: Number(p.get('goal')) || undefined }
+  return { view, project: p.get('p') || undefined, task: t > 0 ? t : undefined, tag: p.get('g') || undefined, type: p.get('k') || undefined, actor: p.get('a') || undefined, huddle: Number(p.get('h')) || undefined, epic: Number(p.get('e')) || undefined, goal: Number(p.get('goal')) || undefined, page: p.get('pg') || undefined }
 }
 
 export function href(r: Route) {
@@ -78,6 +80,7 @@ export function href(r: Route) {
   if (r.huddle) p.set('h', String(r.huddle))
   if (r.epic) p.set('e', String(r.epic))
   if (r.goal) p.set('goal', String(r.goal))
+  if (r.page) p.set('pg', r.page) // the Pages page's open page: a card id, or area:<name> (#6858)
   const s = p.toString()
   return `#/${r.view}${s ? `?${s}` : ''}`
 }

@@ -1612,3 +1612,40 @@ test('#6857 review: closing off still lets a seat on an old model restart (a res
   assert.ok(has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
   assert.deepEqual((await events(sql, 'restart')).map((e) => e.summary), ['restart sv-B1@macbook (opus to sonnet)']);
 });
+
+// #6857 slice 2: every tick writes the project's view; paused plans and shows but acts on nothing
+const viewOf = async (sql: any) => (await sql`select cb.supervisor_view_of('sv') as r`)[0].r;
+
+test('#6857: a tick writes what it planned and why into the project view', async () => {
+  const { sql, sup } = await setup();
+  await card(sql); await card(sql); await card(sql); await card(sql);
+  const h = fakeHerdr();
+  await tick(deps(sup, h.run));
+  const v = await viewOf(sql);
+  assert.equal(v.stale, false);
+  assert.equal(v.view.paused, false);
+  assert.deepEqual(v.view.planned, ['start sv-B1@macbook', 'start sv-B2@macbook'], JSON.stringify(v.view));
+  assert.deepEqual(v.view.groups.find((g: any) => g.role === 'builder'), { role: 'builder', repo: 'main', waiting: 4, live: 0, idle: 0, seats: 2 });
+  assert.ok(v.view.why.some((w: any) => w.what === 'start' && w.why === '2 cards wait beyond the 2 seats the squad allows'), JSON.stringify(v.view.why));
+});
+
+test('#6857: a paused project is planned and shown, never acted on', async () => {
+  const { sql, sup } = await setup();
+  await sql`select cb.supervisor_rule_set('sv', 'paused', 'true'::jsonb, 'ahmed')`;
+  await card(sql);
+  const h = fakeHerdr();
+  const out = await tick(deps(sup, h.run));
+  assert.ok(!h.calls.some((c) => c.args[0] === 'agent' && c.args[1] === 'start'), out.join('\n'));
+  assert.ok(out.includes('sv: paused: would start sv-B1@macbook'), out.join('\n'));
+  assert.equal((await events(sql, 'start')).length, 0);
+  const v = await viewOf(sql);
+  assert.equal(v.view.paused, true);
+  assert.deepEqual(v.view.planned, ['start sv-B1@macbook']);
+});
+
+test('#6857: a dry run writes no view', async () => {
+  const { sql, sup } = await setup();
+  await card(sql);
+  await tick(deps(sup, fakeHerdr().run, { dryRun: true }));
+  assert.equal((await viewOf(sql)).view, null);
+});

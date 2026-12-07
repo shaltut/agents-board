@@ -158,6 +158,11 @@ test('All projects reads (Board, Backlog, Today, Sessions) leave a disabled or a
   const projects = await get('/api/projects');
   const cedar = projects.find((p: any) => p.slug === 'cedar');
   assert.deepEqual([cedar.in_progress_count, cedar.seats_live], [1, 1], 'the row counts');
+  // #6853: the Supervisor column and the settings strip read the squad's switch as saved, and automatic backup
+  assert.deepEqual([cedar.supervised, cedar.auto_backup], [false, false], 'no squad: both off');
+  await sql`update cb.projects set squad = '{"supervise": true}'::jsonb, auto_backup = true where slug = 'atlas'`;
+  const atlas = (await get('/api/projects')).find((p: any) => p.slug === 'atlas');
+  assert.deepEqual([atlas.supervised, atlas.auto_backup], [true, true], 'the saved switches');
 
   await sql`select cb.project_state('cedar', 'disabled', 'ahmed'), cb.project_state('oldpilot', 'disabled', 'ahmed'), cb.project_state('oldpilot', 'archived', 'ahmed')`;
   assert.deepEqual((await get('/api/tasks?live=1')).map((t: any) => t.project), ['atlas'], 'Board and Backlog, all projects');

@@ -862,9 +862,13 @@ Set up, once, on the PC:
      Docker Desktop starts (it copies them to the VM's reserved ports then), so one added later protects nothing there
      until Docker Desktop restarts. Check the VM's view with
      `docker run --rm --network host redis:7 cat /proc/sys/net/ipv4/ip_local_port_range /proc/sys/net/ipv4/ip_local_reserved_ports`.
-   - With `dbLanes` above 1, `laneEnv` names those env values. Every DB recipe must set each of them with `{lane}`,
-     and all DB recipes must write each one the same way, so lane n is one stack whichever recipe runs in it. The
-     runner refuses to start otherwise.
+   - With `dbLanes` above 1, `laneEnv` names those env values. Every DB recipe must set each of them with `{lane}`.
+     Recipes may write them differently (#6883: a long-lived template-database lane beside the per-job compose lanes),
+     but every value must be its own: a stack name or host port may come from one lane number only (two recipes writing
+     the same value for the same lane is fine: one job holds a lane), and a host port is never two values' or two
+     lanes'. A template lane keeps its ports while another recipe's job runs in the same lane number, so write
+     different ports for it. A lane whose port any DB recipe cannot bind (a Windows excluded port range) is set aside
+     for all of them. The runner refuses to start otherwise, naming both values.
    - A DB recipe's first step brings its test stack up (#4710). The runner starts its stacks 30 s apart (the board's
      `cb.runners.stack_gap_set`, 0-300 s, read at the runner's start; no page control yet), because Postgres containers
      that initialise together miss compose's health deadline (27 Nov: 9 lanes claimed at once after a restart all died
