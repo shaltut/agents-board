@@ -6463,6 +6463,30 @@ const MAX_LAYERS = 8;
 const SHELLISH = /^(?:bash|sh|zsh|dash|ksh|ash|busybox|su|pwsh|powershell|cmd|eval|iex|invoke-expression|xargs|ssh|sudo|env|exec|nohup|time|timeout|stdbuf|watch|script|flock)(?:\.exe|\.cmd)?$/i;
 const PS_SHELL = /^(?:pwsh|powershell)(?:\.exe)?$/i;
 const EVALS = /^(?:eval|iex|invoke-expression)$/i;
+const ARG_CODE_SHELLS = new Set([...SHELL_PLAIN, 'pwsh', 'powershell', 'eval', 'iex', 'invoke-expression']);
+const ARG_VALUE = /\$\{?(?:\d|[@*]|args\b)/i;
+const ARG_CODE = 'a shell argument supplies executable code: use a fixed script and pass the arguments to it as data';
+function positionalCode(text) {
+  if (!ARG_VALUE.test(text) || !HAS_C_FLAG.test(text)) return null;
+  const command = stripMessages(text);
+  if (!ARG_VALUE.test(command)) return null;
+  // An imported function or generated source carries its own code inside a data word.
+  if (/\bBASH_FUNC_[^\s=]+%%=/.test(command) || [...command.matchAll(SEGMENT)].some(([seg]) => sourcesInput(seg))) return ARG_CODE;
+  // WORD splits unquoted braces. Keep a braced positional in the same word as its dollar.
+  const view = command.replace(/\$\{(\d+|[@*]|args)\}/gi, '$$$1');
+  return scanCommands(view, ARG_CODE_SHELLS, (w, i) => {
+    const raw = w.seg.match(WORD) ?? [], name = cmdName(w[i]);
+    const args = raw.slice(i + 1);
+    if (!args.some((arg) => ARG_VALUE.test(arg))) return null;
+    if (EVALS.test(name)) return ARG_CODE;
+    const flag = w.findIndex((word, k) => k > i && isCFlag(word));
+    if (flag < 0) return null;
+    if (PS_SHELL.test(name)) return args.slice(flag - i).some((arg) => ARG_VALUE.test(arg)) ? ARG_CODE : null;
+    const marked = args.map((arg) => maskLiteral(arg));
+    const code = shellStrings([name, ...marked.map(unquote)], [name]);
+    return marked.some((arg, k) => code[k + 1] && ARG_VALUE.test(arg)) ? ARG_CODE : null;
+  }, runnerArg);
+}
 const ANSI_CHAR = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', f: '\f', v: '\v', '\\': '\\', '\'': '\'', '"': '"', '?': '?' };
 const WORD_END = new Set([' ', '\t', '\r', '\n', ';', '&', '|', '(', ')', '<', '>']);
 // one word from i, decoded as bash (ps false) or PowerShell reads it: [value, end]
@@ -7717,6 +7741,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (seatVars) return seatVars;
   const rgConfig = ripgrepConfigSet(String(command ?? '')); // #6956
   if (rgConfig) return rgConfig;
+  const argCode = positionalCode(String(command ?? ''));
+  if (argCode) return argCode;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
     let bytes = 0;
@@ -7735,7 +7761,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
         const inner = innerCommands(stripMessages(r));
         if (inner.length > MAX_SPLIT_STRINGS) return `running ${p.slice(0, 120)}: ${TOO_MANY_STRINGS}`;
         for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
-          const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps);
+          const why = positionalCode(t) ?? judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps);
           if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
         }
       }
