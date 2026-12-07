@@ -1108,8 +1108,9 @@ ${body}`, json: pg };
     case 'runner': { // the daemon (node cli/runner.ts), run in a herdr pane on the PC
       if (o.drain) { // #6233: ask the running runner to finish its jobs and exit, so a restart cancels none
         // The runner serves every project, so like the board's pause and drain this is for the lead and the owner (no CB_ROLE) only.
-        const role = process.env.CB_ROLE?.trim();
-        if (role && role !== 'lead') throw new Error(`cb runner --drain is for the lead and the owner only: the runner serves every project, and this seat is the ${role}. Ask the lead (cb sessions names it; cb tell <name> "drain the runner: <why>").`);
+        // #6854: a pane with CB_CAPS leads by the lead capability (a library role may lead under another name)
+        const role = process.env.CB_ROLE?.trim(), caps = process.env.CB_CAPS?.trim();
+        if (role && (caps ? !caps.split(',').includes('lead') : role !== 'lead')) throw new Error(`cb runner --drain is for the lead and the owner only: the runner serves every project, and this seat is the ${role}. Ask the lead (cb sessions names it; cb tell <name> "drain the runner: <why>").`);
         // The log port, as the supervisor probes it: a drain file nobody reads would make the next start drain at once.
         const configPath = process.env.CB_RUNNER_CONFIG || join(homedir(), '.claude-board', 'runner.json');
         let log: any;

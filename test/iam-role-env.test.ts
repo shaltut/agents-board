@@ -72,6 +72,19 @@ test('cb verdict: a pane whose CB_ROLE may not record the kind is refused before
   assert.equal((await sql`select id from cb.verdicts`).length, 3);
 });
 
+// #6854: a library role records the kinds its capabilities allow: the pane's CB_CAPS is what the guard gave it
+test('cb verdict: a pane of a custom role records by its CB_CAPS, not by the role name', async () => {
+  await sql`insert into cb.roles (name, caps, scope, letter) values ('checker', '{review}', 'repo', 'C') on conflict do nothing`;
+  await sql`select cb.iam('m', 'c1', 'C1@m', 'demo', role => 'checker')`;
+  const [{ id }] = await sql`select cb.task_add(project => 'demo', title => 'fix rounding', status => 'review', actor => 'C1@m') as id`;
+  const run = (kind: string, env: Record<string, string>) =>
+    cb(['verdict', kind, '13', '--sha', A, '--repo', 'acme/app', '-t', String(id)], { CB_ACTOR: 'C1@m', CB_GH: gh, CB_GH_CACHE: join(dir, 'c2.json'), ...env });
+  const pass = run('PASS', { CB_ROLE: 'checker', CB_CAPS: 'review' });
+  assert.equal(pass.code, 1, pass.out);
+  assert.match(pass.err, /CB_CAPS is review/);
+  assert.equal(run('GO', { CB_ROLE: 'checker', CB_CAPS: 'review' }).code, 0);
+});
+
 // #6777: a name with a recent row keeps its old role when cb iam names none; with CB_ROLE set that would be another role's
 test('cb iam: no --role binds the pane\'s CB_ROLE, not the role a recent row of that name had', async () => {
   await sql`select cb.iam('testbox', 'wR:pOld', 'PR9@testbox', 'demo', role => 'reviewer')`;
