@@ -1825,7 +1825,7 @@ const bothFilled = (word, first) => `${word.slice(0, 40)} ${first.slice(0, 40)}:
 // #6933: $ast=[Parser]::ParseInput($t,[ref]$tok) is PowerShell's $ast = [Parser]::ParseInput(...), read so (blanks put around
 // the =). To bash the ( glued to that word is a syntax error and nothing runs, so either reading is safe there. Only with the
 // ( glued: $G=[x]::y $p stays a filled command
-const STATIC_ASSIGN = /(^|[\s;&|({])(\$[A-Za-z_][\w:]*)=(?=\[[\w.]+\]::\w+\()/g;
+const STATIC_ASSIGN = /(^|[\s;&|({])(\$[A-Za-z_][\w:]*)=(?=(\[[\w.]+\]::\w+)\()/g;
 const spacedStaticAssign = (text) => text.replace(STATIC_ASSIGN, (_m, before, name) => `${before}${name} = `);
 const gitOrFilled = (w, name, i) => GIT.has(name[i]) || filledGit(w, i) >= 0;
 // what the block adds for such a word, and the mark protectedPush puts on its branch so pushReason can add it
@@ -10041,12 +10041,12 @@ const SH_SETS_ANY = /(?<![\w.$\/\\-])(?:source(?![ \t]+<\()|declare|typeset|read
 const CMD_WORDS = new Set(['then', 'do', 'else', 'exec', 'command', 'builtin', 'time', 'nohup', 'nice', 'env', 'sudo', 'doas', 'setsid', '!', '{', '(']);
 // is i (in u, the text with its quoted spans blanked) where a command word starts: after an operator or a word that runs the next,
 // with only x=... words between. Looks back over at most 16 words
-function atCommand(u, i) {
+function atCommand(u, i, methodParens) {
   let j = i - 1;
   for (let n = 0; n < 16; n++) {
     const before = j;
     while (j >= 0 && (u[j] === ' ' || u[j] === '\t')) j--;
-    if (j < 0 || /[;&|\n\r({`]/.test(u[j])) return true;
+    if (j < 0 || /[;&|\n\r({`]/.test(u[j])) return !methodParens?.has(j);
     if (before === i - 1 && j === before) return false; // glued to what comes before (x$s, a=$s)
     let w = j;
     while (w >= 0 && !/[\s;&|()`]/.test(u[w])) w--;
@@ -10295,6 +10295,8 @@ function psCodeStrings(text, freshShell = false, bash = true) {
   }
   let args = 0;
   const carried = new Set([...refs, ...progs].map((r) => r[0])); // (a variable a carrier above runs, or & or . calls, is read there)
+  // #7071: the opening parenthesis of an assigned static method introduces arguments.
+  const methodParens = bash && unmasked.includes(']::') ? new Set(Array.from(unmasked.matchAll(STATIC_ASSIGN), m => m.index + m[0].length + m[3].length)) : undefined;
   // (export, local and readonly with a value are plain assignments, read as such: PLAIN_ASSIGN; without one the name's other
   // word makes it unread)
   for (let i = 0; bash && i < t.length; i++) { // (PowerShell runs no variable's text in command position, nor splits one)
@@ -10316,7 +10318,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     if (inBody[i] || ref[2] === '_' || (/[:.[]/.test(t[ref[1]] ?? '') && !shAssigns.get(ref[2]))) { i = ref[1] - 1; continue; }
     // (a name the line sets PowerShell's way ($s = .., & $s) is PowerShell's, read by the carriers above)
     if (carried.has(i) || assigns.get(ref[2])) { i = ref[1] - 1; continue; }
-    if (atCommand(unmasked, i)) { carriers.push([i, ref[1], true]); refs.push([...ref, 'cmd']); }
+    if (atCommand(unmasked, i, methodParens)) { carriers.push([i, ref[1], true]); refs.push([...ref, 'cmd']); }
     // an unquoted argument splits into words too (--title $t with t='x --status completed' adds a flag): a text set in the line goes in
     // (one word without blanks splits into itself: left as typed, as before)
     else if (end === undefined && !carried.has(i) && /[ \t]/.test(vars.get(ref[2]) ?? '')) { args++; refs.push([...ref, 'arg']); }
