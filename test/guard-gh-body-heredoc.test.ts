@@ -4,7 +4,7 @@
 // of the guard.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, ROLES } from '../kit/guard/core.mjs';
+import { evaluate, READ_ONLY_ROLES, ROLES } from '../kit/guard/core.mjs';
 
 const ask = (command: string, role: string) => evaluate({ tool: 'shell', command, role, shell: 'bash', protectedBranches: ['main', 'master'] }) as { allow: boolean; reason?: string };
 const BODY = 'Stacked on #483 (base `feat/6857-flow`); retarget to `main` once it merges.\n- Checks: `supervisor-rules`, `squad-timers` pass, and `main` stays.\nrun at night; at noon';
@@ -14,7 +14,19 @@ test('#6877: a quoted heredoc fed to gh pr create/comment/review as the body is 
   const ok = [doc('gh pr create --base main --head fix/x --title "t" --body-file -'), doc('cd /c/w/x && gh pr create --title t --body-file -', ' 2>&1 | tail -1'), doc('gh pr create -F - --title t'),
     doc('gh pr comment 5 --body-file -'), doc('gh pr review 5 --comment -F -'), doc('gh pr create --title t --body-file -', ' 2>&1 | tail -1'), doc('gh pr create --title t --body-file=-'),
     doc('cd /c/w/x && gh pr create --base feat/a --head feat/b --title "feat(board): stall timers follow rules (#6857 slice 1b)" --body-file -', ' 2>&1 | tail -1') + '\ncb tell o "PR (stacked on #483) head abc" 2>&1 | tail -1'];
-  for (const role of ROLES) for (const c of ok) assert.equal(ask(c, role).allow, true, `${role}: ${JSON.stringify(c).slice(0, 80)}: ${ask(c, role).reason}`);
+  // #6638 (Ahmed, Q4040): a read-only role posts a verdict (gh pr comment, gh pr review) but does not create a pull request
+  for (const role of ROLES) for (const c of ok) {
+    if (READ_ONLY_ROLES.includes(role) && /\bgh pr create\b/.test(c)) continue;
+    assert.equal(ask(c, role).allow, true, `${role}: ${JSON.stringify(c).slice(0, 80)}: ${ask(c, role).reason}`);
+  }
+});
+
+test('#6638 with #6877: a read-only role is refused gh pr create with a heredoc body, with the read-only reason', () => {
+  for (const role of READ_ONLY_ROLES) {
+    const r = ask(doc('gh pr create --base main --head fix/x --title "t" --body-file -'), role);
+    assert.equal(r.allow, false, role);
+    assert.match(r.reason ?? '', /a (?:reviewer|qa|investigator) session reads GitHub/, role);
+  }
 });
 
 test('#6877: the same body that is read as code stays refused', () => {
