@@ -8766,7 +8766,9 @@ const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Cr
 // #6935: and bash's eval. Not a path segment (src/eval/x)
 const PS_CARRIER = /(?<![\w.$/\\-])(?:iex|invoke-expression|eval)(?![\w./\\-])/gi;
 // a call operator whose program is an expression or a lookup (& ('ie'+'x') $s, &(gcm i?x) $s): a carrier the guard cannot name
-const PS_CALL_EXPR = /(?<=^|[\s;({|])[&.][ \t]*\$?\(/g;
+const PS_QUOTED_CALL = /(?<=^|[\s;({|])[&.][ \t]*(['"])(?:iex|invoke-expression)\1(?![\w-])/gi;
+const PS_MODULE = /(?<![\w.-])microsoft\.powershell\.utility\\(?=iex|invoke-expression)/gi;
+const PS_CALL_EXPR =/(?<=^|[\s;({|])[&.][ \t]*\$?\(/g;
 // a statement that is one plain assignment (export, local or readonly may stand before a bash one), and what may stand before a carrier
 const PLAIN_ASSIGN = /^[ \t]*(?:(?:export|local|readonly)[ \t]+)?(?:\$(?:\{[^{}\r\n]{1,200}\}|[\w:]{1,200})[ \t]*|[A-Za-z_]\w{0,199})=/;
 const CARRIER_HEAD = /^[ \t]*(?:\$[\w:]{1,200}[ \t]*=[ \t]*)?(?:(?:builtin|command)[ \t]+)?[&.]?[ \t]*\(?[ \t]*$/i;
@@ -8820,8 +8822,10 @@ function psLiteral(t, start, end) {
 // the text the carriers run, with what the command sets put in (null: no carrier, or nothing to put in), or PS_UNREAD
 function psCodeStrings(text) {
   if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*\$?\(/i.test(text)) return null;
-  // message text (a quoted heredoc body to cb log, a commit message) is no carrier: R2 round 1, MEDIUM
-  const t = stripMessages(text).replace(PS_CREATE, ' iex ');
+  // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
+  const base = text.includes('<<') ? stripMessages(text) : text;
+  // a call of iex by its quoted or module-qualified name is iex (& 'iex' $s, Microsoft.PowerShell.Utility\iex $s)
+  const t = base.replace(PS_CREATE, ' iex ').replace(PS_QUOTED_CALL, ' iex ').replace(PS_MODULE, ' ');
   const spans = psSpans(t);
   const quoted = new Uint8Array(t.length + 1);
   let subexpr = false;
@@ -8945,6 +8949,8 @@ function psCodeStrings(text) {
   const edits = [], setsNames = subexpr || PS_SETS_NAME.test(unmasked); // (once: not per variable)
   for (const [a, b, key, kind] of refs) {
     if (PS_CONSTS.has(key)) continue;
+    // the text may set the variable itself before it reads it (eval 's=..; eval $s'): never put in, unread
+    if (kind === 'sq') return PS_UNREAD;
     if (!lineRead) { lineRead = true; if (!plainLine()) return PS_UNREAD; }
     const value = vars.get(key);
     // known only if every $name outside a string is an assignment of it or a carrier's use: one used any other way (foreach ($s in ..),
@@ -8953,11 +8959,10 @@ function psCodeStrings(text) {
       || (bare.get(key) ?? 0) !== (shAssigns.get(key) ?? 0)) return PS_UNREAD;
     // inside a longer double-quoted string the text goes in as it is, when it holds nothing that string would read
     if (kind === 'inner') { if (/["$`\\]/.test(value)) return PS_UNREAD; edits.push([a, b, value]); continue; }
-    if (kind === 'sq') { if (value.includes("'")) return PS_UNREAD; edits.push([a, b, value]); continue; }
     edits.push([a, b, `'${value.split("'").join("''")}'`]);
   }
   if (unread) return PS_UNREAD;
-  if (!edits.length) return t === text ? null : t;
+  if (!edits.length) return t === base ? null : t;
   let out = '', at = 0;
   for (const [a, b, s] of edits) {
     out += t.slice(at, a) + s; at = b;

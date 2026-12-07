@@ -170,6 +170,13 @@ const HIDDEN = [
   `$s = '${P}'; &(gcm i?x) $s`,
   `& (gcm i?x) '${P}'`,
   `. ('ie'+'x') ('${P}')`,
+  // the single-quoted text may set the variable before it reads it; iex called by a quoted or module-qualified name
+  `s=ls; eval 's="${P}"; eval $s'`,
+  `$s = 'ls'; iex '$s = "${P}"; iex $s'`,
+  `$s = '${P}'; & 'iex' $s`,
+  `$s = '${P}'; & "Invoke-Expression" $s`,
+  `$s = '${P}'; . 'iex' $s`,
+  `$s = '${P}'; Microsoft.PowerShell.Utility\\Invoke-Expression $s`,
 ];
 
 test('#6628: carriers hidden in single quotes, NewScriptBlock and a computed call are refused for every role', () => {
