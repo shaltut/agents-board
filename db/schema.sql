@@ -8433,6 +8433,7 @@ begin
     select t.* from cb.tasks t
      where t.project = p and t.status = 'next' and nullif(trim(t.assignee), '') is null
        and cb._pipeline(p) -- #4806: waiting work is counted by stage; with no stages no seat is started for a card
+       and not cb._gated(t) -- #6888: no seat is started for a parked card cb next would not hand out
   ), design as (
     select f.*, owners and f.labels && areas as covered from free f where f.stage = 'design'
   ), repo_work as (
