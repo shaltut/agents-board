@@ -8785,14 +8785,19 @@ function revealedByLine(text, shell) {
 const FUNSUB = /\$\{[ \t\n|]/;
 const FUNSUB_OPEN = /\$\{(?=[ \t\n|])/g;
 const funsubGate = (text) => FUNSUB.test(text) || (text.includes('$(') && text.includes("'") && text.includes('"'));
+const FUNSUB_HEREDOC = /<<(-?)[ \t]*(?:([\x22\x27])([\w.-]+)\2|\\?([\w.-]+))/y;
 function funsubRead(text) {
   if (!funsubGate(text)) return text;
   const edits = []; // { at, del, ins }: text[at, at + del) becomes ins
-  let lost = false, at = text.length, dq = 0, sq = 0;
+  let lost = false, at = text.length, dq = 0, sq = 0, esc = -1;
   const stack = []; // 'q' double quote, 'f' ${ cmd; } group, 'g' a brace, 'p' a parenthesis or $( )
+  const inQ = []; // by stack index: is the quote context there a double quote (a brace group keeps its parent's: ${x:-$( )} inside "...")
   const marks = []; // by stack index: where a group opened inside double quotes starts, and the quotes seen before it
+  let docs = []; // here-documents whose bodies start at the next line end
   const open = (kind, i, len) => {
-    marks[stack.length] = stack[stack.length - 1] === 'q' ? { at: i, dq, sq } : null;
+    const here = stack.length ? inQ[stack.length - 1] : false;
+    marks[stack.length] = here && kind !== 'g' ? { at: i, dq, sq } : null;
+    inQ[stack.length] = kind === 'q' || (kind === 'g' && here);
     stack.push(kind);
     if (kind === 'f') edits.push({ at: i, del: len, ins: '$(' });
   };
@@ -8801,15 +8806,51 @@ function funsubRead(text) {
     if (ins !== null) edits.push({ at: i, del: 1, ins });
     if (mark && kind !== 'g' && dq > mark.dq && sq > mark.sq) { edits.push({ at: mark.at, del: 0, ins: '"' }); edits.push({ at: last, del: 0, ins: '"' }); }
   };
+  // the end of the body of a here-document that starts at `from`: the index of the delimiter line's end, or -1 when it has none or the body
+  // can run something (an unquoted delimiter and a $ or backtick in it)
+  const bodyEnd = (doc, from) => {
+    for (let pos = from; pos <= text.length;) {
+      const nl = text.indexOf('\n', pos), end = nl < 0 ? text.length : nl;
+      let line = text.slice(pos, end);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if ((doc.tabs ? line.replace(/^\t+/, '') : line) === doc.word) {
+        return !doc.quoted && /[$\x60]/.test(text.slice(from, pos)) ? -1 : end;
+      }
+      if (nl < 0) return -1;
+      pos = nl + 1;
+    }
+    return -1;
+  };
   for (let i = 0; i < text.length; i++) {
     const c = text[i], top = stack[stack.length - 1];
-    if (c === '\\') i++;
+    if (c === '\\') { i++; esc = i; }
     else if (top === 'q' && c === '"') { dq++; stack.pop(); }
-    else if (c === '"') { dq++; stack.push('q'); }
-    else if (top !== 'q' && ((c === '$' && text[i + 1] === "'") || (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') || (c === '#' && (i === 0 || ' \t\n;&|('.includes(text[i - 1]))))) {
-      lost = true; // an ANSI-C string, a here-document or a comment: the quotes after it may pair otherwise than this walk reads them
-      at = i;
-      break;
+    else if (c === '"') { dq++; open('q', i, 1); }
+    else if (top !== 'q' && c === '$' && text[i + 1] === "'") { // $'...': a backslash holds the next character, a quote too
+      let j = i + 2;
+      for (; j < text.length && text[j] !== "'"; j++) if (text[j] === '\\') j++;
+      if (j >= text.length) { lost = true; at = i; break; }
+      sq++;
+      i = j;
+    } else if (top !== 'q' && c === '#' && (i === 0 || (' \t\n;&|('.includes(text[i - 1]) && esc !== i - 1))) {
+      const nl = text.indexOf('\n', i);
+      if (nl < 0) break;
+      i = nl - 1;
+    } else if (top !== 'q' && c === '<' && text[i + 1] === '<') {
+      if (text[i + 2] === '<') { i += 2; continue; }
+      FUNSUB_HEREDOC.lastIndex = i;
+      const h = FUNSUB_HEREDOC.exec(text);
+      if (h) { docs.push({ tabs: h[1] === '-', word: h[3] ?? h[4], quoted: Boolean(h[2]) || text[i + 2 + (h[1] ? 1 : 0)] === '\\' }); i = FUNSUB_HEREDOC.lastIndex - 1; } else i++;
+    } else if (c === '\n' && docs.length && top !== 'q') {
+      let from = i + 1, end = i;
+      for (const doc of docs) {
+        end = bodyEnd(doc, from);
+        if (end < 0) break;
+        from = end + 1;
+      }
+      docs = [];
+      if (end < 0) { lost = true; at = i; break; }
+      i = end - 1 < i ? i : end - 1;
     } else if (top !== 'q' && c === "'") {
       const e = text.indexOf("'", i + 1);
       if (e < 0) { lost = true; at = i; break; }
@@ -8833,7 +8874,8 @@ function funsubRead(text) {
   // where the walk lost step, every later opener is a $( (R2, PR 542): fail closed, as the backtick walk does
   if (!lost) return out + text.slice(from);
   const cut = Math.max(from, at);
-  return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(');
+  // and its quotes are dropped (R2, PR 545), so what a group there runs stands in plain code whatever the quotes round it pair as
+  return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   try {

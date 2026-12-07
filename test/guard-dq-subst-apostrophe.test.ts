@@ -24,6 +24,19 @@ test('#6938: a command after a quote with an apostrophe inside "$( )" is read as
   assert.deepEqual(open, [], 'these are allowed');
 });
 
+// PR 545 review (R2): the same group after a comment, a here-document or an ANSI-C string, and inside a parameter default
+test('#6938 (PR 545 review): the group is read after what the scan skips, and inside ${ } in double quotes', () => {
+  const open: string[] = [];
+  for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) for (const x of RUNS) {
+    const g = `echo "$(echo "it's"; ${x})"`;
+    for (const c of [`echo a # x\n${g}`, `cat <<E\nx\nE\n${g}`, `cat <<'E'\nit's\nE\n${g}`, `echo $'a' ${g.slice(5)}`, `echo $'a\\'' "$(echo "it's"; ${x})"`, `echo "\${y:-$(echo "it's"; ${x})}"`,
+      `echo "\${y:-\${z:-$(echo "it's"; ${x})}}"`, `cat <<E\n$z\nE\n${g}`, `echo it's\n${g}`, `cat <<A <<B\nx\nA\ny\nB\n${g}`, `echo "$(echo "x" # it's\n; ${x})"`]) {
+      if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 100)}`);
+    }
+  }
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
 test('#6938: quotes with an apostrophe in "$( )" that run nothing stay allowed', () => {
   const ok = [`echo "$(echo "it's"; echo hi)"`, `echo "$(echo "a'b")"`, `cb log 1 "it's $(date)"`, `echo "$(echo 'x'; echo "y")"`, `cb log 1 "$(cat <<'EOF'\nit's done\nEOF\n)"`, `echo "$(echo "it's")" "$(echo "x")"`,
     `echo "\${ echo "it's"; echo hi; }"`];
