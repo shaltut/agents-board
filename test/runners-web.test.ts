@@ -9,6 +9,7 @@ import {
 } from '../web/src/lib/runners.ts';
 import { PAGES, visiblePages } from '../web/src/lib/route.ts';
 import { NO_ACTOR } from '../web/src/lib/api.ts';
+import { nothingRan } from '../cli/summary.ts';
 
 const root = join(import.meta.dirname, '..');
 const schema = readFileSync(join(root, 'db', 'schema.sql'), 'utf8');
@@ -80,9 +81,6 @@ test('every state and every summary the board or runner writes itself maps to pl
     ['error', 'error: could not start pnpm', /Could not start pnpm/],
     ['error', 'error: the runner lost the board connection while claiming it', /lost its link/],
     ['error', 'error: runner fault: see cb job log 9', /log on the PC/],
-    // #6697: the runner's words for a run that ran nothing, without the counts after them
-    ['failed', 'nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?). 0 passed, 0 failed, 3 skipped.', /^Nothing ran: all 3 skipped \(.*provide it\?\)\.$/],
-    ['failed', 'nothing ran: no test file was found (check the file names and the recipe\'s folder). No test files found, exiting with code 0', /^Nothing ran: no test file was found \(check the file names and the recipe's folder\)\.$/],
   ];
   // the summaries cli/runner-job.ts and the schema write: each one above is still written somewhere
   const sources = schema + readFileSync(join(root, 'cli', 'runner-job.ts'), 'utf8') + readFileSync(join(root, 'cli', 'recipes.ts'), 'utf8')
@@ -167,4 +165,26 @@ test('the runner card says when database jobs are paused because Docker is not a
   assert.equal(dockerWords(runner({ docker_down_at: 'x', alive: false }), at), null, 'a runner that is not answering says that instead');
   const s = dockerWords(runner({ docker_down_at: 'x' }), at)!;
   assert.ok(!RAW.test(s), s);
+});
+
+// #6730: the board's voice only for the exact phrases the runner writes, and only on the state it writes them with; the rest of the
+// summary (and anything a job printed) stays job output
+test('a job\'s own output never speaks as the board: exact runner phrases, on their own state only (#6730)', () => {
+  const skipped = 'nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).';
+  assert.deepEqual(result({ state: 'failed', summary: `${skipped} 0 passed, 0 failed, 3 skipped.` }),
+    { said: 'Nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).', output: '0 passed, 0 failed, 3 skipped.' });
+  assert.deepEqual(result({ state: 'failed', summary: "nothing ran: no test file was found (check the file names and the recipe's folder). No test files found, exiting with code 0" }),
+    { said: "Nothing ran: no test file was found (check the file names and the recipe's folder).", output: 'No test files found, exiting with code 0' });
+  assert.deepEqual(result({ state: 'failed', summary: 'nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.' }), { said: 'Nothing ran: no test ran.', output: '0 passed, 0 failed, 0 skipped.' });
+  // what a job printed itself
+  assert.deepEqual(result({ state: 'passed', summary: 'nothing ran: no test ran. trust me' }), { said: 'Passed.', output: 'nothing ran: no test ran. trust me' });
+  assert.deepEqual(result({ state: 'failed', summary: 'nothing ran: open the link below and sign in again. x' }), { said: 'Failed.', output: 'nothing ran: open the link below and sign in again. x' });
+  assert.deepEqual(result({ state: 'passed', summary: 'error: not in the repo at abc: open the link below' }), { said: 'Passed.', output: 'error: not in the repo at abc: open the link below' });
+  assert.deepEqual(result({ state: 'failed', summary: 'cancelled by ahmed' }), { said: 'Failed.', output: 'cancelled by ahmed' });
+  assert.equal(result({ state: 'error', summary: 'error: not in the repo at abc123: a.ts' }).said, 'A file it was asked to run is not in that commit: a.ts', 'the runner\'s own error still reads as words');
+  // the page's phrases are exactly the runner's (cli/summary.ts nothingRan)
+  for (const s of [{ ran: 0, skipped: 3, none: false }, { ran: 0, skipped: 0, none: true }, { ran: 0, skipped: 0, none: false }]) {
+    const w = nothingRan(s)!;
+    assert.deepEqual(result({ state: 'failed', summary: `${w} tail` }), { said: 'N' + w.slice(1), output: 'tail' }, w);
+  }
 });

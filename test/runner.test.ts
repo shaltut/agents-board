@@ -107,6 +107,9 @@ const recipes = {
   skipwarn: { steps: [node('-e', "console.log('ℹ pass 4'); console.log('ℹ fail 0'); console.log('ℹ skipped 2')")], timeout: 60, skips: 'warn' },
   skippass: { steps: [node('-e', "console.log('ℹ pass 4'); console.log('ℹ fail 0'); console.log('ℹ skipped 2')")], timeout: 60 },
   noskipfail: { steps: [node('-e', "console.log('ℹ pass 4'); console.log('ℹ fail 0'); console.log('ℹ skipped 0')")], timeout: 60, skips: 'fail' },
+
+  // #6730: a first step that found no test file (exit 0), then a type check that fails: the failure is the type check's
+  nofilethen: { steps: [node('-e', "console.log('No test files found, exiting with code 0')"), node('-e', "console.error('src/a.ts(1,1): error TS2322: made up'); process.exit(2)")], timeout: 60 },
   // #4922: the teardown says the test database was lost; printing it is all a recipe has to do
   lost: { steps: [node('fail.mjs')], timeout: 60, finally: [node('-e', "console.log('database lost: the test Postgres crashed (made up)')")] },
   // #4417: counts with nothing failing, then a non-zero exit (lefthook's program-script-tests: 542 passed, 0 failed, exit 1)
@@ -605,6 +608,9 @@ test('every test skipped, or no test file found, is not a pass; a recipe may say
   const mixed = await ended(await add('mixed'));
   assert.equal(mixed.state, 'passed', 'one package ran tests, another found no file: a pass');
   assert.equal(mixed.summary, '5 passed, 0 failed, 0 skipped.');
+  const then = await ended(await add('nofilethen'));
+  assert.equal(then.state, 'failed');
+  assert.match(then.summary, /^step 2 of 2 \(node\) exited 2, but no test failed\. Its last lines:\nsrc\/a\.ts\(1,1\): error TS2322: made up/, then.summary);
 });
 
 test('a recipe may fail or warn on skipped cases; by default they pass (#6588)', async () => {
