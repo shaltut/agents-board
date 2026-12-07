@@ -10241,6 +10241,7 @@ const SH_PRINTS_ONE =/^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s
 // what else can bind a name in bash: a declaration, read, printf -v, mapfile, a loop word, getopts, ${s:=}, and a source or . of a file,
 // which can set any name (eval is a carrier: what it runs is read as code). With one of these in the line a variable not set there is not the environment's own
 const SH_SETS_ANY = /(?<![\w.$\/\\-])(?:source(?![ \t]+<\()|declare|typeset|read|mapfile|readarray|getopts|for|select|let|printf[^;\n|&]{0,256}-v)(?![\w.\/\\-])|(?<![\w.$\/\\-])\.[ \t](?![ \t]*<\()|\$\{[A-Za-z_]\w{0,199}:?=/;
+const GREP_ONLY = /[;&|(\n\r`{][ \t]*(?:[A-Za-z_]\w*=\S*[ \t]+)*(?:e|f)?grep(?:\.exe)?(?:[ \t]+-[\w-]*)*[ \t]+$/i;
 const CMD_WORDS = new Set(['then', 'do', 'else', 'exec', 'command', 'builtin', 'time', 'nohup', 'nice', 'env', 'sudo', 'doas', 'setsid', '!', '{', '(']);
 // is i (in u, the text with its quoted spans blanked) where a command word starts: after an operator or a word that runs the next,
 // with only x=... words between. Looks back over at most 16 words
@@ -10254,6 +10255,9 @@ function atCommand(u, i, methodParens) {
     let w = j;
     while (w >= 0 && !/[\s;&|()`]/.test(u[w])) w--;
     const word = u.slice(w + 1, j + 1);
+    // #7100: after grep (and only its flags) env is the pattern and the variable a file name: nothing runs. Only the word right before the variable,
+    // and only the last 128 characters are read, so the cost stays flat
+    if (n === 0 && word === 'env' && GREP_ONLY.test((w < 128 ? ';' : '') + u.slice(Math.max(0, w - 128), w + 1))) return false;
     if (CMD_WORDS.has(word)) return true;
     if (!/^[A-Za-z_]\w*\+?=/.test(word)) return false;
     j = w;
