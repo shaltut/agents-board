@@ -4838,7 +4838,8 @@ function quoteMiscounts(text, bash) {
   QUOTE_TOKEN.lastIndex = 0;
   for (let m, before = ''; (m = QUOTE_TOKEN.exec(text));) {
     const t = m[0], prev = before.slice(-1);
-    const plain = t.length > 1 && prev !== '$' && prev !== '@' && (
+    // (an @ beside either quote may be a PowerShell here-string's start or end, "@ or @": not plain)
+    const plain = t.length > 1 && prev !== '$' && prev !== '@' && t[1] !== '@' && t.at(-2) !== '@' && text[QUOTE_TOKEN.lastIndex] !== '@' && (
       (t[0] === "'" && t.endsWith("'") && !/[\u2018-\u201B]/.test(t)) ||
       (t[0] === '"' && t.endsWith('"') && (bash ? !/[$\x60]/.test(t.slice(1, -1).replace(/\\[\s\S]/g, ''))
         : !/[$\x60\\“-‟]/.test(t.slice(1, -1)))));
