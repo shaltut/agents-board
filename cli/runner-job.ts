@@ -634,6 +634,18 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if (real !== join(root, dirname(f), 'node_modules')) continue;
     rmSync(join(nm, '.cache'), { recursive: true, force: true, maxRetries: 3 });
   }
+  // #6882: the clean keeps .turbo (#6862), so turbo's cache would only grow. Drop root .turbo/cache files not written in 14 days
+  // (a hit does not refresh a file's time: a hot entry is rebuilt once a fortnight). Same rule as above: only a real folder in the slot
+  try {
+    const cache = join(dir, '.turbo', 'cache');
+    if (realpathSync.native(cache) === join(root, '.turbo', 'cache')) {
+      const cut = Date.now() - 14 * 86_400_000;
+      for (const e of readdirSync(cache)) {
+        const f = join(cache, e), st = lstatSync(f);
+        if (st.isFile() && st.mtimeMs < cut) rmSync(f, { force: true });
+      }
+    }
+  } catch { /* no turbo cache here, or one a job tampered with: leave it */ }
   if (review) return reviewRun(review, { dir, git, io, stop, review: p.review!, pr: pr!, job: j.id });
 
   // #4338: every path parameter names something in the recipe's folder at this sha (a test tool drops a name it cannot
