@@ -6,10 +6,14 @@ export type Param = { pattern: string; min: number; max: number; paths: boolean 
 // passIfNothingRan (#6697): a run whose tests all skip, or that finds no test file, passes (a smoke that skips off its platform);
 // otherwise the runner ends it failed, "nothing ran"
 export type Recipe = { steps: string[][]; finally: string[][]; cwd: string; env: Record<string, string>; timeout: number; db: boolean; params: Record<string, Param>; passIfNothingRan: boolean };
-export type Repo = { git: string; lockfile: string; install: string[]; installTimeout: number; recipes: Record<string, Recipe> };
+// #6654: a repo's review block: the read-only reviewer agents a review job may run (an allow-list), their model, the cap on one
+// run's spend and its time limit. It becomes the built-in recipe review.
+export type Review = { agents: string[]; model: string; budgetUsd: number; timeout: number };
+export type Repo = { git: string; lockfile: string; install: string[]; installTimeout: number; recipes: Record<string, Recipe>; review?: Review };
 // a flat project in runner.json (git, lockfile, ... at its top) is one repo, main (#3703)
 export type Project = { base: string; repos: Record<string, Repo> };
-export type RunnerConfig = { name?: string; slots: number; dbLanes: number; laneEnv: string[]; log: { host: string; port: number; peers: string[] }; passEnv: string[]; projects: Record<string, Project> };
+// minFreeMb (#6673): no DB-lane job starts while free memory is under it (cli/free-memory.ts); absent: the runner's default
+export type RunnerConfig = { name?: string; slots: number; dbLanes: number; minFreeMb?: number; laneEnv: string[]; log: { host: string; port: number; peers: string[] }; passEnv: string[]; projects: Record<string, Project> };
 
 const NAME = /^[a-z][a-z0-9-]*$/;
 // {name} is a parameter placeholder; {{ and }} are literal braces (#3773).
@@ -128,17 +132,45 @@ function loadRecipe(raw: unknown, path: string, dbLanes: number, laneEnv: string
   };
 }
 
+export const REVIEW = 'review';
+const AGENT = /^[a-z][a-z0-9-]{0,63}$/;
+const MODEL = /^[a-z0-9][a-z0-9.-]{0,63}$/;
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function loadReview(raw: unknown, path: string): Review {
+  if (!isObj(raw)) fail(path, 'must be an object');
+  only(raw, path, ['agents', 'model', 'budgetUsd', 'timeout']);
+  const agents = strList(raw.agents, `${path}.agents`);
+  if (!agents.length) fail(`${path}.agents`, 'must name at least one agent');
+  for (const a of agents) if (!AGENT.test(a)) fail(`${path}.agents`, `"${a}" is not an agent name (${AGENT})`);
+  const model = raw.model === undefined ? 'opus' : str(raw.model, `${path}.model`);
+  if (!MODEL.test(model)) fail(`${path}.model`, 'must be a model name (letters, digits, . and -)');
+  const b = raw.budgetUsd === undefined ? 3 : raw.budgetUsd;
+  if (typeof b !== 'number' || !Number.isFinite(b) || b < 0.1 || b > 50) fail(`${path}.budgetUsd`, 'must be a number 0.1-50');
+  return { agents: [...new Set(agents)], model, budgetUsd: b, timeout: int(raw.timeout, `${path}.timeout`, 60, 3600, 900) };
+}
+
+/** The built-in review recipe: no steps of its own (the runner runs the agent), one agent parameter that only the allow-list matches. */
+function reviewRecipe(r: Review): Recipe {
+  return { steps: [], finally: [], cwd: '.', env: {}, timeout: r.timeout, db: false,
+    params: { agent: { pattern: `^(?:${r.agents.map(escapeRe).join('|')})$`, min: 1, max: 1, paths: false } } };
+}
+
 function loadRepo(p: Record<string, unknown>, pp: string, dbLanes: number, laneEnv: string[]): Repo {
   if (!isObj(p.recipes)) fail(pp, 'needs a recipes object');
   if (!Array.isArray(p.install) || !p.install.length || p.install.some((x) => typeof x !== 'string' || !x)) fail(`${pp}.install`, 'must be a non-empty list of strings');
   const recipes: Record<string, Recipe> = {};
   for (const [rn, r] of Object.entries(p.recipes)) {
     if (!NAME.test(rn)) fail(`${pp}.recipes`, `name "${rn}" must match ${NAME}`);
+    if (rn === REVIEW) fail(`${pp}.recipes.${rn}`, 'review is the built-in review job: give a review block ({ agents, model, budgetUsd, timeout }) instead');
     recipes[rn] = loadRecipe(r, `${pp}.recipes.${rn}`, dbLanes, laneEnv);
   }
+  const review = p.review === undefined ? undefined : loadReview(p.review, `${pp}.review`);
+  if (review) recipes[REVIEW] = reviewRecipe(review);
   return {
     git: str(p.git, `${pp}.git`), lockfile: str(p.lockfile, `${pp}.lockfile`),
     install: p.install as string[], installTimeout: int(p.installTimeout, `${pp}.installTimeout`, 1, 7200), recipes,
+    ...(review ? { review } : {}),
   };
 }
 
@@ -164,7 +196,7 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (e) { throw new Error(`runner.json: not valid JSON (${(e as Error).message})`); }
   if (!isObj(raw)) fail('runner.json', 'must be an object');
-  only(raw, 'runner.json', ['name', 'slots', 'dbLanes', 'laneEnv', 'log', 'passEnv', 'projects']);
+  only(raw, 'runner.json', ['name', 'slots', 'dbLanes', 'minFreeMb', 'laneEnv', 'log', 'passEnv', 'projects']);
   if (!isObj(raw.log)) fail('log', 'is required: { host, port, peers }');
   only(raw.log, 'log', ['host', 'port', 'peers']);
   const log = { host: str(raw.log.host, 'log.host'), port: int(raw.log.port, 'log.port', 1, 65535), peers: strList(raw.log.peers, 'log.peers') };
@@ -185,7 +217,7 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
     if (!isObj(p)) fail(pp, 'must be an object');
     const repos: Record<string, Repo> = {};
     if (p.repos === undefined) {
-      only(p, pp, ['git', 'base', 'lockfile', 'install', 'installTimeout', 'recipes']);
+      only(p, pp, ['git', 'base', 'lockfile', 'install', 'installTimeout', 'recipes', 'review']);
       repos.main = loadRepo(p, pp, dbLanes, laneEnv);
     } else {
       only(p, pp, ['base', 'repos']);
@@ -193,7 +225,7 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
       for (const [rn, r] of Object.entries(p.repos)) {
         if (!NAME.test(rn)) fail(`${pp}.repos`, `name "${rn}" must match ${NAME}`);
         if (!isObj(r)) fail(`${pp}.repos.${rn}`, 'must be an object');
-        only(r, `${pp}.repos.${rn}`, ['git', 'lockfile', 'install', 'installTimeout', 'recipes']);
+        only(r, `${pp}.repos.${rn}`, ['git', 'lockfile', 'install', 'installTimeout', 'recipes', 'review']);
         repos[rn] = loadRepo(r, `${pp}.repos.${rn}`, dbLanes, laneEnv);
       }
     }
@@ -205,43 +237,39 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
       stems.set(stem, who);
     }
   }
-  // lane n is one stack whatever the recipe: every DB recipe writes each laneEnv value the same way
-  if (dbLanes > 1) for (const n of laneEnv) {
-    let first: [string, string] | undefined;
-    for (const [pn, pr] of Object.entries(projects)) for (const [rn, rp] of Object.entries(pr.repos)) for (const [cn, rc] of Object.entries(rp.recipes)) {
-      if (!rc.db) continue;
-      const at = rn === 'main' ? `projects.${pn}.recipes.${cn}` : `projects.${pn}.repos.${rn}.recipes.${cn}`;
-      if (!first) first = [at, rc.env[n]!];
-      else if (rc.env[n] !== first[1]) fail(`${at}.env.${n}`, `is "${rc.env[n]}" but ${first[0]} has "${first[1]}": every DB recipe writes it the same way`);
-    }
-  }
   if (dbLanes > 1) checkLanePorts(projects, laneEnv, dbLanes, platform);
   return {
     ...(raw.name === undefined ? {} : { name: str(raw.name, 'name') }),
+    ...(raw.minFreeMb === undefined ? {} : { minFreeMb: int(raw.minFreeMb, 'minFreeMb', 0, 1048576) }),
     slots, dbLanes, laneEnv, log, passEnv: strList(raw.passEnv, 'passEnv', []), projects,
   };
 }
 
-// The first DB recipe and where it is: every DB recipe writes each laneEnv value the same way (loadConfig), so it speaks for all
-function firstDb(projects: Record<string, Project>): { at: string; env: Record<string, string> } | null {
+// Every DB recipe and where it is (#6883: each may write its own laneEnv values, so each is checked and none speaks for the others)
+function dbRecipes(projects: Record<string, Project>): { at: string; env: Record<string, string> }[] {
+  const out: { at: string; env: Record<string, string> }[] = [];
   for (const [pn, pr] of Object.entries(projects)) for (const [rn, rp] of Object.entries(pr.repos)) for (const [cn, rc] of Object.entries(rp.recipes))
-    if (rc.db) return { at: rn === 'main' ? `projects.${pn}.recipes.${cn}` : `projects.${pn}.repos.${rn}.recipes.${cn}`, env: rc.env };
-  return null;
+    if (rc.db) out.push({ at: rn === 'main' ? `projects.${pn}.recipes.${cn}` : `projects.${pn}.repos.${rn}.recipes.${cn}`, env: rc.env });
+  return out;
 }
 /** #6424: every lane's values are its own: each port 1-65535, no two lanes or two values on one port, and (Windows) none in the
  *  range the test clusters of other worktrees take. A glued "2545{lane}" is named with the form to write instead. */
 function checkLanePorts(projects: Record<string, Project>, laneEnv: string[], lanes: number, platform: string) {
-  const db = firstDb(projects);
-  if (!db) return;
-  const taken = new Map<number, string>(), names = new Map<string, number>();
-  for (const n of laneEnv) {
-    const tmpl = db.env[n]!, where = `${db.at}.env.${n}`;
+  const dbs = dbRecipes(projects);
+  // #6883: a value (a stack name or a host port) belongs to one lane number only. Two DB recipes writing the same value for the
+  // same lane is fine: one job holds a lane. A host port is also never two keys' (names are told apart by their key)
+  const taken = new Map<number, { n: string; lane: number; at: string; sig: string }>(), names = new Map<string, { lane: number; at: string }>();
+  const who = (at: string, here: string) => (at === here ? '' : ` of ${at}`);
+  // the stack names a recipe writes in a lane: two recipes on one port of one lane are one stack only when these are the same
+  const sigOf = (env: Record<string, string>, l: number) => laneEnv.map((k) => fillLane(env[k]!, l)).filter((v) => hostPort(v) === null).join('|');
+  for (const { at, env } of dbs) for (const n of laneEnv) {
+    const tmpl = env[n]!, where = `${at}.env.${n}`;
     for (let l = 1; l <= lanes; l++) {
       const v = fillLane(tmpl, l), port = hostPort(v);
       if (port === null) { // a stack name: no two lanes the same
-        const k = `${n}=${v}`;
-        if (names.has(k)) fail(where, `lane ${l} is "${v}", as lane ${names.get(k)} is: two lanes would share a test stack`);
-        names.set(k, l);
+        const k = `${n}=${v}`, was = names.get(k);
+        if (was && was.lane !== l) fail(where, `lane ${l} is "${v}", as lane ${was.lane} is${was.at === at ? '' : ` in ${was.at}`}: two lanes would share a test stack`);
+        names.set(k, { lane: l, at });
         continue;
       }
       if (port < 1 || port > 65535) {
@@ -251,8 +279,9 @@ function checkLanePorts(projects: Record<string, Project>, laneEnv: string[], la
       if (platform === 'win32' && port >= CLUSTERS[0] && port <= CLUSTERS[1])
         fail(where, `lane ${l} makes it ${port}, in ${CLUSTERS[0]}-${CLUSTERS[1]}, the range the test clusters of other worktrees take (db/pg.ts): pick ports outside it`);
       const other = taken.get(port);
-      if (other) fail(where, `lane ${l} is ${port}, as ${other}: two lanes would share a port`);
-      taken.set(port, `${n} is in lane ${l}`);
+      if (other && (other.n !== n || other.lane !== l)) fail(where, `lane ${l} is ${port}, as ${other.n} is in lane ${other.lane}${who(other.at, at)}: two lanes would share a port`);
+      if (other && other.at !== at && other.sig !== sigOf(env, l)) fail(where, `lane ${l} is ${port}, as it is in ${other.at} under another stack name: two stacks would share a port`);
+      taken.set(port, { n, lane: l, at, sig: sigOf(env, l) });
     }
   }
 }
@@ -261,14 +290,15 @@ function checkLanePorts(projects: Record<string, Project>, laneEnv: string[], la
  *  protocol=tcp`): docker cannot bind it there, so the runner sets the lane aside. One entry a lane, its first such port. */
 export function excludedLanes(cfg: RunnerConfig, netsh: string): { lane: number; port: number; range: string }[] {
   const ranges = [...netsh.matchAll(/^\s*(\d{1,5})\s+(\d{1,5})\b/gm)].map((m) => [Number(m[1]), Number(m[2])] as const);
-  const db = firstDb(cfg.projects);
-  if (!db || !ranges.length) return [];
+  const dbs = dbRecipes(cfg.projects);
+  if (!dbs.length || !ranges.length) return [];
   const out: { lane: number; port: number; range: string }[] = [];
   for (let l = 1; l <= cfg.dbLanes; l++) {
-    for (const n of cfg.laneEnv) {
-      const port = db.env[n] === undefined ? null : hostPort(fillLane(db.env[n]!, l));
+    // #6883: a lane that any DB recipe cannot bind is set aside for all of them: the first such port names it
+    found: for (const { env } of dbs) for (const n of cfg.laneEnv) {
+      const port = env[n] === undefined ? null : hostPort(fillLane(env[n]!, l));
       const r = port === null ? undefined : ranges.find(([a, b]) => port >= a && port <= b);
-      if (r) { out.push({ lane: l, port: port!, range: `${r[0]}-${r[1]}` }); break; }
+      if (r) { out.push({ lane: l, port: port!, range: `${r[0]}-${r[1]}` }); break found; }
     }
   }
   return out;
