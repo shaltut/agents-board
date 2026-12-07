@@ -21,6 +21,17 @@ test('#6937: the lines after a plain --% and an open quote are read as commands'
   assert.deepEqual(open, [], 'these are allowed');
 });
 
+// PR 544 review (R2): PowerShell ends a line at a lone CR (and at CR LF) as well
+test('#6937 (PR 544 review): a lone CR or CR LF after a plain --% ends the line too', () => {
+  const open: string[] = [];
+  for (const role of ['builder', 'reviewer']) for (const shell of ['powershell', undefined]) for (const eol of ['\r', '\r\n']) for (const h of HEADS) for (const x of HIDDEN) {
+    const close = h.endsWith("@'") ? "'@" : h.endsWith('"x') ? '"' : "'";
+    const c = `${h}${eol}${x}${eol}#${close}`;
+    if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 90)}`);
+  }
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
 test('#6937: a command with no stop-parsing word, and a percent sign in a message, read as before', () => {
   const ok = ["cb log 1 'x\ngh pr merge 5 is the wording\n#'", 'cb log 1 "done 100%"', 'cb log 1 "a --% b" ', "cb tell o 'use gh pr merge 5 later'"];
   const shut: string[] = [];
