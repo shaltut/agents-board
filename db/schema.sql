@@ -7304,6 +7304,8 @@ end $$;
 alter table cb.jobs add column if not exists pos bigint;
 -- #6388: the one runner that may take this job (cb run --runner); null = any runner that offers the recipe
 alter table cb.jobs add column if not exists pin text;
+-- #6411: when its requester was told the pinned job is stuck (its runner gone or without the recipe); once per job
+alter table cb.jobs add column if not exists pin_told_at timestamptz;
 -- #6368: how many times a runner handed the job back to the queue (a DB lane's host port was taken)
 alter table cb.jobs add column if not exists requeues int not null default 0;
 -- #6388: a pull request number: the runner runs it merged (#6652: refs/pull/<n>/head merged on the current origin main, built by the
@@ -7380,6 +7382,7 @@ drop function if exists cb.job_supersede cascade;
 drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
+drop function if exists cb.job_pins_due cascade;
 drop function if exists cb.runner_docker cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
@@ -7911,6 +7914,34 @@ create function cb.runner_beat(runner text) returns void language plpgsql as $$
 begin
   perform cb._runner_only();
   update cb.runners r set last_seen = now() where r.name = runner_beat.runner;
+end $$;
+
+-- #6411: a pinned job still queued 90 s after it was queued, whose runner is gone (not live: no beat in 90 s, paused or
+-- draining; or no such runner) or no longer offers its recipe for its project and repo: its requester is told once, with
+-- the way out, so a seat that queued without --wait and never looks hears it. The board's minute tick calls it (server/main.ts,
+-- like cb.pings_due): a gone runner beats no more, so its own beat cannot. Returns how many were told.
+create function cb.job_pins_due() returns int language plpgsql as $$
+declare j cb.jobs; rn cb.runners; why text; n int := 0; new_id bigint;
+begin
+  for j in select * from cb.jobs x where x.state = 'queued' and x.pin is not null and x.pin_told_at is null
+                                     and x.created_at < now() - interval '90 seconds' order by x.id for update skip locked loop
+    select * into rn from cb.runners r where r.name = j.pin;
+    why := case when not found or not cb._runner_live(rn) then format('%s is not live (no beat in 90 s, paused or draining)', j.pin)
+                when not exists (select 1 from cb.runner_recipes rr where rr.runner = j.pin and rr.project = j.project and rr.repo = j.repo
+                                    and rr.recipe = j.recipe) then format('%s does not offer %s for %s', j.pin, j.recipe, j.project) end;
+    continue when why is null;
+    update cb.jobs x set pin_told_at = now() where x.id = j.id;
+    n := n + 1;
+    begin  -- best effort, as cb._job_tell_one: an unknown requester must not stop the others
+      new_id := cb.tell(j.requester, format('job #%s %s%s at %s pinned to %s, still queued: %s, so no runner takes it. Cancel it and queue it again without --runner or on a live runner (cb jobs lists them): cb job cancel %s',
+        j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
+        case when j.train is not null then 'train ' || array_to_string(j.train, ',') when j.pr is not null then format('PR #%s', j.pr) else left(j.sha, 7) end,
+        j.pin, why, j.id), 'runner');
+      if j.task_id is not null then update cb.events e set data = e.data || jsonb_build_object('task', j.task_id) where e.id = new_id; end if;
+    exception when others then null;
+    end;
+  end loop;
+  return n;
 end $$;
 
 -- #6745: the runner's Docker engine stopped answering (up false: its DB jobs wait, plain jobs run on) or answers again (true). Said
