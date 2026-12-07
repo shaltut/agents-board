@@ -17,6 +17,20 @@ const MERGE = 'gh pr merge 5';
 const SHELLS = ['bash', undefined];
 const ROLES = ['builder', 'reviewer', 'lead'];
 
+test('#5317: a command word assigned from a quoted cat heredoc is unread', () => {
+  const command = "x=$(cat <<'EOF'\nprintf\nEOF\n)\n$x";
+  assert.equal(ask(command, 'builder', 'bash').allow, false);
+});
+
+for (const opener of ['<<"E"OF', '<<E"OF"', '<<\\EOF', "<<-'EOF'"]) {
+  test(`#5317: ${opener} keeps the note body as data`, () => {
+    const tab = opener.startsWith('<<-') ? '\t' : '';
+    const command = `cat > note.txt ${opener}\n${tab}Documentation: unset CB_ROLE\n${tab}EOF`;
+    const result = ask(command, 'builder', 'bash');
+    assert.equal(result.allow, true, result.reason);
+  });
+}
+
 // R2's rows (PR 548 review) and their spellings: the text is set in the command, so it is judged as typed
 const set = (v: string) => `s=${Q}${v}${Q}`;
 const KNOWN = [
