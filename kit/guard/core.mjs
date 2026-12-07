@@ -3889,7 +3889,28 @@ const SEAT_VAR_FOR = /(?<![\w.$:\\/-])(?:for|select)[ \t]+CB_(?:ROLE|AGENT|CAPS|
 const NAME_ASSIGNER = /(?<![\w.$:\\/-])(?:eval|declare|typeset|export|local|readonly|let)(?![\w-])/i;
 const ASSIGN_THROUGH = /\$\{?[A-Za-z_]\w*\}?\+?=(?!=)/;
 const EVAL_WORD = /(?<![\w.$:\\/-])eval(?![\w-])/i;
-const THROUGH_WORD = /^\$\{?[A-Za-z_]\w*\}?\+?=(?!=)/;
+// #6957: a word whose name part, before its first =, holds a $, a backtick or a brace: the shell builds the name
+// (export ${R}_ROLE=lead, CB_RO$X=, {CB_ROLE,X}=), so the guard cannot read it. Fail closed, in quoted text too: the plain
+// quote pairing is wrong after a heredoc body, a # comment or an ANSI-C $'...' string, and would hide a live setter
+// R2 on PR 563: with bare, a word with no = is all name (export -n ${R}_ROLE takes the export off). A plain name with a
+// subscript (a[$i]=5) is judged by that name: the subscript does not change which variable is set
+const builtName = (raw, bare = false) => {
+  const word = unquote(raw), eq = word.indexOf('=');
+  if (eq === 0 || (eq < 0 && !bare)) return false;
+  // a bare word is a built name when a parameter ($R, ${R}) or backtick pair is glued to name letters, or it holds a brace
+  // (${R}_ROLE, CB_$R, CB_`a`ROLE, {CB_ROLE,X}). A glued $(...) is the #5132 rule's; one expansion alone ($x, ${A:-a})
+  // carries a whole word, #6959's. The word ends at ( ) ; | & < > ((export -n ${R}_ROLE), ${R}_ROLE>f), and an odd
+  // backtick before that is a piece of a substitution the blank split cut (export A=`echo a`; ...). The expansions come
+  // out before the quotes do: "$R"ROLE unquoted is $RROLE, one parameter (R2 on PR 563)
+  if (eq < 0) {
+    const head = raw.split(/[();|&<>]/)[0];
+    if (head.split('\x60').length % 2 === 0 || !/[$\x60{]/.test(head)) return false;
+    return /[\w{]/.test(unquote(head.replace(/\$\{[^{}]*\}|\x60[^\x60]*\x60|\$\w+/g, '')));
+  }
+  const name = eq < 0 ? word : word.slice(0, eq);
+  const sub = /^([A-Za-z_]\w*)\[.*\]\+?$/.exec(name);
+  return sub ? SEAT_VAR.test(sub[1]) : /[$\x60{]/.test(name);
+};
 const ASSIGN_WORD = /(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\])+/g;
 // PR 116 review I1: the $x= must belong to the assigner, in its own statement: eval runs its words as code, so a $x=
 // anywhere in them counts; declare, export and the rest assign only a word that starts with it. An export earlier in
@@ -3936,7 +3957,14 @@ function assignsThrough(raw) {
     const span = raw.slice(m.index, end);
     const e = EVAL_WORD.exec(span);
     if (e && ASSIGN_THROUGH.test(span.slice(e.index))) return true;
-    if ((span.slice(m[0].length).match(ASSIGN_WORD) ?? []).some((w) => THROUGH_WORD.test(unquote(w)))) return true;
+    // eval runs its words as code (eval $s is #6935's rule); options and redirections are no names; a comment ends them
+    // with -f or -F the words name functions, not variables (declare -f ${fn}_impl)
+    let bare = !/^eval$/i.test(m[0]);
+    for (const w of span.slice(m[0].length).match(ASSIGN_WORD) ?? []) {
+      if (w.startsWith('#')) break;
+      if (/^-\w*[fF]/.test(w)) bare = false;
+      if (!/^(?:[-+]|\d*[<>])/.test(w) && builtName(w, bare)) return true;
+    }
   }
   return false;
 }
@@ -3957,7 +3985,8 @@ const SEAT_RUNS_CODE = new RegExp(String.raw`${INTERPRETER.source}|(?<![\w.\\/-]
 // #4669 [1]: words are read with their quotes off, as env receives them (env -S'-i' is env -S-i; env C'B'_ROLE= sets
 // CB_ROLE), and a -S/--split-string value's words are more options for env (at most 64 words are added)
 function envChangesSeat(seg) {
-  const w = (seg.match(WORD) ?? []).map(unquote);
+  // #6957: WORD splits at braces, so a ${...} becomes a plain $v first: env ${R}_ROLE=lead stays one word
+  const w = (seg.replace(/\$\{[^{}]*\}/g, () => '$v').match(WORD) ?? []).map(unquote);
   let added = 0;
   for (let i = 0; i < w.length; i++) {
     // #5116: a backtick glued before it opens a substitution (x=`env -i claude`)
@@ -3979,6 +4008,7 @@ function envChangesSeat(seg) {
       }
       if (x === '-' || ENV_LONG_IGNORE.test(x) || /^-[a-zA-Z0-9]*i/.test(x)) return true;
       if (/^[A-Za-z_]\w*\+?=/.test(x) && SEAT_VAR.test(x.slice(0, x.search(/\+?=/)))) return true;
+      if (builtName(x)) return true; // #6957: env ${R}_ROLE=lead sets the name the expansion builds
       let name = null;
       if (ENV_UNSET_EQ.test(x)) name = x.includes('=') ? x.slice(x.indexOf('=') + 1) : w[++j] ?? '';
       else if (/^-[a-zA-Z0-9]*u/.test(x)) name = x.slice(x.indexOf('u') + 1) || (w[++j] ?? '');
