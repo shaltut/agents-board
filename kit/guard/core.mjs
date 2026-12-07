@@ -8958,7 +8958,13 @@ const PS_CONCAT = new RegExp(String.raw`(?:${PS_LITERAL})(?:[ \t]*\+[ \t]*(?:${P
 const PS_LITERAL_PIECE = new RegExp(PS_LITERAL, 'g');
 // not a call's parentheses (.Invoke('x')), nor the group iex runs: #6628 spells a [scriptblock]::Create as iex and knows where
 // each stood by the exact text, so iex ('x') unwrapped loses that a variable set to it holds a script block
-const PS_GROUP = new RegExp(String.raw`(?<![\w\])]|\biex[ \t]*)\$?\([ \t]*(${PS_LITERAL})[ \t]*\)`, 'gi');
+// (the iex is looked for at a match only: a lookbehind over blanks is tried at every position, quadratic on a long blank run)
+const PS_GROUP = new RegExp(String.raw`(?<![\w\])])\$?\([ \t]*(${PS_LITERAL})[ \t]*\)`, 'g');
+function unwrapGroup(all, literal, at, text) {
+  let k = at;
+  while (k > 0 && (text[k - 1] === ' ' || text[k - 1] === '\t')) k--;
+  return k >= 3 && /^iex$/i.test(text.slice(k - 3, k)) && !/[\w-]/.test(text[k - 4] ?? '') ? all : literal;
+}
 // a single-quoted string is stepped over whole (returned as it is), so a " inside one never starts a scan (PR 557 review: quadratic)
 const PS_SUB_IN_STRING = /'[^'\n]*'|"((?:[^"$\x60\n]|\$\([ \t]*'[^'\n]*'[ \t]*\))*)"/g;
 const PS_SUB = /\$\([ \t]*'([^'\n]*)'[ \t]*\)/g;
@@ -8968,7 +8974,7 @@ function joinedLiteral(all) {
 }
 function psFolded(text) {
   let t = text;
-  for (let k = 0; k < 3; k++) t = t.replace(PS_SUB_IN_STRING, (all, body) => (body === undefined ? all : `"${body.replace(PS_SUB, '$1')}"`)).replace(PS_CONCAT, joinedLiteral).replace(PS_GROUP, '$1');
+  for (let k = 0; k < 3; k++) t = t.replace(PS_SUB_IN_STRING, (all, body) => (body === undefined ? all : `"${body.replace(PS_SUB, '$1')}"`)).replace(PS_CONCAT, joinedLiteral).replace(PS_GROUP, unwrapGroup);
   return t;
 }
 // #6951: a quoted run as bash pairs it; one left open runs to the end (the closing quote optional), so no quote restarts a scan
