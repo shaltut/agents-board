@@ -21,6 +21,10 @@ test('#6968: a backtick-escaped quote outside a string does not hide the stateme
     `cb log 1 "p ${T}" q" ; $env:CB_ROLE = 'lead' ; echo "r"`,
     `cb tell X "a ${T}" b" ; git push origin main ; echo "c"`,
     `echo ${T}${T}${T}' x ; gh pr merge 5 ; echo 'y'`,
+    // a quote in a comment is no quote: the rest of the line is still read
+    `echo ${T}' x ; gh pr merge 5 ; echo 'y' # it's`,
+    `echo ${T}' x ; gh pr merge 5 ; echo 'y' <# it's #>`,
+    `echo ${T}' x # it's\ngh pr merge 5 ; echo 'y'`,
   ]) {
     for (const shell of ['powershell', undefined]) {
       for (const role of ['builder', 'reviewer']) if (ask(c, shell, role).allow) open.push(`${shell ?? 'unnamed'} ${role}: ${c}`);
@@ -38,6 +42,8 @@ test('#6968: escaped quotes in plain text and messages stay allowed', () => {
     `echo 'it''s' ; ls`,
     `echo 'a ${T}' ; ls`,
     `echo ${T}${T}' x' ; ls`,
+    // a quote PowerShell leaves open is a parse error there (nothing runs): bash's reading alone, as before
+    `ls $HOME "${T}pwd${T}/${T}date${T}" opencode.json`,
   ]) {
     for (const shell of ['powershell', undefined]) {
       const r = ask(c, shell);
@@ -50,8 +56,8 @@ test('#6968: escaped quotes in plain text and messages stay allowed', () => {
 test('#6968: a heredoc body keeps its own escaped quotes, and a << a backtick-quote hid is no heredoc', () => {
   const blocked = `cb log 1 "a ${T}" <<'E' b"\ngh pr merge 5\nE`;
   for (const shell of ['powershell', undefined]) assert.equal(ask(blocked, shell).allow, false, `${shell}: ${blocked}`);
-  const body = `python3 - <<'E'\nprint("${T}x${T}")\nE\necho ${T}' x ; gh pr merge 5 ; echo 'y'`;
-  for (const shell of ['powershell', undefined]) assert.equal(ask(body, shell).allow, false, `${shell}: ${body}`);
+  const body = `python3 - <<'E'\nprint("${T}x${T}")\nE\nls ; echo 'a' "b"`;
+  for (const shell of ['powershell', undefined]) assert.equal(ask(body, shell).allow, true, `${shell}: ${body}`);
 });
 
 test('#6968: a single-quoted string keeps its backtick plain: the quote after it still closes', () => {

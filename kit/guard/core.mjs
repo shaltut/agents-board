@@ -8816,13 +8816,15 @@ function psEscapedQuotes(text) {
       continue;
     }
     if (q === '"') { if (PS_DQ.test(c)) q = null; continue; }
+    // a comment's quotes are no quotes (# it's): # where a token starts runs to the line's end, <# to #>
+    if (c === '#' && (i === 0 || /[\s;|&(){},=]/.test(text[i - 1]))) { i = text.indexOf('\n', i); if (i < 0) break; continue; }
+    if (c === '<' && text[i + 1] === '#') { i = text.indexOf('#>', i + 2); if (i < 0) break; i++; continue; }
     if (PS_SQ.test(c)) q = "'"; else if (PS_DQ.test(c)) q = '"';
   }
-  // a quote still open is a PowerShell parse error (nothing runs): closed at the end, so this reading does not read the
-  // tail as an open bash quote ("x `at now`" spelled "x `at now__ ran at). Text added at the end hides nothing before it.
-  // Not after a heredoc (PowerShell has none): the quote would join its last line and leave the heredoc open.
-  if (!out) return text;
-  if (!text.includes('<<')) return out + text.slice(from) + (q ?? '');
+  // a quote still open is a PowerShell parse error: nothing runs there, so bash's reading alone is enough
+  // ("`pwd`/`date`" spelled "`pwd`/`date__ would read the tail as an open bash quote)
+  if (!out || q) return text;
+  if (!text.includes('<<')) return out + text.slice(from);
   // each pair keeps its length, so a heredoc bash reads in this spelling has the same offsets in text: its body goes back
   // as written (a script's own `" stays its own). A << only a backtick-quote hid is in a string here, never a heredoc
   let read = out + text.slice(from);
