@@ -33,6 +33,8 @@ test('#7024: the guard sees the script filename in a joined Python argument list
 });
 
 test('#6629: exec and spawn judge the actual executable independently of argv zero', () => {
+  const args = PUSH_F.split(' ').map((s) => JSON.stringify(s)).join(', ');
+  assert.equal(ask(`python -c 'import os; execl = lambda *a: os.system(" ".join(a)); execl(${args})'`).allow, false);
   for (const [command, allow] of [[PUSH_F, false], ['git status --short', true]] as const) {
     const [program, ...args] = command.split(' ');
     const argv = ['display-name', ...args].map((s) => JSON.stringify(s)).join(', ');
