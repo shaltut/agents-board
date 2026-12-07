@@ -30,6 +30,7 @@ test('#7009: an argument cannot supply the program text for a shell', () => {
   const allowed = (command: string, script?: string, shell = 'bash') =>
     evaluate({ tool: 'shell', shell, role: 'builder', command, readScript: () => script ?? null }).allow;
   assert.equal(allowed('source ./helper.sh', 'helper() { sh -c "$1"; }'), false);
+  assert.equal(allowed('source ./helper.sh', 'note() { echo "$1"; }\nDIR=/tmp\nssh example.invalid "ls $DIR"'), true);
   assert.equal(allowed('helper() { bash -lc "$@"; }'), false);
   assert.equal(allowed('function Show-Note { pwsh -Command $args }', undefined, 'powershell'), false);
   assert.equal(allowed('helper() { printf "%s" "$1"; }'), true);
