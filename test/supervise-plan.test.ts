@@ -443,18 +443,20 @@ test('winding down: never the lead or a hand-started session; a seat an earlier 
   assert.deepEqual([...p.close].sort(), [B1, B2, 'sv-B7@macbook', R1].sort());
 });
 
-test('#4806: with no stages a configured seat stays open when idle; restores, leaving closes and restarts go on', () => {
+test('#6857 (Q4113): with no stages an idle seat closes as in a pipeline; restores, leaving closes and restarts go on', () => {
   const plain = (sessions: Session[]): State => ({ ...state({ sessions }), pipeline: false });
   const status = { 'sv-b1-macbook': 'idle', 'sv-b9-macbook': 'idle' };
   const idle = sess('sv-B1@macbook', 'builder', { last_event: ago(120), model: 'sonnet' });
   const dropped = sess('sv-B9@macbook', 'builder', { last_event: ago(120) });
   const p = tick(plain([idle, dropped]), { herdrStatus: status, pastSeats: new Set(['sv-B9@macbook']) });
-  assert.deepEqual([p.close, p.start], [['sv-B9@macbook'], []], 'only the seat the squad no longer names');
+  assert.deepEqual([p.close.sort(), p.start], [['sv-B1@macbook', 'sv-B9@macbook'], []]);
+  // and a free card brings up a builder
+  assert.deepEqual(tick({ ...plain([]), waiting: { ...plain([]).waiting, builder: { main: 1 } } }).start.map((l) => l.name), ['sv-B1@macbook']);
   // the same seats in a pipeline: both close
   assert.deepEqual(tick(state({ sessions: [idle, dropped] }), { herdrStatus: status, pastSeats: new Set(['sv-B9@macbook']) }).close.sort(), ['sv-B1@macbook', 'sv-B9@macbook']);
   const down = tick(plain([sess('sv-B2@macbook', 'builder', { live: false, holds: 1 })]));
   assert.deepEqual(names(down.restore), ['sv-B2@macbook']);
-  const old = tick(plain([{ ...idle, model: 'haiku' }]), { herdrStatus: status });
+  const old = tick({ ...plain([{ ...idle, model: 'haiku' }]), rules: { close: false } }, { herdrStatus: status }); // not closed first
   assert.deepEqual(old.restart.map((r) => r.launch.name), ['sv-B1@macbook']);
 });
 
