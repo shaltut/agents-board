@@ -3183,7 +3183,9 @@ function secretReadOne(command, shell) {
   // aside, as #4923 does: the files it searches, a -f/--file list and every other command stay as written
   // #6861 (main, PR 495 review): under PowerShell a quote of the other kind or a curly quote splits a word ('s.key" x' passes
   // s.key on its own), and a splat (@a) or a comma list (a,b) spreads into more words: then no pattern is set aside here
-  const spreads = shell !== 'bash' && ((stripped.includes('"') && stripped.includes("'")) || /[‘-‟@,]/.test(stripped));
+  // Commas in a numeric sed print range belong to that program, not to the search's file operands.
+  const operands = shell === 'bash' && stripped.includes('sed') ? sparePatterns(stripped, shell, true) : stripped;
+  const spreads = (operands.includes('"') && operands.includes("'")) || /[‘-‟@,]/.test(operands);
   const cuts = cutsOf(spreads ? stripped : sparePatterns(stripped, shell), shell);
   // #7001: a message command's file argument is a read too; the command names a secret file, so a value the shell fills in may be it
   return cuts.some((cut) => cut.some(reads)) || cutsOf(command, shell).some((cut) => cut.some((seg) => messageFile(seg, true))) ? SECRET : null;
@@ -8367,7 +8369,7 @@ function searchSpans(words) {
   }
   return done();
 }
-export function sparePatterns(command, shell) {
+export function sparePatterns(command, shell, sedOnly = false) {
   if (command.length > 1024 * 1024) return command;
   const token = SEARCH_TOKEN[shell === 'bash' ? 'bash' : 'strict'];
   const segments = [];
@@ -8408,6 +8410,7 @@ export function sparePatterns(command, shell) {
       if (fed || SEARCH_RENAMES.test(head) || head.includes('=') || seg.some((x) => namesSearcher(x.text))) return command;
       continue;
     }
+    if (sedOnly) continue;
     const found = searchSpans(seg);
     if (!found) return command;
     spans.push(...found);
