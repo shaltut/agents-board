@@ -7774,6 +7774,8 @@ alter table cb.jobs add column if not exists train int[];
 -- #6683: the GitHub owner/name a named-repo train's files were listed from. A qualified link matches that repo, not
 -- another owner of the same name, and a retry keeps it (R3 NO-GO #980).
 alter table cb.jobs add column if not exists github text;
+-- #6841: cb run --low. Claimed only when no normal job of the same project is queued (cb._job_deferred). A retry keeps it.
+alter table cb.jobs add column if not exists low boolean not null default false;
 -- #6802: the sessions that asked for this same check while it waited or ran (cb.job_add returned this job instead of a duplicate):
 -- each is told its end, as the requester is. Never the requester itself
 alter table cb.jobs add column if not exists followers text[] not null default '{}';
@@ -7853,6 +7855,7 @@ drop function if exists cb.job_set_merge cascade;
 drop function if exists cb._job_check cascade;
 drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
+drop function if exists cb._job_deferred cascade;
 drop function if exists cb._job_reply cascade;
 drop function if exists cb._lead_by_role cascade;
 drop function if exists cb._is_owner cascade;
@@ -8100,12 +8103,20 @@ begin
   end if;
 end $$;
 
--- What a new job is told about the queue (#4527): how many wait ahead of it in claim order (cb.job_claim: the lowest
--- coalesce(pos, id), then id), and whether its project's jobs are held.
+-- #6841: a queued low job waits while a normal job of the same project is still queued. One predicate, so claim,
+-- the queue page and "N ahead" agree. A running job is not waiting.
+create function cb._job_deferred(j cb.jobs) returns boolean language sql stable as $$
+  select j.state = 'queued' and j.low and exists (
+    select 1 from cb.jobs n where n.state = 'queued' and n.project = j.project and not n.low)
+$$;
+
+-- What a new job is told about the queue (#4527): how many wait ahead of it in claim order (cb.job_claim: a low job
+-- after the normal jobs of its project, then the lowest coalesce(pos, id), then id), and whether its project's jobs are held.
 create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
   select jsonb_build_object('id', j.id, 'pin', j.pin, 'pr', j.pr, 'train', j.train,
     -- #6388: a job pinned to another runner goes before a pinned job on its own runner, not on this one
-    'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued' and (coalesce(x.pos, x.id), x.id) < (coalesce(j.pos, j.id), j.id)
+    'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued'
+                 and (cb._job_deferred(x), coalesce(x.pos, x.id), x.id) < (cb._job_deferred(j), coalesce(j.pos, j.id), j.id)
                  and (j.pin is null or x.pin is null or x.pin = j.pin)),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
@@ -8167,7 +8178,7 @@ $$;
 -- (the board does not know the heads). Never a failed, errored or cancelled job. --fresh always queues a new run (on a commit it means
 -- only that; the runner's fresh flag stays a PR job's). Decided under the queue lock, so two calls at once make one job.
 create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
-                           repo text default null, pin text default null, pr int default null, fresh boolean default false, train jsonb default null, train_files jsonb default null, github text default null)
+                           repo text default null, pin text default null, pr int default null, fresh boolean default false, train jsonb default null, train_files jsonb default null, github text default null, low boolean default false)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); p text := cb.read_project(project); r text; j cb.jobs; t int[]; ghname text;
@@ -8204,6 +8215,7 @@ begin
   pin := nullif(trim(coalesce(pin, '')), '');
   -- #6438: --fresh on a PR job: a stale merge ref ends it failed (the runner's flag). #6802: on a commit it only forces a new run
   fresh := coalesce(fresh, false);
+  low := coalesce(low, false); -- #6841: omitted means a normal job, including a board that has the argument and a caller that does not send it
   perform cb._need_runner(p, r, recipe, params, pin, pr, fresh => fresh and pr is not null, train => train is not null); -- named: both are booleans after pr
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
   if not fresh then
@@ -8241,7 +8253,7 @@ begin
   end if;
   -- #6654: checked here, not first: following a queued review adds no run, so the daily cap does not refuse it
   perform cb._review_check(p, recipe, pr, task_id);
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train, github) values (p, r, recipe, params, sha, a, task_id, pin, pr, fresh and pr is not null, t, ghname)
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train, github, low) values (p, r, recipe, params, sha, a, task_id, pin, pr, fresh and pr is not null, t, ghname, low)
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);
   return cb._job_reply(j);
@@ -8257,7 +8269,7 @@ declare p text := cb.read_project(project);
 begin
   return jsonb_build_object(
     'project', p, -- the name as the board resolved it (an alias, another case): cb matches recipes and runners by it (#4943)
-    'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527)
+    'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by cb._job_deferred(j), coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527, #6841)
                       where j.state in ('queued','running') and (p is null or j.project = p)), '[]'::jsonb),
     -- live, by the board's clock (#4943): cb jobs says it first
     'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'mode', r.mode, 'live', cb._runner_live(r), 'caps', r.caps,
@@ -8549,7 +8561,8 @@ begin
                            and cb._recipe_takes(o.params, x.params)))
     -- #4559: a project that gets no work keeps its jobs waiting. Its own condition, not a job_holds row a lead could release
     and not exists (select 1 from cb.projects pr where pr.slug = x.project and pr.state <> 'enabled')
-  order by coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;
+  -- #6841: a low job after every normal job of its project; within each, the lowest key (a moved job's pos)
+  order by cb._job_deferred(x), coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;
   if not found then return null; end if;
   update cb.jobs x set state = 'running', runner = job_claim.runner, started_at = now() where x.id = jid returning x.* into j;
   return to_jsonb(j) || jsonb_build_object('db', d);
@@ -8797,7 +8810,7 @@ begin
         least(r.slots, r.slots_set) as cap, least(r.db_lanes, r.lanes_set) as lanes
       from cb.runners r left join run on run.runner = r.name
     ), q as (
-      select x.*, row_number() over (order by coalesce(x.pos, x.id), x.id)::int as place,
+      select x.*, row_number() over (order by cb._job_deferred(x), coalesce(x.pos, x.id), x.id)::int as place,
         exists (select 1 from cb.runner_recipes rr where rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe and rr.db) as db
       from cb.jobs x where x.state = 'queued'
     ), w as (
@@ -8869,8 +8882,8 @@ begin
     if j.pin is null then raise; end if;
     raise exception 'job #% was pinned to %, which cannot take it now (%): cb run it again without --runner, or on a live runner', j.id, j.pin, sqlerrm;
   end;
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr, fresh, train, github)
-  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr, j.fresh, j.train, j.github) returning * into n;
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr, fresh, train, github, low)
+  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr, j.fresh, j.train, j.github, j.low) returning * into n;
   perform pg_notify('cb_jobs', n.id::text);
   return cb._job_reply(n);
 end $$;
