@@ -734,6 +734,11 @@ async function run(): Promise<unknown> {
       if (hosts.length) out.unshift(hosts.join('\n'));
       return { out: (out.join('\n') || 'no sessions') + (quiet ? `\n(${quiet} quiet sessions hidden: no relay, nothing open)` : ''), json: rows };
     }
+    case 'roles': { // #6854: the role library, read-only here (Ahmed edits it on the Roles page)
+      const lib: any[] = await call('role_library', {});
+      const row = (r: any) => `${r.name}${r.builtin ? '' : ' (added)'}  ${r.caps.length ? r.caps.join(',') : 'none: reads and reports'}  scope ${r.scope}${r.letter ? `  letter ${r.letter}` : ''}${r.agent ? `  agent ${r.agent}` : ''}  model ${r.model ?? 'opus'}`;
+      return { out: lib.map(row).join('\n'), json: lib };
+    }
     case 'hosts': { // #6867
       const hosts: any[] = await call('hosts_list', {});
       return { out: hosts.map(hostDetail).join('\n') || 'no host readings yet: each relay sends one every 5 minutes', json: hosts };
