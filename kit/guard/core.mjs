@@ -8829,7 +8829,8 @@ const GLUE_NAME_BUILT = 'a command or variable name built with a substitution th
 const PARAMETER = /\$(?:\{|[A-Za-z_]\w*|[0-9@*?#!$-])/g;
 const PARAM_MARK = '\x07';
 const PARAM_NAMES = new Set(['parameter-built']);
-const WORD_NEIGHBOR = /[^\s"';&|()<>/]/;
+const PARAM_NEIGHBOR = /[\w.$`-]/;
+const METHOD_AFTER = /\.(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\(/y;
 function parameterBuildsCommand(text, read, closeBrace) {
   let marked = '', from = 0;
   for (const m of read.matchAll(PARAMETER)) {
@@ -8840,7 +8841,12 @@ function parameterBuildsCommand(text, read, closeBrace) {
     while (text[left] === '"' || text[left] === "'") left--;
     while (text[right] === '"' || text[right] === "'") right++;
     // A standalone argument or directory component leaves the basename unchanged.
-    if (!WORD_NEIGHBOR.test(text[left] ?? '') && !WORD_NEIGHBOR.test(text[right] ?? '')) continue;
+    const prefix = PARAM_NEIGHBOR.test(text[left] ?? '') || left + 1 === from && from > 0;
+    if (!prefix && !PARAM_NEIGHBOR.test(text[right] ?? '')) continue;
+    if (!prefix && text[right] === '.' && m[0] !== '${') {
+      METHOD_AFTER.lastIndex = right;
+      if (/^\$(?:_|psitem)$/i.test(m[0]) || METHOD_AFTER.test(text)) continue;
+    }
     marked += text.slice(from, m.index) + PARAM_MARK;
     from = end;
   }
