@@ -46,3 +46,11 @@ test('#6859: a long run of continued lines is judged in time', () => {
   ask('cb log 1 "x"' + ` ${BS}\n`.repeat(40000), 'builder', 'bash');
   assert.ok(Date.now() - t < 8000, `took ${Date.now() - t} ms`);
 });
+
+// PR 503 review (R2): GNU bash on Linux reads a backslash then CR as an escaped CR, not a line join, so the next line runs
+test('#6859 (PR 503 review): a backslash before CR LF joins nothing; only backslash LF does', () => {
+  const rows = [`cb log 1 "a" ${BS}\r\ngit push origin main`, `cb log 1 "a" ${BS}\r\n"git" "push" "origin" "main"`, `cb tell x "a" ${BS}\r\n git push origin main`, `gh pr comment 5 --body "a" ${BS}\r\ngit push origin main`];
+  const open: string[] = [];
+  for (const role of ['builder', 'reviewer']) for (const shell of ['bash', undefined]) for (const c of rows) if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c)}`);
+  assert.deepEqual(open, [], 'these are allowed');
+});
