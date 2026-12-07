@@ -75,6 +75,22 @@ test('#5799: cb relay in a kill-on-close job that does not let a process leave: 
   assert.equal(seatLockHolder(join(tmpdir(), `cb-relay-${seatKey('testbox', pane)}.pid`)), 0, 'no relay that will die with the command');
 });
 
+test('#6856: cb relay in a job that lets nothing leave, for a seat whose relay already runs: exit 0, the same relay, no refusal', { skip: !win, timeout: 180_000 }, async () => {
+  sql ??= await freshDb();
+  const pane = `job-live-${process.pid}`; panes.push(pane);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.iam('testbox', ${pane}, 'W4@testbox', 'demo', 'builder', null, null, null, 'pi')`;
+  assert.equal(cbRelayInJob(pane, true).code, 0, 'the first relay starts outside its job');
+  const lock = join(tmpdir(), `cb-relay-${seatKey('testbox', pane)}.pid`);
+  let held = 0;
+  for (let i = 0; i < 60 && !held; i++) { await wait(500); held = seatLockHolder(lock); }
+  assert.ok(held > 0, 'a relay holds the seat');
+  const r = cbRelayInJob(pane, false); // a job that lets nothing leave would refuse a start; there is nothing to start
+  assert.equal(r.code, 0, `${r.err}\n${r.raw}`);
+  assert.doesNotMatch(r.err, /relay was not started/);
+  assert.equal(seatLockHolder(lock), held, 'the running relay is the one that holds the seat');
+});
+
 test('#5799: cb relay where PowerShell cannot answer: the relay starts, and cb says it could not check, with the outside command', { skip: !win, timeout: 180_000 }, async () => {
   sql ??= await freshDb();
   const pane = `job-unchecked-${process.pid}`; panes.push(pane);
