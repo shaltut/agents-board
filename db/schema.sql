@@ -6917,6 +6917,8 @@ begin
     -- #6854: a role the squad names no agent for runs the library's, saved here like an agent given (claude is never written)
     rv := cb._check_seat(case when r.value ? 'agent' then r.value else r.value || jsonb_build_object('agent', coalesce(lr.agent, 'claude')) end,
                          'claude', cb._role_model(r.key, coalesce(r.value->>'agent', lr.agent, 'claude')), r.key);
+    -- claude chosen for a role whose library agent is another is saved as claude, or the next save would put the library's back
+    if coalesce(lr.agent, 'claude') <> 'claude' and not rv ? 'agent' then rv := rv || jsonb_build_object('agent', 'claude'); end if;
     if jsonb_typeof(r.value->'machine') is distinct from 'string' or not (squad->'machines' ? (r.value->>'machine')) then
       raise exception '% machine is not in machines', r.key;
     end if;
