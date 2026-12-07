@@ -262,7 +262,8 @@ async function pass(all: boolean): Promise<void> {
 async function sendNotes(chat: number) {
   notesDue = Infinity;
   await sql`update cb.telegram_notes set sent_at = now() where sent_at is null and created_at < now() - interval '6 hours'`;
-  for (const n of await sql`select id, text from cb.telegram_notes where sent_at is null order by id`) {
+  // the age again here: a note that committed between the two statements was not dropped above
+  for (const n of await sql`select id, text from cb.telegram_notes where sent_at is null and created_at >= now() - interval '6 hours' order by id`) {
     if (hold > Date.now()) { notesDue = hold; return; }
     try { await tg('sendMessage', { chat_id: chat, text: String(n.text).slice(0, 4096) }); }
     catch (e: any) {
