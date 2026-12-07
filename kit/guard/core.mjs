@@ -2850,12 +2850,28 @@ function secretReadOne(command, shell) {
 // board (--body-file, --notes-file, -F, --fil by git's prefix rule, -FS stuck, gh gist create S), so a secret file there is a
 // read, as cat is. No list of flags: any word of the command that is a secret path, once its quotes and an option prefix (-F,
 // --opt=) are off, counts. A message that only mentions a name is one word with blanks in it, not a path. Fail closed: a word the
-// shell fills in ($f, `x`, %f%) counts as the secret the whole command names
-const MESSAGE_CMD = /(?<![\w.$\\/-])(?:(?:gh|cb)(?:\.exe)?(?=[ \t])|git(?:\.exe)?[ \t]+(?:[^;&|\n]*[ \t])?(?:commit|commit-tree|tag|notes|merge)(?![\w-]))/i;
+// shell fills in ($f, `x`, %f%) counts as the secret the whole command names.
+// git's subcommand is one of the next words, not a scan back from the end of the segment (that was quadratic in the number of
+// git-like words). Past this many words it is still read as a message command, so a long option list cannot hide the file
+const MESSAGE_CMD = /(?<![\w.$\\/-])(?:(?:gh|cb|git)(?:\.exe)?(?=[ \t]))/i;
+const GIT_MSG = /^(?:commit-tree|commit|tag|notes|merge)$/i;
+const GIT_MSG_WORDS = 32;
 const WORDS = /"[^"]*"|'[^']*'|[^\s"']+/g;
+const msgWord = (w) => w.replace(/^["']|["']$/g, '');
 function messageFile(seg, named) {
   if (!MESSAGE_CMD.test(seg)) return false;
-  for (const w of seg.match(WORDS) ?? []) {
+  const words = seg.match(WORDS) ?? [];
+  let send = false;
+  for (let i = 0; i < words.length && !send; i++) {
+    const bare = msgWord(words[i]);
+    if (/^(?:gh|cb)(?:\.exe)?$/i.test(bare)) { send = true; break; }
+    if (!/^git(?:\.exe)?$/i.test(bare)) continue;
+    const end = Math.min(words.length, i + 1 + GIT_MSG_WORDS);
+    for (let j = i + 1; j < end; j++) if (GIT_MSG.test(msgWord(words[j]))) { send = true; break; }
+    if (!send && words.length > i + 1 + GIT_MSG_WORDS) send = true;
+  }
+  if (!send) return false;
+  for (const w of words) {
     const v = w.replace(/^-{1,2}[\w-]*=?/, '').replace(/^["']|["']$/g, '');
     if (v && !/\s/.test(v) && (SECRET_NAME.test(v) || (named && /^[$%!\x60]/.test(v)))) return true;
   }
