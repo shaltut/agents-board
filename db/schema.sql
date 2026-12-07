@@ -4790,7 +4790,68 @@ alter table cb.projects add column if not exists pipeline boolean not null defau
 alter table cb.projects add column if not exists squad jsonb;
 
 alter table cb.tasks add column if not exists stage text;
-select cb._ensure_check('cb.tasks', 'tasks_stage_check', $c$stage is null or stage in ('design','approval','build','review','merge','qa')$c$);
+-- #6857 slice 5a: a project's pipeline is a flow of steps. The stage check became the trigger tasks_stage below: a
+-- card's stage must be a step key of its project's flow. With the default flow it allows exactly what the check did.
+alter table cb.tasks drop constraint if exists tasks_stage_check;
+-- versions of a project's flow (Ahmed saves them, slice 6). None saved: the default flow (cb._default_flow) is version 1.
+-- Each step: {key, label, kind, cap, optional_for: [card types], not_by: [step keys], on_fail: step key}; the kind gives
+-- the step its SQL meaning (page, approve, change, verdict, merge, check)
+create table if not exists cb.flows (
+  project    text not null references cb.projects(slug) on delete cascade,
+  version    int not null check (version > 1),
+  steps      jsonb not null,
+  updated_by text not null,
+  updated_at timestamptz not null default now(),
+  primary key (project, version)
+);
+drop function if exists cb._default_flow cascade;
+drop function if exists cb.flow_of cascade;
+drop function if exists cb.flows_before cascade;
+drop function if exists cb.tasks_stage cascade;
+-- today's six stages: their caps (#6854), crew rules (not_by), returns (on_fail) and the bug/chore skip (optional_for)
+create function cb._default_flow() returns jsonb language sql immutable as $$
+  select jsonb_build_array(
+    jsonb_build_object('key', 'design', 'label', 'Design', 'kind', 'page', 'cap', 'design', 'optional_for', jsonb_build_array('bug', 'chore'), 'not_by', '[]'::jsonb, 'on_fail', null),
+    jsonb_build_object('key', 'approval', 'label', 'Approval', 'kind', 'approve', 'cap', null, 'optional_for', jsonb_build_array('bug', 'chore'), 'not_by', '[]'::jsonb, 'on_fail', 'design'),
+    jsonb_build_object('key', 'build', 'label', 'Build', 'kind', 'change', 'cap', 'build', 'optional_for', '[]'::jsonb, 'not_by', '[]'::jsonb, 'on_fail', null),
+    jsonb_build_object('key', 'review', 'label', 'Review', 'kind', 'verdict', 'cap', 'review', 'optional_for', '[]'::jsonb, 'not_by', jsonb_build_array('build', 'design'), 'on_fail', 'build'),
+    jsonb_build_object('key', 'merge', 'label', 'Merge', 'kind', 'merge', 'cap', 'merge', 'optional_for', '[]'::jsonb, 'not_by', '[]'::jsonb, 'on_fail', null),
+    jsonb_build_object('key', 'qa', 'label', 'QA', 'kind', 'check', 'cap', 'qa', 'optional_for', '[]'::jsonb, 'not_by', jsonb_build_array('build'), 'on_fail', 'build'))
+$$;
+-- the project's flow now: {version, steps, saved}. saved false: no version saved, the default
+create function cb.flow_of(project text) returns jsonb language plpgsql stable as $$
+declare p text := (select pr.slug from cb.projects pr where pr.slug = project); f cb.flows;
+begin
+  if p is null then raise exception 'no project %', project; end if;
+  select * into f from cb.flows fl where fl.project = p order by fl.version desc limit 1;
+  if f.project is null then return jsonb_build_object('version', 1, 'steps', cb._default_flow(), 'saved', false); end if;
+  return jsonb_build_object('version', f.version, 'steps', f.steps, 'saved', true);
+end $$;
+-- a saved flow is a non-empty list of steps with unique non-empty keys, each of the six kinds
+create function cb.flows_before() returns trigger language plpgsql as $$
+begin
+  if jsonb_typeof(new.steps) is distinct from 'array' or jsonb_array_length(new.steps) = 0
+     or exists (select 1 from jsonb_array_elements(new.steps) s
+                 where jsonb_typeof(s) is distinct from 'object' or coalesce(trim(s ->> 'key'), '') = ''
+                    or coalesce(s ->> 'kind', '') not in ('page', 'approve', 'change', 'verdict', 'merge', 'check'))
+     or (select count(distinct s ->> 'key') from jsonb_array_elements(new.steps) s) <> jsonb_array_length(new.steps) then
+    raise exception 'flow_steps: a flow is a non-empty list of steps, each with its own key and a kind of page, approve, change, verdict, merge or check'
+      using errcode = 'check_violation';
+  end if;
+  return new;
+end $$;
+create or replace trigger flows_before before insert or update on cb.flows for each row execute function cb.flows_before();
+create function cb.tasks_stage() returns trigger language plpgsql as $$
+declare keys text[];
+begin
+  if new.stage is null then return new; end if;
+  select array_agg(s ->> 'key') into keys from jsonb_array_elements(cb.flow_of(new.project) -> 'steps') s;
+  if not new.stage = any(keys) then
+    raise exception 'stage % is not a step of %''s flow (%)', new.stage, new.project, array_to_string(keys, ', ') using errcode = 'check_violation';
+  end if;
+  return new;
+end $$;
+create or replace trigger tasks_stage before insert or update of stage, project on cb.tasks for each row execute function cb.tasks_stage();
 -- crew: who designs, builds and reviews this card (keys design, build, review: actor names)
 alter table cb.tasks add column if not exists crew jsonb not null default '{}';
 alter table cb.tasks add column if not exists stage_since timestamptz;
