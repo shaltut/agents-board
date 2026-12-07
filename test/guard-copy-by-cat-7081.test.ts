@@ -73,3 +73,30 @@ test('reading the program without writing a file stays allowed; so do copies of 
     assert.equal(v.allow, true, `${c}: ${v.reason}`);
   }
 });
+
+// The write check reads the whole line: it runs once per line, not once per reader (20,000 `cat a > b;` took 5x as long as before,
+// each cat reading the 220 KB line again). How the time grows, not a clock total: each at k and at 2k times its size; linear work
+// grows by about 2, over 3.2 on a run of 300 ms or more is not linear (as test/guard-quoted-substitution-seat.test.ts)
+test('long runs of readers and writes are judged in linear time', () => {
+  const cases: [string, (k: number) => string][] = [
+    ['cat and a redirect', (k) => 'cat a > b; '.repeat(20000 * k)],
+    ['cat into tee', (k) => 'cat a | tee b; '.repeat(7500 * k)],
+    ['dd', (k) => 'dd if=a of=b; '.repeat(7500 * k)],
+    ['reader words', (k) => 'cat ' + 'a '.repeat(50000 * k) + '> f'],
+  ];
+  const time = (command: string) => {
+    const from = performance.now();
+    sh(command);
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+});

@@ -2116,8 +2116,8 @@ const COPY_READERS = new Set(['cat', 'head', 'tail', 'tee', 'dd', 'sed', 'base64
 // the line writes a file: a stdout redirect, &>, tee or dd's of= (not /dev/null, not stderr: 2> and >&)
 const COPY_WRITE = /(?:&>>?|(?<![&>])(?<!(?:^|[\s;&|(])[2-9])>>?(?![&(]))\s*(?!\/dev\/null(?![\w./-]))\S|\btee\b|\bof=/;
 const COPIED = 'a copy of git, gh or az made with a reader and a file write (cat or tee or dd, a redirect) runs it under another name past the rules that name the program: keep its name, or copy it into a folder (cp /usr/bin/gh /tmp/); the lead handles anything else';
-function copiedByReader(w, i, vars, line) {
-  if (!isCommandWord(w, i) || !COPY_WRITE.test(line)) return null;
+function copiedByReader(w, i, vars) {
+  if (!isCommandWord(w, i)) return null;
   const name = cmdName(w[i]);
   // what x names, as renamedProgram reads an operand; a word after an unquoted $ is run there ($(git ls-files)), not read
   // shortcut: a glob names the program only with a slash in it (cat /usr/bin/g? > g), so cat * > all stays allowed; cd /usr/bin && cat g? > g is not caught
@@ -8504,7 +8504,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   }
   if (renamed) return renamed;
   // #7081: the same program copied by a reader and a write
-  const copied = scanCommands(unbrace(command), COPY_READERS, (w, i) => copiedByReader(w, i, programVars, command), runnerArg);
+  // (the line is tested for a write once, not by each reader: 20,000 cat commands read a 220 KB line 20,000 times)
+  const copied = COPY_WRITE.test(command) ? scanCommands(unbrace(command), COPY_READERS, (w, i) => copiedByReader(w, i, programVars), runnerArg) : null;
   if (copied) return copied;
   if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
   if (can(role, 'merge')) return null;
