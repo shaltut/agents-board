@@ -210,6 +210,9 @@ const mayTakeSeat = async () => { const ep = readClaudeEndpoint(M, PANE); return
 // The hook (no --agent) starts it as before: it must return at once.
 function launch() {
   if (!flag('--agent')) { relaunch(); return; }
+  // #6856: a relay already serves this pane: nothing to start, so no job refusal either
+  const live = seatLockHolder(LOCK);
+  if (live) { process.stderr.write(`relay already running (pid ${live}, live)\n`); process.exit(0); }
   const r = startDetached(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', adapter.kind], relaunchEnv(process.env));
   if (r.refused) { log(`not started: ${r.refused}`); process.stderr.write(r.refused + '\n'); process.exit(3); }
   if (r.unchecked) { log(`start unchecked: ${r.unchecked}`); process.stderr.write(r.unchecked + '\n'); process.exit(4); }
