@@ -35,10 +35,24 @@ test('#6474: exec > >(sh) feeds the rest of the text to that shell', () => {
   assert.deepEqual(wrong, []);
 });
 
-test('#6474: long runs of digits or blanks before >( are read in linear time', () => {
+// review of PR 522 (R2, HIGH 3, also on main): an input process substitution a shell reads as its script or its stdin
+test('#6474: bash <(...), source <(...) and sh < <(...) feed what the substitution prints to that shell', () => {
+  const push = `echo ${Q}git push -f origin x${Q}`;
+  const refused = [`bash <(${push})`, `source <(${push})`, `. <(${push})`, `sh < <(${push})`, `cd x; bash <(printf "%s\\n" ${Q}git push -f origin x${Q})`,
+    `bash -s < <(${push})`, `zsh <(${push}) arg`];
+  const allowed = [`diff <(git show HEAD:a) a`, `bash <(echo ${Q}git status${Q})`, `cat <(${push})`, `wc -l < <(git log --oneline)`,
+    // text in a message or a quote: no end, or no shell that reads it
+    `echo "a <(b"`, `git log --grep "see <( here"`, `cb log 1 "bash <(${push})"`, `cb log 1 "exec > >(sh); ${push}"`];
+  const wrong = ['builder', 'reviewer', 'lead'].flatMap((r) => [...refused.filter((c) => ask(c, r).allow).map((c) => `${r} must refuse: ${c}`),
+    ...allowed.filter((c) => !ask(c, r).allow).map((c) => `${r} must allow: ${c} :: ${ask(c, r).reason}`)]);
+  assert.deepEqual(wrong, []);
+});
+
+test('#6474: long runs of digits, blanks or substitutions are read in linear time', () => {
   const time = (c: string) => { const t = performance.now(); ask(c, 'builder'); return performance.now() - t; };
   for (const make of [(k: number) => `echo ${'1'.repeat(40000 * k)}>(cat)`, (k: number) => `echo ${' '.repeat(40000 * k)}>(cat)`,
-    (k: number) => `echo ${'1 '.repeat(20000 * k)}> >(cat)`]) {
+    (k: number) => `echo ${'1 '.repeat(20000 * k)}> >(cat)`, (k: number) => `echo "${'<('.repeat(20000 * k)}"`,
+    (k: number) => `exec ${' '.repeat(40000 * k)}> >(cat)`]) {
     let t1 = time(make(1)), t2 = time(make(2));
     if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) { t1 = Math.min(t1, time(make(1) + ' ')); t2 = Math.min(t2, time(make(2) + ' ')); }
     assert.ok(t2 < 300 || t2 / Math.max(t1, 20) <= 3.2, `${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);

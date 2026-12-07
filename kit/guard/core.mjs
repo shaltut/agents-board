@@ -4758,17 +4758,48 @@ function execPiped(text) {
   const inner = text.slice(open + 2, Math.max(open + 2, end - 1)), rest = text.slice(end).replace(/^[\s;&]*/, '');
   return `${text.slice(0, m.index)}{ ${rest}\n} | (${inner})`;
 }
-// the texts read beside the command as written: its redirects into process substitutions as pipes
+// PR 522 review (HIGH 3): an input substitution is a file the command reads (bash <(X), source <(X)) or its stdin
+// (sh < <(X)), so what X prints may be run as a script. Each is also read as (X) | <the command with /dev/stdin in its place>,
+// which the stdin-fed rule judges as | sh. One pass finds the statements; more than IN_SUBS_MAX substitutions are refused
+const IN_SUBS_MAX = 16;
+function inSubReadings(text) {
+  const out = [];
+  let start = 0, seen = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === ';' || c === '&' || c === '|' || c === '\n') { start = i + 1; continue; }
+    if (c !== '<' || text[i + 1] !== '(' || text[i - 1] === '<') continue;
+    if (++seen > IN_SUBS_MAX) return null; // each one is a scan to its end: past the cap, refused (linear time)
+    const end = wordEnd(text, i, false);
+    if (end < 0) continue; // no end: text in quotes, or a line bash refuses to run
+    const inner = text.slice(i + 2, end - 1);
+    const from = /<[ \t]{0,64}$/.test(text.slice(Math.max(start, i - 65), i)) ? text.lastIndexOf('<', i - 1) : i; // sh < <(X)
+    out.push(`${text.slice(0, start)}(${inner}) | ${text.slice(start, from)}${from < i ? '< ' : ''}/dev/stdin${text.slice(end)}`);
+    i = end - 1;
+  }
+  return out;
+}
+// the texts read beside the command as written: its process substitutions as pipes. null: more than the guard reads
 function procSubReadings(text) {
-  if (!text.includes('>(')) return [];
-  const piped = execPiped(text);
-  return [procSubPiped(text), ...(piped === null ? [] : [piped])];
+  const out = [];
+  if (text.includes('>(')) {
+    const piped = execPiped(text);
+    out.push(procSubPiped(text), ...(piped === null ? [] : [piped]));
+  }
+  if (text.includes('<(')) {
+    const fed = inSubReadings(text);
+    if (fed === null) return null;
+    out.push(...fed);
+  }
+  return out;
 }
 function fedPayloads(command) {
   // #6474: the command as written, and beside it each reading of its process substitutions as pipes
   const given = String(command ?? '');
   const out = [];
-  for (const text of [given, ...procSubReadings(given)]) {
+  const subs = procSubReadings(given);
+  if (subs === null) return null; // more substitutions than the guard reads, or one whose end cannot be told: refused
+  for (const text of [given, ...subs]) {
     const got = fedPayloadsOf(text);
     if (got === null) return null;
     for (const p of got) if (!out.includes(p)) out.push(p);
@@ -8268,7 +8299,8 @@ function judge(name, args, fed, depth, vars = new Map()) {
 // #6474: text with a redirect into a process substitution is also read with it as a pipe (procSubPiped)
 function readings(text) {
   const out = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
-  return text.includes('>(') ? [...out, ...out.flatMap(procSubReadings)] : out;
+  // (a null from procSubReadings is refused by fedPayloads, which reads the same text)
+  return text.includes('>(') || text.includes('<(') ? [...out, ...out.flatMap((r) => procSubReadings(r) ?? [])] : out;
 }
 
 // #4803: bash takes a redirect anywhere in a command. One before the command word was read as the command, and the & in
