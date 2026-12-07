@@ -8793,12 +8793,17 @@ function funsubRead(text) {
   const stack = []; // 'q' double quote, 'f' ${ cmd; } group, 'g' a brace, 'b' a bracket ($[ ], a subscript), 'p' a parenthesis or $( )
   const inQ = []; // by stack index: is the quote context there a double quote (a brace group keeps its parent's: ${x:-$( )} inside "...")
   const marks = []; // by stack index: where a group opened inside double quotes starts, and the quotes seen before it
-  const odd = []; // by stack index: a ${ } or an arithmetic (( )), where # and << are no comment or here-document (R2, PR 545)
-  let docs = [], oddN = 0; // here-documents whose bodies start at the next line end; how many open groups are odd
+  // Only a plain $( ) or ( ) group is read for a # comment or a << here-document (and a << there only when a blank leads it). In any other
+  // group (${ }, { }, [ ], (( ), $(( ))) a # or << may be no comment or here-document, so the walk is lost there (R2, PR 545; lead's ruling).
+  const ar = []; // by stack index: an arithmetic (( )) or $(( ))
+  const odd = []; // by stack index: not a plain $( ) or ( ) group, and no quote
+  let docs = [], oddN = 0, groupN = 0; // here-documents whose bodies start at the next line end; how many open groups are odd; how many are no quote
   const open = (kind, i, len) => {
     const here = stack.length ? inQ[stack.length - 1] : false;
-    odd[stack.length] = kind === 'b' || (kind === 'g' && len === 2) || (kind === 'p' && ((len === 2 && text[i + 2] === '(') || (len === 1 && (text[i + 1] === '(' || (text[i - 1] === '(' && odd[stack.length - 1])))));
+    ar[stack.length] = kind === 'p' && ((len === 2 && text[i + 2] === '(') || (len === 1 && (text[i + 1] === '(' || (text[i - 1] === '(' && ar[stack.length - 1]))));
+    odd[stack.length] = kind !== 'q' && !(kind === 'p' && !ar[stack.length]);
     if (odd[stack.length]) oddN++;
+    if (kind !== 'q') groupN++;
     marks[stack.length] = here && kind !== 'g' && kind !== 'b' ? { at: i, dq, sq } : null;
     inQ[stack.length] = kind === 'q' || ((kind === 'g' || kind === 'b') && here);
     stack.push(kind);
@@ -8807,6 +8812,7 @@ function funsubRead(text) {
   const close = (i, last, ins) => {
     const mark = marks[stack.length - 1], kind = stack.pop();
     if (odd[stack.length]) oddN--;
+    groupN--;
     if (ins !== null) edits.push({ at: i, del: 1, ins });
     if (mark && kind !== 'g' && dq > mark.dq && sq > mark.sq) { edits.push({ at: mark.at, del: 0, ins: '"' }); edits.push({ at: last, del: 0, ins: '"' }); }
   };
@@ -8845,7 +8851,7 @@ function funsubRead(text) {
       i = nl - 1;
     } else if (top !== 'q' && c === '<' && text[i + 1] === '<') {
       if (text[i + 2] === '<') { i += 2; continue; }
-      if (oddN) { lost = true; at = i; break; }
+      if (oddN || (groupN && i > 0 && !' \t\n'.includes(text[i - 1]))) { lost = true; at = i; break; }
       FUNSUB_HEREDOC.lastIndex = i;
       const h = FUNSUB_HEREDOC.exec(text);
       if (h) { docs.push({ tabs: h[1] === '-', word: h[3] ?? h[4], quoted: Boolean(h[2]) || text[i + 2 + (h[1] ? 1 : 0)] === '\\' }); i = FUNSUB_HEREDOC.lastIndex - 1; } else i++;
