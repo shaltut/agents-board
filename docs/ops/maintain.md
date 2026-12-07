@@ -568,7 +568,7 @@ dc exec -e PGAPPNAME=cb-web db psql -U cb -d claude_board -c "select cb.key_revo
 never into a card, a message, a file in the repo or a chat. To replace a key, issue the new one, install it, then revoke
 the old one (two may be live). A revoked key is refused from its next request, and its open event streams end within
 25 s. Lost or leaked: revoke it. What a key did: `select * from cb.events where client = '<id>' order by id`, and
-`dc logs board | grep 'worker api: key <id>'`. `CB_API_RATE` in `.env` changes the limit of 1200 requests a minute per
+`dc logs board | grep 'worker api: key <id>'`. `CB_API_RATE` in `.env` changes the limit of 3600 requests a minute per
 key.
 
 From a machine with the database, `cb keys` prints the same list, one line a key. No worker key may list keys.
@@ -691,9 +691,9 @@ supervisor reach the board through its API with a per-machine key. **Every step 
 - **The worker API under one machine key** (all the seats of a machine share it, and so its limits). The load test
   (card #4931) has reported: with the relay reading at most about once a second under a steady stream of changes
   (#4935), eight relays with a steady change every 300 ms peaked at **657 calls a minute with no rate-limit refusal**,
-  so the limits stay at 1200 a minute and 8 at once. That was on one machine's loopback with a nearly empty test
-  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: about 20 busy seats
-  could use the whole limit (computed, not measured). **Run its long scenarios once on the release before the
+  so the limits stayed at 1200 a minute and 8 at once (raised to 3600 a minute by #6669, below). That was on one machine's loopback with a nearly empty test
+  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: at 3600 a minute, about 60
+  busy seats could use the whole limit on reads alone, about 40 once their commands are counted too (computed, not measured). **Run its long scenarios once on the release before the
   cut-over** (`cb run test --sha <release sha> --files test/load-key.test.ts`, and read the `LOAD` lines: the run
   fails only if a line never arrives), and watch the board's log for 429s afterwards.
 
@@ -838,7 +838,7 @@ a new volume and a restore, never just a new image tag.
 | db won't start: "cannot assign requested address" | Tailscale wasn't up when Docker started, so `CB_PG_BIND` doesn't exist yet | `sudo systemctl enable tailscaled`; `dc up -d db` |
 | A worker's `cb` says "board unreachable at 100.x.y.z" | the VPS, Tailscale or Postgres is down, or the URL/password is wrong | `tailscale ping vps2`; `dc ps`; check the worker's URL |
 | The worker API answers 401 "unknown or revoked worker key" | a mistyped or revoked key | `cb.keys_list()` (Worker keys): issue a new one |
-| The worker API answers 429 "too many requests with this key" or "in flight" or "open streams" | one key made over 1200 requests in a minute, or holds too much at once ([README.md](README.md#security-in-one-place)) | the log names the key id; find what loops, or raise `CB_API_RATE` |
+| The worker API answers 429 "too many requests with this key" or "in flight" or "open streams" | one key made over 3600 requests in a minute, or holds too much at once ([README.md](README.md#security-in-one-place)) | the log names the key id; find what loops, or raise `CB_API_RATE` |
 | The worker API answers 429 "too many failed sign-ins from this address" | something there keeps sending a revoked or mistyped key, so a newly installed one is not looked up | stop it (the log's 401 lines name the key id); it clears within a minute |
 | The worker API answers 413 to `cb ask` with pictures | over 16 MB for the request | fewer or smaller pictures |
 | `cb runner` exits: "this machine's runner key is ... and this runner is ..." | the installed key was issued for another runner name or kind | issue one for this runner's name and install it ([the runner on the worker API](#the-job-runner-on-the-worker-api-3222)) |
@@ -852,6 +852,26 @@ a new volume and a restore, never just a new image tag.
 | Log: "another board server polls Telegram and GitHub" | a second server (the PC's?) holds the poller lock | stop it; this one takes over within a minute |
 | GitHub watch silent | gh signed out, or its token expired or was revoked | `dc exec board gh auth status`; `dc exec board cb github` shows the last error; log in again |
 | The board or db restarted on its own at night | Watchtower, if the opt-out label was lost | `docker inspect -f '{{.Config.Labels}}' claude-board-board-1` shows `watchtower.enable:false` |
+| Every `gh pr view` (and other pull-request calls) in a seat prints an 8-line `hint: ... gh event listen ...` | gh itself (seen from 2.106): it prints the hint on stderr when it sees an AI agent in the environment (`CLAUDECODE`, `AI_AGENT`, `CODEX_CI`, `OPENCODE`, `GEMINI_CLI`). No gh config key or `GH_*` variable turns it off | scripts that match gh's text read stdout only; to silence it on a machine, use [the gh wrapper](#gh-agent-hint-wrapper-6653) |
+
+### gh agent-hint wrapper (#6653)
+
+A machine-wide switch, applied on one worker so far. Changing a machine's gh is the owner's or a lead's call. Put a wrapper ahead of the real gh in `PATH` that runs it with the agent variables unset. Every agent and non-interactive shell gets it, and the guard still reads the command as `gh`:
+
+```sh
+mkdir -p ~/.local/lib/gh-real && mv ~/.local/bin/gh ~/.local/lib/gh-real/gh
+cat > ~/.local/bin/gh <<'EOF'
+#!/bin/sh
+# #6653: gh 2.106+ prints an agent hint on stderr when it sees these; the board's seats do not need it
+unset CLAUDECODE AI_AGENT CODEX_CI OPENCODE GEMINI_CLI
+exec "$HOME/.local/lib/gh-real/gh" "$@"
+EOF
+chmod +x ~/.local/bin/gh
+```
+
+- **Check:** `gh --version` shows the real version. A pull-request call made with `CLAUDECODE=1` set prints no hint.
+- **Undo:** `mv ~/.local/lib/gh-real/gh ~/.local/bin/gh`.
+- **Upgrades:** a gh upgrade that installs into `~/.local/bin` overwrites the wrapper, so apply it again. If gh lives elsewhere (`/usr/bin/gh`), put the wrapper in a folder that comes before it in `PATH` and point `exec` at the real path.
 
 ## PC job runner
 
@@ -1051,9 +1071,13 @@ session, `cb relay --restart`) exits and its log says `not started:`: that seat 
 the key before the address. A replaced key needs no restart.
 
 **One key per machine, shared by all its seats.** The limits are per key ([README.md](README.md#security-in-one-place)):
-1200 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
-seats can reach both. A relay sends a refused call again for up to 10 s, then reads again within 30 s, so a refused
-read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
+3600 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
+seats can reach both. #6669: about 40 seats on dev-vps filled the old 1200 a minute (their commands alone made 180-290 calls
+a minute, and each relay reads up to about 60 times a minute under steady change), so the default is 3600, which fits about
+40 busy seats. A 429 says when to come back (Retry-After): a relay waits that plus a random spread of up to half of it
+again and 1 s, so a machine's relays refused together do not return together, and its log says `board busy (429 ...)`,
+not `check failed`. A refused read is tried again within 10 s, then read again when the 429 said (else within 30 s), so a
+refused read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
 still refused then has the same lines pushed again. What the load test measured, and what it did not, is in the
 [cut-over](#cut-over-workers-off-the-database-3222-s7), "Before the day". If the board's log shows many 429s for a
 machine key, raise `CB_API_RATE` (it moves the per-minute limit only).

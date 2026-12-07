@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { API, REFUSED, boardAt, freshDb, inRun } from './cb-run.ts';
-import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, literals, faultsOn, CAP_BYTES } from '../kit/fault-line.mjs';
+import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, literals, buildWords, faultsOn, CAP_BYTES, sourceFiles, unterminated } from '../kit/fault-line.mjs';
 import { argvShape, kindOf } from '../cli/fault-hook.ts';
 
 const clients: any[] = [];
@@ -243,6 +243,45 @@ test('the vocabulary holds only words still in the source, and no client or pers
     '21297e6e966afbd0', '94e75f5d3b1e2ded', '7314222aaec22193', 'ae9777a110ef32e6', '96a26fc3089e1e70']);
   for (const w of JSON.parse(file)) assert.ok(!hashes.has(createHash('sha256').update(w).digest('hex').slice(0, 16)), 'a denied name is in kit/fault-words.json');
   assert.deepEqual(literals("a('one two'); // it's a comment\nb(`x ${c('three')} four`)"), ['one two', 'x ', 'three', ' four']);
+});
+
+// #6659: a regex literal holding a quote or a backtick opened a string, and code up to the next such quote (13,547
+// characters once, from MISCOUNTS in kit/guard/core.mjs) became vocabulary; a / where an expression starts is a regex
+test('literals: a regex literal is no string, whatever quotes it holds; a division is still a division', () => {
+  const miscounts = "const MISCOUNTS = /#|--%|`|\\$[({[']|@[\"']|\\\\[\"']|[\\u2018-\\u201E]/;\nconst after = 'after';\nf(`tpl`);";
+  assert.deepEqual(literals(miscounts), ['after', 'tpl']);
+  assert.deepEqual(literals("const runnerArg = (a) => /^[({`]$/.test(a) ? 'yes' : 'no';"), ['yes', 'no']);
+  assert.deepEqual(literals("if (/'/.test(s)) f(\"two\"); x = [/\"/g, 'three']; y = !/`/.test(t) && 'four';"), ['two', 'three', 'four']);
+  assert.deepEqual(literals("const re = /[/']x/i, s = 'five'; function g() { return /'/u.test(z) }\nh('six')"), ['five', 'six']);
+  assert.deepEqual(literals("case 1: return typeof /'/ === 'object' ? 'seven' : '';"), ['object', 'seven', '']);
+  // divisions: after a name, a number, ) or ], a / divides; the strings after it are still read
+  assert.deepEqual(literals("const r = n / 2; const s = 'it'; const t = (m) / 3; u = a[0] / b; v('ok'); w = 4 / 2 / 1; x('end')"),
+    ['it', 'ok', 'end']);
+  // a / that would open a regex but meets the line end first is a division after all (or broken code): nothing skipped
+  assert.deepEqual(literals("x = (1,\n  / 2); f('kept')\n"), ['kept']);
+  // the whole source: no literal of the words sources is code any more (the longest real ones are help pages, ~6k)
+  for (const f of ['kit/guard/core.mjs', 'cli/runner.ts', 'cli/cb.ts'])
+    for (const s of literals(readFileSync(f, 'utf8'))) assert.ok(!/\bconst [A-Za-z_]+ = /.test(s), `${f}: a literal holds code: ${s.slice(0, 120)}`);
+});
+
+// rv457's net: a / the scanner reads the wrong way (regex for division, or the reverse) leaves a quote string or a
+// template unterminated where the code has none, so a source with none left is read right, and one with any fails here
+test('no .ts or .mjs words source leaves a quote string or template unterminated; the shapes still mis-read are caught', () => {
+  const bad = sourceFiles().filter((f) => !f.endsWith('.sql')).flatMap((f) => unterminated(readFileSync(f, 'utf8')).map((at) => `${f}:${at.line}: ${at.kind}`));
+  assert.deepEqual(bad, [], 'a words source the scanner mis-reads: teach literals() its shape, then node kit/fault-line.mjs --words');
+  assert.deepEqual(unterminated("a('one'); b(`two ${c('three')} four`);\nd(\"five\")\n"), [], 'well-formed code');
+  // the four shapes literals() still reads the wrong way, each with a quote in its regex: every one is caught
+  for (const src of ["if (x) /'/.test(s)\nf('a')\n", "n = i++ / 2 + '/'\nf('a')\n", "function g() { return /* c */ /'/ }\nf('a')\n", "export default /'/\n"])
+    assert.ok(unterminated(src).length > 0, `not caught: ${JSON.stringify(src)}`);
+  assert.deepEqual(unterminated('x = `open ${y'), [{ line: 1, kind: 'template' }]);
+  assert.deepEqual(unterminated("x = 1\ny = 'open\n"), [{ line: 2, kind: 'string' }]);
+});
+
+test('the vocabulary drops a word longer than 32 letters: none is cb vocabulary, all are noise', () => {
+  const root = temp();
+  mkdirSync(join(root, 'kit'));
+  writeFileSync(join(root, 'kit', 'a.mjs'), `f('short ${'x'.repeat(33)} ${'y'.repeat(32)}')`);
+  assert.deepEqual(buildWords(root), ['short', 'y'.repeat(32)]);
 });
 
 test('release: release.json, a checkout, a worktree .git file with packed refs, and neither', () => {
