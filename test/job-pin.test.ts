@@ -54,6 +54,23 @@ test('a pinned job waits behind nothing it should not: the other runner takes th
   assert.ok(pinned.id < free.id);
 });
 
+test('#7147: a runner takes its pinned work before work another live runner can take', async () => {
+  const { mac, pc, add } = await setup();
+  const shareable = await add(null);
+  const macOnly = await add(null, 'itest');
+  const pinned = await add('mac');
+  assert.equal((await mac`select cb.job_claim('mac', true) as j`)[0].j.id, macOnly.id, 'the earlier exclusive recipe keeps its place');
+  assert.equal((await mac`select cb.job_claim('mac', true) as j`)[0].j.id, pinned.id);
+  assert.equal((await pc`select cb.job_claim('pc', true) as j`)[0].j.id, shareable.id);
+});
+
+test('#7147: an unpinned PR keeps its place when the other runner lacks merge support', async () => {
+  const { mac, add, session } = await setup(['mac']);
+  const [{ j }] = await session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 12) as j`;
+  await add('mac');
+  assert.equal((await mac`select cb.job_claim('mac', true) as j`)[0].j.id, j.id);
+});
+
 test('a pin is refused at queue time: unknown runner, not live, paused, or no such recipe', async () => {
   const { sql, add } = await setup();
   await assert.rejects(add('nowhere'), refusal(/no runner named nowhere: cb jobs lists the runners/));
