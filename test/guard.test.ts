@@ -4372,6 +4372,8 @@ test('#7109: quoted text naming install.mjs in an assignment is no run of the in
   const refused = ['M="x" ./install.mjs', 'M=a ./install.mjs', 'M="a b" "./install.mjs"', 'M="x"; ./install.mjs', 'M="$(./install.mjs)"', 'M="`./install.mjs`"',
     'M=$(./install.mjs)', 'M="./install.mjs"; $M', 'M="./install.mjs"; "$M"', 'M="./install.mjs"; bash -c "$M"', 'M="./install.mjs"; eval "$M"',
     'M="install.mjs"; node $M', 'M="x" node install.mjs', 'M="Read install.mjs" sh -c "./install.mjs"', './install.mjs', 'cd kit/guard && ./install.mjs',
+    // a shell as the command word runs its text (on main these were allowed bare, and refused after an assignment only by accident)
+    'sh -c "./install.mjs"', 'bash -c ./install.mjs', 'X=1 sh -c "./install.mjs"', 'pwsh -c ./install.mjs', '/bin/sh -c "./install.mjs"',
     // a JS runner anywhere in the command still counts (a separate, broader rule: interpreter code can name the file)
     'M="node install.mjs"'];
   const open: string[] = [];
