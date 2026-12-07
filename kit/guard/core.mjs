@@ -814,6 +814,8 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
         // #6919: PowerShell ends a quote at a smart one of its kind ('x’; then commands, here-strings too), so where the line is
         // PowerShell a piece holding one is not blanked: it is judged as commands
         if (stripShell === 'powershell' && PS_QUOTE.test(q)) continue;
+        // #6961: nor a double-quoted piece with a \ before a $: PowerShell reads no backslash escape, so "a \$(cmd)" runs cmd
+        if (stripShell === 'powershell' && q[0] === '"' && /\\\$/.test(q)) continue;
         // kept: a "$(...)" or backtick the shell runs, and a herdr prompt starting with ! (it runs as a shell command there)
         if ((/^herdr/.test(head) && /^["']!/.test(q)) || (inner && substitutes(q, inner))) continue;
         // #4932: a note with a substitution among its words keeps the substitution (it runs), not the words around it
@@ -3887,7 +3889,28 @@ const SEAT_VAR_FOR = /(?<![\w.$:\\/-])(?:for|select)[ \t]+CB_(?:ROLE|AGENT|CAPS|
 const NAME_ASSIGNER = /(?<![\w.$:\\/-])(?:eval|declare|typeset|export|local|readonly|let)(?![\w-])/i;
 const ASSIGN_THROUGH = /\$\{?[A-Za-z_]\w*\}?\+?=(?!=)/;
 const EVAL_WORD = /(?<![\w.$:\\/-])eval(?![\w-])/i;
-const THROUGH_WORD = /^\$\{?[A-Za-z_]\w*\}?\+?=(?!=)/;
+// #6957: a word whose name part, before its first =, holds a $, a backtick or a brace: the shell builds the name
+// (export ${R}_ROLE=lead, CB_RO$X=, {CB_ROLE,X}=), so the guard cannot read it. Fail closed, in quoted text too: the plain
+// quote pairing is wrong after a heredoc body, a # comment or an ANSI-C $'...' string, and would hide a live setter
+// R2 on PR 563: with bare, a word with no = is all name (export -n ${R}_ROLE takes the export off). A plain name with a
+// subscript (a[$i]=5) is judged by that name: the subscript does not change which variable is set
+const builtName = (raw, bare = false) => {
+  const word = unquote(raw), eq = word.indexOf('=');
+  if (eq === 0 || (eq < 0 && !bare)) return false;
+  // a bare word is a built name when a parameter ($R, ${R}) or backtick pair is glued to name letters, or it holds a brace
+  // (${R}_ROLE, CB_$R, CB_`a`ROLE, {CB_ROLE,X}). A glued $(...) is the #5132 rule's; one expansion alone ($x, ${A:-a})
+  // carries a whole word, #6959's. The word ends at ( ) ; | & < > ((export -n ${R}_ROLE), ${R}_ROLE>f), and an odd
+  // backtick before that is a piece of a substitution the blank split cut (export A=`echo a`; ...). The expansions come
+  // out before the quotes do: "$R"ROLE unquoted is $RROLE, one parameter (R2 on PR 563)
+  if (eq < 0) {
+    const head = raw.split(/[();|&<>]/)[0];
+    if (head.split('\x60').length % 2 === 0 || !/[$\x60{]/.test(head)) return false;
+    return /[\w{]/.test(unquote(head.replace(/\$\{[^{}]*\}|\x60[^\x60]*\x60|\$\w+/g, '')));
+  }
+  const name = eq < 0 ? word : word.slice(0, eq);
+  const sub = /^([A-Za-z_]\w*)\[.*\]\+?$/.exec(name);
+  return sub ? SEAT_VAR.test(sub[1]) : /[$\x60{]/.test(name);
+};
 const ASSIGN_WORD = /(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\])+/g;
 // PR 116 review I1: the $x= must belong to the assigner, in its own statement: eval runs its words as code, so a $x=
 // anywhere in them counts; declare, export and the rest assign only a word that starts with it. An export earlier in
@@ -3934,7 +3957,14 @@ function assignsThrough(raw) {
     const span = raw.slice(m.index, end);
     const e = EVAL_WORD.exec(span);
     if (e && ASSIGN_THROUGH.test(span.slice(e.index))) return true;
-    if ((span.slice(m[0].length).match(ASSIGN_WORD) ?? []).some((w) => THROUGH_WORD.test(unquote(w)))) return true;
+    // eval runs its words as code (eval $s is #6935's rule); options and redirections are no names; a comment ends them
+    // with -f or -F the words name functions, not variables (declare -f ${fn}_impl)
+    let bare = !/^eval$/i.test(m[0]);
+    for (const w of span.slice(m[0].length).match(ASSIGN_WORD) ?? []) {
+      if (w.startsWith('#')) break;
+      if (/^-\w*[fF]/.test(w)) bare = false;
+      if (!/^(?:[-+]|\d*[<>])/.test(w) && builtName(w, bare)) return true;
+    }
   }
   return false;
 }
@@ -3955,7 +3985,8 @@ const SEAT_RUNS_CODE = new RegExp(String.raw`${INTERPRETER.source}|(?<![\w.\\/-]
 // #4669 [1]: words are read with their quotes off, as env receives them (env -S'-i' is env -S-i; env C'B'_ROLE= sets
 // CB_ROLE), and a -S/--split-string value's words are more options for env (at most 64 words are added)
 function envChangesSeat(seg) {
-  const w = (seg.match(WORD) ?? []).map(unquote);
+  // #6957: WORD splits at braces, so a ${...} becomes a plain $v first: env ${R}_ROLE=lead stays one word
+  const w = (seg.replace(/\$\{[^{}]*\}/g, () => '$v').match(WORD) ?? []).map(unquote);
   let added = 0;
   for (let i = 0; i < w.length; i++) {
     // #5116: a backtick glued before it opens a substitution (x=`env -i claude`)
@@ -3977,6 +4008,7 @@ function envChangesSeat(seg) {
       }
       if (x === '-' || ENV_LONG_IGNORE.test(x) || /^-[a-zA-Z0-9]*i/.test(x)) return true;
       if (/^[A-Za-z_]\w*\+?=/.test(x) && SEAT_VAR.test(x.slice(0, x.search(/\+?=/)))) return true;
+      if (builtName(x)) return true; // #6957: env ${R}_ROLE=lead sets the name the expansion builds
       let name = null;
       if (ENV_UNSET_EQ.test(x)) name = x.includes('=') ? x.slice(x.indexOf('=') + 1) : w[++j] ?? '';
       else if (/^-[a-zA-Z0-9]*u/.test(x)) name = x.slice(x.indexOf('u') + 1) || (w[++j] ?? '');
@@ -7567,6 +7599,26 @@ export function sparePatterns(command, shell) {
   for (const [a, b] of spans) { out += command.slice(at, a) + 'P'; at = b; }
   return out + command.slice(at);
 }
+// #6655: in PowerShell the backtick is the escape character, so gh pr mer`ge runs gh pr merge, and at a line end it joins the lines.
+// Where the shell is PowerShell, or is not named on a Windows machine, the gh and az rules read the command once more with the escapes
+// taken out: an escaped character, or one built from its code (backtick, u, braces, 1-6 hex digits), stands for itself where it can be
+// part of a gh or az word, and is the letter x everywhere else. The second reading never gains a quote, a backslash or any other sign the
+// reader takes as syntax, which would hide what follows (PR 452 review). A special escape, `n or `t, is read as its letter: gh would
+// fail on what it really spells. An escaped blank or apostrophe stays as written. null: nothing to read again
+const PS_ESCAPE = /\x60(?:u\{([0-9A-Fa-f]{1,6})\}|(\r?\n)|([^\s\x27]))/g;
+const PS_WORDLY = /^[A-Za-z0-9_.:=\/-]$/;
+function psPlain(_all, hex, lineEnd, ch) {
+  if (lineEnd !== undefined) return ' ';
+  const code = hex === undefined ? -1 : parseInt(hex, 16);
+  const c = hex === undefined ? ch : code <= 0x10ffff ? String.fromCodePoint(code) : '';
+  return PS_WORDLY.test(c) ? c : 'x';
+}
+function psUnticked(command, shell) {
+  if (shell === 'bash' || (shell !== 'powershell' && process.platform !== 'win32') || !command.includes('\x60')) return null;
+  const text = command.replace(PS_ESCAPE, psPlain);
+  // a command that names neither gh nor az (quotes and escapes taken out) holds nothing the second scan reads
+  return text === command || !/gh|az/i.test(text.replace(/[\x22\x27\\^]/g, '')) ? null : text;
+}
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
@@ -7667,7 +7719,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
   // repos/{owner}/{repo}/pulls/5/merge -X PUT)
-  const gh = scanCommands(unbrace(command), GH, (w, i) => {
+  const ghRule = (w, i) => {
     let j = pastOpts(w, i + 1, GH_OPT_ARG);
     const runs = ghRuns(w, i, j); // #4661 L2
     if (runs) return runs;
@@ -7685,9 +7737,11 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     j = pastOpts(w, j + 1, GH_OPT_ARG);
     if (filledAt(j)) return filledMerge;
     return w[j] === 'merge' ? `gh pr merge: ${LEAD_MERGES}` : null;
-  }, runnerArg);
+  };
+  const unticked = psUnticked(String(command ?? ''), shell); // #6655: a second reading, which only adds refusals
+  const gh = scanCommands(unbrace(command), GH, ghRule, runnerArg) ?? (unticked === null ? null : scanCommands(unbrace(unticked), GH, ghRule, runnerArg));
   if (gh) return gh;
-  return scanCommands(command, AZ, (w, i) => {
+  const azRule = (w, i) => {
     let j = pastOpts(w, i + 1, AZ_OPT_ARG);
     if (w[j] !== 'repos') return null;
     j = pastOpts(w, j + 1, AZ_OPT_ARG);
@@ -7700,7 +7754,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     const filled = (x, k) => w.grouped?.has(k) || x[0] === '@' || (/[$\x60]/.test(x) && !AZ_FREE_VALUE.test(w[k - 1]) && !AZ_FREE_VALUE_SET.test(x));
     return w.slice(j + 1).some((x, k) => MERGES_PR(x) || filled(x, j + 1 + k))
       ? `az repos pr ${w[j]} with complete, auto-complete or bypass-policy merges the pull request (or an argument the shell fills in that can be one): ${LEAD_MERGES}` : null;
-  }, runnerArg);
+  };
+  // #6678: az is read again the same way, without PowerShell's backticks
+  return scanCommands(command, AZ, azRule, runnerArg) ?? (unticked === null ? null : scanCommands(unticked, AZ, azRule, runnerArg));
 }
 
 const ASK = `interactive ask-user tools (AskUserQuestion and the like) are disabled here: they stop this session until Ahmed answers, and he is often away.
@@ -8821,11 +8877,21 @@ function judge(name, args, fed, depth, vars = new Map()) {
 // #6911: bash drops a backslash-newline (one not itself escaped) before it splits words, so gi<backslash-newline>t is git: under bash
 // and with no shell named, the text is judged joined too, never instead. PowerShell keeps a backslash as a plain character
 const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
+// #6951: a quoted run as bash pairs it; one left open runs to the end (the closing quote optional), so no quote restarts a scan
+const DQ_OR_SQ = /'[^']*'?|"(?:\\[\s\S]|[^"\\])*"?/g;
 function readings(text, shell, smart = shell === 'powershell') {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
   // #6919: PowerShell takes a smart quote for a plain one of its kind, to open and to close, so its line is also judged with
   // them spelled plain: every rule (the lead-only ones, the seat variables) then sees where its quotes really end
   if (smart && PS_QUOTE.test(text)) read.push(...read.map((r) => r.replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"')));
+  // #6951: nor does PowerShell read a backslash as an escape: in "a\" ; cmd ; echo \"b" the string ends at the first \", and cmd runs.
+  // Where the line is PowerShell or no shell is named, it is also judged with each \" spelled ", so every rule sees where the quote ends
+  // (the backslash dropped, not replaced: a character glued to a name changes what the name is)
+  // Only inside a double-quoted run as bash pairs it: a single-quoted one is stepped over whole (one pass, linear; PR 556 review)
+  if (shell !== 'bash' && text.includes('\\"')) {
+    const ended = read.map((r) => r.replace(DQ_OR_SQ, (q) => (q[0] === '"' ? q.replaceAll('\\"', '"') : q))).filter((r, i) => r !== read[i]);
+    read.push(...ended);
+  }
   if (shell === 'powershell' || !/\\\r?\n/.test(text)) return read;
   return [...new Set([...read, ...read.map((r) => r.replace(LINE_JOIN, '$1'))])];
 }
