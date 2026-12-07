@@ -179,6 +179,9 @@ function bashReader(text) {
         if (c === '\\') { BARE_ESCAPE.lastIndex = i; if (BARE_ESCAPE.test(text)) { i += 2; continue; } const j = joinLen(text, i); if (j) { i += j; continue; } }
         if (c === '(') push(c);
         else if (c === ')') { if (open.length) close(); else lost(); }
+        // #7008: an input redirect (cat < f, done <f) hides nothing; a heredoc, here-string, <( ) or PowerShell's <# comment the
+        // reader cannot follow
+        else if (c === '<') { if (text[i + 1] === '<' || text[i + 1] === '(' || text[i + 1] === '#' || text[i - 1] === '<') lost(); }
         else if (c !== '\r' && !PLAIN_CODE.test(c)) lost();
         else if (c === '-' && ((STOP_AT.lastIndex = i), STOP_AT.test(text))) lost(); // PowerShell stops reading quotes after it (#6924: spelled any way)
         else if (c === 'c' && startsWord()) { CASE_AT.lastIndex = i; if (CASE_AT.test(text)) lost(); }
@@ -566,6 +569,9 @@ const OUTPUT_KEPT = [/(?:^|[\s;&|(])[A-Za-z_]\w*=["']?$/, /(?:^|[\s;&|(])(?:echo
 const STATEMENT_PREFIX = /^(?:(?:[ \t]*[A-Za-z_]\w*=(?:[\w.\/:@+,%-]*|'[^']*'|"[^"$\x60\\]*"))*[ \t]*|[ \t]*node(?:[ \t]+--?[\w=.\/:-]+)*[ \t]+[\w.\/\\:-]*)$/;
 // the words that open a group or compound command, and so put the head inside one: a loop, a brace group, a coproc
 const COMPOUND_WORD = /(?:\{|\}|if|then|elif|else|fi|for|while|until|do|done|select|case|esac|function|coproc|time)(?![\w.\/-])/y;
+const COMPOUND_OPEN = new Set(['{', 'if', 'for', 'while', 'until', 'select']); // not case: its a) arm is a lone ), which the reader cannot follow
+const COMPOUND_CLOSE = new Set(['}', 'fi', 'done', 'esac']);
+const COMPOUND_MIDDLE = new Set(['then', 'elif', 'else', 'do']); // inside a group already open: they change nothing
 const BLANKS = /[ \t]*/y;
 // a function or alias that can stand in for an allowed stage, or any compound command
 const STAND_IN = /[\w.-][ \t]*\([ \t]*\)|\bfunction\b|\balias\b/;
@@ -667,7 +673,7 @@ function messageFed(text, docs) {
   // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
   // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
-  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null;
+  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null, open = 0; // open: compound words opened and not yet closed before the head (#7008)
   const cap = 8 * text.length + 4096;
   const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
   const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
@@ -680,8 +686,19 @@ function messageFed(text, docs) {
       lastStart = i;
       BLANKS.lastIndex = i;
       BLANKS.test(text);
-      COMPOUND_WORD.lastIndex = BLANKS.lastIndex;
-      if (BLANKS.lastIndex < m.index && COMPOUND_WORD.test(text)) return true;
+      // #7008: a loop, if or brace group that closed before the head is behind it; only an open one (or a closer with no opener, a
+      // function, a coproc, time, a case: none balance) puts the head inside a group, which reads it as fed. Words in a row
+      // (do for, then if) all count
+      for (let p = BLANKS.lastIndex; p < m.index; p = BLANKS.lastIndex) {
+        COMPOUND_WORD.lastIndex = p;
+        if (!COMPOUND_WORD.test(text)) break;
+        const word = text.slice(p, COMPOUND_WORD.lastIndex);
+        if (COMPOUND_OPEN.has(word)) open++;
+        else if (COMPOUND_CLOSE.has(word)) { if (--open < 0) return true; }
+        else if (!COMPOUND_MIDDLE.has(word)) return true;
+        BLANKS.lastIndex = COMPOUND_WORD.lastIndex;
+        BLANKS.test(text);
+      }
       if (BLANKS.lastIndex < m.index) { // F1
         PRE_WORD.lastIndex = BLANKS.lastIndex;
         const w = PRE_WORD.exec(text)[1];
@@ -690,6 +707,7 @@ function messageFed(text, docs) {
       if (pathAt >= 0 && pathAt < m.index) return true; // F1
     }
     seen = m.index + 1;
+    if (open > 0) return true; // #7008: the head is inside a loop, if, case or group still open
     if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) {
       // F5: a head in a quoted word (eval '..', bash -c '..', trap '..'): judged by the statement holding the word. Inside a group
       // (a subshell, { }, if/for, $( )) where that statement sends its output is not read here: fed (round 4: eleven shapes ran)
@@ -6301,7 +6319,37 @@ export function scriptReader(cwd, fs) {
 
 const SEAT_VARS_CHANGE = 'changing CB_ROLE or CB_AGENT (assigning, unsetting or removing either, or clearing the environment with env -i or the like): those two variables are what make this pane a seat, so a command or a child CLI (codex exec, opencode run, claude -p, agy) started without them runs with the dangerous-command rules only, and the guard installer would run. Reading them is fine (echo $CB_ROLE). CB_CAPS (the seat\'s capabilities, #6854) and CB_OPENCODE2_ACTIVE, the mark of a running OpenCode 2.x seat, are held the same way. A test that needs other values sets them in its own child\'s env inside the test file. Only changing the text of a file? Use your file editing tool: a script run from the shell is judged as code, its quoted strings too, so an ordinary word there (unset, env:) can read as this. A change to your seat: cb ask';
 const SEAT_VARS_IN_SCRIPT = 'a script body was read as shell: the guard judges an inline script (a python or node heredoc, -c or -e) as commands, its quoted strings too, and words in this one (unset, export, set, del, env: and the like) read as changing the variables that make this pane a seat, though the command names neither. Nothing ran. Only changing the text of a file? Use your file editing tool. A script that must change its environment: cb ask';
-const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder, any .grok folder, the one $GROK_HOME names and /etc/grok, .cursor/hooks.json and .cursor/mcp.json) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
+const STARTUP_NAMES = ['.profile', '.bashrc', '.bash_aliases', '.bash_profile', '.bash_login', '.bash_logout', '.zshenv', '.zprofile', '.zshrc', '.zlogin', '.zlogout'];
+const HOME_STARTUP_NAME = '\\.(?:' + STARTUP_NAMES.map((name) => name.slice(1)).join('|') + ')';
+const PS_PROFILE_NAME = String.raw`(?:[\w.-]{1,128}_)?profile\.ps1`;
+const PATH_START = String.raw`(?:^|[\s"'=:(>,\x60])`;
+const SEP = String.raw`[\\/]+`;
+const USER_PS_DIR = String.raw`(?:Documents${SEP}(?:Windows)?PowerShell|\.config${SEP}powershell)`;
+const SYSTEM_PS_DIR = String.raw`(?:[a-z]:${SEP}(?:Program Files(?: \(x86\))?${SEP}PowerShell${SEP}[\w.-]+|Windows${SEP}(?:System32|SysWOW64)${SEP}WindowsPowerShell${SEP}v1\.0)|${SEP}(?:opt|usr${SEP}local)${SEP}microsoft${SEP}powershell${SEP}[\w.-]+)`;
+const USER_HOME = String.raw`(?:[a-z]:)?${HOME}|~[\w.-]+${SEP}`;
+const STARTUP_LOCATION = new RegExp(PATH_START + String.raw`(?:(?:${USER_HOME})${HOME_STARTUP_NAME}|(?:(?:${USER_HOME})?${USER_PS_DIR}|${SYSTEM_PS_DIR})${SEP}${PS_PROFILE_NAME}|\$\{?profile\}?(?:\.(?:AllUsers|CurrentUser)(?:AllHosts|CurrentHost))?)` + FENCE_END, 'i');
+const STARTUP_FILE = new RegExp(FENCE_LEAD + `(?:${HOME_STARTUP_NAME}|${PS_PROFILE_NAME})` + FENCE_END, 'ig');
+const STARTUP_HINT = /profile|\.bash|\.z(?:sh|log)/i;
+const CHANGES_PATH = /(?:^|[\s;&|()\\/])(?:cd|chdir|pushd|popd|(?:set|push|pop)-location|sl|ln)(?![\w.-])/i;
+const DIRECTORY_OPTION = new RegExp(String.raw`(?:^|\s)(?:-[0iv]*C|(?:${ENV_LONG_CHDIR}|--directory)(?=[=\s]|$))`);
+function startupPath(text, relativeUnknown, cwd) {
+  if (!STARTUP_HINT.test(text)) return false;
+  if (STARTUP_LOCATION.test(text)) return true;
+  for (const match of text.matchAll(STARTUP_FILE)) {
+    // A literal directory distinguishes a fixture from a startup file. A bare name or an unresolved parent cannot.
+    if (!/[\\/]/.test(match[0][0])) return true;
+    let from = match.index;
+    while (from > 0 && !/[\s"'=;&|<>]/.test(text[from - 1])) from--;
+    const parent = text.slice(from, match.index);
+    if (!/^(?:\/|[a-z]:[\\/]|\\\\)/i.test(parent)) {
+      if (relativeUnknown) return true;
+      if (cwd && STARTUP_LOCATION.test(canonical((parent + match[0]).replace(/\\/g, '/'), cwd))) return true;
+    }
+    if (!parent || /[\x24%!*?\[\]{}`()]|(?:^|[\\/])\.{1,2}$/.test(parent)) return true;
+  }
+  return false;
+}
+const FENCE = 'the fence (#4345): shell startup files, the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder, any .grok folder, the one $GROK_HOME names and /etc/grok, .cursor/hooks.json and .cursor/mcp.json) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
 // a hidden spelling as plain text: quote pairs and a backslash between letters go (only ever an extra test: the
 // original is tested too, so a Windows path keeps its separators)
 const unhide = (t) => t.replace(/""|''/g, '').replace(/(?<=[a-z])\\(?=[a-z])/gi, '');
@@ -6357,14 +6405,15 @@ const forms = (t) => {
   return out;
 };
 const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
-const fencePath = (t) => forms(t).some((f) => XDG_VALUE.test(f) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+const matchesFence = (t, relativeUnknown, cwd) => forms(t).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+const fencePath = (t) => matchesFence(t, false);
 // also: a relative name that is in the fence from where the shell is
-function redirects(seg, anyTarget, also = null) {
+function redirects(seg, anyTarget, guardedPath, also = null) {
   for (const re of [REDIRECT_TARGET, ARROW_TARGET]) {
     for (const m of seg.matchAll(re)) {
       const target = m[1] ?? '';
       if (!target || target.startsWith('&') || NULL_DEVICE.test(target)) continue;
-      if (anyTarget || fencePath(` ${target}`) || also?.(target)) return true;
+      if (anyTarget || guardedPath(` ${target}`) || also?.(target)) return true;
     }
   }
   return false;
@@ -6375,7 +6424,7 @@ function redirects(seg, anyTarget, also = null) {
 // ($ before a quote is bash's locale quoting and a backtick is PowerShell's escape: both sit inside a name too)
 const HINT_GAP = String.raw`[\x22\x27\\$\x60]*`; // any number: linear, since a letter or a ~ follows every gap
 const splitName = (name) => [...name].join(HINT_GAP);
-const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d|\.${HINT_GAP}g${HINT_GAP}r|grok~\d|GROK_HOME|${splitName('grok')}`, 'i');
+const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d|\.${HINT_GAP}g${HINT_GAP}r|grok~\d|GROK_HOME|${splitName('grok')}|\.${HINT_GAP}(?:b${HINT_GAP}a|z${HINT_GAP}[slp])|${splitName('profile')}`, 'i');
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening
@@ -7005,7 +7054,7 @@ const GLOB_FOLDERS = ['.claude', '.claude/skills', '.claude/agents', '.codex', '
   '.git/info', '.git/worktrees/x', '.git/modules/x', '.git/modules/x/hooks', '.claude-board', '.claude-board/guard', '.claude-board/keys', '.config/opencode', '.config/opencode/plugins', '.config/git'];
 const GLOB_FILES = ['settings.json', 'settings.local.json', 'hooks.json', 'config.toml', 'config', 'config.worktree', 'AGENTS.md', 'AGENTS.override.md', 'pre-commit', 'pre-push', 'commit-msg', 'post-checkout', 'x.js', 'x.ts', 'x.md',
   'core.mjs', 'mcp.json', 'cli.json', 'x.json', 'SKILL.md', 'attributes', 'auth.json', 'models.json', 'a.json'];
-const GLOB_ROOT_FILES = ['opencode.json', 'opencode.jsonc', 'tui.json', 'AGENTS.md', '.claude', '.codex', '.agents', '.pi', '.gemini', '.git', '.opencode', '.claude-board', '.gitconfig'];
+const GLOB_ROOT_FILES = [...STARTUP_NAMES, 'profile.ps1', 'Microsoft.PowerShell_profile.ps1', 'opencode.json', 'opencode.jsonc', 'tui.json', 'AGENTS.md', '.claude', '.codex', '.agents', '.pi', '.gemini', '.git', '.opencode', '.claude-board', '.gitconfig'];
 let fenceSamples = null;
 function fencedSamples() {
   if (fenceSamples) return fenceSamples;
@@ -7553,11 +7602,16 @@ function fenceWriteOne(command, statements = false, cwd = null) {
   const stands = standing(cwd);
   if (!stands && !RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
+  // A directory change or link can change what a relative startup path denotes across segments.
+  const plain = noEscapes(noQuotes(text));
+  const relativeUnknown = CHANGES_PATH.test(plain) || DIRECTORY_OPTION.test(plain);
+  const here = standingIn(cwd);
+  const guardedPath = here || relativeUnknown ? (t) => matchesFence(t, relativeUnknown, here) : fencePath;
   if (!statements && GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
-  if (!statements && spelledRedirect(text, spelledAs(RAW_HINT, fencePath))) return FENCE;
+  if (!statements && spelledRedirect(text, spelledAs(RAW_HINT, guardedPath))) return FENCE;
   const views = statements ? [text] : heldViews(text); // #5111
-  const named = views.some(fencePath);
+  const named = views.some(guardedPath);
   // #5058: a parent of the machine-wide OpenCode folder, which the command may cd into, join a name to, or write to,
   // or stand in already (#5106)
   const parent = stands || SYSTEM_ABOVE.test(text);
@@ -7566,18 +7620,18 @@ function fenceWriteOne(command, statements = false, cwd = null) {
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   const printed = lonePrint(command);
-  return views.some((view) => segmentsWrite(view, printed, parent, statements, cwd, stands)) ? FENCE : null;
+  return views.some((view) => segmentsWrite(view, printed, parent, statements, cwd, stands, guardedPath)) ? FENCE : null;
 }
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
-function segmentsWrite(text, printed, parent, statements, cwd, stands) {
+function segmentsWrite(text, printed, parent, statements, cwd, stands, guardedPath) {
   // here: the folder the shell stands in, followed only when a parent of the machine-wide folder is in play
   let here = parent ? standingIn(cwd) : null, left = null, held = stands ? here : null;
   let inFence = !!here && SYSTEM_FENCE.test(` ${here}`), above = !!here && !inFence && SYSTEM_ABOVE_DIR.test(` ${here}`);
   // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
   // was piped from one, and where it ended
-  let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
+  let guarded = guardedPath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
   const pushed = [];
-  const reads = plainReads(text), judge = statements ? statementJudge(fencePath, guarded) : null;
+  const reads = plainReads(text), judge = statements ? statementJudge(guardedPath, guarded) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
     if (judge && line.startsWith(CODE_MARK)) {
@@ -7591,7 +7645,7 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
     const swaps = !!held && SWAPS.test(seg.replace(REDIRECT_TARGET, ' '));
     // #4590: a cd's own redirect is opened by the shell before cd runs, so it is judged by its own target, never skipped
     if (swaps || CD.test(seg)) {
-      if (redirects(seg, false)) return FENCE;
+      if (redirects(seg, false, guardedPath)) return FENCE;
       const rotates = swaps || ROTATES.test(seg);
       const to = !parent ? null : rotates ? held ?? pushed.at(-1) ?? here : CD_BACK.test(seg) ? left : movedTo(seg, here);
       if (!rotates && PUSHES.test(seg)) pushed.push(here);
@@ -7611,7 +7665,7 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
     const relative = above && (SYSTEM_RELATIVE.test(seg) || (OPENCODE_STEP.test(seg) && pathWords(seg).includes('.')));
     const joined = parent && composed(seg);
     const reaches = !!here && pathWords(seg).some(fromHere);
-    const names = relative || joined || reaches || fencePath(seg);
+    const names = relative || joined || reaches || guardedPath(seg);
     // (a call operator after the pipe, | & Remove-Item, leaves a blank segment between)
     // (and a block opened in a piped stage, % { $n = 1; rm $_ }, stays piped past its ; until it closes)
     const between = text.slice(end, index), stage = between.includes('|');
@@ -7624,7 +7678,7 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
     const also = (target) => (relative && SYSTEM_RELATIVE.test(` ${target}`)) || fromHere(pathWords(target)[0]);
-    if (redirects(seg, inFence && !names, also)) return FENCE;
+    if (redirects(seg, inFence && !names, guardedPath, also)) return FENCE;
     if (writes(seg, printed, () => reads(index))) return FENCE;
     if (makes && (relative || joined || reaches || systemPath(seg))) return FENCE;
   }
@@ -9731,6 +9785,67 @@ function judge(name, args, fed, depth, vars = new Map()) {
 
 // #4776: Git Bash drops every carriage return, quoted ones too, in -c text, a script file and stdin, so a word split by
 // one runs. Text holding any is judged without them as well as as written, never instead: PowerShell ends a line at one
+// the braced variable at..j ($ to }) as these readings write it: a plain name (${HOME}, ${env:PATH}, ${VPS}) as it is, so the rules
+// that know such names (the lead's deploy host, the $HOME/ exemption) read it as they did; any other name, which can hold a quote,
+// a line end or @' (R2: under no shell named they refused must-pass bash), $v
+const bracedName = (text, at, j) => (/^[A-Za-z_][\w:]{0,200}$/.test(text.slice(at + 2, j)) ? text.slice(at, j + 1) : '$v');
+// every ${...} written $v, quotes or not (a } a backtick escapes does not close it); a ${ with no } leaves the rest as it is. One pass
+function bracedAll(text) {
+  let out = '', i = 0;
+  for (let at; (at = text.indexOf('${', i)) >= 0;) {
+    let j = at + 2;
+    for (; j < text.length && text[j] !== '}'; j++) if (text[j] === '`') j++;
+    if (j >= text.length) break;
+    out += text.slice(i, at) + bracedName(text, at, j);
+    i = j + 1;
+  }
+  return out + text.slice(i);
+}
+// #6675: a PowerShell braced variable's name is any text up to the first } that no backtick escapes, quotes, @' and line ends
+// included, so ${@'<LF>} and ${<LF>'@} are two variables, not a here-string around the statement between them. Each is written
+// $v, as PowerShell reads it. A ${ in a single-quoted string, a here-string or a comment is text there, so those are copied as
+// they are (a ${ in a double-quoted string is a variable). One pass
+function psBraced(text) {
+  let out = '', i = 0, dq = false; // dq: inside a double-quoted string, where only ${ }, a backtick and the closing " count
+  const n = text.length;
+  const copyTo = (end) => { out += text.slice(i, end); i = end; };
+  while (i < n) {
+    const c = text[i];
+    if (c === '"') {
+      dq = !dq;
+      out += c;
+      i++;
+    } else if (dq && c !== '`' && c !== '$') {
+      out += c;
+      i++;
+    } else if (c === '@' && (text[i + 1] === "'" || text[i + 1] === '"') && /^[ \t]*\r?\n/.test(text.slice(i + 2, i + 2 + ARGS))) {
+      // a here-string: text to a line that starts with its closer
+      const close = text.indexOf(`\n${text[i + 1]}@`, i + 2);
+      copyTo(close < 0 ? n : close + 3);
+    } else if (c === "'") {
+      let j = i + 1;
+      for (; j < n; j++) if (text[j] === "'") { if (text[j + 1] === "'") j++; else break; }
+      copyTo(Math.min(n, j + 1));
+    } else if (c === '#' && (i === 0 || /[\s;|&(]/.test(text[i - 1]))) {
+      const end = text.indexOf('\n', i);
+      copyTo(end < 0 ? n : end);
+    } else if (c === '<' && text[i + 1] === '#') {
+      const end = text.indexOf('#>', i + 2);
+      copyTo(end < 0 ? n : end + 2);
+    } else if (c === '`') {
+      copyTo(Math.min(n, i + 2));
+    } else if (c === '$' && text[i + 1] === '{') {
+      let j = i + 2;
+      for (; j < n && text[j] !== '}'; j++) if (text[j] === '`') j++;
+      out += j < n ? bracedName(text, i, j) : '$v';
+      i = Math.min(n, j + 1);
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
 // #6911: bash drops a backslash-newline (one not itself escaped) before it splits words, so gi<backslash-newline>t is git: under bash
 // and with no shell named, the text is judged joined too, never instead. PowerShell keeps a backslash as a plain character
 const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
@@ -9779,8 +9894,13 @@ function readings(text, shell, smart = shell === 'powershell') {
   }
   // #7004: where the line is bash or no shell is named, also with a backtick body that holds a quote blanked (bashBackticksBlanked)
   if (shell !== 'powershell' && text.includes('\x60')) read.push(...read.map(bashBackticksBlanked).filter((r, i) => r !== read[i]));
-  if (shell === 'powershell' || !/\\\r?\n/.test(text)) return read;
-  return [...new Set([...read, ...read.map((r) => r.replace(LINE_JOIN, '$1'))])];
+  // #6675: and with PowerShell's braced variables read out, beside, never instead: once as PowerShell pairs quotes, and once with every
+  // ${...} read out wherever it stands (R2: a quote psBraced reads otherwise, a curly one or one inside $( ), must not hide a pair).
+  // Only where the line may be PowerShell (smart: evaluate() under powershell or no shell named; R2: under bash they refused must-pass
+  // bash such as ssh "${VPS}" and "${HOME}/.ssh/k"); callers that judge script text pass nothing
+  const all = smart && text.includes('${') ? [...new Set([...read, ...read.map(psBraced), ...read.map(bracedAll)])] : read;
+  if (shell === 'powershell' || !/\\\r?\n/.test(text)) return all;
+  return [...new Set([...all, ...all.map((r) => r.replace(LINE_JOIN, '$1'))])];
 }
 
 // #4803: bash takes a redirect anywhere in a command. One before the command word was read as the command, and the & in
