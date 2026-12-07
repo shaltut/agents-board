@@ -10,15 +10,20 @@ const request = (file: string): { pid: number; at: number; declined?: boolean } 
   try { const x = JSON.parse(readFileSync(file, 'utf8')); return Number.isSafeInteger(x.pid) && Number.isFinite(x.at) ? x : undefined; }
   catch { return undefined; }
 };
+const pending = (r: ReturnType<typeof request>, pid: number, since = 0) =>
+  r?.pid === pid && !r.declined && r.at >= since && Date.now() - r.at <= RESTART_GRACE_MS + 5000;
 export function restartRequested(file: string, pid: number, since = 0) {
-  const r = request(file);
-  return r?.pid === pid && !r.declined && r.at >= since && Date.now() - r.at <= RESTART_GRACE_MS + 5000;
+  return pending(request(file), pid, since);
 }
 /** #5266: the running relay declines a restart into changed code that failed its load check: the request stays, marked, so the
  *  command that asked hears it was declined (cooperativeRestart) instead of forcing that code in after its grace. */
 export function declineRestart(file: string, pid: number) {
   const r = request(file);
-  if (r?.pid === pid && !r.declined) writeFileSync(file, JSON.stringify({ ...r, declined: true }), { mode: 0o600 });
+  if (r?.pid !== pid || r.declined) return;
+  // written aside and renamed over it: a reader sees the request or the decline, never a half-written file
+  const tmp = `${file}.tmp.${process.pid}`;
+  try { writeFileSync(tmp, JSON.stringify({ ...r, declined: true }), { mode: 0o600 }); renameSync(tmp, file); }
+  finally { rmSync(tmp, { force: true }); }
 }
 export function clearRestart(file: string, pid: number) {
   if (request(file)?.pid === pid) rmSync(file, { force: true });
@@ -32,8 +37,9 @@ export async function cooperativeRestart(o: { lock: string; file: string; pid: n
   for (const end = Date.now() + RESTART_GRACE_MS; Date.now() < end; await wait(100)) {
     const held = seatLockHolder(o.lock);
     if (held && held !== o.pid) { clearRestart(o.file, o.pid); return true; }
-    if (request(o.file)?.declined) { clearRestart(o.file, o.pid); o.log('relay restart declined by the running relay: the changed relay code failed its load check'); return 'declined' as const; }
-    if (!restartRequested(o.file, o.pid)) return true; // old relay acknowledged: its handoff launches the replacement
+    const r = request(o.file); // one reading a poll decides pending, declined or answered (a decline between two reads looked answered)
+    if (r?.pid === o.pid && r.declined) { clearRestart(o.file, o.pid); o.log('relay restart declined by the running relay: the changed relay code failed its load check'); return 'declined' as const; }
+    if (!pending(r, o.pid)) return true; // old relay acknowledged: its handoff launches the replacement
     if (!alive(o.pid)) break;
   }
   // Only a currently fresh holder is safe to signal; a stale lock may name a reused PID belonging to another program.

@@ -11,6 +11,8 @@ import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { bridgeFiles, seatKey, seatLockHolder } from '../cli/bridge.ts';
 import { relayLoads } from '../cli/relay-reload.ts';
+import { cooperativeRestart, declineRestart } from '../cli/relay-restart.ts';
+import fs from 'node:fs';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(check: () => boolean | Promise<boolean>, ms = 20_000) {
@@ -162,4 +164,44 @@ test('#5266: a load check that ignores graceful termination is forcibly rejected
     clearTimeout(timer);
     t.mock.restoreAll(); syncBuiltinESMExports();
   }
+});
+
+// R3 on 36eaa39c: the requester read the request twice a poll; a decline landing between the reads looked like an acknowledgement
+test('#5266: a restart declined between two looks at the request is reported as declined, not as done', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cb-decline-'));
+  const lock = join(dir, 'lock'), file = join(dir, 'restart');
+  writeFileSync(lock, String(process.pid)); // the running relay: alive and fresh, so the requester waits on its answer
+  const real = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, 'readFileSync', (f: any, ...rest: any[]) => {
+    if (String(f) !== file) return (real as any)(f, ...rest);
+    reads++; // the first look sees the request pending; the relay declines it before the next
+    return JSON.stringify({ pid: process.pid, at: Date.now(), ...(reads > 1 ? { declined: true } : {}) });
+  });
+  syncBuiltinESMExports();
+  let launched = false;
+  try {
+    const done = await cooperativeRestart({ lock, file, pid: process.pid, relaunch: () => { launched = true; }, log: () => {} });
+    assert.equal(done, 'declined');
+    assert.equal(launched, false);
+  } finally {
+    t.mock.restoreAll(); syncBuiltinESMExports();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#5266: a decline is published whole (written aside, then renamed), so no reader sees a half-written request', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cb-decline-'));
+  try {
+    const file = join(dir, 'restart');
+    writeFileSync(file, JSON.stringify({ pid: 4242, at: Date.now() }));
+    const renamed: string[] = [];
+    const real = fs.renameSync;
+    fs.renameSync = ((a: any, b: any) => { renamed.push(String(b)); return real(a, b); }) as any;
+    syncBuiltinESMExports();
+    try { declineRestart(file, 4242); } finally { fs.renameSync = real; syncBuiltinESMExports(); }
+    assert.deepEqual(renamed, [file]);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).declined, true);
+    assert.deepEqual(readdirSync(dir), ['restart'], 'no temporary file left');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
