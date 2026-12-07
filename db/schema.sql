@@ -5501,7 +5501,7 @@ end $$;
 create function cb.stage_fail(id text, why text, to_stage text default null, actor text default null, repo text default null)
 returns text language plpgsql as $$
 #variable_conflict use_variable
-declare a text := cb.set_actor(actor); t cb.tasks%rowtype; tid bigint := cb.norm_id(id); s text := lower(nullif(trim(to_stage), '')); nxt text; qid bigint;
+declare a text := cb.set_actor(actor); t cb.tasks%rowtype; tid bigint := cb.norm_id(id); s text := nullif(trim(to_stage), ''); nxt text; qid bigint;
         pt cb.task_parts%rowtype; rp text := nullif(trim(repo), ''); parts text; lh text; st jsonb; kind text; dk text; bk text;
 begin
   select * into t from cb.tasks x where x.id = tid for update;
@@ -5514,6 +5514,11 @@ begin
   st := cb._flow_step(t.project, t.stage); kind := st ->> 'kind';
   dk := coalesce(cb._flow_kind_first(t.project, 'page'), 'design');
   bk := coalesce(cb._flow_kind_first(t.project, 'change'), 'build');
+  -- R4: --to as the flow spells the key; else any case, as the stage names always were (DESIGN is design)
+  if s is not null then
+    s := coalesce((select x ->> 'key' from jsonb_array_elements(cb.flow_of(t.project) -> 'steps') x where x ->> 'key' = s limit 1),
+                  (select x ->> 'key' from jsonb_array_elements(cb.flow_of(t.project) -> 'steps') x where lower(x ->> 'key') = lower(s) limit 1), s);
+  end if;
   if s is not null and s not in (dk, bk) then raise exception 'to is % (default: %)', dk, bk; end if;
   select string_agg(p.repo, ', ' order by array_position(t.repos, p.repo), p.repo) into parts from cb.task_parts p where p.task_id = tid;
   if rp is not null and parts is null then raise exception '#% has no parts: drop --repo', tid; end if;

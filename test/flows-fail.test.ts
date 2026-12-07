@@ -42,6 +42,20 @@ test('5b-2: a verdict or check step sends the card to its on_fail step, back to 
   assert.equal(await fail(sql, b, 'Q1@mac'), 'make');
 });
 
+test('5b-2 (R4): --to takes a mixed-case key as the flow spells it; the default stages keep any case', async () => {
+  const sql = await setup();
+  const steps = FLOW.map((s) => (s.key === 'spec' ? { ...s, key: 'Spec' } : s.on_fail === 'spec' ? { ...s, on_fail: 'Spec' } : s));
+  await sql`insert into cb.flows (project, version, steps, updated_by) values ('demo', 3, ${sql.json(steps as any)}, 'ahmed')`;
+  const id = await card(sql, 'make', 'B1@mac');
+  await sql`update cb.tasks set crew = '{"make": "B1@mac", "Spec": "O1@mac"}' where id = ${id}`;
+  await assert.rejects(fail(sql, id, 'R1@mac', 'nope'), /to is Spec \(default: make\)/);
+  assert.equal(await fail(sql, id, 'orch@pc', 'Spec'), 'Spec');
+  assert.deepEqual({ ...(await row(sql, id)) }, { stage: 'Spec', assignee: 'O1@mac' });
+  await sql`delete from cb.flows where project = 'demo'`;
+  const d = await card(sql, 'build', 'B1@mac');
+  assert.equal(await fail(sql, d, 'orch@pc', 'DESIGN'), 'design', 'the default flow: any case, as before');
+});
+
 test('5b-2: the lead sends a card back to the flow\'s page step; --to names the flow\'s keys', async () => {
   const sql = await setup();
   const a = await card(sql, 'look', 'R1@mac');
