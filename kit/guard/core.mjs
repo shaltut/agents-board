@@ -7487,8 +7487,31 @@ const heldViews = (text, substitutions = false) => {
   const held = replaceQuoted(joined.replace(BARE_QUOTED, heldPiece), heldWord, QUOTED_AT, DQ_BODY, true);
   // (a reading of its own: it holds a whole quoted command string that has a walk in it into one word, which only the word's
   // own path could be read from, so it never stands in for the one above)
-  return [...new Set([text, piped, joined, held, heldWords(joined)])];
+  return [...new Set([text, piped, joined, held, heldWords(joined), heldSeparators(joined)])];
 };
+// #7127: a ; & | inside quotes, or after a backslash, ends no command: the fence cut the line there, which left a writer in one piece and
+// its fenced path in the next (sed '$a x;y' -i ~/.bashrc, tee x\;y ~/.claude/settings.json). A reading of its own holds them, judged as well
+// as the first, never instead (stricter only). One pass; an unclosed quote is left as it is. A newline inside quotes is held too.
+const QUOTED_SEP = /[;&|\n]/g;
+function heldSeparators(text) {
+  if (!/[;&|]/.test(text) || !/[\\"']/.test(text)) return text;
+  const n = text.length;
+  let out = '', i = 0;
+  while (i < n) {
+    const c = text[i];
+    if (c === '\\') {
+      out += /[;&|]/.test(text[i + 1] ?? '') ? '__' : text.slice(i, i + 2);
+      i += 2;
+    } else if (c === "'" || c === '"') {
+      let j = i + 1;
+      for (; j < n && text[j] !== c; j++) if (c === '"' && text[j] === '\\') j++;
+      if (j >= n) { out += text.slice(i); break; } // never closed: the rest is read as it is
+      out += text.slice(i, j + 1).replace(QUOTED_SEP, '_');
+      i = j + 1;
+    } else { out += c; i++; }
+  }
+  return out;
+}
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
