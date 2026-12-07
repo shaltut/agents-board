@@ -456,6 +456,30 @@ test('tick: a ready-to-merge PR is re-checked if its cached state is over a minu
   assert.match(r.out, /#8 in_progress but PR #14 merged/); // 2 minutes old: still from the cache
 });
 
+// #6379: a merged PR never changes, so its cached state needs no refresh. The board lists hundreds of them for a week, and a
+// tick every 30 minutes asked GitHub for all again (18 serial gh calls, 30 s)
+test('tick: a merged PR stays cached for good; a closed one is still asked again after 5 minutes', async () => {
+  const sql = await db();
+  await seedReviews(sql);
+  const gh = fakeGh(KNOWN);
+  const old = Date.now() - 2 * 86_400_000, asked = join(dir, `asked${n}.log`);
+  writeFileSync(gh.CB_GH_CACHE, JSON.stringify({
+    'acme/app#14': { state: 'MERGED', head: '1'.repeat(40), mergeable: 'UNKNOWN', at: old },
+    'acme/app#12': { state: 'CLOSED', head: '2'.repeat(40), mergeable: 'UNKNOWN', at: old },
+  }));
+  // the stub of fakeGh, plus a line per query with the PR numbers it asked for
+  const stub = readFileSync(gh.CB_GH, 'utf8');
+  writeFileSync(gh.CB_GH, `import { appendFileSync } from 'node:fs';
+    appendFileSync(${JSON.stringify(asked)}, [...process.argv.find((a) => a.startsWith('query=')).matchAll(/p(\\d+): *pullRequest/g)].map((m) => m[1]).join(',') + '\\n');
+    ${stub}`);
+  const r = cb(['tick', 'demo'], { ...gh, GITHUB_REPO_DEMO: 'acme/app' });
+  assert.equal(r.code, 0, r.err);
+  const got = readFileSync(asked, 'utf8').split(/[\n,]/).filter(Boolean);
+  assert.ok(got.includes('12'), `closed #12 not asked again: ${got}`);
+  assert.ok(!got.includes('14'), `merged #14 asked again: ${got}`);
+  assert.match(r.out, /#8 in_progress but PR #14 merged/); // answered from the cache
+});
+
 test('tick: a short or non-hex reviewed commit never matches the head; a garbage cache is ignored', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'Review #20', status => 'in_progress', labels => '["review"]', assignee => 'W3@m', actor => 'W3@m')`;
@@ -500,6 +524,11 @@ test('prRef: an Azure DevOps link is never looked up on GitHub, even with GITHUB
     assert.deepEqual(prRef('https://github.com/acme/app/pull/9', 'zed'), { repo: 'acme/app', n: '9' });
     assert.deepEqual(prRef('#15', 'zed'), { repo: 'o/r', n: '15' });
     assert.deepEqual(prRef('15/', 'zed'), { repo: 'o/r', n: '15' });
+    // #6714: the spellings cb._pr_ref reads, so the board and the CLI name the same PR
+    for (const s of ['https://github.com/acme/app/pull/9/files', 'acme/app#9', 'https://github.com/acme/app/pull/9#issuecomment-1',
+      'https://github.com/acme/app/pull/9?w=1', ' https://github.com/acme/app/pull/9', 'https://github.com/acme/app/pulls/9',
+      'https://github.com/ACME/App/pull/9', 'HTTPS://GITHUB.COM/acme/app/pull/9/'])
+      assert.deepEqual(prRef(s, 'zed'), { repo: 'acme/app', n: '9' }, s);
     // #3778: Azure DevOps links as a browser shows them: a trailing slash, a %20 project name, a tab's query
     for (const link of ['https://dev.azure.com/o/p/_git/r/pullrequest/7/', 'https://dev.azure.com/o/my%20project/_git/r/pullrequest/7',
       'https://dev.azure.com/o/p/_git/r/pullrequest/7?_a=files']) assert.equal(prRef(link, 'zed'), null, link);
