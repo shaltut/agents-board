@@ -5,7 +5,7 @@ import postgres from 'postgres';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { statSync } from 'node:fs';
-import { ensurePg, ensureTestPg, ownsPg, stopTestPg, testDbUrl } from './pg.ts';
+import { clusterReport, ensurePg, ensureTestPg, IDLE_MIN, ownsPg, reapIdle, stopTestPg, testDbUrl } from './pg.ts';
 import { localAuth } from './pg-auth.ts';
 import { databaseUrl } from '../server/db.ts';
 import { loadRoleTexts } from './roles.ts';
@@ -20,6 +20,22 @@ if (process.argv.includes('--stop')) {
   const r = stopTestPg();
   (r.ok ? console.log : console.error)(r.message);
   process.exit(r.ok ? 0 : 1);
+}
+// #6897: --list shows every running worktree test cluster with its idle time; --reap [minutes] [--dry] stops the unused ones
+if (process.argv.includes('--list') || process.argv.includes('--reap')) {
+  if (!isTest) { console.error('--list and --reap look at the worktrees\' test clusters: run node db/setup.ts --test --list'); process.exit(1); }
+  if (process.argv.includes('--list')) {
+    for (const k of clusterReport(ROOT)) console.log(`${k.tree} :${k.port} ${k.clients === null ? 'clients unknown' : `${k.clients} clients`}, ${k.clients === 0 ? `idle ${k.idleMin} min` : 'in use'}`);
+    process.exit(0);
+  }
+  const arg = process.argv[process.argv.indexOf('--reap') + 1];
+  const limit = /^[0-9]+$/.test(arg ?? '') ? Number(arg) : IDLE_MIN;
+  const dry = process.argv.includes('--dry');
+  const r = reapIdle(ROOT, limit, undefined, undefined, dry);
+  for (const t of r.stopped) console.log(`${dry ? 'would stop' : 'stopped'}: ${t}`);
+  for (const k of r.kept) console.log(`kept: ${k.tree} :${k.port} ${k.clients === null ? 'clients unknown' : `${k.clients} clients`}, idle ${k.idleMin} min`);
+  for (const t of r.failed) console.error(`could not stop: ${t}`);
+  process.exit(r.failed.length ? 1 : 0);
 }
 const url = new URL(isTest ? testDbUrl() : databaseUrl());
 const dbName = url.pathname.slice(1);
