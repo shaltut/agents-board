@@ -7,10 +7,11 @@ import { Input } from '@/components/ui/input'
 import { liveOnly, rpc, useProjects } from '@/lib/api'
 import { ago } from '@/lib/format'
 import { RX, actorLabel, saveError, type Watch } from '@/lib/squad'
-import { useLeads } from '@/views/Sessions'
-import { Notice } from './bits'
+import { useLeads, useSessions } from '@/views/Sessions'
+import { NativeSelect, Notice } from './bits'
 
-/** GitHub watches (#4523, Q2971): the repos whose pull requests come to this project, and the muted logins (board-wide).
+/** GitHub watches (#4523, Q2971): the repos whose pull requests come to this project. The muted logins are board-wide:
+ *  MutedLogins, on the Projects list (#6853).
  *  The settings table has no live trigger, so every write here re-reads the list itself. */
 export function GitHub({ project }: { project: string }) {
   const qc = useQueryClient()
@@ -47,24 +48,64 @@ export function GitHub({ project }: { project: string }) {
       {data.watches.length === 0 ? <p className="text-sm text-muted-foreground">No repo is watched for this project.</p> : (
         <ul className="grid gap-3 lg:grid-cols-2">
           {data.watches.map((w) => <WatchRow key={w.repo} w={w} project={project} pname={pname} busy={busy}
-            onRemove={() => act('github_watch_remove', { repo: w.repo }, `Stopped watching ${w.repo}`, 'The watch was not removed. Try again.')} />)}
+            canResume={liveOnly(projects).some((p) => p.slug === project)}
+            onRemove={() => act('github_watch_remove', { repo: w.repo }, `Stopped watching ${w.repo}`, 'The watch was not removed. Try again.')}
+            onSet={(args, ok) => act('github_watch_add', { repo: w.repo, ...args }, ok, 'The watch was not changed. Try again.')} />)}
         </ul>
       )}
       <AddWatch busy={busy} others={liveOnly(projects).filter((p) => p.slug !== project).map((p) => ({ slug: p.slug, name: p.name }))}
         onAdd={(repo, tell, cardsIn) => act('github_watch_add', { repo, project, tell: tell || null, cards_in: cardsIn.length ? cardsIn : null },
           `Watching ${repo}`, 'The watch was not added. Check the repo name, or name the session it tells, and try again.')} />
-      <Muted muted={data.muted} busy={busy}
-        onMute={(login, mute) => act('github_mute', { login, mute }, mute ? `Muted ${login}` : `Unmuted ${login}`,
-          mute ? 'That login was not muted. Try again.' : 'That login was not unmuted. Try again.')} />
     </div>
   )
 }
 
-function WatchRow({ w, project, pname, busy, onRemove }: {
-  w: Watch; project: string; pname: (s: string | null) => string; busy: boolean; onRemove: () => void
+/** The muted logins (board-wide, #6853): on the Projects list, since a change here reaches every project. */
+export function MutedLogins() {
+  const qc = useQueryClient()
+  const { data, isLoading, isError, error } = useQuery({
+    queryKey: ['github-watches', ''],
+    queryFn: () => rpc<{ watches: Watch[]; muted: string[] }>('github_watches', {}),
+  })
+  const [failed, setFailed] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  async function mute(login: string, on: boolean) {
+    setBusy(true); setFailed(null)
+    try {
+      await rpc('github_mute', { login, mute: on })
+      await qc.invalidateQueries({ queryKey: ['github-watches'] })
+      toast.success(on ? `Muted ${login}` : `Unmuted ${login}`)
+      return true
+    } catch (e) {
+      console.error('github_mute failed', e)
+      setFailed(saveError(e, on ? 'That login was not muted. Try again.' : 'That login was not unmuted. Try again.').text)
+      return false
+    } finally { setBusy(false) }
+  }
+  if (isError) console.error('GitHub muted logins did not load', error)
+  if (isLoading) return <p className="text-sm text-muted-foreground">Loading the muted logins…</p>
+  if (!data) return <Notice tone="error">The muted logins did not load. Reload the page to try again.</Notice>
+  return (
+    <div>
+      {failed && <Notice tone="error">{failed}</Notice>}
+      <Muted muted={data.muted} busy={busy} onMute={mute} />
+    </div>
+  )
+}
+
+function WatchRow({ w, project, pname, busy, canResume, onRemove, onSet }: {
+  w: Watch; project: string; pname: (s: string | null) => string; busy: boolean; canResume: boolean; onRemove: () => void
+  onSet: (args: Record<string, unknown>, ok: string) => Promise<boolean>
 }) {
   const [sure, setSure] = useState(false)
   const leads = useLeads()
+  // #6855: who hears about it, picked from the live sessions; a picked one that is gone stays listed, marked
+  const live = (useSessions().data ?? []).filter((s) => s.live).map((s) => s.actor).sort()
+  const [notify, setNotify] = useState<string[]>(w.notify ?? [])
+  const [watcher, setWatcher] = useState(w.watcher ?? '')
+  const names = [...new Set([...live, ...(w.notify ?? []), ...(w.watcher ? [w.watcher] : [])])]
+  const label = (a: string) => `${actorLabel(a, leads)}${live.includes(a) ? '' : ' (gone)'}`
+  const changed = watcher !== (w.watcher ?? '') || [...notify].sort().join() !== [...(w.notify ?? [])].sort().join()
   const also = (w.card_projects ?? []).filter((p) => p !== w.project)
   return (
     <li className="flex min-w-0 flex-col gap-1.5 rounded-lg border bg-card p-3 text-sm">
@@ -82,15 +123,44 @@ function WatchRow({ w, project, pname, busy, onRemove }: {
         {also.length > 0 && `, and may note cards in ${also.map(pname).join(', ')}`}.
       </div>
       {w.project !== project && <div className="text-[13px] text-muted-foreground">It logs on this project's cards, so it is listed here too.</div>}
-      <div className="text-muted-foreground">Tells <span className="text-foreground" title={w.to ?? undefined}>{w.to ? actorLabel(w.to, leads) : 'nobody yet'}</span>
+      <div className="text-muted-foreground">{w.watcher ? 'Its summary goes to the watcher; ' : ''}Tells <span className="text-foreground" title={(w.watcher ?? w.to) ?? undefined}>{w.watcher ? actorLabel(w.watcher, leads) : w.to ? actorLabel(w.to, leads) : 'nobody yet'}</span>
         {w.since && <> · watching since {new Date(w.since).toLocaleDateString([], { day: 'numeric', month: 'short' })}</>}
       </div>
       <div className="text-[13px]">
-        {w.paused ? <span className="text-destructive">Paused: {w.paused}. Add it again from a live project's GitHub settings to resume; it catches up from {w.since ? new Date(w.since).toLocaleDateString([], { day: 'numeric', month: 'short' }) : 'where it stopped'}.</span>
+        {w.paused ? <span className="text-destructive">Paused: {w.paused}. Add it again from a live project's GitHub settings to resume; it catches up from {w.since ? new Date(w.since).toLocaleDateString([], { day: 'numeric', month: 'short' }) : 'where it stopped'}{canResume ? ', or resume here from now' : ''}.</span>
           : w.last_error ? <span className="text-destructive">The last check had a problem; the board keeps trying.</span>
           : w.last_ok ? <span className="text-muted-foreground">Last checked {ago(w.last_ok)}.</span>
             : <span className="text-muted-foreground">Not checked yet.</span>}
       </div>
+      {/* only from a live project: on a paused one's page it would reset the checkpoint and stay paused */}
+      {w.paused && canResume && (
+        <div><Button variant="outline" size="xs" disabled={busy}
+          onClick={() => onSet({ project, from_now: true }, `${w.repo} resumes here from now`)}>Resume here from now, skipping the backlog</Button></div>
+      )}
+      <fieldset className="space-y-1.5 border-t pt-2">
+        <legend className="sr-only">Who hears about it</legend>
+        <label className="flex flex-wrap items-center gap-2 text-[13px] text-muted-foreground">
+          Watcher (gets every update; no card per pull request)
+          <NativeSelect label={`Watcher session for ${w.repo}`} value={watcher} onChange={setWatcher} className="h-7 w-56 text-xs">
+            <option value="">None: the lead gets the summary</option>
+            {names.map((a) => <option key={a} value={a}>{label(a)}</option>)}
+          </NativeSelect>
+        </label>
+        <div className="text-[13px] text-muted-foreground">Notify of change requests, failed checks, merges and closes on a card's pull request:</div>
+        <div className="flex max-h-32 flex-wrap gap-x-3 gap-y-1 overflow-y-auto text-[13px]">
+          {names.length === 0 && <span className="text-muted-foreground">No live session.</span>}
+          {names.map((a) => (
+            <label key={a} className="flex items-center gap-1.5">
+              <input type="checkbox" className="size-4" checked={notify.includes(a)}
+                onChange={(e) => setNotify(e.target.checked ? [...notify, a] : notify.filter((x) => x !== a))} />
+              {label(a)}
+            </label>
+          ))}
+        </div>
+        <p className="text-[13px] text-muted-foreground">A card's assignee hears about the same, and the lead of a card in progress, blocked or in review hears about any activity.</p>
+        {changed && <Button variant="outline" size="xs" disabled={busy}
+          onClick={() => onSet({ notify, watcher }, `Saved who hears about ${w.repo}`)}>Save</Button>}
+      </fieldset>
     </li>
   )
 }
@@ -138,7 +208,6 @@ function Muted({ muted, busy, onMute }: { muted: string[]; busy: boolean; onMute
   const ok = RX.login.test(login) && !muted.includes(login)
   return (
     <div className="space-y-2">
-      <h3 className="text-sm font-medium">Muted GitHub logins <span className="font-normal text-muted-foreground">(for every project)</span></h3>
       <p className="max-w-[80ch] text-[13px] text-muted-foreground">Pull requests, comments and reviews from these logins don't reach the board (failed checks still do). Mute the logins your own agents post as.</p>
       <div className="flex flex-wrap gap-2">
         {muted.length === 0 && <span className="text-sm text-muted-foreground">Nobody is muted.</span>}

@@ -27,7 +27,7 @@ test('--json: task writes give an object with the id and what changed; text is u
   const sql = await db();
   // add: was a bare id; now what was stored. The text stays "#<id>".
   assert.equal(cb(['add', 'demo', 'Text stays']).out, '#1');
-  assert.deepEqual(j(['add', 'demo', 'Blocker', '-s', 'next']), { id: 2, project: 'demo', status: 'next', stage: null });
+  assert.deepEqual(j(['add', 'demo', 'Blocker', '-s', 'next']), { id: 2, project: 'demo', status: 'next', stage: null, parent: null }); // parent since #6848
   assert.equal(cb(['add', 'demo', 'Waits', '-s', 'next']).out, '#3');
   // block / unblock: was text only
   assert.deepEqual(j(['block', '3', '--by', '2']), { id: 3, by: 2, waits: true, status: 'blocked' });
@@ -125,7 +125,7 @@ test('cb help says exactly what --json gives: OUTPUT, the flag, cb help json, cb
   for (const w of ['add', 'move, done', 'block, unblock', 'edit', 'log', 'broadcast', 'reask', 'withdraw', 'delivered', 'reply',
     'asks add', 'assign', 'huddle open', 'huddle say', 'huddle close', 'page set', 'iam', 'relay', 'start', 'mine'])
     assert.match(page, new RegExp(`(^|  )${w} +[{(a-z]`, 'm'), `cb help json has no entry for ${w}`);
-  assert.match(page, /^  add +\{id, project, status, stage\}/m);
+  assert.match(page, /^  add +\{id, project, status, stage, parent\}/m);
   assert.match(page, /^  mine +task rows, each with stage_words \(null when not staged\) and open: true .* or false\n +\(closed or moved off you in the last 24h\)$/m);
   assert.match(help('mine')!, /--json gives the task rows, each with stage_words \(.*\) and open: true \(yours to work on\) or false/);
 });

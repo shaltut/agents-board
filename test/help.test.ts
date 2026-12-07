@@ -36,7 +36,9 @@ function cb(args: string[], env: Record<string, string> = {}) {
 
 test('#6643: verdict help names the kinds, who records each, the full sha and that a stale one never counts', () => {
   const v = help('verdict')!;
-  assert.match(v, /cb verdict NO-GO\|PASS\|WORDS <pr> --sha <full sha> \[-t <card>\] \[--repo <owner\/name>\]/);
+  assert.match(v, /cb verdict NO-GO\|PASS\|FAIL\|LEAD\|WORDS <pr> --sha <full sha> \[-t <card>\] \[--repo <owner\/name>\]/);
+  assert.match(v, /LEAD \(#6738\): the project's lead seat or an architect seat, never the PR's builder; it names its card/);
+  assert.match(v, /FAIL: the same seats; it cancels every PASS at the same sha/);
   assert.match(v, /cb verdict withdraw <id>/);
   assert.match(v, /NO-GO: a reviewer seat; it cancels every GO at the same sha/);
   assert.match(v, /withdraw: the one who recorded it, or Ahmed/);
@@ -55,6 +57,15 @@ test('#6670: verdict help says only what the SQL enforces: GO names its card, th
   assert.match(v, /anyone who held a card linked to that PR, now or before/);
   assert.match(v, /-t: a card of your seat's project that links that PR or no PR/);
   assert.doesNotMatch(v, /A seat records only on its own project's cards/);
+});
+
+test('#6714: verdict help names the builder rule\'s exceptions; the cb verdict usage line names -t for GO', () => {
+  const v = help('verdict')!;
+  assert.match(v, /a card that was a review card from the start/);
+  assert.match(v, /a part's holder at build/);
+  assert.match(v, /any spelling of the PR link/);
+  const src = readFileSync('cli/verdict.ts', 'utf8');
+  assert.match(src, /usage: cb verdict GO\|LEAD <pr> --sha <full sha> -t <card>/);
 });
 
 test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve', () => {
@@ -570,4 +581,12 @@ test('#660 batch 2: iam help tells a seat to refresh its recorded folder after c
   const page = cb(['help', 'iam']).out;
   assert.match(page, /records the current working folder/);
   assert.match(page, /After changing worktrees, run cb iam <name> again from inside the new worktree/);
+});
+
+test('#6848: help documents subtasks: --parent on add and edit, the show lines, and the Subtasks rules', () => {
+  assert.match(help('add'), /--parent <id>\|none/);
+  assert.match(help('add'), /filed under the one card you hold/);
+  assert.match(help('edit'), /--parent <id>\|none/);
+  assert.match(help('show'), /its subtasks \(n of m finished/);
+  assert.match(help('work'), /Subtasks  Work that comes out of a card is its subtask/);
 });

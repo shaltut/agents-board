@@ -98,3 +98,32 @@ test('cb._reviewed_ids names exactly the cards cb._has_reviewer says have a revi
   const [all] = await sql`select count(*)::int as n from cb.tasks t where t.id in (select cb._reviewed_ids(null)) and not cb._has_reviewer(t)`;
   assert.equal(all.n, 0);
 });
+
+// #6872: the CLI keeps the state of every merged PR it has seen (a merged PR never changes) and says which in `merged`; tick then
+// leaves out what the CLI could do nothing with: a finished or cancelled card of such a PR, and the verdict rows of it
+test('tick merged: a card of a merged PR is left out unless it is still open; verdict rows of it too; null changes nothing', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('demo')`;
+  const add = (title: string, status: string, pr: string | null, labels: string[] = []) => sql`select cb.task_add(project => 'demo', title => ${title}, status => ${status},
+    labels => ${sql.json(labels)}, links => ${sql.json(pr ? { pr } : {})}, assignee => 'W1@m', actor => 'W1@m')`;
+  await add('done, merged', 'done', URL + '30');                       // 1: left out
+  await add('Cross-review #30', 'done', URL + '30', ['review']);        // 2: left out
+  await add('open, merged', 'in_progress', URL + '31');                // 3: stays: the CLI says "in progress but PR merged"
+  await add('in review, merged', 'review', URL + '31');                // 4: stays
+  await add('done, not known', 'done', URL + '32');                    // 5: stays
+  await add('cancelled, merged', 'cancelled', 'https://github.com/Acme/App/pull/30'); // 6: left out, whatever the case of the link
+  await add('done, bare link', 'done', '#30');                          // 7: stays: no repo to tell
+  await add('done, other repo', 'done', 'https://github.com/acme/other/pull/30'); // 8: stays: not the same PR
+  await sql`update cb.tasks set updated_at = now()`;
+  const sha = 'a'.repeat(40);
+  for (const pr of [30, 32]) await sql`insert into cb.verdicts (kind, repo, pr, sha, actor, project) values ('GO', 'acme/app', ${pr}, ${sha}, 'R1@m', 'demo')`;
+  const tick = async (merged?: string[] | null) => {
+    const [r] = merged === undefined ? await sql`select cb.tick('demo', 'orch@test') as t` : await sql`select cb.tick('demo', 'orch@test', merged => ${merged === null ? null : sql.json(merged)}) as t`;
+    return { ids: r.t.prs.map((p: any) => +p.id).sort((a: number, b: number) => a - b), verdicts: r.t.verdicts.map((v: any) => +v.pr).sort() };
+  };
+  const all = { ids: [1, 2, 3, 4, 5, 6, 7, 8], verdicts: [30, 32] };
+  assert.deepEqual(await tick(), all);
+  assert.deepEqual(await tick(null), all);
+  assert.deepEqual(await tick([]), all);
+  assert.deepEqual(await tick(['acme/app#30', 'acme/app#31']), { ids: [3, 4, 5, 7, 8], verdicts: [32] });
+});

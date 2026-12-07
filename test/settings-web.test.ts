@@ -134,7 +134,10 @@ test('Load the new texts lists the roles whose saved text differs from the relea
   assert.match(page, /rpc<\{ changed: string\[\] \}>\('role_text_import', \{ texts: seeds\.data \}\)/, 'one call: every text or none');
   assert.match(page, /get<Record<string, string>>\('\/api\/role-text-seeds'\)/);
   const settings = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
-  assert.match(settings, /<ProjectRoleText project=\{project\} name=\{name\} \/>\s*<RoleTexts \/>/, 'the project part sits in the Role text section, first');
+  assert.match(settings, /<ProjectRoleText project=\{project\} name=\{name\} \/>/, 'the project part sits in the Role text tab');
+  // #6853: the texts every project shares are board-wide, so they sit on the Projects list, not on one project's page
+  assert.doesNotMatch(settings, /<RoleTexts \/>/);
+  assert.match(readFileSync(join(root, 'web', 'src', 'components', 'projects', 'ProjectsList.tsx'), 'utf8'), /<RoleTexts \/>/);
 });
 
 test('Project settings is owner-only: registered as a screen, hidden from another admin, shown to the owner', () => {
@@ -350,4 +353,20 @@ test('actorLabel: the lead by the sessions\' lead flag, not the orch@ name', () 
   assert.equal(actorLabel('ahmed', leads), 'Ahmed');
   assert.equal(actorLabel('orch@pc'), 'The lead', 'no sessions read yet: the old name rule');
   assert.equal(actorLabel('board', leads), 'board');
+});
+
+// #6875: the Switches panel keeps its drafts (the close-on-merge tags, the WIP limit) when another tab is shown: it stays
+// mounted and is hidden, so its state does not go with an unmount
+test('#6875: the Switches panel stays mounted when another settings tab is shown', () => {
+  const page = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
+  assert.doesNotMatch(page, /tab === 'switches' && <Switches/, 'Switches is unmounted with its tab: its drafts are lost');
+  assert.match(page, /hidden=\{tab !== 'switches'\}[^\n]*>\s*<Switches /, 'Switches sits in a panel hidden when its tab is not shown');
+});
+
+test('#6857 2.1: Sessions links a project\'s Supervisor tab, owner only; Settings opens the tab a link names', () => {
+  const sessions = readFileSync(join(root, 'web', 'src', 'views', 'Sessions.tsx'), 'utf8');
+  assert.match(sessions, /\{owner && route\.project && \(\s*<a href=\{`\$\{href\(\{ view: 'settings', project: route\.project \}\)\}&tab=supervisor`\}/);
+  const settings = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
+  assert.match(settings, /useState<Tab>\(\(\) => TABS\.find\(\(\[id\]\) => id === new URLSearchParams\(location\.hash\.split\('\?'\)\[1\]\)\.get\('tab'\)\)\?\.\[0\] \?\? 'squad'\)/);
+  assert.match(settings, /\['supervisor', 'Supervisor'\]/);
 });
