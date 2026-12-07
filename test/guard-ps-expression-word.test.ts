@@ -74,6 +74,9 @@ const AZ_FILLED = [
   'az repos pr update --id 5 $x',
   'az repos pr update --id 5 --title t $x',
   'az repos pr update --id 5 --verbose $x',
+  // R2 round 3: a splat
+  "$a = '--status', 'completed'; az repos pr update --id 5 @a",
+  'az repos pr update --id 5 --title @a',
 ];
 
 test('#6928: an az repos pr update whose merging option or its value is filled in by the shell is refused for every role but the lead', () => {

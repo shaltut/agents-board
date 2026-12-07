@@ -7473,7 +7473,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     if (w[j] !== 'update' && w[j] !== 'create') return null;
     // #6928: a PowerShell expression argument (--status ('comp'+'leted')) can be any of them: the shell fills it in, and so is a word
     // with a filled part (comp$x, "comp$('leted')", a backtick), unless it is the value of an option that cannot merge
-    const filled = (x, k) => w.grouped?.has(k) || (/[$\x60]/.test(x) && !AZ_FREE_VALUE.test(w[k - 1]) && !AZ_FREE_VALUE_SET.test(x));
+    // a word starting with @ is a PowerShell splat (@a: its items are words of their own) wherever it stands (R2 round 3)
+    const filled = (x, k) => w.grouped?.has(k) || x[0] === '@' || (/[$\x60]/.test(x) && !AZ_FREE_VALUE.test(w[k - 1]) && !AZ_FREE_VALUE_SET.test(x));
     return w.slice(j + 1).some((x, k) => MERGES_PR(x) || filled(x, j + 1 + k))
       ? `az repos pr ${w[j]} with complete, auto-complete or bypass-policy merges the pull request (or an argument the shell fills in that can be one): ${LEAD_MERGES}` : null;
   }, runnerArg);
