@@ -144,6 +144,17 @@ test('ordinary man, apt-get, ln, cp, mv and the like stay allowed', () => {
     'mklink b a',
     'git log --oneline',
     'gh pr view 5',
+    // PR 586 review (R1, R2 at c27a3b88): a { followed by a blank is a group command or a function body, not an expansion
+    'pnpm install || { echo failed; exit 1; }',
+    'npm install && node -e "x"; { echo done; }',
+    'f() { cp a.txt b.txt; }',
+    '{ cp a b; } 2>/dev/null',
+    'cp a.txt b.txt && { echo ok; }',
+    'cp a b || { echo fail; exit 1; }',
+    'f() { cp a b; }; f; mv a b',
+    'if true; then { echo x; }; fi; install -m 644 x /tmp/x || { echo no; }',
+    'mv build/{old,new}.js',
+    'cp src/{a,b}.ts dst/',
   ]) {
     assert.equal(sh(c).allow, true, `${c}: ${sh(c).reason}`);
   }
@@ -158,11 +169,13 @@ test('a lead may merge, so a pager that merges is no refusal for it; the push ru
 // PR 586 review: a run of { closed by one } must stay near plain text of the same size. Brace expansion runs only for a copy, link or move.
 test('a long run of braces is read in linear time, like plain text of the same size', () => {
   const n = 800000;
-  const braces = `echo ${'{'.repeat(n)}}`;
-  const plain = `echo ${'a'.repeat(n)}`;
   const once = (c: string) => { const t = performance.now(); sh(c); return performance.now() - t; };
-  once(plain); once(braces);
-  const plainMs = Math.min(once(plain), once(plain));
-  const braceMs = Math.min(once(braces), once(braces));
-  assert.ok(braceMs < plainMs * 3 + 400, `braces ${braceMs.toFixed(0)} ms, plain ${plainMs.toFixed(0)} ms`);
+  const ms = (c: string) => { once(c); return once(c); };
+  const plainMs = ms(`cp ${'a'.repeat(n)} b`);
+  // cp runs the brace pass (R1 LOW at c27a3b88: echo skipped it); echo of the same text is the rest of the guard without it
+  // the {a, and { runs are slow in the rest of the guard (main too), so a quarter of the size keeps the file quick
+  for (const run of ['{'.repeat(n), '{a,'.repeat(n / 12), '{ '.repeat(n / 8)]) {
+    const cpMs = ms(`cp a ${run}}`), echoMs = ms(`echo a ${run}}`);
+    assert.ok(cpMs < Math.max(echoMs, plainMs) * 3 + 400, `${run.slice(0, 6)}…: cp ${cpMs.toFixed(0)} ms, echo ${echoMs.toFixed(0)} ms, plain ${plainMs.toFixed(0)} ms`);
+  }
 });

@@ -1745,8 +1745,9 @@ function expandBraces(x, out = [], budget = { n: 16 }) {
   return out;
 }
 // The word splitter ends a word at `{`, so `gh{,2}` never reaches expandBraces. Write a flat group out in one forward
-// pass (outside quotes, not ${...}): each `{` looks only as far as the next `}`, blank, quote or nested `{`. A group
-// this cannot expand (nested, unclosed, or past 16 names) is closed: false, and the caller refuses the copy.
+// pass (outside quotes, not ${...}): each `{` looks only as far as the next `}`, blank, quote or nested `{`. A blank or
+// shell operator first ends the word, so bash expands nothing there ({ cmd; }, f() { ... }) and it stays as written. A
+// group this cannot expand (nested, a quote, unclosed, or past 16 names) is closed: false, and the caller refuses the copy.
 function expandBraceWords(text) {
   const s = String(text ?? '');
   if (!s.includes('{')) return { text: s, closed: true };
@@ -1762,16 +1763,17 @@ function expandBraceWords(text) {
     }
     if (c === '"' || c === '\'') { quote = c; out += c; i++; continue; }
     if (c !== '{' || s[i - 1] === '$') { out += c; i++; continue; }
-    let j = i + 1, comma = false, stop = false;
+    let j = i + 1, comma = false, stop = false, ends = false;
     while (j < s.length) {
       const d = s[j];
       if (d === '}') break;
-      if (d === '{' || d === '"' || d === '\'' || d === ' ' || d === '\t' || d === '\n') { stop = true; break; }
+      if (/[\s;|&<>()]/.test(d)) { ends = true; break; }
+      if (d === '{' || d === '"' || d === '\'') { stop = true; break; }
       if (d === ',') comma = true;
       j++;
     }
-    if (stop || j >= s.length || !comma || budget <= 0) {
-      if (stop || comma) closed = false;
+    if (ends || stop || j >= s.length || !comma || budget <= 0) {
+      if (!ends && (stop || comma)) return { text: s, closed: false };
       out += c;
       i++;
       continue;
