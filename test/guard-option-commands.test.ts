@@ -210,13 +210,19 @@ test('export, declare -x and typeset -x of a pager or browser are read as that c
   }
 });
 
-// #7028, folded into #6980: less runs a LESSOPEN value that starts with a pipe; systemctl runs SYSTEMD_PAGER
-test('LESSOPEN starting with a pipe, and SYSTEMD_PAGER, are read as that command (#7028)', () => {
+// #7028, folded into #6980: less runs LESSOPEN and LESSCLOSE, pipe or not; systemctl runs SYSTEMD_PAGER
+test('LESSOPEN, LESSCLOSE and SYSTEMD_PAGER are read as that command (#7028)', () => {
   for (const c of [
     `LESSOPEN='|${MERGE}' less ls`,
     `export LESSOPEN='|${MERGE}'; less /etc/hostname`,
     `SYSTEMD_PAGER='${MERGE}' systemctl status`,
     `export SYSTEMD_PAGER='${MERGE}'; systemctl status`,
+    // PR 587 review (R1 at 625bce91): less runs every LESSOPEN (lesspipe.sh %s, no pipe) and every LESSCLOSE
+    `LESSOPEN='${MERGE} %s' less x`,
+    `export LESSOPEN='${MERGE} %s'; less x`,
+    `export LESSOPEN=' |${MERGE} %s'; less x`,
+    `LESSOPEN='||${MERGE} %s' less x`,
+    `export LESSCLOSE='${MERGE} %s %s'; less x`,
   ]) {
     assert.equal(sh(c).allow, false, c);
     assert.match(sh(c).reason ?? '', /gh pr merge/, c);
