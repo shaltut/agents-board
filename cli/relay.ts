@@ -19,7 +19,7 @@ import { machine } from '../server/db.ts';
 import { seatKey, seatLockHolder, serveBridge } from './bridge.ts';
 import { call } from './board.ts';
 import { reportHost } from './host.ts';
-import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, refusedWords, restartFor } from './relay-board.ts';
+import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, busyGate, refusedWords, restartFor } from './relay-board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
@@ -435,8 +435,12 @@ function saveReceipt(r: DeliveryReceipt) {
 const cursorMark = (m: ReceiptMark) => m.fn === 'broadcast_seen' || m.fn === 'relay_hold';
 let markRetryAt = 0, markRetryDelay = 1000;
 const sqlPending = new WeakSet<ReceiptMark>();
+// #6713: the board's Retry-After for the marks, kept across flushes: no wakeup calls the board before it, and it is no fault
+const boardBusy = busyGate();
 async function flushReceipt(): Promise<boolean> {
   if (!receipt) return true;
+  // the receipt is kept; the caller's timer waits for the gate. The local save needs no board, so it still runs (owner-checked)
+  if (boardBusy.hold(() => { if (!receiptSaved) saveReceipt(receipt!); })) return false;
   const r = receipt, started = Date.now();
   // Each raw attempt is also bounded by RELAY_QUERY_TIMEOUT_MS. No attempt is started past this budget, so even a
   // lost final reply returns within budget + one query deadline. Never restart the paste to retry its marks.
@@ -488,6 +492,7 @@ async function flushReceipt(): Promise<boolean> {
     } catch (e: any) {
       if (e === STOPPED || leaving || lockPid() !== process.pid) throw STOPPED;
       if (!isNetworkError(e) && e?.code !== '57014') break;
+      if (boardBusy.close(e)) return false; // a 429 that said when: the board is busy, not marks gone unconfirmed
       await new Promise((resolve) => setTimeout(resolve, Math.min(500, Math.max(0, RECEIPT_RETRY_MS - (Date.now() - started)))));
     }
   }
@@ -678,7 +683,7 @@ async function check(repairReceipt = false) {
         if (saved.discarded === 'corrupt') receiptFault();
       }
     }
-    if (receipt && !await flushReceipt()) { retryTimer = setTimeout(check, 2000); return; }
+    if (receipt && !await flushReceipt()) { retryTimer = setTimeout(check, Math.max(2000, boardBusy.left())); return; }
     do {
       checkPushing = false;
       requireSeat();
@@ -839,7 +844,7 @@ async function check(repairReceipt = false) {
           }
           receiptSaved = false;
           saveReceipt(receipt);
-          if (!await flushReceipt()) { retryTimer = setTimeout(check, 2000); return; }
+          if (!await flushReceipt()) { retryTimer = setTimeout(check, Math.max(2000, boardBusy.left())); return; }
         }
         if (push) log(`pushed ${i.hold ? `(held ${step.held}) ` : ''}${i.asks?.length ?? 0} asks, ${i.bugs?.length ?? 0} bugs, ${i.huddles?.length ?? 0} huddle lines, ${i.messages.length} messages, ${i.answers.length} answers, ${i.sent_back?.length ?? 0} sent back, ${i.events.length} events, ${i.broadcasts.length} broadcasts, ${i.next_work.length} next, ${i.memory?.length ?? 0} memory`);
       }
