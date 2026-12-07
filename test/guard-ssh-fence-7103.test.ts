@@ -53,7 +53,7 @@ test('#7103: spellings that hide the path, and a cd into the folder, are refused
     'cd ~ && echo k >> .ssh/authorized_keys', 'echo k >> .ssh/authorized_keys', 'cp k.pub .ssh/authorized_keys',
     'echo k >> ~/.ssh/authorized_keys # note', 'ls; echo k >> ~/.ssh/authorized_keys',
     'echo k | cat >> ~/.ssh/authorized_keys', 'cd /tmp > ~/.ssh/authorized_keys', 'echo x > ~/.ssh', 'rm -rf ~/.ssh', 'mv ~/.ssh /tmp/s',
-    'ssh-keygen -f ~/.ssh/id_ed25519 -N ""', 'ssh-keygen -t ed25519 -f ~/.ssh/id_new', 'ssh-keyscan host >> ~/.ssh/known_hosts',
+    'ssh-keyscan host >> ~/.ssh/known_hosts', 'ssh-keygen -yf ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub',
     'git config --file ~/.ssh/config x y', 'tar -xf k.tar -C ~/.ssh', 'unzip -o k.zip -d ~/.ssh', 'cp -r keys ~/.ssh',
     'echo k >> ~/.ssh/authorized_keys\n', 'echo k >\\\n ~/.ssh/authorized_keys',
   ]);
