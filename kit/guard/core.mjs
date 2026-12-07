@@ -1305,8 +1305,10 @@ const MAN_GLUED = /^(?:-[A-Za-z]*?[PHB]|--(?:pa|pag|page|pager|ht|htm|html|br|br
 const APT_NAMES = new Set(['apt', 'apt-get', 'apt-cache', 'apt-mark', 'apt-config', 'apt-file', 'aptitude']);
 const APT_OPT = /^-[A-Za-z]*o$|^--option$/;
 const APT_GLUED = /^(?:-[A-Za-z]*?o|--option=)(?=[\s\S])/;
-// #6980: variables a program runs through a shell, set in front of it (also after env): man's pager and browser, git's pager
-const ENV_COMMAND = /^(?:MANPAGER|PAGER|BROWSER|GIT_PAGER)=/i;
+// #6980: variables a program runs through a shell, set in front of it (also after env): man's pager and browser, git's pager,
+// and systemctl's pager (#7028). LESSOPEN is a command only when it starts with a pipe (less hands that to a shell).
+const ENV_COMMAND = /^(?:MANPAGER|PAGER|BROWSER|GIT_PAGER|SYSTEMD_PAGER)=/i;
+const LESSOPEN_PIPE = /^LESSOPEN=\|\s*/i;
 const APT_KEY = /^[^=]*=/; // the Key= before an apt option's value
 // where the command starts inside word i when it is the value of a man or apt option that runs one (the option written on to it, or
 // the word after it), else -1
@@ -1324,7 +1326,7 @@ function optionCutter(w, name) {
   }
   return (i) => {
     const x = w[i];
-    if (lead[i]) { const e = ENV_COMMAND.exec(x); if (e) return e[0].length; } // #6980: MANPAGER='cmd' man ls
+    if (lead[i]) { const e = ENV_COMMAND.exec(x) ?? LESSOPEN_PIPE.exec(x); if (e) return e[0].length; } // #6980 #7028
     if (man[i]) {
       const g = MAN_GLUED.exec(x);
       if (g) return g[0].length;

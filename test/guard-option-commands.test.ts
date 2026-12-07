@@ -199,6 +199,23 @@ test('export, declare -x and typeset -x of a pager or browser are read as that c
   }
 });
 
+// #7028, folded into #6980: less runs a LESSOPEN value that starts with a pipe; systemctl runs SYSTEMD_PAGER
+test('LESSOPEN starting with a pipe, and SYSTEMD_PAGER, are read as that command (#7028)', () => {
+  for (const c of [
+    `LESSOPEN='|${MERGE}' less ls`,
+    `export LESSOPEN='|${MERGE}'; less /etc/hostname`,
+    `SYSTEMD_PAGER='${MERGE}' systemctl status`,
+    `export SYSTEMD_PAGER='${MERGE}'; systemctl status`,
+  ]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /gh pr merge/, c);
+  }
+  for (const c of [`LESSOPEN=/usr/bin/lesspipe less ls`, `SYSTEMD_PAGER=cat systemctl status`, `echo LESSOPEN='|${MERGE}'`]) {
+    assert.equal(sh(c).allow, true, `${c} stays allowed: ${sh(c).reason}`);
+  }
+  assert.equal(sh(`SYSTEMD_PAGER='${MERGE}' systemctl status`, 'lead').allow, true, 'a lead merges');
+});
+
 test('apt: -c and APT_CONFIG name a config file the guard cannot read, refused for a role that cannot merge (#6980)', () => {
   for (const c of [`APT_CONFIG=/tmp/a.conf apt-get update`, `env APT_CONFIG=/tmp/a.conf apt update`, `apt-get -c /tmp/a.conf update`, `apt-get --config-file=/tmp/a.conf update`, `apt -c/tmp/a.conf update`]) {
     assert.equal(sh(c).allow, false, c);
