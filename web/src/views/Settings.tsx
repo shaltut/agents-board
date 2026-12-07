@@ -48,7 +48,8 @@ function ProjectSettings({ project }: { project: string }) {
   const [draft, setDraft] = useState<{ base: number; squad: Squad } | null>(null)
   const [saveState, setSaveState] = useState<{ kind: 'stale' | 'owner' | 'other'; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
-  const [tab, setTab] = useState<Tab>('squad')
+  // #6857: a link may name the tab to open first (Sessions links to the Supervisor tab); read once, the route never owns it
+  const [tab, setTab] = useState<Tab>(() => TABS.find(([id]) => id === new URLSearchParams(location.hash.split('?')[1]).get('tab'))?.[0] ?? 'squad')
 
   if (page.isError) console.error('settings did not load', page.error)
   if (options.isError) console.error('settings options did not load', options.error)

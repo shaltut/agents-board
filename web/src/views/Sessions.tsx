@@ -4,12 +4,13 @@ import { toast } from 'sonner'
 import { ArrowLeft } from 'lucide-react'
 import { get, qs, rpc, useDigest, useProjects, useQuestions, useTasks, type CbEvent, type Task } from '@/lib/api'
 import { ago, splitActor, STATUS } from '@/lib/format'
-import { go, type Route } from '@/lib/route'
+import { go, href, isOwner, type Route } from '@/lib/route'
 import { liveRows } from '@/lib/projects'
 import { relayWords } from '@/lib/relay'
 import { cn } from '@/lib/utils'
 import { ActorChip, Priority, ProjectChip, StatusDot, TaskId } from '@/components/Chips'
 import { Timeline } from '@/components/Timeline'
+import { useWho } from '@/components/Account'
 import { Md } from '@/components/Md'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
@@ -61,6 +62,7 @@ export function Sessions({ route }: { route: Route }) {
   const pipeline = !!projects?.find((p) => p.slug === route.project)?.pipeline
   const { data: digest = [] } = useDigest(route.project, pipeline)
   const { data: allHosts = [] } = useHosts() // before the early return: hooks run in the same order every render
+  const owner = isOwner(useWho().data)
   if (route.actor) return <SessionDetail route={route} row={rows.find((s) => s.actor === route.actor)} />
   const data = route.project ? rows : liveRows(rows, projects ?? [])
   const live = data.filter((s) => s.live).length
@@ -71,7 +73,14 @@ export function Sessions({ route }: { route: Route }) {
   return (
     <div>
       <header className="mb-6">
-        <h1 className="text-[28px] leading-tight font-semibold tracking-[-0.015em]">Sessions</h1>
+        <div className="flex flex-wrap items-baseline gap-x-3">
+          <h1 className="text-[28px] leading-tight font-semibold tracking-[-0.015em]">Sessions</h1>
+          {/* #6857: what the supervisor decides for this project's seats, and its rules */}
+          {owner && route.project && (
+            <a href={`${href({ view: 'settings', project: route.project })}&tab=supervisor`}
+              className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">Supervisor</a>
+          )}
+        </div>
         {data.length > 0 && (
           <p className="mt-1 text-sm text-muted-foreground">
             {data.length} known, {live} with a live relay{asking > 0 && <>; <span className="font-medium text-lamp">{asking} asking you</span></>}.

@@ -354,3 +354,11 @@ test('actorLabel: the lead by the sessions\' lead flag, not the orch@ name', () 
   assert.equal(actorLabel('orch@pc'), 'The lead', 'no sessions read yet: the old name rule');
   assert.equal(actorLabel('board', leads), 'board');
 });
+
+test('#6857 2.1: Sessions links a project\'s Supervisor tab, owner only; Settings opens the tab a link names', () => {
+  const sessions = readFileSync(join(root, 'web', 'src', 'views', 'Sessions.tsx'), 'utf8');
+  assert.match(sessions, /\{owner && route\.project && \(\s*<a href=\{`\$\{href\(\{ view: 'settings', project: route\.project \}\)\}&tab=supervisor`\}/);
+  const settings = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
+  assert.match(settings, /useState<Tab>\(\(\) => TABS\.find\(\(\[id\]\) => id === new URLSearchParams\(location\.hash\.split\('\?'\)\[1\]\)\.get\('tab'\)\)\?\.\[0\] \?\? 'squad'\)/);
+  assert.match(settings, /\['supervisor', 'Supervisor'\]/);
+});
