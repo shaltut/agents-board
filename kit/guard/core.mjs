@@ -8826,7 +8826,10 @@ function funsubRead(text) {
     return -1;
   };
   for (let i = 0; i < text.length; i++) {
-    const c = text[i], top = stack[stack.length - 1];
+    const c = text[i];
+    let top = stack[stack.length - 1];
+    // a [ with no ] is a plain word to the shell: the ) or } that closes an outer group ends it
+    if (top === 'b' && (c === ')' || c === '}')) { while (stack[stack.length - 1] === 'b') close(i, i, null); top = stack[stack.length - 1]; }
     if (c === '\\') { i++; esc = i; }
     else if (top === 'q' && c === '"') { dq++; stack.pop(); }
     else if (c === '"') { dq++; open('q', i, 1); }
