@@ -20,6 +20,7 @@ test('#6959: an assignment carried whole in an expansion is refused', () => {
     'export $(case x in x) echo a;; esac); echo "CB_ROLE=x"',
   ];
   const allowed = [
+    'bash -c "export A=1; echo ok"', 'sh -c \'export PATH=$PATH:/x\'',
     'export A=$x', 'export A="$x"', 'export PATH=$PATH:/x', 'declare -x A=`date`', 'export A B', 'env A=$x ls', 'env ls $x', 'env -u A ls', 'export A=1 >$f',
     'echo $x', 'printenv $x',
     // a word inside a substitution an earlier value opened; PowerShell's line continuation; a comment
