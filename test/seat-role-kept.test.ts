@@ -115,7 +115,7 @@ test('#6762: a reset committed while cb.iam waits on the row is the row cb.iam r
   let bound: Promise<unknown> | undefined;
   await sql.begin(async (tx: any) => {
     await tx`select cb.inbox('pc', 'wV:p3', 0, 'S2')`; // the reset, not yet committed
-    bound = b`select cb.iam('pc', 'wV:p3', 'QA2@pc', 'demo')`;
+    bound = b`select cb.iam('pc', 'wV:p3', 'QA2@pc', 'demo')`.execute(); // a query runs only when started
     // wait until cb.iam waits on the row this transaction holds
     for (let i = 0; i < 200; i++) {
       const [w] = await sql`select count(*)::int as n from pg_stat_activity where application_name = ${`iam-b-${process.pid}`} and wait_event_type = 'Lock'`;
