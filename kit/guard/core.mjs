@@ -4311,21 +4311,60 @@ function freshLaunch(name, a, hosts, role, vars) {
 }
 // a short option that takes a value may close a run of flags that take none (-vs 9, -0n 1, -vS 'cmd')
 const TIMEOUT_OPT_ARG = /^(?:-[fpv]*[sk]|--signal|--kill-after)$/;
-// #6640: launchers that run the command after their options. arg: an option whose value is the next word; flag: one that takes
-// none (a cluster of them too). Any other option may take a value, so the word after it is also read as the command (fail
-// closed). pos: the launcher's own arguments before the command (chroot's new root)
+// #6640: launchers that run the command after their options, each read by its own option rules (from each tool's source:
+// rlwrap's and util-linux's getopt strings, proxychains' flag loop, the torsocks script). A short cluster is read letter by
+// letter: flags take no value; the first value letter takes the rest of the cluster, or the next word when it ends the
+// cluster; an optional value (opt) is only ever attached. Long options: longVal takes the next word unless written with =,
+// longFlag none ('any': every --name, for tools that take a value only with =). exact: the tool reads whole words only (no
+// clusters). proxy: proxychains reads the second character of at most two dash words (q quiet, f the next word is its file).
+// Any other option may take a value, so the word after it is also read as the command (fail closed). pos: the launcher's own
+// arguments before the command (chroot's new root)
+const lset = (...names) => new Set(names);
 const WRAP_SPECS = new Map([
-  ['caffeinate', { arg: /^-[dimsu]*[wt]$/, flag: /^-[dimsu]+$/, pos: 0 }],
-  ['firejail', { arg: /^$/, flag: /^--[\w-]+$/, pos: 0 }],
-  ['rlwrap', { arg: /^-[a-zA-Z]*[bCDefgHlOpPqsStwz]$|^--(?:break-chars|command-name|history-no-dupes|extra-char-after-completion|file|forget-matching|histsize|history-filename|logfile|multi-line-ext|prompt-colou?r|pre-given|quote-characters|set-term-name|substitute-prompt|wait-before-prompt|filter)$/, flag: /^-[acimnNrRvAIoUWX]+$|^--(?:always-readline|ansi-colou?r-aware|case-insensitive|complete-filenames|no-children|no-warnings|one-shot|polling|remember|renice|multi-line|version|help)$/, pos: 0 }],
-  ['torsocks', { arg: /^-[a-zA-Z]*[upaP]$|^--(?:user|pass|address|port)$/, flag: /^-[idq6]+$|^--(?:shell|isolate|debug|quiet|version|help)$/, pos: 0 }],
-  ['unshare', { arg: /^-[a-zA-Z]*[SGRw]$|^--(?:setuid|setgid|root|wd|propagation|map-user|map-group|map-users|map-groups|load-interp)$/, flag: /^-[mupnicCUfrTlc]+$|^--(?:mount|uts|ipc|net|pid|user|cgroup|time|fork|map-root-user|map-current-user|map-auto|mount-proc|kill-child|keep-caps)$/, pos: 0 }],
-  ['chroot', { arg: /^--(?:userspec|groups)$/, flag: /^--skip-chdir$/, pos: 1 }],
-  ['nsenter', { arg: /^-[a-zA-Z]*[tSG]$|^--(?:target|setuid|setgid|user-parent)$/, flag: /^-[mutinpCUTFaZ]+$|^--(?:mount|uts|ipc|net|pid|user|cgroup|time|all|preserve-credentials|no-fork|follow-context|root|wd)$/, pos: 0 }],
-  ['valgrind', { arg: /^$/, flag: /^-[qvd]+$|^--[\w-]+$/, pos: 0 }],
-  ['proxychains', { arg: /^-[a-zA-Z]*f$/, flag: /^-q$/, pos: 0 }],
-  ['proxychains4', { arg: /^-[a-zA-Z]*f$/, flag: /^-q$/, pos: 0 }],
+  ['caffeinate', { flags: 'dimsu', vals: 'wt', opt: '', longVal: lset(), longFlag: lset(), pos: 0 }],
+  ['firejail', { flags: '', vals: '', opt: '', longVal: lset(), longFlag: 'any', pos: 0 }],
+  ['rlwrap', { flags: 'cEhiInNorRTUvWX', vals: 'bCDefFgHlMOPqsStwz', opt: 'aAdmp',
+    longVal: lset('break-chars', 'command-name', 'extra-char-after-completion', 'file', 'history-format', 'forget-matching', 'history-filename',
+      'logfile', 'multi-line-ext', 'pre-given', 'quote-characters', 'histsize', 'substitute-prompt', 'set-terminal-name', 'wait-before-prompt', 'filter'),
+    longFlag: lset('always-readline', 'ansi-colour-aware', 'ansi-color-aware', 'debug', 'multi-line', 'prompt-colour', 'prompt-color', 'case-insensitive',
+      'complete-filenames', 'help', 'renice', 'no-children', 'no-warnings', 'one-shot', 'polling', 'remember', 'version', 'only-cook', 'always-echo', 'test-terminal'),
+    pos: 0 }],
+  ['torsocks', { exact: true, flags: lset('-i', '-d', '-q', '-6', '--isolate', '--shell', '--debug', '--quiet', '--version', '--help'),
+    vals: lset('-u', '-p', '-a', '-P', '--user', '--pass', '--address', '--port'), pos: 0 }],
+  ['unshare', { flags: 'fhVmuinpCTUrc', vals: 'RwSGl', opt: '',
+    longVal: lset('setuid', 'setgid', 'root', 'wd', 'propagation', 'setgroups', 'map-user', 'map-group', 'map-users', 'map-groups', 'load-interp', 'monotonic', 'boottime'),
+    longFlag: lset('mount', 'uts', 'ipc', 'net', 'pid', 'user', 'cgroup', 'time', 'fork', 'map-root-user', 'map-current-user', 'map-auto', 'mount-proc',
+      'mount-binfmt', 'kill-child', 'keep-caps', 'help', 'version'), pos: 0 }],
+  ['chroot', { flags: '', vals: '', opt: '', longVal: lset('userspec', 'groups'), longFlag: lset('skip-chdir', 'help', 'version'), pos: 1 }],
+  ['nsenter', { flags: 'ahVeFZ', vals: 'tSG', opt: 'muinpCUTrwW', longVal: lset('target', 'setuid', 'setgid'),
+    longFlag: lset('all', 'mount', 'uts', 'ipc', 'net', 'pid', 'cgroup', 'user', 'time', 'root', 'wd', 'wdns', 'preserve-credentials', 'no-fork',
+      'follow-context', 'user-parent', 'env', 'help', 'version'), pos: 0 }],
+  ['valgrind', { flags: 'qvd', vals: '', opt: '', longVal: lset(), longFlag: 'any', pos: 0 }],
+  ['proxychains', { proxy: true, pos: 0 }],
+  ['proxychains4', { proxy: true, pos: 0 }],
 ]);
+// how a launcher reads one option word: 'flag' (no value), 'value' (the next word is its value) or 'unknown'. dashes: the
+// dash words read before this one (proxychains reads two at most: past them a dash word is the command, 'end')
+function wrapOption(spec, o, dashes) {
+  if (spec.proxy) {
+    if (dashes >= 2) return 'end';
+    return o[1] === 'q' ? 'flag' : o[1] === 'f' ? 'value' : 'unknown';
+  }
+  if (spec.exact) return spec.flags.has(o) ? 'flag' : spec.vals.has(o) ? 'value' : 'unknown';
+  if (o.startsWith('--')) {
+    const eq = o.indexOf('='), name = o.slice(2, eq < 0 ? undefined : eq);
+    if (spec.longVal.has(name)) return eq < 0 ? 'value' : 'flag';
+    return spec.longFlag === 'any' || spec.longFlag.has(name) ? 'flag' : 'unknown';
+  }
+  for (let k = 1; k < o.length; k++) {
+    const c = o[k];
+    if (spec.flags.includes(c)) continue;
+    if (spec.opt.includes(c)) return 'flag'; // its value, if any, is the rest of the word
+    if (spec.vals.includes(c)) return k === o.length - 1 ? 'value' : 'flag';
+    return 'unknown';
+  }
+  return 'flag';
+}
 // for xargs alone: elsewhere the second letter can be the first one's value (stdbuf -oL)
 const XARGS_OPT_ARG = /^-[0oprtx]*[adEIJLnPs]$/;
 // #5131: env takes each long option by any prefix that is not another option's: --c, --ch ... --chdir; --s ... --split-string;
@@ -4889,18 +4928,22 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       const spec = WRAP_SPECS.get(name);
       if (spec) {
         // #6640: its options (a value after the ones that take one), then its own arguments (chroot's root), then the command
-        let pos = spec.pos, unsure = 0;
+        let pos = spec.pos, dashes = 0, options = true;
         while (i + 1 < w.length && !ends(i + 1) && !/^[(){}`]$/.test(w[i + 1])) {
           const o = u[i + 1];
-          if (o.length > 1 && o.startsWith('-')) {
+          if (options && o.length > 1 && o.startsWith('-')) {
+            if (o === '--') { i++; options = false; continue; }
+            const how = wrapOption(spec, o, dashes++);
+            if (how === 'end') break;
             i++;
-            if (o === '--') continue;
-            if (spec.arg.test(o)) { i++; continue; }
-            if (o.includes('=') || spec.flag.test(o)) continue;
-            // an option the guard does not know may take the next word as its value: that word is read as the command too
+            if (how === 'value') { i++; continue; }
+            if (how === 'flag') continue;
+            // an option the guard does not know may take the next word as its value: that word is read as the command too.
+            // One count for the whole command (each read takes the rest of the segment), so the work stays linear
             const next = u[i + 1];
             if (next === undefined || next.startsWith('-') || ends(i + 1)) continue;
-            if (++unsure > 4) return FRESH_ENV('more unknown options of a launcher than the guard reads');
+            walked.unsure = (walked.unsure ?? 0) + 1;
+            if (walked.unsure > 4) return FRESH_ENV('more unknown options of launchers than the guard reads');
             let stop = i + 1;
             while (stop < w.length && !ends(stop) && !/^[(){}`]$/.test(w[stop])) stop++;
             const why = follow(w.slice(i + 1, stop).join(' '));

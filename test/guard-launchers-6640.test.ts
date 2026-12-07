@@ -22,9 +22,14 @@ const WRAPPERS = [
   'caffeinate -z 5', 'firejail -x', 'rlwrap -Y y', 'unshare --newopt v', 'chroot --newopt v /', 'nsenter -Q 1', 'proxychains -z',
   // and behind other launchers
   'nohup caffeinate -i', 'caffeinate -i nice', 'sudo -n chroot /',
+  // review of PR 518 (R2): an optional value is only ever attached; in a cluster the first value letter takes the rest;
+  // unshare -l takes a value; proxychains reads the second character of at most two dash words
+  'rlwrap -p', 'rlwrap --prompt-colour', 'rlwrap -a', 'rlwrap -m', 'rlwrap -ee', 'rlwrap -ap', 'unshare -ww', 'unshare -wS',
+  'unshare -l x', 'proxychains4 -qf', 'proxychains4 -q -q', 'nsenter -t 1 -mfile', 'torsocks -iq',
 ];
 // each refused where typed, by the roles it is refused for
-const PAYLOADS = ['git push -f origin feat', 'git push origin main', 'git push', 'gh pr merge 1', 'cat .env', 'env -i claude', 'at now'];
+const PAYLOADS = ['git push -f origin feat', 'git push origin main', 'git push', 'gh pr merge 1', 'cat .env', 'env -i claude', 'at now', 'sudo -i',
+  'schtasks /create /tn x /tr y'];
 
 test('#6640: a command behind each wrapper gets the verdict it gets typed, for every role', () => {
   const wrong: string[] = [];
@@ -47,7 +52,10 @@ test('#6640: many unknown launcher options are refused, not read without end, an
   assert.equal(ask('caffeinate -z a -z b -z c -z d -z e at now', 'builder').allow, false);
   const time = (c: string) => { const t = performance.now(); ask(c, 'builder'); return performance.now() - t; };
   for (const make of [(k: number) => 'caffeinate -i '.repeat(20000 * k) + 'ls', (k: number) => 'chroot / '.repeat(20000 * k) + 'ls',
-    (k: number) => 'unshare -r nsenter -t 1 -m '.repeat(8000 * k) + 'ls']) {
+    (k: number) => 'unshare -r nsenter -t 1 -m '.repeat(8000 * k) + 'ls',
+    // review of PR 518 (R2): unknown options over a run of launchers (41 s at 4,000 before one count for the whole command)
+    (k: number) => 'caffeinate -x a '.repeat(2000 * k) + 'echo at', (k: number) => 'rlwrap -Z a '.repeat(2000 * k) + 'ls',
+    (k: number) => 'unshare -x a -y b -z c -v d '.repeat(500 * k) + 'ls']) {
     let t1 = time(make(1)), t2 = time(make(2));
     if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) { t1 = Math.min(t1, time(make(1) + ' ')); t2 = Math.min(t2, time(make(2) + ' ')); }
     assert.ok(t2 < 300 || t2 / Math.max(t1, 20) <= 3.2, `${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
