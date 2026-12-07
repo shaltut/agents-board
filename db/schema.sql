@@ -3362,7 +3362,8 @@ begin
       from cb.tasks t where t.status = 'review' and (p is null or t.project = p) and not off and cb._live(t.project)
        -- a staged card in review is an approval card: the pipeline reviews it, not a "Review #N" card
        and not (t.stage is not null and cb._pipeline(t.project))
-       and not cb._is_review(t.labels, t.title) and not cb._has_reviewer(t)
+       -- #6739: cb._reviewed_ids once, not cb._has_reviewer per card (a scan of the project's cards each: 4 of tick's 6 s)
+       and not cb._is_review(t.labels, t.title) and t.id not in (select i.id from cb._reviewed_ids(p) i(id))
        -- held by Ahmed, a user or a lead, "review" means waiting on a person, not on a code review. Any lead (cb._role, as
        -- misheld below, #3746 C10): a lead holds cards of the projects it led before it was bound to another one. "is
        -- distinct from": cb._role is null for a worker with no role, and that row must stay
@@ -10050,22 +10051,27 @@ on conflict do nothing;
 -- never was anything else (#6714: a build card relabelled or retitled as a review keeps its builders). Also a part's
 -- builders, now or before (cb.part_builders).
 create function cb._pr_builders(repo text, pr int, proj text, card bigint) returns text[] language sql stable as $$
-  with c as (
-    select t.id, t.assignee, t.crew,
-           cb._is_review(t.labels, t.title)
-             and not exists (select 1 from cb.events r where r.task_id = t.id and r.data -> 'review' ->> 'from' = 'false') as review
-      from cb.tasks t
+  -- #6739: the few linked cards first, then each one's history through events_task (cross join lateral): a join or an
+  -- uncorrelated subplan read every event on the board (2 s a GO at board size); offset 0 keeps the planner from
+  -- flattening them back into one
+  with t as materialized (
+    select t.id, t.assignee, t.crew, t.labels, t.title from cb.tasks t
      where t.id = _pr_builders.card or cb._is_pr_link(t.links ->> 'pr', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
         or t.id in (select e.task_id from cb.events e join cb.tasks x on x.id = e.task_id
                      where e.data ? 'pr_link'
-                       and cb._is_pr_link(e.data -> 'pr_link' ->> 'from', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, x.project)))
+                       and cb._is_pr_link(e.data -> 'pr_link' ->> 'from', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, x.project))),
+  c as materialized (
+    select t.id, t.assignee, t.crew,
+           cb._is_review(t.labels, t.title) and not r.was_build as review
+      from t cross join lateral (select exists (select 1 from cb.events r where r.task_id = t.id and r.data -> 'review' ->> 'from' = 'false' offset 0) as was_build) r)
   select coalesce(array_agg(distinct b) filter (where b is not null), '{}') from (
     select unnest(array[case when not c.review then c.assignee end, c.crew ->> 'build', c.crew ->> 'design']) b from c
     union all
-    select e.data -> 'assignee' ->> 'from' from cb.events e join c on c.id = e.task_id where not c.review and e.data ? 'assignee'
+    select e.b from c cross join lateral (select e.data -> 'assignee' ->> 'from' as b from cb.events e
+                                            where e.task_id = c.id and e.data ? 'assignee' offset 0) e where not c.review
     union all
-    select unnest(array[e.data -> 'crew_from' ->> 'build', e.data -> 'crew_from' ->> 'design']) from cb.events e join c on c.id = e.task_id
-     where e.data ? 'crew_from'
+    select unnest(array[e.data -> 'crew_from' ->> 'build', e.data -> 'crew_from' ->> 'design'])
+      from c cross join lateral (select e.data from cb.events e where e.task_id = c.id and e.data ? 'crew_from' offset 0) e
     union all
     -- qualified: a part's own repo and pr columns would win over the arguments of the same names
     select unnest(array[p.crew ->> 'build', case when p.stage = 'build' then p.assignee end])
