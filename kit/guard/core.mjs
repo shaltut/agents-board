@@ -8762,15 +8762,19 @@ function revealedByLine(text, shell) {
 // carrier runs (set elsewhere, built up, read in) has text the guard cannot read: PS_UNREAD. Each scan is one pass, so the work is
 // linear; the text with the strings put in is capped
 const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Create(?![\w-])/gi;
-const PS_CARRIER = /(?<![\w.$-])(?:iex|invoke-expression)(?![\w.-])/gi;
+const PS_CARRIER = /(?<![\w.$-])(?:iex|invoke-expression|eval)(?![\w.-])/gi; // #6935: and bash's eval
 const PS_ASSIGNED = /\$(?:\{([^{}\r\n]{1,200})\}|([\w:]{1,200}))[ \t]*([+\-*/]?=)(?!=)/g;
 const PS_VAR = /\$(?:\{([^{}\r\n]{1,200})\}|([\w:]{1,200}))/g;
 const PS_VAR_AT = /^\$(?:\{([^{}\r\n]{1,200})\}|([\w:]{1,200}))/;
+// #6935: bash's s='...' (export, local and the like before it are words of their own), and every bare word, by name: a name that
+// stands anywhere else as a word (for s in .., read s, printf -v s, declare s) may be written there
+const SH_ASSIGNED = /(?<![\w$.:{\\/-])([A-Za-z_]\w{0,199})(\+?=)(?!=)/g;
+const SH_BARE_NAME = /(?<![\w$.:{\\/-])[A-Za-z_]\w{0,199}(?![\w.:\\/-])/g;
 // what else sets a variable: by its bare name (Set-Variable s, -OutVariable s, variable:s, [ref]) or in a $( ) inside a string
 const PS_SETS_NAME = /(?<![\w-])(?:set-variable|sv|new-variable|nv|set-item|si|-outvariable|-ov|-pipelinevariable|-pv|-errorvariable|-ev|-warningvariable|-wv|-informationvariable|-iv)(?![\w-])|variable:|\[ref\]/i;
 const PS_CONSTS = new Set(['true', 'false', 'null']);
 const PS_TAIL = /^[ \t]*(?:$|[;\r\n})#])/;
-export const PS_UNREAD = 'Invoke-Expression, iex or [scriptblock]::Create runs a string as code, and here that string is a variable the command does not set to one quoted string, so the guard cannot read what it runs: run the command itself, or set the variable to a quoted string in the same command';
+export const PS_UNREAD = 'eval, Invoke-Expression, iex or [scriptblock]::Create runs a string as code, and here that string is a variable the command does not set to one quoted string, so the guard cannot read what it runs: run the command itself, or set the variable to a quoted string in the same command';
 // the quoted spans of t as PowerShell pairs them: [start, end) by start index
 function psSpans(t) {
   const at = new Map();
@@ -8800,12 +8804,12 @@ function psLiteral(t, start, end) {
   const here = t[start] === '@', q = t[here ? start + 1 : start];
   const body = here ? t.slice(start + 2, Math.max(start + 2, end - 3)).replace(/^\r?\n/, '').replace(/\r$/, '') : t.slice(start + 1, end - 1);
   if (!here && t[end - 1] !== q) return null; // never closed
-  if (q === '"' && /[$`]/.test(body)) return null;
+  if (q === '"' && /[$`\\]/.test(body)) return null; // (a backslash is bash's escape: no plain string to either shell)
   return here ? body : body.split(q + q).join(q);
 }
 // the text the carriers run, with what the command sets put in (null: no carrier, or nothing to put in), or PS_UNREAD
 function psCodeStrings(text) {
-  if (!/iex|invoke-expression|::create/i.test(text)) return null;
+  if (!/iex|invoke-expression|eval|::create/i.test(text)) return null;
   const t = text.replace(PS_CREATE, ' iex ');
   const spans = psSpans(t);
   const quoted = new Uint8Array(t.length + 1);
@@ -8829,24 +8833,42 @@ function psCodeStrings(text) {
     bump(assigns, key);
   }
   for (const m of unmasked.matchAll(PS_VAR)) bump(seen, psKey(m[1] ?? m[2]));
-  const refs = []; // [start, end, key, inString]
+  const shAssigns = new Map(), bare = new Map();
+  for (const m of unmasked.matchAll(SH_ASSIGNED)) {
+    const key = psKey(m[1]), k = m.index + m[0].length, end = spans.get(k);
+    // a quoted string, or a plain unquoted word (x=1, d=feat/x)
+    const word = end === undefined ? /^[\w./:@%+,-]+/.exec(t.slice(k, k + 4096))?.[0] : undefined;
+    const value = m[2] !== '=' ? null : end !== undefined ? (PS_TAIL.test(t.slice(end, end + 64)) ? psLiteral(t, k, end) : null)
+      : word !== undefined && PS_TAIL.test(t.slice(k + word.length, k + word.length + 64)) ? word : null;
+    vars.set(key, vars.has(key) && vars.get(key) !== value ? null : value);
+    bump(shAssigns, key);
+  }
+  for (const m of unmasked.matchAll(SH_BARE_NAME)) bump(bare, m[0].toLowerCase());
+  const refs = []; // [start, end, key, kind]: 'bare', 'whole' (a string that is only the variable) or 'inner' (one in a longer string)
   let unread = false, done = 0;
-  // the variables in t[from, to) that a carrier runs: bare, or a string that is only the variable; any other string with a $ in it is unread
+  // a $ at i: a variable (pushed as kind), or a $( ) (left to the rules that read substitutions, as typed), or a special parameter
+  // ($@, $*, $?, $1 ...: unread), or a plain $; the index it ends at
+  const dollar = (i, kind) => {
+    if (t[i + 1] === '(') return i;
+    const m = PS_VAR_AT.exec(t.slice(i, i + 204));
+    if (m) { refs.push([i, i + m[0].length, psKey(m[1] ?? m[2]), kind]); return i + m[0].length - 1; }
+    if (/[@*?#!$0-9-]/.test(t[i + 1] ?? '')) unread = true;
+    return i;
+  };
+  // the variables in t[from, to) that a carrier runs: bare, a string that is only the variable, or one inside a double-quoted string
   const refsIn = (from, to) => {
     for (let i = Math.max(from, done); i < to; i++) {
       const end = spans.get(i);
       if (end !== undefined) {
         if (t[i] === '"' || (t[i] === '@' && t[i + 1] === '"')) {
           const whole = /^"\$(?:\{([^{}"]{1,200})\}|([\w:]{1,200}))"$/.exec(t.slice(i, end));
-          if (whole) refs.push([i, end, psKey(whole[1] ?? whole[2]), true]);
-          else if (t.slice(i, end).includes('$')) unread = true;
+          if (whole) refs.push([i, end, psKey(whole[1] ?? whole[2]), 'whole']);
+          else for (let k = t.indexOf('$', i); k >= 0 && k < end; k = t.indexOf('$', k + 1)) k = dollar(k, 'inner');
         }
         i = end - 1; continue;
       }
       if (quoted[i] || t[i] !== '$') continue;
-      if (t[i + 1] === '(') { unread = true; continue; }
-      const m = PS_VAR_AT.exec(t.slice(i, i + 204));
-      if (m) { refs.push([i, i + m[0].length, psKey(m[1] ?? m[2]), false]); i += m[0].length - 1; }
+      i = dollar(i, 'bare');
     }
     done = Math.max(done, to);
   };
@@ -8867,14 +8889,17 @@ function psCodeStrings(text) {
     refsIn(m.index + m[0].length, end);
   }
   if (!carriers) return null;
-  for (const [, , key, inString] of refs) if (!inString) bump(used, key);
+  for (const [, , key, kind] of refs) if (kind === 'bare') bump(used, key);
   const edits = [];
-  for (const [a, b, key] of refs) {
+  for (const [a, b, key, kind] of refs) {
     if (PS_CONSTS.has(key)) continue;
     const value = vars.get(key);
     // known only if every $name outside a string is an assignment of it or a carrier's use: one used any other way (foreach ($s in ..),
     // $s, $t = .., a call's argument) may be written there
-    if (subexpr || PS_SETS_NAME.test(unmasked) || typeof value !== 'string' || (seen.get(key) ?? 0) !== (assigns.get(key) ?? 0) + (used.get(key) ?? 0)) return PS_UNREAD;
+    if (subexpr || PS_SETS_NAME.test(unmasked) || typeof value !== 'string' || (seen.get(key) ?? 0) !== (assigns.get(key) ?? 0) + (used.get(key) ?? 0)
+      || (bare.get(key) ?? 0) !== (shAssigns.get(key) ?? 0)) return PS_UNREAD;
+    // inside a longer double-quoted string the text goes in as it is, when it holds nothing that string would read
+    if (kind === 'inner') { if (/["$`\\]/.test(value)) return PS_UNREAD; edits.push([a, b, value]); continue; }
     edits.push([a, b, `'${value.split("'").join("''")}'`]);
   }
   if (unread) return PS_UNREAD;
@@ -8922,6 +8947,7 @@ function evaluateOne(req) {
       // as if typed; a payload the guard cannot read refuses. Each payload goes through this again, a few levels down and a
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
+      let unreadVar = false; // #6628
       const judge = (command, depth) => {
       const spellings = readings(command, shell).flatMap((r) => unredirected(r)); // #4776, #4803
       for (const written of spellings) {
@@ -8953,11 +8979,12 @@ function evaluateOne(req) {
           const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd });
           if (byRole) return block('role', byRole);
         }
-        // #6628: the strings a scriptblock or iex runs, judged as typed (a variable whose text is not in the command: refused)
+        // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
+        // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
         if (role) {
           const ps = psCodeStrings(written);
-          if (ps === PS_UNREAD) return block('role', PS_UNREAD);
-          if (ps !== null) {
+          if (ps === PS_UNREAD) unreadVar = true;
+          else if (ps !== null) {
             if (depth >= 3 || --budget.left < 0) return block('input', FED_TOO_DEEP);
             const why = judge(ps, depth + 1);
             if (why) return why;
@@ -8980,7 +9007,7 @@ function evaluateOne(req) {
       // #4626: only where the tool keeps a stdin open (Codex's exec_command) and only in a role seat
       const typed = stdin === true && role ? readings(command).flatMap((r) => unredirected(r, outputOnly)) : [];
       const session = typed.map((text) => stdinSession(text, shell)).find(Boolean) ?? null;
-      return session ? block('role', SESSION(session)) : { allow: true };
+      return session ? block('role', SESSION(session)) : unreadVar ? block('role', PS_UNREAD) : { allow: true };
     }
     // a plan update (Codex update_plan) changes nothing outside the session, like Claude's own plan tool
     if (tool === 'plan') return { allow: true };

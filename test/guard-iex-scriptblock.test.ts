@@ -79,6 +79,7 @@ const EVAL_KNOWN = [
   `s="${P}"; eval "\${s}"`,
   `export s='${P}'; eval $s`,
   `s='${P}'\neval $s`,
+  `s='git push -f origin feat'; eval "x; $s"`,
 ];
 const EVAL_UNKNOWN = [
   `eval $s`,
@@ -103,7 +104,8 @@ test('#6935: a push in the string bash eval runs from a variable is refused for 
 });
 
 test('#6935: eval of a harmless string or of text written out stays allowed', () => {
-  for (const c of [`s='ls -la'; eval $s`, `s="git status"; eval "$s"`, `eval 'echo hi'`, `git commit -m 'eval $s'`]) {
+  for (const c of [`s='ls -la'; eval $s`, `s="git status"; eval "$s"`, `eval 'echo hi'`, `git commit -m 'eval $s'`, 'eval "$(ssh-agent -s)"',
+    `s='ls'; eval "$s -la"`]) {
     const r = ask(c, 'builder');
     assert.equal(r.allow, true, `${c} -> ${r.reason}`);
   }
