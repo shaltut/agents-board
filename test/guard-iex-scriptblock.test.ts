@@ -212,6 +212,28 @@ test('#6628: eval in a path or in message text stays allowed', () => {
   assert.deepEqual(shut, []);
 });
 
+// the lead's rule for a call by a variable (& $c args), shared with #6946's bare $s in bash: set in the line to one plain string, it is
+// judged as typed; set any other way in the line, refused; not set in the line (the seat's own environment), allowed
+test('#6628: & or . of a variable the line sets is judged as the program it names', () => {
+  const ps = 'powershell', open: string[] = [];
+  for (const [c, want] of [
+    [`$c = 'iex'; $s = '${P}'; & $c $s`, /force push|filled in by the shell/],
+    [`$c = 'git'; & $c push -f origin feat`, FORCE],
+    [`$c = 'Invoke-Expression'; . $c '${P}'`, FORCE],
+    [`$c = 'i' + 'ex'; & $c 'Get-Date'`, UNREAD],
+    [`$c = 'ls'; Set-Variable c iex; & $c 'Get-Date'`, UNREAD],
+    [`$c = 'ls'; $c = 'iex'; & $c 'Get-Date'`, UNREAD],
+  ] as const) {
+    const r = ask(c, 'builder', ps);
+    if (r.allow || !want.test(r.reason ?? '')) open.push(`${c} -> ${r.allow ? 'allowed' : r.reason}`);
+  }
+  for (const c of ['& $exe status', `$exe = 'git'; & $exe status`, '. $PSScriptRoot/x.ps1', '& $env:ComSpec /c dir']) {
+    const r = ask(c, 'builder', ps);
+    if (!r.allow) open.push(`${c} -> ${r.reason}`);
+  }
+  assert.deepEqual(open, []);
+});
+
 test('#6628: with no role the guard leaves these to the seat', () => {
   for (const c of [...KNOWN.slice(0, 2), UNKNOWN[0]]) assert.equal((evaluate({ tool: 'shell', command: c } as never) as Verdict).allow, true, c);
 });
