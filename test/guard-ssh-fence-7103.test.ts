@@ -92,8 +92,22 @@ test('#7103: reads, and ssh commands that only use a key, stay allowed', () => {
   mustAllow(['cat ~/.ssh/authorized_keys', 'ls ~/.ssh', 'grep Host ~/.ssh/config'], 'reviewer');
 });
 
-test('#7103: a relative .ssh name is judged from the seat\'s directory', () => {
-  const write = { role: 'builder', shell: 'bash', tool: 'shell', command: 'echo k >> .ssh/authorized_keys' };
-  assert.equal(evaluate({ ...write, cwd: '/home/u' }).allow, false);
+test('#7103: a relative .ssh name is judged from the seat\'s directory; a bare .ssh/ name is refused anywhere', () => {
+  const write = { role: 'builder', shell: 'bash', tool: 'shell', command: 'echo k >> sample/.ssh/authorized_keys' };
+  assert.equal(evaluate({ ...write, cwd: '/home' }).allow, false);
   assert.equal(evaluate({ ...write, cwd: '/tmp/fixtures' }).allow, true);
+  // like a bare .bashrc (#6998): with no folder in front, the seat may be standing in its home
+  assert.equal(evaluate({ ...write, command: 'echo k >> .ssh/authorized_keys', cwd: '/tmp/fixtures' }).allow, false);
+});
+
+test('#7103: the key or config ssh is told to use (-i, -F) is read: git fetch with GIT_SSH_COMMAND stays open (#4661, #4729)', () => {
+  for (const role of ['builder', 'lead']) {
+    mustAllow([
+      'GIT_SSH_COMMAND="ssh -i $HOME/.ssh/id_ed25519" git fetch origin', 'git -c core.sshCommand="ssh -i ${HOME}/.ssh/k" fetch',
+      'git -c core.sshCommand="ssh -F ~/.ssh/config" fetch',
+    ], role);
+  }
+  // the exemption is only for the ssh word's own -i/-F: tee -i and cp -i name a file to write, and a redirect still writes
+  mustBlock(['tee -i ~/.ssh/authorized_keys < k.pub', 'cp -i k.pub ~/.ssh/authorized_keys', 'ssh -i ~/.ssh/id host > ~/.ssh/authorized_keys',
+    'ssh -i ~/.ssh/id host; echo k >> ~/.ssh/authorized_keys', 'ssh-keygen -f ~/.ssh/id_ed25519 -N ""']);
 });
