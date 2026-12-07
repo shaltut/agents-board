@@ -2716,6 +2716,10 @@ test('#4707 review M1: a lead ssh variable is known only from a plain assignment
   // the deploy script itself, which the lead runs
   const deploy = readFileSync(join(import.meta.dirname, '..', 'deploy', 'copy-to-vps.sh'), 'utf8');
   mustAllow(['bash deploy/copy-to-vps.sh', 'VPS=vps2 bash deploy/copy-to-vps.sh --final'], 'lead', { readScript: () => deploy });
+  for (const script of [deploy.replace('say "checking', 'for item in ok; do :; done\nsay "checking'),
+    deploy + '\nssh "$VPS" "test -d $DIR"\n']) {
+    mustAllow(['bash deploy/copy-to-vps.sh'], 'lead', { readScript: () => script });
+  }
 });
 
 test('#4707 review: the new reads stay fast on long commands', () => {
