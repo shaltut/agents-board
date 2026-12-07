@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { ChevronDown, ChevronRight, TriangleAlert } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { ROLES, machineLabel, modelLabel, agentLabel, roleLabel, seatCount, seatNote, type Role, type Seat, type Squad, type SquadOptions } from '@/lib/squad'
+import { libraryRoles, squadRoles, machineLabel, modelLabel, agentLabel, roleLabel, seatCount, seatNote, type Role, type Seat, type Squad, type SquadOptions } from '@/lib/squad'
 import { RoleCard } from './RoleCard'
 
 /** The squad at a glance (#6853): one row per role that is on, read across (seats, machine, what it runs, backups,
@@ -12,8 +12,8 @@ export function SquadTable({ squad, options, seats, supervised, problemsFor, edi
   edit: (f: (s: Squad) => Squad) => void
 }) {
   const [open, setOpen] = useState<Role | null>(null)
-  const on = ROLES.filter((r) => squad.roles[r])
-  const off = ROLES.filter((r) => !squad.roles[r])
+  const on = squadRoles(squad) // #6922: the library's roles, then any it no longer has (checkSquad names those)
+  const off = libraryRoles().map((x) => x.name).filter((r) => !squad.roles[r])
   const toggle = (r: Role) => setOpen(open === r ? null : r)
   // an off role stays in sight while the save would refuse it (checkSquad can name one, e.g. a repo with builders and no
   // reviewers) or while its seats still run (the supervisor has not closed them yet), as the old always-open cards were
