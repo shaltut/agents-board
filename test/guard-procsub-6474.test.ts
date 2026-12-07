@@ -38,7 +38,11 @@ test('#6474: exec > >(sh) feeds the rest of the text to that shell', () => {
     // round 3: words the guard does not parse (R2): no word is parsed, an exec and a >( after it are enough
     ...[`${'1>a '.repeat(9)}`, '2>"a b" ', `2>a${BS} b `, '2>$(mktemp) ', `${BS}${NL}`, '-- ', '-l ', '2>$(true; echo) ']
       .map((w) => `exec ${w}> >(sh); echo ${Q}git push -f origin x${Q}`),
-    `exec >(cat) 3> >(sh); echo ${Q}git push -f origin x${Q} >&3`];
+    `exec >(cat) 3> >(sh); echo ${Q}git push -f origin x${Q} >&3`,
+    // round 4: exec spelled so no word reads exec (R2): every >( reads the text after it, whatever comes before
+    ...[`${Q}exec${Q} 2>&1`, `e${Q}${Q}xec >`, `ex${BS}ec >`, `e"x"ec >`, `x=ex; ${'$'}{x}ec >`]
+      .map((w) => `${w} >(sh); echo ${Q}git push -f origin x${Q}`),
+    `eval ${Q}exec > >(sh)${Q}; echo ${Q}git push -f origin x${Q}`];
   const allowed = [`exec > >(tee log.txt); echo ${Q}git push -f origin x${Q}`, `exec > >(sh); echo ${Q}git status${Q}`];
   const wrong = ['builder', 'reviewer', 'lead'].flatMap((r) => [...refused.filter((c) => ask(c, r).allow).map((c) => `${r} must refuse: ${c}`),
     ...allowed.filter((c) => !ask(c, r).allow).map((c) => `${r} must allow: ${c} :: ${ask(c, r).reason}`)]);

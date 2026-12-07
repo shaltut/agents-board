@@ -4747,26 +4747,25 @@ const PRINTF_STAGE = /^[\s({]*(?:(?:[A-Za-z_]\w*=\S*|builtin|command)\s+)*printf
 const PROC_SUB_OUT = /(?:&>>?|\d{0,9}>>?|>\|)?[ \t]{0,64}>\(/g;
 const procSubPiped = (text) => text.replace(PROC_SUB_OUT, ' | (');
 // PR 522 review: exec with no command (exec > >(sh), exec 2>&1 > >(sh), exec {fd}> >(sh)) sends what the shell prints
-// from then on into the substitution. No word of the exec is parsed (round 3: quotes, escapes, $( ), options): an exec
-// word and any >( after it are read as { the rest } | ( ... ), one reading per >(. Over-reading only adds a reading;
-// more than EXEC_SUBS_MAX of them is refused
-const EXEC_WORD = /(?<![\w.-])exec(?![\w.-])/;
+// from then on into the substitution. Nothing before a >( is parsed (round 3: quotes, escapes, $( ), options; round 4:
+// exec spelled 'exec', e''xec, ${x}ec, or inside eval): each >( also gives the reading { the text after it } | ( ... ).
+// Over-reading only adds a reading; more than EXEC_SUBS_MAX of them is refused
 const EXEC_SUBS_MAX = 16;
-function execPipedAll(text) {
-  const m = EXEC_WORD.exec(text);
-  if (!m) return [];
+function execPipedAll(given) {
+  // a >( in message text (cb log "...", git commit -m "...") runs nothing: read from the text without the messages
+  const text = stripMessages(given);
   const out = [];
-  for (let open = text.indexOf('>(', m.index); open >= 0; open = text.indexOf('>(', open + 2)) {
+  for (let open = text.indexOf('>('); open >= 0; open = text.indexOf('>(', open + 2)) {
     if (out.length >= EXEC_SUBS_MAX) return null;
-    out.push(execPiped(text, m.index, open));
+    out.push(execPiped(text, open));
   }
   return out;
 }
-function execPiped(text, index, open) {
-  let end = wordEnd(text, open, false);
+function execPiped(text, open) {
+  let end = groupEnd(text, open + 2); // the substitution's own ), not the word's end: a quote may follow it in one word
   if (end < 0) { const close = text.indexOf(')', open); end = close < 0 ? text.length : close + 1; } // as far as the first ) then
-  const inner = text.slice(open + 2, Math.max(open + 2, end - 1)), rest = text.slice(end).replace(/^[\s;&]*/, '');
-  return `${text.slice(0, index)}{ ${rest}\n} | (${inner})`;
+  const inner = text.slice(open + 2, Math.max(open + 2, end - 1)), rest = text.slice(end).replace(/^[\s;&'"]*/, ''); // (a quote there closed a string the >( sat in: eval 'exec > >(sh)')
+  return `{ ${rest}\n} | (${inner})`;
 }
 // PR 522 review (HIGH 3): an input substitution is a file the command reads (bash <(X), source <(X)) or its stdin
 // (sh < <(X)), so what X prints may be run as a script. Each is also read as (X) | <the command with /dev/stdin in its place>,
