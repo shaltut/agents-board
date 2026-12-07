@@ -626,6 +626,16 @@ function readTo(bash, docs, cursor, at) {
   }
   bash.read(at);
 }
+// #6994: a dump of the environment or of the variables holds a stored output without naming it ($x): env | sh, declare -p x cut at
+// its quotes and run. Where each one stands is read once; a dump after the assignment is a use (fail closed: env | grep PATH too)
+const DUMP_END = '(?=[ \\t]*(?:$|[;&|)<>\\n`]))';
+const VARIABLE_DUMP = new RegExp(
+  `(?:^|[;&|(\\n\x60]|\\$\\()[ \\t]*(?:[^\\s;&|()]*/)?(?:printenv\\b|(?:(?:env|export)(?:[ \\t]+-\\w+)*|set)${DUMP_END}|(?:declare|typeset|readonly|local)[ \\t]+-[a-zA-Z]*[px]|compgen[ \\t]+-[a-zA-Z]*[ve])|/environ\\b`, 'gm');
+function lastDump(text) {
+  let at = -1;
+  for (const m of text.matchAll(VARIABLE_DUMP)) at = m.index;
+  return at;
+}
 // A later use can run the stored output exactly when the last non-printing use follows the assignment.
 function lastUnprintedUses(text) {
   const uses = new Map();
@@ -655,7 +665,7 @@ function messageFed(text, docs) {
   // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
   // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
-  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null;
+  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null, dumpAt = null;
   const cap = 8 * text.length + 4096;
   const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
   const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
@@ -759,6 +769,8 @@ function messageFed(text, docs) {
         if (!name) return true;
         lastUse ??= lastUnprintedUses(text);
         if ((lastUse.get(name) ?? -1) > closeAt) return true;
+        dumpAt ??= lastDump(text); // #6994
+        if (dumpAt > closeAt) return true;
         BLANKS.lastIndex = next;
         BLANKS.test(text);
         if (!/[;&|\n)]|^$/.test(text[BLANKS.lastIndex] ?? '')) return true;
