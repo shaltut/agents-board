@@ -116,9 +116,15 @@ test('#7103: the key or config ssh is told to use (-i, -F) is read: git fetch wi
     // R2 at 14344abe: = starts a command word only as GIT_SSH_COMMAND's or sshCommand's value; a closing quote does not
     'sed s/$/ k/ x=ssh -i ~/.ssh/authorized_keys', 'tee a=ssh -i ~/.ssh/config', "tee 'a' ssh -i ~/.ssh/authorized_keys",
     'tee "a" ssh -i ~/.ssh/authorized_keys', 'tee -a ssh -o X=y -i ~/.ssh/authorized_keys',
-    'GIT_SSH_COMMAND="ssh -i ~/.ssh/id" git fetch && echo k >> ~/.ssh/authorized_keys']);
-  mustAllow(['GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=no -i ~/.ssh/k git fetch', 'GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=no -i ~/.ssh/k" git fetch',
-    'git -c core.sshCommand=ssh -i ~/.ssh/k fetch']);
+    'GIT_SSH_COMMAND="ssh -i ~/.ssh/id" git fetch && echo k >> ~/.ssh/authorized_keys',
+    // R2 at d6fd9609: the exemption is read on words: only a leading GIT_SSH_COMMAND assignment, or the word after a git command's -c,
+    // and only when its whole value is ssh with options. (A quoted or escaped ; that splits the writer from its path is #7127, for every fence path.)
+    'tee GIT_SSH_COMMAND=ssh -i ~/.ssh/authorized_keys', 'sed s/$/ k/ sshCommand=ssh -i ~/.ssh/authorized_keys',
+    'GIT_SSH_COMMAND="ssh -i ~/.ssh/id" tee ~/.ssh/authorized_keys', 'echo GIT_SSH_COMMAND="ssh -i ~/.ssh/id" > ~/.ssh/authorized_keys',
+    'GIT_SSH_COMMAND="ssh -i k && cp x ~/.ssh/authorized_keys" git fetch', 'git -c core.sshCommand="ssh -i ~/.ssh/k && cp x ~/.ssh/authorized_keys" fetch',
+    'tee -c core.sshCommand="ssh -i ~/.ssh/k" x', 'GIT_SSH_COMMAND="ssh -i ~/.ssh/id" git fetch; tee ~/.ssh/authorized_keys < k']);
+  mustAllow(['GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=no -i ~/.ssh/k" git fetch', 'FOO=1 GIT_SSH_COMMAND="ssh -i ~/.ssh/id" git fetch origin',
+    'git -c core.sshCommand="ssh -F ~/.ssh/config" fetch']);
   mustAllow(['GIT_SSH_COMMAND="ssh -p 22 -i $HOME/.ssh/id" git fetch', "GIT_SSH_COMMAND='ssh -i ~/.ssh/id' git push origin x",
     'cd x && GIT_SSH_COMMAND="ssh -i ~/.ssh/id" git fetch']);
 });

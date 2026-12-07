@@ -6354,14 +6354,42 @@ const STARTUP_FILE = new RegExp(FENCE_LEAD + `(?:${HOME_STARTUP_NAME}|${PS_PROFI
 const STARTUP_HINT = /profile|\.bash|\.z(?:sh|log)|\.ssh/i;
 const CHANGES_PATH = /(?:^|[\s;&|()\\/])(?:cd|chdir|pushd|popd|(?:set|push|pop)-location|sl|ln)(?![\w.-])/i;
 const DIRECTORY_OPTION = new RegExp(String.raw`(?:^|\s)(?:-[0iv]*C|(?:${ENV_LONG_CHDIR}|--directory)(?=[=\s]|$))`);
-// #7103: the key or config an ssh, scp or sftp (or GIT_SSH_COMMAND / core.sshCommand's ssh) is told to use with -i or -F is read, not
-// written: git fetch with GIT_SSH_COMMAND="ssh -i ~/.ssh/id" stays open (#4661, #4729). Only after the ssh word, so tee -i ~/.ssh/x is not it
-// The ssh word must be a command word: first in the text, or right after ; & | or (, or the value of GIT_SSH_COMMAND or sshCommand (not any =: x=ssh -i is a word) (GIT_SSH_COMMAND="ssh -i k", sshCommand=ssh), with only
-// option words and numbers between it and -i. tee -a ssh -i ~/.ssh/authorized_keys names a file to write (PR 660 review, R2). No i flag: ssh-keygen -f is not -F
-const SSH_KEY_OPT = /(^[ \t]*|[;&|(][ \t]*|(?:GIT_SSH_COMMAND|[sS]shCommand)=["']?[ \t]*)((?:ssh|scp|sftp)(?![\w-])(?:[ \t]+(?:-[A-Za-z]\S*(?:[ \t]+[^\s-]\S*)?|\d+))*?[ \t]+)-[iF][ \t]+["']?[^\s"';&|)]*\.ssh[^\s"';&|)]*/g;
+// #7103: the ssh git is told to run (GIT_SSH_COMMAND=ssh -i ~/.ssh/id git fetch, git -c core.sshCommand=ssh -i ~/.ssh/k fetch) reads its key: the
+// word is dropped from the path check, so #4661 and #4729 stay open. Read on words (quotes, and ; & | ( as they are typed), not on the raw text
+// (PR 660 review, R2: a regex kept leaking through a quoted ; or a word that merely ends in sshCommand=): only a leading assignment of
+// GIT_SSH_COMMAND, or the word after -c of a git command, and only when its whole value is ssh with options, none of them a shell character
+const SSH_ONLY = /^ssh(?:[ \t]+(?:-[A-Za-z]\S*(?:[ \t]+[^\s-]\S*)?|\d+))*$/;
+const sshOnly = (raw) => {
+  const v = /^(["'])([\s\S]*)\1$/.exec(raw)?.[2] ?? raw;
+  return !/[\\;&|<>\x60\n\r()"']/.test(v) && !/^["']|["']$/.test(raw.slice(1, -1)) && SSH_ONLY.test(v);
+};
+function dropGitSshCommand(text) {
+  if (!/(?:GIT_SSH_COMMAND|core\.sshCommand)=/.test(text)) return text;
+  let out = '', i = 0, command = true, git = false, prev = '';
+  const n = text.length;
+  while (i < n) {
+    const c = text[i];
+    if (/\s/.test(c) || ';&|('.includes(c)) { if (c === '\n' || ';&|('.includes(c)) { command = true; git = false; prev = ''; } out += c; i++; continue; }
+    let j = i;
+    while (j < n && !/[\s;&|()<>]/.test(text[j])) {
+      const d = text[j];
+      if (d === '"' || d === "'") { const e = text.indexOf(d, j + 1); j = e < 0 ? n : e + 1; } else j += d === '\\' ? 2 : 1;
+    }
+    j = Math.min(j, n);
+    if (j === i) { out += c; i++; continue; } // < > ) on their own
+    const word = text.slice(i, j);
+    let kept = word;
+    const assign = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(word);
+    if (command && assign) { if (assign[1] === 'GIT_SSH_COMMAND' && sshOnly(assign[2])) kept = 'GIT_SSH_COMMAND=x'; }
+    else if (command) { command = false; git = cmdName(word) === 'git'; }
+    else if (git && prev === '-c' && word.startsWith('core.sshCommand=') && sshOnly(word.slice(16))) kept = 'core.sshCommand=x';
+    prev = word;
+    out += kept; i = j;
+  }
+  return out;
+}
 function startupPath(text, relativeUnknown, cwd) {
   if (!STARTUP_HINT.test(text)) return false;
-  text = text.replace(SSH_KEY_OPT, '$1$2');
   if (STARTUP_LOCATION.test(text)) return true;
   for (const match of text.matchAll(STARTUP_FILE)) {
     // A literal directory distinguishes a fixture from a startup file. A bare name or an unresolved parent cannot.
@@ -6433,7 +6461,7 @@ const forms = (t) => {
   return out;
 };
 const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
-const matchesFence = (t, relativeUnknown, cwd) => forms(t).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+const matchesFence = (t, relativeUnknown, cwd) => forms(dropGitSshCommand(t)).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
 const fencePath = (t) => matchesFence(t, false);
 // also: a relative name that is in the fence from where the shell is
 function redirects(seg, anyTarget, guardedPath, also = null) {
