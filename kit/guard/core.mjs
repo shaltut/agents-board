@@ -6297,7 +6297,7 @@ const pathWord = (w) => w.replace(/["']/g, '');
 const scriptPath = (base, p) => !base || /^(?:[a-z]:|[\\/])/i.test(p) ? p : `${base}/${p}`;
 const FEEDS = new Set(['cat', 'get-content', 'gc', 'head', 'tail']);
 const TOO_MANY_SCRIPTS = 'shell script traversal exceeds the guard limit (32 files): split the command';
-function scriptCalls(command, base = '', deployHost, depth = 0) {
+function scriptCalls(command, base = '', deployHost, depth = 0, missingTestRepo = false) {
   if (depth > 8) throw new Error('shell commands nested deeper than the guard reads: split the command');
   const out = [];
   const text = blankComments(stripMessages(String(command ?? '')));
@@ -6328,7 +6328,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
           const option = unquote(raw[i]), s = ENV_SPLIT.exec(option);
           if (s) {
             const split = option.slice(s[0].length) || unquote(raw[++i] ?? '');
-            out.push(...scriptCalls([split, ...raw.slice(i + 1)].join(' '), cwd, vps, depth + 1));
+            out.push(...scriptCalls([split, ...raw.slice(i + 1)].join(' '), cwd, vps, depth + 1, missingTestRepo));
             if (out.length > 32) throw new Error(TOO_MANY_SCRIPTS);
             i = w.length;
           } else if (ENV_OPT_ARG.test(w[i])) i++;
@@ -6354,7 +6354,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
         if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a[j])) { // the code it is given may run a script too
           let c = j + 1;
           while (a[c]?.startsWith('-')) c++;
-          if (a[c] !== undefined) out.push(...scriptCalls(unquote(raw[i + 1 + c]), cwd, vps, depth + 1));
+          if (a[c] !== undefined) out.push(...scriptCalls(unquote(raw[i + 1 + c]), cwd, vps, depth + 1, missingTestRepo));
           if (out.length > 32) throw new Error(TOO_MANY_SCRIPTS);
           break;
         }
@@ -6376,6 +6376,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
       const file = interpMode(SESSION_INTERP[kind], args, kind === 'node');
       if (typeof file === 'number') add(args[file], n, true);
       else if (file?.testArgs) {
+        if (missingTestRepo) throw new Error('this seat has no CB_SEAT_REPO launch marker for local Node tests. Relaunch the seat with cb squad up or run the check through cb run.');
         for (const arg of file.testArgs) {
           if (!arg.startsWith('-')) add(arg, n, 'test');
         }
@@ -6441,7 +6442,7 @@ export function worktreeRoots(root, { readFileSync, statSync, readdirSync, resol
 
 /** The shims' readScript: a missing file is null; an existing script beyond the read limit fails closed. */
 export function scriptReader(cwd, fs, seatWorktree) {
-  const read = (p) => {
+  const read = (p, interpreter = false) => {
     let f, st;
     // #5208: a script on a network share can stall a read for minutes: not read, so the command is refused
     if (/^[\\/]{2}[^\\/?.]/.test(String(p)) || /^[\\/]{2}[^\\/?.]/.test(String(cwd ?? ''))) throw new Error('a script on a network path (//host or \\host) is not read by the guard: copy it into the workspace first');
@@ -6452,11 +6453,12 @@ export function scriptReader(cwd, fs, seatWorktree) {
     if (!st.isFile()) return null;
     if (st.size > 256 * 1024) {
       if (!SCRIPT_EXT.test(f) && binaryFile(f, fs)) return null; // a large program run by its path is not a script
-      throw new Error('shell script exceeds the guard read limit (256 KB): split it before running');
+      throw new Error(`${interpreter ? 'interpreter' : 'shell'} script exceeds the guard read limit (256 KB): split it before running`);
     }
     return fs.readFileSync(f, 'utf8');
   };
   let roots;
+  read.missingTestRepo = !seatWorktree;
   read.isSeatTest = (p) => {
     if (!seatWorktree || [p, cwd, seatWorktree].some((value) => /^[\\/]{2}/.test(value ?? ''))) return false;
     try {
@@ -8676,7 +8678,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const rgConfig = ripgrepConfigSet(String(command ?? '')); // #6956
   if (rgConfig) return rgConfig;
   if (typeof readScript === 'function') {
-    const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
+    const pending = calledIn(String(command ?? ''), '', deployHost, readScript.missingTestRepo), seen = new Set();
     let bytes = 0;
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
@@ -8684,12 +8686,12 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       if (interpreter === 'test' && readScript.isSeatTest?.(p)) continue;
       if (seen.has(key)) continue;
       seen.add(key);
-      const text = readScript(p);
+      const text = readScript(p, interpreter);
       if (typeof text !== 'string') continue;
       bytes += text.length;
       if (bytes > 1024 * 1024) return 'shell scripts exceed the guard read limit (1 MB): split the command';
       if (interpreter) {
-        if (interpreterChangesSeat(text)) return `running ${p.slice(0, 120)}, whose text is ${SEAT_VARS_CHANGE}`;
+        if (interpreterChangesSeat(text)) return `running ${p.slice(0, 120)}, whose text is ${SEAT_VARS_CHANGE}. For a repo Node test use node --test or run the check through cb run.`;
         continue;
       }
       // #4776: bash drops a script's carriage returns too. #7046: a file bash runs, or whose shebang is bash, is bash
@@ -8710,7 +8712,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       // the scripts it runs, as read without them, so a CRLF script's calls count once; with a CR alone (PowerShell ends
       // a line there) as written too
       const named = /\r(?!\n)/.test(text) ? read : read.slice(-1);
-      for (const t of named) pending.push(...calledIn(t, cwd, vps));
+      for (const t of named) pending.push(...calledIn(t, cwd, vps, readScript.missingTestRepo));
     }
   }
   const secret = secretRead(String(command ?? ''), shell);
@@ -10359,11 +10361,11 @@ function unredirected(text, left = (redirect, at, all) => (catToFile(redirect, a
 // for the stdin-session rule only output redirects are left out: an input one is what gives the command its input
 const outputOnly = (redirect) => (/^(?:\d+|\*|&|\{\w+\})?>/.test(redirect) ? ' ' : redirect);
 // the scripts a text calls, read with and without its redirects; a call both readings show is listed once
-function calledIn(text, cwd, deployHost) {
-  const calls = scriptCalls(text, cwd, deployHost), [, ...bare] = unredirected(text);
+function calledIn(text, cwd, deployHost, missingTestRepo = false) {
+  const calls = scriptCalls(text, cwd, deployHost, 0, missingTestRepo), [, ...bare] = unredirected(text);
   if (bare.length === 0) return calls;
   const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}\n${c.interpreter || c.shell || false}`, listed = new Set(calls.map(key));
-  for (const call of bare.flatMap((b) => scriptCalls(b, cwd, deployHost))) {
+  for (const call of bare.flatMap((b) => scriptCalls(b, cwd, deployHost, 0, missingTestRepo))) {
     if (listed.has(key(call))) continue;
     listed.add(key(call));
     calls.push(call);
