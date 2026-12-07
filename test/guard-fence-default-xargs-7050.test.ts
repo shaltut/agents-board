@@ -1,0 +1,70 @@
+// #7050: a fenced path written through a parameter default (echo x > "${g:-.claude/settings.json}") or an xargs
+// replacement (echo .claude/settings.json | xargs -I{} cp /tmp/x {}) got past the fence. Found by R2 on PR 606
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const ask = (command: string, role = 'builder') =>
+  evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+const F = '.claude/settings.json';
+const notFenced = (rows: string[]) =>
+  rows.map((c) => [c, ask(c)] as const).filter(([, got]) => got.allow || !/^the fence/.test(got.reason ?? '')).map(([c, got]) => `${c} :: ${got.reason}`);
+
+test('#7050: a write whose target is a parameter default naming a fenced path is refused', () => {
+  assert.deepEqual(notFenced([
+    `echo x > "\${g:-${F}}"`,
+    `cp /tmp/x \${g:-${F}}`,
+    `echo x >> \${g:=${F}}`,
+    `echo x | tee "\${g-${F}}"`,
+    `echo x > \${g=${F}}`,
+    `sed -i s/a/b/ \${g:+${F}}`,
+    `mv /tmp/x "\${g+${F}}"`,
+    `dd if=/tmp/x of=\${g:-${F}}`,
+    `echo x > \${g:-.claude}/settings.json`,
+    `echo x > "\${a:-\${b:-${F}}}"`,
+    `echo x > ${'${a:-'.repeat(12)}${F}${'}'.repeat(12)}`,
+  ]), []);
+});
+
+test('#7050: reading parameter defaults stays linear', () => {
+  for (const text of [
+    `${'echo "${a:-x}" > o; '.repeat(15000)}cat ${F}`,
+    `cat ${F} > ${'${a:-'.repeat(20000)}o${'}'.repeat(20000)}`,
+    `echo ${F} | ${'xargs -I{} cat {} | '.repeat(8000)}cat`,
+  ]) {
+    const t0 = performance.now();
+    ask(text);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 2500, `${text.length} chars took ${Math.round(ms)} ms`);
+  }
+});
+
+test('#7050: an xargs replacement written by a writer, where a fenced path is named, is refused', () => {
+  assert.deepEqual(notFenced([
+    `echo ${F} | xargs -I{} cp /tmp/x {}`,
+    `echo ${F} | xargs -I {} cp /tmp/x {}`,
+    `echo ${F} | xargs -I % cp /tmp/x %`,
+    `echo ${F} | xargs -i cp /tmp/x {}`,
+    `echo ${F} | xargs --replace cp /tmp/x {}`,
+    `echo ${F} | xargs --replace=@ mv /tmp/x @`,
+    `echo ${F} | xargs -0 -I{} cp /tmp/x {}`,
+    `echo ${F} | xargs -I{} sed -i s/a/b/ {}`,
+    `echo ${F} | xargs -I{} dd if=/tmp/x of={}`,
+    `echo ${F} | xargs -I{} sh -c 'echo x > {}'`,
+    `printf '%s\\n' ${F} | xargs -I{} tee {} < /tmp/x`,
+  ]), []);
+});
+
+test('#7050: reads, ordinary targets and xargs over other files stay allowed', () => {
+  const rows = [
+    `cat "\${g:-${F}}"`,
+    `jq . \${g:-${F}}`,
+    'echo x > "${g:-out.txt}"',
+    'cp /tmp/x "${OUT:-build/out.txt}"',
+    `echo ${F} | xargs -I{} cat {}`,
+    `echo ${F} | xargs -I{} grep hooks {}`,
+    'ls src | xargs -I{} cp src/{} /tmp/backup/',
+    "find docs -name '*.md' | xargs -I{} cp {} /tmp/docs/",
+  ];
+  assert.deepEqual(rows.filter((c) => !ask(c).allow).map((c) => `${c} :: ${ask(c).reason}`), []);
+});

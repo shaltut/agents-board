@@ -6972,8 +6972,51 @@ function seatVarChange(command, shell) {
   const why = judgeSeatVars(command, withoutScriptBody, true, 0, undefined, ps);
   return why && onlyFromScript(command) ? SEAT_VARS_IN_SCRIPT : why;
 }
+// #7050: ${g:-F}, ${g:=F}, ${g-F}, ${g+F}, ${g:?F} can each stand for F, so the text is judged once more with every such
+// expansion read as its word. Innermost first, a bounded number of passes; a nesting deeper than that keeps its $ and
+// is refused where a fenced path is named
+const PARAM_DEFAULT = /\$\{[A-Za-z_]\w*:?[-=+?]([^{}]*)\}/g;
+const PARAM_LEFT = /\$\{[A-Za-z_]\w*:?[-=+?][^{}]*\}/;
+const PARAM_PASSES = 8;
+function paramDefaults(text) {
+  let out = text;
+  for (let i = 0; i < PARAM_PASSES && out.includes('${'); i++) {
+    const next = out.replace(PARAM_DEFAULT, '$1');
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+// #7050: xargs hands the names a stage before it prints (echo F | xargs -I{} cp /tmp/x {}) to the command it runs. Where
+// such a stage names a fenced path, the run is refused if it writes them: a writer, or a > into the -I/-i/--replace
+// string. With a replace string the run must use it; without one the names are appended, so any writer counts. The run
+// is read to the end of its statement, past later pipes, as a quoted -c string may hold one. One pass per statement
+const XARGS_REPLACE = /(?<=^|\s)(?:-I[ \t]*(["']?)(\S+?)\1(?=\s)|-i(\S*)|--replace(?:=(\S+))?)(?=\s)/;
+function xargsFenceWrite(text, printed) {
+  if (!XARGS.test(text)) return false;
+  for (const statement of text.split(/;|&&|\|\||\n/)) {
+    const at = statement.search(XARGS);
+    if (at < 0 || !fencePath(statement.slice(0, at))) continue;
+    let run = statement.slice(at).replace(XARGS, ' ') + ' ';
+    const m = XARGS_REPLACE.exec(run);
+    const mark = m ? (m[2] ?? (m[3] || m[4] || '{}')) : null;
+    if (m) run = run.slice(0, m.index) + ' ' + run.slice(m.index + m[0].length);
+    if (mark && !run.includes(mark)) continue;
+    if (FENCE_WRITER.test(run) || (run.match(SEGMENTS) ?? []).some((s) => writes(s, printed, () => false))) return true;
+    if (mark && new RegExp(String.raw`>[ \t]*["']?${mark.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}`).test(run)) return true;
+  }
+  return false;
+}
 // statements: the further reading of #5086, where a line may be one statement of an inline script
 function fenceWriteOne(command, statements = false, cwd = null) {
+  if (!statements && command.includes('${')) {
+    const plain = paramDefaults(command);
+    if (plain !== command) {
+      if (PARAM_LEFT.test(plain)) {
+        if (fencePath(plain.replace(/\$\{[A-Za-z_]\w*:?[-=+?]|[{}]/g, ' '))) return FENCE;
+      } else if (fenceWriteOne(plain, false, cwd)) return FENCE;
+    }
+  }
   const stands = standing(cwd);
   if (!stands && !RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
@@ -6990,6 +7033,7 @@ function fenceWriteOne(command, statements = false, cwd = null) {
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   const printed = lonePrint(command);
+  if (!statements && named && xargsFenceWrite(text, printed)) return FENCE;
   return views.some((view) => segmentsWrite(view, printed, parent, statements, cwd, stands)) ? FENCE : null;
 }
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
