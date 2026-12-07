@@ -2851,7 +2851,7 @@ function secretReadOne(command, shell) {
 // read, as cat is. No list of flags: any word of the command that is a secret path, once its quotes and an option prefix (-F,
 // --opt=) are off, counts. A message that only mentions a name is one word with blanks in it, not a path. Fail closed: a word the
 // shell fills in ($f, `x`, %f%) counts as the secret the whole command names
-const MESSAGE_CMD = /(?<![\w.$\\/-])(?:(?:gh|cb)(?:\.exe)?(?=[ \t])|git(?:\.exe)?[ \t]+(?:-\S+[ \t]+)*(?:commit|commit-tree|tag|notes|merge)(?![\w-]))/i;
+const MESSAGE_CMD = /(?<![\w.$\\/-])(?:(?:gh|cb)(?:\.exe)?(?=[ \t])|git(?:\.exe)?[ \t]+(?:[^;&|\n]*[ \t])?(?:commit|commit-tree|tag|notes|merge)(?![\w-]))/i;
 const WORDS = /"[^"]*"|'[^']*'|[^\s"']+/g;
 function messageFile(seg, named) {
   if (!MESSAGE_CMD.test(seg)) return false;

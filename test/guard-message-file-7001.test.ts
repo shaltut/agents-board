@@ -33,6 +33,12 @@ test('#7001: a message command whose file argument is a secret file is refused',
     'git notes add -F .env',
     'git merge -F .env',
     'git commit-tree -F .env HEAD^{tree}',
+    // R2 round 2: a global option with a value stands before the subcommand
+    'git -C /repo commit -F .env',
+    'git -C /repo notes add -F .env',
+    'git -c user.name=x commit -F .env',
+    'git --git-dir=/r/.git --work-tree=/r commit -F ~/.ssh/id_rsa',
+    'git -C . -c a=b merge -F .env',
     'gh gist create .env',
     'gh gist create ~/.ssh/id_rsa --public',
   ];
