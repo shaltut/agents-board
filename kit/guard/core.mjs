@@ -1610,6 +1610,9 @@ const GH = new Set(['gh']);
 const GH_OPT_ARG = /^(?:-R|--repo|--hostname)$/;
 const AZ = new Set(['az']);
 const AZ_OPT_ARG = /^(?:-o|--output|--query|--subscription)$/;
+// options whose value cannot complete a pull request: a filled value there is text or a number (long names only: fail closed)
+const AZ_FREE_VALUE = /^--(?:title|description|id|org|organization|project|repository|merge-commit-message)$/i;
+const AZ_FREE_VALUE_SET = /^--(?:title|description|id|org|organization|project|repository|merge-commit-message)=/i;
 const MERGES_PR = (x) => /^(?:--status=)?completed?$/i.test(x) || /^--(?:auto-complete|bypass-policy)(?:=|$)/i.test(x);
 const NAME_IT = 'e.g. git push -u origin feat/my-card';
 const LEAD_MERGES = 'only the lead merges pull requests: open the PR and tell the lead (cb tell)';
@@ -7468,8 +7471,10 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     if (w[j] !== 'pr') return null;
     j = pastOpts(w, j + 1, AZ_OPT_ARG);
     if (w[j] !== 'update' && w[j] !== 'create') return null;
-    // #6928: a PowerShell expression argument (--status ('comp'+'leted')) can be any of them: the shell fills it in
-    return w.slice(j + 1).some((x, k) => MERGES_PR(x) || w.grouped?.has(j + 1 + k))
+    // #6928: a PowerShell expression argument (--status ('comp'+'leted')) can be any of them: the shell fills it in, and so is a word
+    // with a filled part (comp$x, "comp$('leted')", a backtick), unless it is the value of an option that cannot merge
+    const filled = (x, k) => w.grouped?.has(k) || (/[$\x60]/.test(x) && !AZ_FREE_VALUE.test(w[k - 1]) && !AZ_FREE_VALUE_SET.test(x));
+    return w.slice(j + 1).some((x, k) => MERGES_PR(x) || filled(x, j + 1 + k))
       ? `az repos pr ${w[j]} with complete, auto-complete or bypass-policy merges the pull request (or an argument the shell fills in that can be one): ${LEAD_MERGES}` : null;
   }, runnerArg);
 }

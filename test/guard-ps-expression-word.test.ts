@@ -64,6 +64,27 @@ test('#6928: a gh pr whose subcommand is a PowerShell expression is refused for 
   assert.deepEqual(open, []);
 });
 
+// R2 round 2: a word with a filled part ($x, comp$x, "comp$('leted')", a backtick) can be completed or a merging option
+const AZ_FILLED = [
+  "az repos pr update --id 5 --status \"comp$('leted')\"",
+  'az repos pr update --id 5 --status comp$x',
+  'az repos pr update --id 5 --status $x',
+  'az repos pr update --id 5 --status $S',
+  'az repos pr update --id 5 --status=$x',
+  'az repos pr update --id 5 $x',
+  'az repos pr update --id 5 --title t $x',
+  'az repos pr update --id 5 --verbose $x',
+];
+
+test('#6928: an az repos pr update whose merging option or its value is filled in by the shell is refused for every role but the lead', () => {
+  const open: string[] = [];
+  for (const role of ROLES.filter((r) => r !== 'lead')) for (const shell of SHELLS) for (const c of AZ_FILLED) {
+    const r = ask(c, role, shell);
+    if (r.allow || !/^az repos pr|session reads/.test(r.reason ?? '')) open.push(`${role} ${shell ?? 'bash'}: ${c} -> ${r.allow ? 'allowed' : r.reason}`);
+  }
+  assert.deepEqual(open, []);
+});
+
 test('#6928: plain pushes and updates, and a grouping around a whole command, stay allowed', () => {
   const allowed = [
     'git push origin feat/x',
@@ -74,6 +95,11 @@ test('#6928: plain pushes and updates, and a grouping around a whole command, st
     "git commit -m 'push origin (main)'",
     "gh pr view ('5')",
     'gh pr list',
+    "az repos pr update --id 5 --title \"fix $('x')\"",
+    'az repos pr update --id 5 --description "$d"',
+    'az repos pr update --id $id --title "$t"',
+    'az repos pr create --title "$t" --description "fix $n"',
+    'az repos pr update --id 5 --title=$t',
   ];
   const shut: string[] = [];
   for (const shell of SHELLS) for (const c of allowed) {
