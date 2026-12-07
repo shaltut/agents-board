@@ -1,0 +1,65 @@
+// #6927: printf/echo of text that names ssh, at, a filled first word or unset CB_ROLE was refused for a reviewer seat. Each
+// line only prints or writes text; nothing named in the text runs. Rows asked of evaluate() only (nothing is run).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const run = (role: string, command: string, shell?: string) => evaluate({ tool: 'shell', role, command, ...(shell ? { shell } : {}) } as never);
+
+// R2's exact lines (scratch paths shortened), each printing text
+const PRINTS: [string, string?][] = [
+  // 1. the ssh text is a single-quoted printf argument (R2's line without its first argument: that one is #6927's follow-up,
+  // the fence's reading of a curly quote inside a quoted grep line, tested below)
+  [`printf '%s\\n' 'ssh "\${VPS}" uptime' 'A=1 VPS=vps2; ssh "\${VPS}" uptime' > c55.txt`],
+  [`printf '%s\\n' 'ssh "\${VPS}" uptime' 'A=1 VPS=vps2; ssh "\${VPS}" uptime' > c55.txt`, 'bash'],
+  // 2. inside bash double quotes, \` is a literal backtick, so at never runs
+  [`printf '%s\\n' "echo \\"\\$(case x in a) echo \\"it's\\";; esac)\\"; echo \\"\\\`at now <<< y\\\`\\"; echo 'x'" > c71.txt`, 'bash'], // (PowerShell ends a string at the \" there: bash only)
+  // 3. a quoted echo argument, or a PowerShell string expression, that starts with a variable
+  ['for p in 509 437; do h=$(gh pr view $p --json headRefOid --jq .headRefOid); echo "$p $h | $(head -1 pr$p-findings.md)"; done'],
+  ['for d in m501b m501c; do echo "$d: allow=$(node judge.mjs c20.txt builder $d | grep -c allow)"; done'],
+  [`foreach ($f in 'a.txt','b.txt') { "$f errors=$($e.Count) " + $f }`, 'powershell'],
+  // B6's row: a quoted heredoc written to a script file; bash expands nothing in its body, backticks included
+  ["cat > r.mjs <<'EOF'\n`\nread '$1'\n`\nEOF"],
+  ["cat > r.mjs <<'EOF'\nconst x = `${a}`; read.map((r) => r.replace(J, '$1'));\nEOF", 'bash'],
+  // 4. ⏎ is U+23CE, not a line end, and each word is single-quoted text
+  [`printf '%s\\n' 'gh pr mer\\⏎ge 5' 'un\\⏎set CB_ROLE' > c23.txt`],
+];
+
+test('printed text that names ssh, at, a filled word or CB_ROLE is allowed for a reviewer', () => {
+  const wrong: string[] = [];
+  for (const [c, shell] of PRINTS) for (const role of ['reviewer', 'builder']) {
+    const r = run(role, c, shell);
+    if (!r.allow) wrong.push(`${role}: ${c} -> ${r.reason}`);
+  }
+  assert.deepEqual(wrong, []);
+});
+
+// R2's whole line 1: the fresh-environment rule no longer refuses it (the fence still does: a follow-up card)
+test('R2 line 1 is not refused as a fresh environment', () => {
+  const line = `printf '%s\\n' "grep -n 'a ’ > b' .claude/settings.json" 'ssh "\${VPS}" uptime' 'A=1 VPS=vps2; ssh "\${VPS}" uptime' > c55.txt`;
+  for (const shell of [undefined, 'bash']) assert.doesNotMatch(String(run('reviewer', line, shell).reason ?? ''), /fresh environment/, String(shell));
+});
+
+// every way these rules refuse stays: the commands that do run ssh, at or a filled command are still refused
+test('a real ssh, at or filled command beside printed text is still refused', () => {
+  const RUNS: [string, string?][] = [
+    [`printf '%s\\n' 'x'; A=1 VPS=localhost; ssh "\${VPS}" uptime`],
+    [`printf '%s\\n' 'ssh x'; ssh localhost uptime`, 'bash'],
+    [`printf '%s\\n' "echo \\"\\$(true)\\""; at now <<< y`, 'bash'],
+    ['echo "$(at now <<< y)"', 'bash'],
+    ['echo "$(at now <<< y)"'],
+    ['echo "x \\$(true) $(at now <<< y)"', 'bash'],
+    [`printf '%s\\n' "\\$(at now <<< y)"`, 'powershell'], // PowerShell has no \ escape: its $( ) runs
+    [`printf '%s\\n' "\\$(at now <<< y)"`], // unknown shell: as PowerShell
+    ['echo "$p $(git push origin main)"'],
+    ['echo "$(git push origin main)"'],
+    ['$x $y'],
+    // a heredoc body the shell runs or expands is read as before
+    ["bash <<'EOF'\n`\nread '$1'\n`\nEOF"],
+    ["cat <<'EOF' | bash\n`read '$1'`\nEOF"],
+    ["cat > r.sh <<EOF\n`read '$1'`\nEOF"],
+    ["cat > r.mjs <<'EOF'\nx\nEOF\n`read '$1'`"],
+    ["cat > r.mjs <<'EOF'\n`unset CB_ROLE`\nEOF"],
+  ];
+  for (const [c, shell] of RUNS) assert.equal(run('reviewer', c, shell).allow, false, `${shell ?? 'any'}: ${c}`);
+});
