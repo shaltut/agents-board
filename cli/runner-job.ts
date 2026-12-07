@@ -13,7 +13,7 @@ import { checkParams, expand, jobCwd, jobEnv, missingPaths, recipeFolder, relPat
 import { agentPrompt, agentsJson, AGENT_MAX, dropSecretFiles, claudeCommand, claudeReviewArgs, DIFF_FILE, DIFF_MAX, FILE_MAX, readAnswer, reviewAsk, reviewNote } from './runner-review.ts';
 import { childEnv, SECRET } from './triage-agent.ts';
 import { dropLinks } from './slot-links.ts';
-import { afterCounts, cut, logTail, mask, nothingRan, summarize, TestCounts } from './summary.ts';
+import { afterCounts, cut, mask, nothingRan, summarize, TestCounts } from './summary.ts';
 import { retryEbusy } from './test-retry.ts';
 import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
 import { reapWindows, stopOwnedWindows, type ReapRoot } from './runner-reap.ts';
@@ -57,7 +57,7 @@ export const DOCKER_REQUEUED = 'Docker was not running on the runner machine: th
 type Ran = { code: number | null; out: string; timedOut: boolean; startFailed: boolean; stopped: boolean };
 // a job's log fd, its slot's pid record (<home>/state/slot-<n>.pids: the commands running now, pid → program) and the
 // `$ argv` lines written to its log; reset puts the slot clone's .git/config back
-type Io = { fd: number; pids: string; nostart: string; live: Map<number, string>; headers: Set<string>; reset?: () => void };
+type Io = { fd: number; pids: string; nostart: string; live: Map<number, string>; headers: { start: number; end: number }[]; reset?: () => void };
 
 // The record holds only live roots: rewritten on every spawn and exit, gone when none runs (one job per slot).
 function record(io: Io) {
@@ -182,21 +182,35 @@ async function leftPostmaster(pgdata: string): Promise<string | undefined> {
 
 // A `$ argv` line, always on a line of its own (the last command may have ended without a newline).
 function header(io: Io, text: string) {
-  const size = fstatSync(io.fd).size;
+  let start = fstatSync(io.fd).size;
   const last = Buffer.alloc(1);
-  if (size && readSync(io.fd, last, 0, 1, size - 1) === 1 && last[0] !== 10) writeSync(io.fd, '\n');
-  const line = `$ ${text}`;
-  io.headers.add(line);
-  writeSync(io.fd, `${line}\n`);
+  if (start && readSync(io.fd, last, 0, 1, start - 1) === 1 && last[0] !== 10) start += writeSync(io.fd, '\n');
+  const end = start + writeSync(io.fd, `$ ${text}\n`);
+  io.headers.push({ start, end });
+}
+
+// Skip exact header bytes, even when an argument spans lines or the tail starts inside a header.
+function* outputChunks(io: Io, from: number, end = fstatSync(io.fd).size) {
+  for (const header of [...io.headers, { start: end, end }]) {
+    const until = Math.min(header.start, end);
+    while (from < until) {
+      const buf = Buffer.allocUnsafe(Math.min(until - from, 65_536));
+      const n = readSync(io.fd, buf, 0, buf.length, from);
+      if (!n) return;
+      from += n;
+      yield buf.subarray(0, n);
+    }
+    from = Math.max(from, header.end);
+    if (from >= end) break;
+  }
 }
 
 // A load error may be far before the log's summary tail. Scan the whole step without keeping its output in memory.
-function* logLines(fd: number, from: number) {
-  const buf = Buffer.alloc(65_536), decoder = new StringDecoder('utf8');
-  let at = from, pending = '', n: number;
-  while ((n = readSync(fd, buf, 0, buf.length, at)) > 0) {
-    at += n;
-    pending += decoder.write(buf.subarray(0, n));
+function* logLines(io: Io, from: number) {
+  const decoder = new StringDecoder('utf8');
+  let pending = '';
+  for (const chunk of outputChunks(io, from)) {
+    pending += decoder.write(chunk);
     let end: number;
     while ((end = pending.indexOf('\n')) >= 0) {
       yield pending.slice(0, Math.min(end, 8192));
@@ -364,13 +378,13 @@ type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; s
   supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'>; recordMerge?: (base: string, head: string) => Promise<void> };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
-  const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: new Set() };
+  const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: [] };
   try {
     mkdirSync(join(o.home, 'logs'), { recursive: true });
     mkdirSync(join(o.home, 'state'), { recursive: true });
     io.fd = openSync(log, 'a+');
     const note = { text: '' }; // #6388: a PR job's merge and parents, first in whatever the job says
-    const d = await steps(j, o, io, log, note);
+    const d = await steps(j, o, io, note);
     // mask can lengthen the text and the board refuses over 1000: cut last
     if (!d) return null;
     const { text, ...result } = d;
@@ -385,7 +399,7 @@ export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   }
 }
 
-async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: string }): Promise<Draft> {
+async function steps(j: JobRow, o: RunOpts, io: Io, note: { text: string }): Promise<Draft> {
   const { cfg, home, slot, stop } = o;
   // 1. trust nothing in the row: sha shape, project, repo and recipe from this PC's own config, params a map of string
   // lists. A row without a repo (a board before #3703) is main.
@@ -414,8 +428,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   // lines: the commands never leave the PC
   const tail = (from: number) => {
     try {
-      const text = logTail(log, Math.min(TAIL, Math.max(0, statSync(log).size - from)));
-      return text.split('\n').filter((l) => !io.headers.has(l.replace(/\r$/, ''))).join('\n');
+      const end = fstatSync(io.fd).size;
+      return Buffer.concat([...outputChunks(io, Math.max(from, end - TAIL), end)]).toString('utf8');
     } catch { return ''; }
   };
   const summary = (from: number) => summarize(tail(from)).text;
@@ -759,7 +773,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
         }
       } else r = await step();
       const ownOutput = tail(at);
-      const tests = await retryEbusy({ r, out: ownOutput }, a, params.files ?? [], cwd, logLines(io.fd, at), async (args, file) => {
+      const tests = await retryEbusy({ r, out: ownOutput }, a, params.files ?? [], cwd, logLines(io, at), async (args, file) => {
         writeSync(io.fd, `\nrunner: load-time EBUSY in ${file}; retrying that file once\n`);
         const start = fstatSync(io.fd).size;
         const next = await run(args, { cwd, env, io, ms: Math.max(0, deadline - Date.now()), stop });
@@ -772,7 +786,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       if (r.stopped) { out = null; break; }
       if (r.startFailed) { out = err(`error: could not start ${a[0]}`); break; }
       if (r.timedOut) { out = err(`error: timed out after ${Math.ceil(recipe.timeout / 60)} min`); break; }
-      const stepNoFiles = counts.readStep(tests.retried.length ? tests.out.split('\n') : logLines(io.fd, at));
+      const stepNoFiles = counts.readStep(tests.retried.length ? tests.out.split('\n') : logLines(io, at));
       if (r.code !== 0) {
         // counts that show nothing failing would hide why the step failed (#4417: 542 passed, 0 failed, exit 1): name the
         // step (its place and program's base name only: the command line stays on the PC) and its own last lines, ahead

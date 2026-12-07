@@ -76,13 +76,18 @@ const KNOWN: [JobState, RegExp, (m: RegExpExecArray) => string, number?][] = [
   ['error', /^error: a DB job got no DB lane$|^error: bad job row|^error: runner fault/, () => 'The runner could not start it. Its log on the PC says why.'],
 ]
 
+// The two merge descriptions prepended by runJob and mergeOnMain.
+const PR_NOTE = /^PR #\d+ merge [a-f0-9]{40} = base [a-f0-9]{40} \+ head [a-f0-9]{40} \(the head merged on origin\/(?:main|master) by the runner\)(?: \(the PR head moved since it was queued at [a-f0-9]{7,40}\))?\. /
+const TRAIN_NOTE = /^train PR #\d+(?:, #\d+)+ on (?:main|master) [a-f0-9]{12}: merge [a-f0-9]{12} \(heads #\d+ [a-f0-9]{12}(?:, #\d+ [a-f0-9]{12})+\)\. /
+
 /** One ended or running job's result: the board's own words (said), and the job's output to show apart (output). */
 export function result(j: Pick<Job, 'state' | 'summary' | 'nothing_ran'>): { said: string; output: string | null } {
   const s = (j.summary ?? '').trim()
+  const note = j.state === 'failed' && j.nothing_ran ? (PR_NOTE.exec(s) ?? TRAIN_NOTE.exec(s))?.[0] ?? '' : ''
   for (const [state, re, words, rest] of KNOWN) {
     if (state !== j.state || (state === 'failed' && !j.nothing_ran)) continue
-    const m = re.exec(s)
-    if (m) return { said: words(m), output: (rest !== undefined && m[rest]?.trim()) || null }
+    const m = re.exec(s.slice(note.length))
+    if (m) return { said: note + words(m), output: (rest !== undefined && m[rest]?.trim()) || null }
   }
   const said = j.state === 'error' ? 'Could not run.' : STATE_WORDS[j.state] + '.'
   return { said, output: s && j.state !== 'cancelled' ? s : null }
