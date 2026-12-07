@@ -5009,9 +5009,30 @@ const TEXT_FILTERS = new Set(['awk', 'gawk', 'mawk', 'nawk', 'sed']);
 const FILTER_UNREAD = 'awk or sed may run a shell command the guard cannot read: write the literal command out';
 const AWK_ARGS = { val: 'Fv', code: 'ef', lval: ['--assign', '--field-separator'], lcode: ['--source', '--file'] };
 const AWK_LITERAL = /\s*\(\s*"([^"\\\n]*)"\s*\)/y;
-// Require the entire action so concatenation, escapes, or a second statement cannot change a pipe endpoint.
+// Only skip slash literals at the start of a pattern or after a match operator. Ambiguous slashes stay unread.
+const AWK_STRING = /"(?:[^"\\\r\n]|\\[^\r\n])*"/y;
+const AWK_PATTERN = /\/(?:[^/\\[\r\n]|\\[^\r\n])*\//y;
 function awkPipePayload(program, out) {
-  if (!program.replaceAll('||', '').includes('|')) return true;
+  if (!program.includes('|')) return true;
+  let prev = '', pipe = -1;
+  for (let i = 0; i < program.length; i++) {
+    const c = program[i];
+    if (/\s/.test(c)) continue;
+    if (c === '"' || c === '/') {
+      if (c === '/' && prev && prev !== '~') return false;
+      const literal = c === '"' ? AWK_STRING : AWK_PATTERN;
+      literal.lastIndex = i;
+      if (!literal.test(program)) return false;
+      i = literal.lastIndex - 1;
+    } else if (c === '#' || c === '\\') return false;
+    else if (c === '|') {
+      if (program[i + 1] === '|') i++;
+      else if (pipe < 0) pipe = i;
+      else return false;
+    }
+    prev = c;
+  }
+  if (pipe < 0) return true;
   const action = program.trim().replace(/^(?:BEGIN|END)\s*/, '');
   if (!action.startsWith('{') || !action.endsWith('}')) return false;
   const body = action.slice(1, -1).trim().replace(/;$/, '').trimEnd();
@@ -5021,7 +5042,8 @@ function awkPipePayload(program, out) {
     out.push(source[1]);
     return true;
   }
-  const sink = /^printf?[ \t]+"[^"\\\r\n]*"\s*\|&?\s*"([a-z]+)((?:[ \t]+-[a-zA-Z]+)*)"$/.exec(body);
+  if (!/^printf?\b/.test(body)) return false;
+  const sink = /^\|&?\s*"([a-z]+)((?:[ \t]+-[a-zA-Z]+)*)"\s*;?\s*}\s*$/.exec(program.slice(pipe));
   if (!sink || !SHOWS_ONLY.test(sink[1])) return false;
   out.push(sink[1] + sink[2]);
   return true;
