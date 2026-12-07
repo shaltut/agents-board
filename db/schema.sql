@@ -6514,6 +6514,7 @@ end $$;
 -- The squad file: who runs a project's squad, on which machines. null = no squad. Task 4's cb squad up reads it.
 drop function if exists cb.squad_set cascade;
 drop function if exists cb.squad_get cascade;
+drop function if exists cb.squad_backup_on cascade;
 drop function if exists cb._repos_of cascade;
 drop function if exists cb._home_repo cascade;
 drop function if exists cb._multi_repo cascade;
@@ -6538,6 +6539,11 @@ create index if not exists events_squad_history on cb.events (project, id desc) 
 create function cb.squad_get(project text, with_version boolean default false) returns jsonb language sql stable as $$
   select case when with_version and p.squad is not null then p.squad || jsonb_build_object('version', p.squad_version) else p.squad end
     from cb.projects p where p.slug = cb.read_project(project)
+$$;
+-- #6701: whether the supervisor moves this project's quota-stopped seats to their fallbacks (#4787): automatic backup
+-- on, in a squad it runs, as cli/supervise.ts reads it. cb squad show, set and up count a fallback as a way out only then.
+create function cb.squad_backup_on(project text) returns boolean language sql stable as $$
+  select coalesce(p.auto_backup and p.squad ->> 'supervise' = 'true', false) from cb.projects p where p.slug = cb.read_project(project)
 $$;
 
 -- A project's repos (#3703), home first, then by name. A squad without repos (or no squad) is one repo: main.
