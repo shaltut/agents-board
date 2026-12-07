@@ -626,12 +626,11 @@ function readTo(bash, docs, cursor, at) {
   }
   bash.read(at);
 }
-// #6393: each variable name -> where its $name or ${name... uses start (one pass)
-function varUses(text) {
+// A later use can run the stored output exactly when the last non-printing use follows the assignment.
+function lastUnprintedUses(text) {
   const uses = new Map();
   for (const m of text.matchAll(/\$\{?([A-Za-z_]\w{0,199})/g)) {
-    const list = uses.get(m[1]);
-    if (list) list.push(m.index); else uses.set(m[1], [m.index]);
+    if (!onlyPrinted(text, m.index)) uses.set(m[1], m.index);
   }
   return uses;
 }
@@ -757,9 +756,9 @@ function messageFed(text, docs) {
         // #6393: x holds the output, so a later $x or ${x} (eval "$x", $x | sh) runs it wherever that stands: fed
         // fed, unless every later use only prints it (echo "$x", printf '%s\n' "$x", not piped or redirected on)
         const name = /([A-Za-z_]\w*)=["']?$/.exec(before)?.[1];
-        lastUse ??= varUses(text);
         if (!name) return true;
-        for (const p of lastUse.get(name) ?? []) if (p > closeAt && !onlyPrinted(text, p)) return true;
+        lastUse ??= lastUnprintedUses(text);
+        if ((lastUse.get(name) ?? -1) > closeAt) return true;
         BLANKS.lastIndex = next;
         BLANKS.test(text);
         if (!/[;&|\n)]|^$/.test(text[BLANKS.lastIndex] ?? '')) return true;

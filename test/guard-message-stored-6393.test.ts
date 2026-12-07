@@ -64,7 +64,9 @@ test('#6393: a message command whose output is shown or kept unused stays text; 
 
 test('#6393: long runs of stored heads are judged in linear time', () => {
   const time = (c: string) => { const t = performance.now(); ask(c); return performance.now() - t; };
-  for (const make of [(k: number) => `x="${HEAD}"; `.repeat(2000 * k), (k: number) => `trap "${HEAD}" EXIT; `.repeat(2000 * k)]) {
+  const store = 'x=$(git commit -m a); ', print = 'echo $x; ';
+  for (const make of [(k: number) => `x="${HEAD}"; `.repeat(2000 * k), (k: number) => `trap "${HEAD}" EXIT; `.repeat(2000 * k),
+    (k: number) => store.repeat(750 * k) + print.repeat(750 * k), (k: number) => (store + print).repeat(750 * k)]) {
     let t1 = time(make(1)), t2 = time(make(2));
     if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) { t1 = Math.min(t1, time(make(1) + ' ')); t2 = Math.min(t2, time(make(2) + ' ')); }
     assert.ok(t2 < 300 || t2 / Math.max(t1, 20) <= 3.2, `${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
