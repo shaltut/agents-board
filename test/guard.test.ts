@@ -1209,7 +1209,6 @@ const scriptUses = [
   `node -e "console.log(require('fs').readFileSync(process.argv[1], 'utf8'))" notes.json && echo "rows.map(r => r.key)"`,
   // a call written inside a string is text the script handles, as an edit of a test file is
   "python3 - <<'EOF'\np = 'test/guard.test.ts'\ns = open(p).read()\ns = s.replace(\"readFileSync('.env')\", 'x')\nopen(p, 'w').write(s)\nEOF",
-  `node -e "const s = 'open(\\".env\\")'; console.log(s)"`,
   // listings that read nothing, and other folders
   'ls ~/.claude-board/keys | wc -l', 'ls ~/.claude-board/keys | xargs ls -l', 'find ~/.claude-board/keys -type f | xargs stat', String.raw`gci ~\.claude-board\keys | Select-Object Name`,
   'ls ~/.claude-board/keys | grep claude', 'for f in ~/.claude-board/keys/*; do echo "$f"; done; cat notes.md', 'ls ~/.claude-board/keys && ls docs | xargs cat',
@@ -1221,6 +1220,9 @@ test('#4921: no seat reads a secret file from an inline script, a piped listing,
   const judged = (c: string) => evaluate({ tool: 'shell', command: c, role: 'builder' }).allow;
   assert.deepEqual([...scriptReads, ...pipedReads].filter(judged), []);
   assert.deepEqual(scriptUses.filter((c) => !judged(c)), []);
+  // #6951: \" is an escaped quote to bash only; PowerShell (and a line whose shell is not named) ends the string there
+  const bashOnly = `node -e "const s = 'open(\\".env\\")'; console.log(s)"`;
+  assert.equal(evaluate({ tool: 'shell', command: bashOnly, role: 'builder', shell: 'bash' }).allow, true, bashOnly);
   for (const role of ROLES.filter((r) => r !== 'builder')) {
     blocksByRole(role, [...scriptReads, ...pipedReads].filter((_, i) => i % 7 === 0));
     passes(role, scriptUses.filter((c, i) => i % 7 === 0 && !c.startsWith('git ')));
@@ -2774,8 +2776,9 @@ const card4734Fine = [
   "git grep -E 'tmux new|crontab' -- docs",
   "git -C ../x grep \"a|batch|b\"",
   "cd cli && LC_ALL=C grep -E \"a|batch|b\" relay.ts | head -5",
-  "cb bug \"guard: blocked\" -b \"the search was grep -E \\\"a|batch|b\\\" cli/relay.ts\" -l guard",
 ];
+// #6951: a \" in a message is bash's escape only: PowerShell ends the string there and runs | batch (and so may a line whose shell is not named)
+const card4734BashOnly = "cb bug \"guard: blocked\" -b \"the search was grep -E \\\"a|batch|b\\\" cli/relay.ts\" -l guard";
 const card4734Runs = [
   "at now",
   "at now+1min",
@@ -2853,6 +2856,8 @@ const card4734Runs = [
 ];
 test('#4734: the reported script and search commands pass; a real launch by that word, however spelled, stays blocked', () => {
   for (const c of card4734Fine) assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, c);
+  assert.deepEqual(evaluate({ tool: 'shell', command: card4734BashOnly, role: 'builder', shell: 'bash' }), { allow: true }, card4734BashOnly);
+  assert.equal(evaluate({ tool: 'shell', command: card4734BashOnly, role: 'builder', shell: 'powershell' }).kind, 'role', card4734BashOnly);
   for (const c of card4734Runs) assert.equal(evaluate({ tool: 'shell', command: c, role: 'builder' }).kind, 'role', c);
 });
 
