@@ -1,4 +1,4 @@
-// The supervisor (#3601): `node cli/supervise.ts`, started with `cb supervise` in herdr tab `supervisor` on the PC.
+// The supervisor (#3601): `node cli/supervise.ts`, started with `cb supervise start` in herdr tab `supervisor` on the PC.
 // Every 60 s one tick: per supervised project it starts, restores and closes squad sessions through herdr as planTick
 // says; for every project with a squad that gets work it tells the lead of a seat stopped by its model's quota, and where
 // Ahmed turned automatic backup on it moves a seat still stopped at the next check to its squad's backup (#4787);

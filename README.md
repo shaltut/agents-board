@@ -35,7 +35,7 @@ flowchart LR
     S["Agent sessions<br/>(herdr panes)"]
     CB["cb CLI"]
     R["Seat relay<br/>cli/relay.ts"]
-    SUP["Supervisor<br/>cb supervise"]
+    SUP["Supervisor<br/>cb supervise start"]
     RUN["Job runner<br/>cb runner"]
     G["Command guard<br/>kit/guard"]
   end
@@ -78,7 +78,7 @@ flowchart LR
 - **Squads** are a lead plus role seats (architect, owner, builder, reviewer, qa, investigator) described by a squad
   file (`cb squad set`) and started by `cb squad up` (`cli/squad-up.ts`) as agent sessions in herdr terminal panes.
   The Mac has one cap of 12 sessions across all projects, including sessions outside the board.
-- **The supervisor** (`cb supervise`, `cli/supervise.ts`) keeps supervised squads in line with their queues: it starts
+- **The supervisor** (`cb supervise start`, `cli/supervise.ts`) keeps supervised squads in line with their queues: it starts
   seats for waiting cards, restores a seat that went down holding cards, closes seats idle for 20 minutes that hold
   nothing, and restarts the runner when it stops beating.
 - **The job runner** (`cb runner`, `cli/runner.ts`) runs test and build recipes for queued jobs in slot clones on one
