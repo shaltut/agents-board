@@ -101,6 +101,7 @@ const ARG_PIECE = new RegExp(String.raw`(${QUOTED})|\\.|[^\s;&|"'\\]+`, 'y'); //
 const PLAIN_CODE = /[A-Za-z0-9_ \t\n./:=@%+,~;&|>*?!^[\]{}#-]/;
 const WORD_START = /[ \t\n;&|(]/;
 const PS_QUOTE = /[\u2018-\u201f]/; // PowerShell reads these as ' and "
+const PS_DQUOTE = /[\u201c-\u201f]/; // and these as "
 const PLAIN_SQ = /\x27[^\x27\u2018-\u201f]*\x27/y;
 // ${name}, ${#name}, ${name:0:7}, ${name:-plain words}: nothing inside that could open a quote, a substitution or a
 // second line
@@ -153,7 +154,8 @@ function bashReader(text) {
         if (c === '\r' && text[i + 1] !== '\n') lost();
         if (quoted) {
           if (c === '"') close();
-          else if (c === '`' || PS_QUOTE.test(c)) lost();
+          // #6930: only a curly double quote ends PowerShell's "...": a curly single one is a letter there, as in bash
+          else if (c === '`' || PS_DQUOTE.test(c)) lost();
           else if (c === '\\') { // PowerShell does not escape with \: the next character is read again on its own
             PLAIN_ESCAPED.lastIndex = i + 1;
             if (!PLAIN_ESCAPED.test(text)) lost();
@@ -782,9 +784,36 @@ function substitutionsOf(q) {
   }
   return out + '"';
 }
-// #6919: the shell the hook names for the line being judged ('powershell' or null), set by evaluate for the typed line only;
+// #6919: the typed line may be PowerShell ('powershell' or 'unknown'); only an explicit PowerShell hook can hide a here-string.
 // a payload fed to another shell and check() or stripMessages() called alone read as before
 let stripShell = null;
+// A PowerShell here-string (pwsh 7.6, by its parser): @' or @" that starts a word (a blank before the @) and ends its line
+// (blanks allowed), up to the first line starting with ' then @ (" then @), at its very start. Where it ends, the
+// position after its @; -1 to read the text as before. Fail closed: the first line that starts, after any blanks, with
+// any quote (smart ones too, which PowerShell also takes) and @ must be the right end at the start of a line that a \n
+// opens (a lone carriage return ends a line for PowerShell, not for bash), and an @" body holding $( or a backtick (it
+// runs, or escapes) is not dropped. One pass over the body; a search that found no end is not done again from later on.
+const HS_HEADER = /[ \t]*\r?\n/y;
+const HS_END = /[\r\n][ \t]*[\x27\x22\u2018-\u201f]@/g;
+let hsLast = null; // { text, from, at }: the first end-like line at or after `from` is at `at` (-1: none)
+function hereStringEnd(text, i) {
+  if (stripShell !== 'powershell') return -1;
+  const quote = text[i];
+  if ((quote !== "'" && quote !== '"') || text[i - 1] !== '@' || (text[i - 2] !== ' ' && text[i - 2] !== '\t')) return -1;
+  HS_HEADER.lastIndex = i + 1;
+  if (!HS_HEADER.test(text)) return -1;
+  const from = HS_HEADER.lastIndex - 1; // the \n that ends the header: an empty body ends on the next line
+  let at;
+  if (hsLast && hsLast.text === text && from >= hsLast.from && (hsLast.at < 0 || from <= hsLast.at)) at = hsLast.at;
+  else {
+    HS_END.lastIndex = from;
+    at = HS_END.exec(text)?.index ?? -1;
+    hsLast = { text, from, at };
+  }
+  if (at < 0 || text.slice(at, at + 3) !== `\n${quote}@`) return -1;
+  if (quote === '"' && /\$\(|\x60/.test(text.slice(from, at))) return -1;
+  return at + 3;
+}
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
 // its text, must be code to bashReader: not in a comment, not inside a quoted word, and not past something the reader
 // cannot follow (from there the text is judged as commands). docs: the heredocs already read, which it steps over.
@@ -816,11 +845,21 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
         if (!q) continue;
         if (!isCode(i)) break args;
         if (bash.open.length !== depth || bash.low < depth) continue;
+        // #6615: a PowerShell here-string, only where the hook says the line is PowerShell: dropped whole, its @ too
+        const hs = inner ? -1 : hereStringEnd(text, i);
+        if (hs > 0) {
+          out += text.slice(done, i - 1) + '""';
+          done = hs;
+          shifts.push([done, out.length - done]);
+          bash.skip(done);
+          ARG_PIECE.lastIndex = done;
+          continue;
+        }
         // #6919: PowerShell ends a quote at a smart one of its kind ('x’; then commands, here-strings too), so where the line is
         // PowerShell a piece holding one is not blanked: it is judged as commands
-        if (stripShell === 'powershell' && PS_QUOTE.test(q)) continue;
+        if (stripShell !== null && PS_QUOTE.test(q)) continue;
         // #6961: nor a double-quoted piece with a \ before a $: PowerShell reads no backslash escape, so "a \$(cmd)" runs cmd
-        if (stripShell === 'powershell' && q[0] === '"' && /\\\$/.test(q)) continue;
+        if (stripShell !== null && q[0] === '"' && /\\\$/.test(q)) continue;
         // kept: a "$(...)" or backtick the shell runs, and a herdr prompt starting with ! (it runs as a shell command there)
         if ((/^herdr/.test(head) && /^["']!/.test(q)) || (inner && substitutes(q, inner))) continue;
         // #4932: a note with a substitution among its words keeps the substitution (it runs), not the words around it
@@ -9649,7 +9688,7 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     if (read === command) return first;
     const second = evaluateOne({ ...req, command: read });
     return second.allow ? first : second;
-  } finally { fedWhole = false; stripLast = null; stripShell = null; seatCaps = null; bashOnly = false; createdIn.clear(); }
+  } finally { fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear(); }
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
@@ -9677,7 +9716,7 @@ function evaluateOne(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
-      const typedShell = shell === 'bash' ? null : 'powershell'; // #6919: the typed line's own shell; #6920: unnamed may be PowerShell
+      const typedShell = shell === 'bash' ? null : shell === 'powershell' ? 'powershell' : 'unknown';
       stripLast = null; fedWhole = false; stripShell = typedShell; fedWhole = fedOf(command); // F5
       // #4849: the shell rules a typed command gets (danger, protected push, role rules, an unplaceable redirect). A command
       // fed to a shell on its stdin (printf '...' | bash, bash <<< '...') is judged by all of them as the text it hands over,
