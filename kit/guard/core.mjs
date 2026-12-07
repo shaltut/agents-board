@@ -7583,10 +7583,15 @@ function heldSeparators(text) {
       i += 2;
     } else if (c === "'" || c === '"') {
       let j = i + 1;
-      for (; j < n && text[j] !== c; j++) if (c === '"' && text[j] === '\\') j++;
-      if (j >= n) { out += text.slice(i); break; } // never closed: the rest is read as it is
+      let escaped = false;
+      for (; j < n && text[j] !== c; j++) if (c === '"' && text[j] === '\\') { escaped ||= text[j + 1] === '"'; j++; }
+      // never closed: the rest is read as it is. A \" inside double quotes is an escape to bash and no escape to PowerShell, so where this
+      // string ends depends on the shell: nothing after it is held (the guard judges such code as it always did, pinned #5086 rows)
+      if (j >= n || escaped) { out += text.slice(i); break; }
       const piece = text.slice(i, j + 1);
-      out += codeString(text.slice(0, i), piece) ? piece : piece.replace(QUOTED_SEP, '_');
+      // (a quote right after a ( closes nothing a command line opened: in the reading where \" is no escape, python -c "print(\"(\"); ..." is
+      // print( then a quoted run, which is code, so it stays as it was)
+      out += text[i - 1] === '(' || codeString(text.slice(0, i), piece) ? piece : piece.replace(QUOTED_SEP, '_');
       i = j + 1;
     } else { out += c; i++; }
   }
