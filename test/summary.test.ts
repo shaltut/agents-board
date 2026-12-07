@@ -163,3 +163,43 @@ test('a huge whitespace line is linear', () => {
   summarize('FAIL' + ' '.repeat(1_000_000) + 'x');
   assert.ok(Date.now() - t < 1000);
 });
+
+// #6697: a test run that skipped every test, or found no test file, is "nothing ran" whatever the tool
+test('nothing ran: all skipped and no test file found, for node:test, vitest and jest (#6697)', () => {
+  const vAll = ' Test Files  1 skipped (1)\n      Tests  3 skipped (3)\n   Start at  10:00:00\n   Duration  1.2s';
+  assert.deepEqual([summarize(vAll).ran, summarize(vAll).skipped, summarize(vAll).none], [0, 3, false]);
+  assert.equal(summarize('ℹ tests 4\nℹ pass 0\nℹ fail 0\nℹ skipped 4').skipped, 4);
+  const vNone = 'filter: tests/nope.test.ts\ninclude: tests/**/*.test.ts\nNo test files found, exiting with code 0';
+  assert.equal(summarize(vNone).none, true);
+  assert.equal(summarize(vNone).ran, 0);
+  const jNone = 'No tests found, exiting with code 0\nRun with `--passWithNoTests` to exit with code 0';
+  assert.equal(summarize(jNone).none, true);
+  const jAll = 'Test Suites: 1 skipped, 0 of 1 total\nTests:       3 skipped, 3 total\nSnapshots:   0 total\nTime:        0.5 s';
+  assert.deepEqual([summarize(jAll).ran, summarize(jAll).skipped, summarize(jAll).text], [0, 3, '0 passed, 0 failed, 3 skipped.']);
+  const jSome = 'Tests:       1 failed, 2 skipped, 4 passed, 7 total';
+  assert.deepEqual([summarize(jSome).ran, summarize(jSome).failed, summarize(jSome).text], [5, 1, '4 passed, 1 failed, 2 skipped. Failing: ']);
+  assert.equal(summarize(' Tests  2 passed | 3 skipped (5)').ran, 2, 'some ran: not nothing');
+  assert.equal(summarize('lint: all good').none, false, 'output with no counts is not a test run');
+});
+
+test('the words for a run where nothing ran (#6697)', () => {
+  assert.equal(summary.nothingRan({ ran: 0, skipped: 3, none: false }), 'nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).');
+  assert.equal(summary.nothingRan({ ran: 0, skipped: 1, none: false }), 'nothing ran: all 1 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).');
+  assert.equal(summary.nothingRan({ ran: 0, skipped: 0, none: true }), 'nothing ran: no test file was found (check the file names and the recipe\'s folder).');
+  assert.equal(summary.nothingRan({ ran: 0, skipped: 0, none: false }), 'nothing ran: no test ran.');
+  assert.equal(summary.nothingRan({ ran: 2, skipped: 3, none: false }), null);
+  assert.equal(summary.nothingRan({ ran: null, skipped: 0, none: false }), null, 'no counts: not a test run');
+});
+// #6697 (lead): a workspace run (pnpm -r) where one package ran tests and another found no test file is a pass
+test('one package with counts and another with no test file is not "nothing ran" (#6697)', () => {
+  const plain = ' RUN  v3.2.4 packages/a\n ✓ a.test.ts (5 tests)\n Test Files  1 passed (1)\n      Tests  5 passed (5)\n\n RUN  v3.2.4 packages/b\nNo test files found, exiting with code 0';
+  assert.equal(summary.nothingRan(summarize(plain)), null);
+  assert.equal(summarize(plain).text, '5 passed, 0 failed, 0 skipped.');
+  const noneFirst = 'No test files found, exiting with code 0\n Test Files  1 passed (1)\n      Tests  5 passed (5)';
+  assert.equal(summary.nothingRan(summarize(noneFirst)), null);
+  // pnpm -r prefixes each line with the package and script: no count line is read, and neither is the no-files line
+  const prefixed = 'packages/a test:       Tests  5 passed (5)\npackages/b test: No test files found, exiting with code 0\npackages/b test: Done';
+  assert.equal(summary.nothingRan(summarize(prefixed)), null);
+  const node = 'ℹ tests 5\nℹ pass 5\nℹ fail 0\nNo test files found, exiting with code 0';
+  assert.equal(summary.nothingRan(summarize(node)), null);
+});

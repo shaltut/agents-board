@@ -33,7 +33,7 @@ const ids = (rows: any[]) => rows.map((r) => Number(r.id)).sort((a, b) => a - b)
 
 test('by sha (a prefix): the requester cancels its own queued jobs, and the others are named as left, not refused', async () => {
   const { add, many, state } = await setup();
-  const a1 = await add('B1@mac', 'abcdef1111'), a2 = await add('B1@mac', 'abcdef1111'), b = await add('B1@mac', 'fedcba2222'), c = await add('B2@mac', 'abcdef1999');
+  const a1 = await add('B1@mac', 'abcdef1111'), a2 = await add('B1@mac', 'abcdef1112'), b = await add('B1@mac', 'fedcba2222'), c = await add('B2@mac', 'abcdef1999');
   const r = await many('B1@mac', { sha: 'abcdef1' });
   assert.deepEqual(ids(r.cancelled), [a1, a2]);
   assert.deepEqual(ids(r.left), [c]);

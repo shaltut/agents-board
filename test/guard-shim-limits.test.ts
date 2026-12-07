@@ -16,6 +16,7 @@ const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK', 
 
 // the synthetic core: the real runGuarded and helpers, an evaluate that misbehaves as CB_SYN says
 const SYNTHETIC = `import * as real from './real-core.mjs';
+import { getPriority } from 'node:os';
 export const { runGuarded, localHosts, editTargets, editPathForms, scriptReader } = real;
 export function evaluate() {
   const mode = process.env.CB_SYN;
@@ -27,6 +28,7 @@ export function evaluate() {
   if (mode === 'loop') { for (;;) { /* never answers */ } }
   if (mode === 'throw') throw new Error('synthetic fault');
   if (mode === 'exit') process.exit(0);
+  if (mode === 'priority') return { allow: false, reason: 'judge priority ' + getPriority() };
   return { allow: true };
 }
 `;
@@ -165,3 +167,13 @@ test('the real hook environment reaches the judge: a lower-case cb_role counts o
   const r = spawnSync(process.execPath, [join(d, s.file)], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'gh pr merge 1' } }), encoding: 'utf8', env: { ...env, cb_role: 'builder' }, timeout: 30_000 });
   assert.ok(s.blocked(JSON.parse(r.stdout)), r.stdout);
 });
+
+// #6412: on a busy PC the time goes to starting the judge process, not to judging; the judge runs above normal priority so a
+// CPU spike delays it less (Windows: no privilege needed; elsewhere raising it needs one, so the judge keeps its priority)
+for (const s of SHIMS) {
+  test(`${s.name}: the judge runs above normal priority on Windows`, { skip: process.platform !== 'win32' }, (t) => {
+    const r = run(folder(t, s.file), s, { CB_SYN: 'priority' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /judge priority -7(?!\d)/);
+  });
+}

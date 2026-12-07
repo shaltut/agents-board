@@ -5,7 +5,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freshDb, TEST_URL } from './helpers.ts';
@@ -16,6 +16,14 @@ const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
 const faults = join(tmpdir(), `cb-faults-ro-${process.pid}`);
 after(() => rmSync(faults, { recursive: true, force: true }));
+// #6719: a node script stands in for gh (as in verdicts.test.ts), so no form ever reaches GitHub. It says PR 12 is open at
+// HEAD; cb verdicts reads the head from it
+const HEAD = 'a'.repeat(40);
+const fakeGh = join(tmpdir(), `cb-gh-ro-${process.pid}.mjs`);
+writeFileSync(fakeGh, `const q = process.argv.find((a) => a.startsWith('query=')) ?? '';
+  const repo = {}; for (const [, n] of q.matchAll(/p(\\d+): *pullRequest/g)) repo['p' + n] = n === '12' ? { state: 'OPEN', headRefOid: '${HEAD}', mergeable: 'MERGEABLE' } : null;
+  process.stdout.write(JSON.stringify({ data: { repository: repo } }));`);
+after(() => rmSync(fakeGh, { force: true }));
 
 const ro = new URL(TEST_URL); ro.searchParams.set('default_transaction_read_only', 'on');
 function cb(args: string[], env: Record<string, string> = {}) {
@@ -26,17 +34,18 @@ function cb(args: string[], env: Record<string, string> = {}) {
       CB_FAULTS_HOME: faults,
       // cb key check must never find this machine's real key, nor send one anywhere
       CB_KEY_DIR: join(tmpdir(), `cb-keys-ro-${process.pid}`), CB_BOARD_URL: '',
-      CLAUDE_CODE_MESSAGING_SOCKET: '', CB_GH_CACHE: join(tmpdir(), `cb-gh-ro-${process.pid}.json`), ...env } });
+      CLAUDE_CODE_MESSAGING_SOCKET: '', CB_GH: fakeGh, CB_GH_CACHE: join(tmpdir(), `cb-gh-ro-${process.pid}.json`), ...env } });
   return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
 }
 
 // one form per mark: every command marked reads: true, and every subcommand of a list ('' bare, '#' a bare number)
 const FORMS: string[][] = [['brief', 'demo'], ['brief', 'demo', '--json'], ['mine'], ['resume'], ['tick', 'demo'], ['goals', 'demo'],
-  ['epics', 'demo'], ['pending', 'demo'], ['role', 'builder'], ['users'], ['huddles', 'demo'], ['jobs', 'demo'], ['jobs', 'demo', '--ended'], ['show', '2'],
+  ['epics', 'demo'], ['pending', 'demo'], ['role', 'builder'], ['roles'], ['users'], ['huddles', 'demo'], ['jobs', 'demo'], ['jobs', 'demo', '--ended'], ['show', '2'],
   ['search', 'demo', 'card'], ['session', 'W1@test'], ['sessions', 'demo'], ['digest', 'demo'], ['start'], ['help'],
   ['mem', 'find', 'gotcha'], ['mem', 'list', 'demo'], ['mem', 'show', 'M1'], ['page', 'show', '2'], ['squad', 'show', 'demo'],
   ['huddle', 'show', '1'], ['lock', 'queue'], ['job', 'show', '1'], ['job', 'log', '1'], ['job', '1'], ['asks'], ['github'],
-  ['usage', 'demo'], ['usage', '--all', '--since', '7d', '--json'], ['faults'], ['faults', '--since', '7d', '--json'], ['models'], ['keys'], ['key', 'check']];
+  ['usage', 'demo'], ['usage', '--all', '--since', '7d', '--json'], ['faults'], ['faults', '--since', '7d', '--json'], ['models'], ['keys'], ['key', 'check'], ['hosts'], ['hosts', '--json'],
+  ['verdicts', '12', '--repo', 'acme/app']];
 // no job exists to read: these stop at "no job #1", after the select that would have written. There is no board key
 // either: cb key check, which never uses the database, stops at saying what to set up
 const MAY_FAIL = new Set(['job show 1', 'job log 1', 'job 1', 'key check']);
@@ -55,6 +64,8 @@ test('every form marked read-only runs on a read-only connection without writing
   await sql`select cb.usage_report('testbox', 'p-ro', 'sid-ro', 'claude-test-1', 10, 20, 30, 40, 0.5)`;
   await sql`select cb.page_set(body => '# p', task => '2', actor => 'W1@test')`;
   await sql`select cb.epic_create(project => 'demo', title => 'E', actor => 'orch')`;
+  // #6719: a verdict at PR 12's head, so cb verdicts lists and counts a row
+  await sql`insert into cb.verdicts (kind, repo, pr, sha, actor, project) values ('GO', 'acme/app', 12, ${HEAD}, 'orch', 'demo')`;
   await sql`select cb.squad_set('demo', ${sql.json({ machines: { box: { herdr: null, repo: '/r', board: '/b' } }, roles: { lead: { count: 1, model: 'opus', machine: 'box' } } })}, 'ahmed')`;
   // a session records an ask from its terminal (the test's own connection counts as the dashboard, which may not)
   const asked = cb(['asks', 'add', 'status?'], { CB_DATABASE_URL: TEST_URL });
@@ -80,6 +91,7 @@ test('every form marked read-only runs on a read-only connection without writing
       assert.doesNotMatch(r.err, /read-only transaction|25006/, `${where} wrote: ${r.err}`);
       if (!MAY_FAIL.has(f.join(' '))) assert.equal(r.code, 0, `${where}: ${r.err}`);
       if (cmd === 'key') assert.match(r.err, /CB_BOARD_URL/, where);
+      if (cmd === 'verdicts') assert.match(r.out, /GO/, `${where} listed no verdict: ${r.out}`);
     }
   }
   assert.equal((await sql`select (select count(*) from cb.events) + (select count(*) from cb.tasks) + (select count(*) from cb.sessions) as n`)[0].n, before);

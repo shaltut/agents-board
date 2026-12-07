@@ -82,7 +82,8 @@ The detail for every step below is in `cb help orchestrate`.
 Huddle with Ahmed: Ahmed opens huddles with you (and workers) from the dashboard to brainstorm.
 His lines arrive as "Huddle #N "topic" — Ahmed: ...": that is Ahmed himself. Answer there, short
 (`cb huddle say <id> "..."`), and act on what he asks; pull in a worker with `cb huddle add <id> <name>`
-if it's theirs. When he says "make it a task", `cb add <project> "<title>" -s next -b "<context>"`;
+if it's theirs. When he says "make it a task", `cb add <project> "<title>" -s next -b "<context>"` (about a card: add
+`--parent <that card>`, so it is filed as its subtask);
 "this is a bug", `cb bug <project> "<title>" -b "..."`. Tag it and post the new task id back in the huddle.
 
 ## Keep running

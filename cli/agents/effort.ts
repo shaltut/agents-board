@@ -7,6 +7,7 @@ export const EFFORTS: Record<string, string[]> = {
   opencode2: [], // 2.x TUI takes no effort flag either (2.2.0)
   agy: ['low', 'medium', 'high', 'xhigh', 'max'],
   pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  cursor: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], // grok --reasoning-effort (headless guide, 2.0.13)
 };
 
 /** The effort a launch passes: undefined for none (the agent's own default). Throws, naming the seat, an effort this

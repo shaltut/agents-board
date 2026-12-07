@@ -13,12 +13,13 @@
 import { spawn } from 'node:child_process';
 import { appendFileSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { machine } from '../server/db.ts';
 import { seatKey, seatLockHolder, serveBridge } from './bridge.ts';
 import { call } from './board.ts';
-import { followStream, openRelayBoard, ownSeatName, pingVouch, restartFor } from './relay-board.ts';
+import { reportHost } from './host.ts';
+import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, refusedWords, restartFor } from './relay-board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
@@ -113,7 +114,14 @@ if (refused) { // the detached child: at most about 9.5 s, waited on by nobody
   const telling = async () => {
     if (serving) return servedWords; // one started alone as a child (no launcher checked), or a relay that came up meanwhile
     own = openRelayBoard(chooseTransport('machine'), { app: 'cb-relay/refused', code: 'relay-refused' });
-    return tellRefusal(own.board, { machine: M, pane: PANE }, refused, MEMO);
+    // #6798: the seat stops reading as live at once, and cb sessions says why (the same plain words, never the input's text).
+    // Every refusal, not once a day as the tell below: it is the seat's state, not news. The lock is read again just before:
+    // a relay started by hand while the board connected serves the seat, and is not marked down
+    const late = seatLockHolder(LOCK);
+    const marked = late ? `; the seat was not marked down: a relay serves it now (pid ${late})`
+      : await call('relay_exit', { machine: M, pane: PANE, why: `refused: ${refused}` }, own.board)
+        .then(() => '', (e: any) => `; the seat was not marked down (${e?.code ?? 'error'})`);
+    return (await tellRefusal(own.board, { machine: M, pane: PANE }, refused, MEMO)) + marked;
   };
   const told = await Promise.race([telling().catch((e: any) => `nobody told: ${e?.code ?? 'error'}`),
     new Promise<string>((r) => setTimeout(r, 8000, 'nobody told: the board did not answer in 8 s').unref())]);
@@ -843,12 +851,14 @@ async function check(repairReceipt = false) {
     if (e === STOPPED || leaving || lockPid() !== process.pid) { log('check stopped: relay leaving or seat lock taken'); return; }
     // #6667: said once when it failed (cannotDeliver), and no early retry: the same lines would fail the same way
     if (e === UNDELIVERABLE || e?.permanent === true) return;
-    // board asleep or inbox busy: the next notify or poll retries. 42883: the board has no such function yet
-    log(`check failed: ${e?.message}${e?.code === '42883' ? ' (the board is older than this code: deploy the board first)' : ''}`);
-    // #4942: and sooner than the 30 s poll, after 2, 4, 8 and 16 s. Never once a push began: each retry would send it again
+    // #4942: and sooner than the 30 s poll, after 2, 4, 8 and 16 s. Never once a push began: each retry would send it again.
+    // #6669: a 429 that said when is read again then, with a random spread, and logged as the board being busy
     if (!failed++) failedSince = Date.now();
+    const wait = nextRead(e, failed);
+    // board asleep or inbox busy: the next notify or poll retries. 42883: the board has no such function yet
+    log(refusedWords(e, wait) ?? `check failed: ${e?.message}${e?.code === '42883' ? ' (the board is older than this code: deploy the board first)' : ''}`);
     clearTimeout(retryTimer);
-    if (!sending && failed <= 4) retryTimer = setTimeout(() => { check(); }, 1000 * 2 ** failed);
+    if (!sending && (failed <= 4 || e?.retryAfter > 0)) retryTimer = setTimeout(() => { check(); }, wait);
   } finally {
     busy = false;
     checkPushing = false;
@@ -902,6 +912,17 @@ function keepCopies() {
   catch { if (n) log(`leaving: dropped ${n} held notices (the held file could not be written)`); }
 }
 
+/** #6798: a relay that stops serving its seat (its agent gone, a signal) marks it not live at once, with no words, instead of
+ *  letting it read as live for 90 s more. Only while this relay holds the seat; a new relay's first check-in undoes it. At
+ *  most 3 s: an exit never waits on the board. */
+let exitSaid = false; // paneGone said why on the board: markLeft keeps those words
+async function markLeft() {
+  if (exitSaid || lockPid() !== process.pid) return;
+  let limit: NodeJS.Timeout | undefined;
+  await Promise.race([call('relay_exit', { machine: M, pane: PANE, why: '' }, board), new Promise((r) => { limit = setTimeout(r, 3000); })])
+    .catch((e: any) => log(`not marked down on the board: ${e?.code ?? e?.message}`))
+    .finally(() => clearTimeout(limit));
+}
 /** The agent is gone: clear what it handed over, free the seat, and hand it to a new agent in the same pane if one
  *  wrote its endpoint meanwhile (its hook's relay child may have left on this relay's lock).
  *  seatTaken: the lock names another relay (this one's looked stale, or --restart cleared it). The agent may be alive
@@ -915,6 +936,7 @@ function leave(seatTaken = false): Promise<void> {
     try {
       await stopWork();
       if (seatTaken || lockPid() !== process.pid) { await unbridge(); return; }
+      await markLeft();
       keepCopies();
       if (claude && oldSocket) clearClaudeEndpoint(M, PANE, oldSocket);
       release();
@@ -930,6 +952,16 @@ setInterval(() => {
   if (leaving || restarting || stopping || !watch.seenAlive) return;
   readRunningModel({ adapter, pane: PANE, read: (args) => realRun(null, args, 10_000), save: (model) => mark('seat_model', { machine: M, pane: PANE, model }) })
     .catch((e: any) => log(`running model not saved: ${e?.message ?? e}`));
+}, 60_000);
+
+// #6867: this machine's health (cli/host.ts), at most one reading every 5 minutes whichever of its relays asks. Async with
+// timeouts: nothing here holds the relay. A board without cb.host_report (an older schema) only gets a log line.
+// The folder once, at start: process.cwd() throws once a removed worktree was it, and an uncaught throw ends the relay.
+const HOST_CWD = (() => { try { return process.cwd(); } catch { return homedir(); } })();
+setInterval(() => {
+  if (leaving || restarting || stopping) return;
+  void reportHost({ machine: M, board: own.url, cwd: HOST_CWD, send: (reading) => call('host_report', { machine: M, reading }, board) })
+    .then((r) => { if (r.startsWith('not sent')) log(`host reading ${r}`); }).catch(() => {});
 }, 60_000);
 
 // #5612: herdr pane move gives the seat's pane a new id. A relay that reaches its agent by herdr name looks for it every
@@ -983,7 +1015,7 @@ async function paneGone(): Promise<boolean> {
   try { if (paneNow(realRun(null, ['pane', 'get', PANE], 10_000)).state !== 'gone') return false; } catch { return false; }
   const why = PANE_GONE_WHY(adapter.kind, PANE);
   log(why);
-  await call('relay_exit', { machine: M, pane: PANE, why }, board).catch((e: any) => log(`exit line not sent: ${e?.code ?? e?.message}`));
+  await call('relay_exit', { machine: M, pane: PANE, why }, board).then(() => { exitSaid = true; }, (e: any) => log(`exit line not sent: ${e?.code ?? e?.message}`));
   return true;
 }
 
@@ -1066,6 +1098,7 @@ for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => {
     process.exit(1);
   }, drainMs);
   const finishSignal = async (code: number) => {
+    await markLeft();
     keepCopies(); release(); await unbridge();
     clearTimeout(limit); // the same overall bound covers bridge cleanup too
     process.exit(code);

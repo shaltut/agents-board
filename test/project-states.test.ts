@@ -448,7 +448,8 @@ test('cb next, cb start, cb add, cb bug, cb brief and cb tick say a project is d
   assert.match(cb(['bug', 'cedar', 'a bug', '-b', 'what happened']).out, /^#\d+ bug filed in cedar's Backlog: Cedar is disabled/);
   assert.match(cb(['brief', 'cedar']).out, /^PROJECT DISABLED: Cedar is disabled/);
   assert.match(cb(['tick', 'cedar']).out, /^PROJECT DISABLED: Cedar is disabled/);
-  assert.equal(cb(['add', 'atlas', 'normal one'], { CB_ACTOR: 'A1@pc' }).out.match(/^#\d+$/)?.length, 1, 'an enabled project prints only the id');
+  // --parent none: A1 holds #3 (cb next above), and since #6848 a card filed by its holder becomes its subtask
+  assert.equal(cb(['add', 'atlas', 'normal one', '--parent', 'none'], { CB_ACTOR: 'A1@pc' }).out.match(/^#\d+$/)?.length, 1, 'an enabled project prints only the id');
 });
 
 test('tick after an enable: silent, long-blocked and quiet-huddle clocks count from the enable, not from the wrap-up (review M4)', async () => {
