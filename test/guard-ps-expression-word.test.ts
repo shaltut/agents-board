@@ -45,6 +45,25 @@ test('#6928: an az repos pr update or create with a PowerShell expression argume
   assert.deepEqual(open, []);
 });
 
+// R2's HIGH: gh's merge rule reads the word where merge may stand the same way
+const GH = [
+  "gh pr ('mer'+'ge') 5",
+  "gh pr $('merge') 5",
+  "gh pr @('merge') 5",
+  "gh pr ( 'merge' ) 5",
+  "gh $('pr') merge 5",
+  "gh ('p'+'r') $('merge') 5",
+];
+
+test('#6928: a gh pr whose subcommand is a PowerShell expression is refused for every role but the lead', () => {
+  const open: string[] = [];
+  for (const role of ROLES.filter((r) => r !== 'lead')) for (const shell of SHELLS) for (const c of GH) {
+    const r = ask(c, role, shell);
+    if (r.allow || !/^gh |session reads/.test(r.reason ?? '')) open.push(`${role} ${shell ?? 'bash'}: ${c} -> ${r.allow ? 'allowed' : r.reason}`);
+  }
+  assert.deepEqual(open, []);
+});
+
 test('#6928: plain pushes and updates, and a grouping around a whole command, stay allowed', () => {
   const allowed = [
     'git push origin feat/x',
@@ -53,6 +72,8 @@ test('#6928: plain pushes and updates, and a grouping around a whole command, st
     'az repos pr update --id 5 --title fix',
     "(git push origin feat/x)",
     "git commit -m 'push origin (main)'",
+    "gh pr view ('5')",
+    'gh pr list',
   ];
   const shut: string[] = [];
   for (const shell of SHELLS) for (const c of allowed) {
