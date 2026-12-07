@@ -44,6 +44,8 @@ test('#7009: helpers with runtime input require a fixed program', () => {
     'printf "%s" "$note" | sh',
     'sh <<< "$note"',
     'printf "%s" "$note" | xargs sh -c',
+    'xargs -I{} sh -c : <<< "$note"',
+    'ssh example.invalid printf "$note"',
     'python3 -c "print(\'$note\')"',
   ]) assert.equal(allowed(body), false, body);
   assert.equal(allowed('printf "%s" "$note" | wc -c'), true);
