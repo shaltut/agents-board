@@ -1505,11 +1505,13 @@ test('hooks/claude-endpoint.mjs writes the endpoint file, prints nothing and exi
     assert.equal(ep?.socket, path);
     assert.ok(ep?.token === 'tok', 'the token from the env');
     assert.equal(ep?.pid, 35040, 'the endpoint records Claude’s PID');
-    const launch = spawnSync('node', ['cli/relay.ts', '--pane', pane, '--agent', 'claude'], {
-      encoding: 'utf8', timeout: 15_000, env: { ...seatEnv(pane, path), CLAUDE_PID: '' },
-    });
-    assert.equal(launch.status, 0);
-    assert.equal(readClaudeEndpoint(M, pane)?.pid, undefined, 'no agent PID in the launcher environment');
+    for (const [value, expected] of [['35041', 35041], ['', undefined]] as const) {
+      const launch = spawnSync('node', ['cli/relay.ts', '--pane', pane, '--agent', 'claude'], {
+        encoding: 'utf8', timeout: 15_000, env: { ...seatEnv(pane, path), CLAUDE_PID: value },
+      });
+      assert.equal(launch.status, 0);
+      assert.equal(readClaudeEndpoint(M, pane)?.pid, expected, 'launcher handover uses the current agent PID');
+    }
     assert.equal(lockHolder(pane), process.pid, 'no relay started over the live one');
   } finally { rmSeat(pane); }
 });
