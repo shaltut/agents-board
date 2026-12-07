@@ -2818,7 +2818,8 @@ function patternOff(seg) {
 function secretReadOne(command, shell) {
   const named = SECRET_NAME.test(command) || SECRET_NAME.test(dequote(command));
   const asks = PASSWORD_HINT.test(dequote(command));
-  if (!named && !asks) return null;
+  // #7001: a stuck -F.env has a letter before the name, so nothing above names it: the message commands are read apart
+  if (!named && !asks) return MESSAGE_CMD.test(command) && cutsOf(command, shell).some((cut) => cut.some((seg) => messageFile(seg, false))) ? SECRET : null;
   const stripped = command.includes('`') ? command : stripMessages(command);
   if (asks && passwordRead(stripped, shell)) return SERVER_PASSWORD;
   if (!named) return null;
@@ -2843,18 +2844,20 @@ function secretReadOne(command, shell) {
   const spreads = (stripped.includes('"') && stripped.includes("'")) || /[‘-‟@,]/.test(stripped);
   const cuts = cutsOf(spreads ? stripped : sparePatterns(stripped, shell), shell);
   // #7001: a message command's file argument is a read too; the command names a secret file, so a value the shell fills in may be it
-  return cuts.some((cut) => cut.some(reads)) || cutsOf(command, shell).some((cut) => cut.some(messageFile)) ? SECRET : null;
+  return cuts.some((cut) => cut.some(reads)) || cutsOf(command, shell).some((cut) => cut.some((seg) => messageFile(seg, true))) ? SECRET : null;
 }
-// #7001: gh, git (commit and tag) and cb send the content of the file a flag names to GitHub, git history or the board, so a
-// secret file there is a read, as cat is. The value is the word after the flag (or after =), quotes off. Fail closed: a value
-// the shell fills in ($f, `x`, %f%) counts as the secret the whole command names. -F and -t are git's and gh's, not grep's
-const MESSAGE_CMD = /(?<![\w.$\\/-])(?:(?:gh|cb)(?:\.exe)?(?=\s)|git(?:\.exe)?(?=\s)(?=.*\s(?:commit|tag)\s))/i;
-const MESSAGE_FILE = /(?<=\s)(?:--(?:body-file|file|template|input)|-[FtT])(?:=|[ \t]+)(?:"([^"]*)"|'([^']*)'|([^\s"';&|]*))/gi;
-function messageFile(seg) {
+// #7001: gh, cb and git (commit, tag, notes, merge) send the content of a file they are given to GitHub, git history or the
+// board (--body-file, --notes-file, -F, --fil by git's prefix rule, -FS stuck, gh gist create S), so a secret file there is a
+// read, as cat is. No list of flags: any word of the command that is a secret path, once its quotes and an option prefix (-F,
+// --opt=) are off, counts. A message that only mentions a name is one word with blanks in it, not a path. Fail closed: a word the
+// shell fills in ($f, `x`, %f%) counts as the secret the whole command names
+const MESSAGE_CMD = /(?<![\w.$\\/-])(?:(?:gh|cb)(?:\.exe)?(?=[ \t])|git(?:\.exe)?[ \t]+(?:-\S+[ \t]+)*(?:commit|commit-tree|tag|notes|merge)(?![\w-]))/i;
+const WORDS = /"[^"]*"|'[^']*'|[^\s"']+/g;
+function messageFile(seg, named) {
   if (!MESSAGE_CMD.test(seg)) return false;
-  for (const m of seg.matchAll(MESSAGE_FILE)) {
-    const v = m[1] ?? m[2] ?? m[3] ?? '';
-    if (SECRET_NAME.test(v) || /^[$%!\x60]/.test(v)) return true;
+  for (const w of seg.match(WORDS) ?? []) {
+    const v = w.replace(/^-{1,2}[\w-]*=?/, '').replace(/^["']|["']$/g, '');
+    if (v && !/\s/.test(v) && (SECRET_NAME.test(v) || (named && /^[$%!\x60]/.test(v)))) return true;
   }
   return false;
 }
