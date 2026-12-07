@@ -7,6 +7,7 @@ import type { AgentAdapter, LaunchSpec } from './agents/types.ts';
 import { homeTrust, type TrustCheck } from './squad-trust.ts';
 import { EFFORTS } from './agents/effort.ts';
 import { MAC_CAP } from './squad-limits.ts';
+import { backupOn, mixWarnings } from './squad-mix.ts';
 import { capsEnv, leads, libraryRoles, roleDef, setLibrary, settingsRole, type LibRole } from './roles.ts';
 
 // machine.repo: the one repo's folder of a squad without repos; with repos each repo lists its own paths (#3703)
@@ -467,7 +468,7 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
     project: (r.project ?? null) as string | null, role: (r.role ?? null) as string | null }));
   const quiet = rows.filter((r) => !r.live).map((r) => ({ actor: r.actor as string, project: (r.project ?? null) as string | null,
     role: (r.role ?? null) as string | null, last_seen: (r.last_seen ?? null) as string | null }));
-  const lines: string[] = [];
+  const lines: string[] = mixWarnings(squad, await backupOn(callFn('squad_backup_on', { project }))); // #6701: a warning only; every start below goes ahead
   let macAgents = 0, macDown = false;
   const macKey = Object.keys(squad.machines).find((k) => squad.machines[k].herdr === MAC);
   if (macKey) {

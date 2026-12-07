@@ -972,6 +972,33 @@ test('#6689: a quota note without a reset is a plain stop; the reset is checked 
   await assert.rejects(call('supervise_log', { project: 'sv', what: 'start', session: 'R5@devbox', note: null, retry_s: 60 }, sup), /retry_s/);
 });
 
+test('#6689 review: a seat on a machine no squad file names, seen stopped at two checks in a row in a supervised squad with automatic backup on, is only told: no close, start or switch', async () => {
+  const { sql, sup } = await setup(); // SQUAD: supervise true
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, fallback: [HAIKU] } } })}, 'ahmed')`;
+  await sql`select cb.project_auto_backup('sv', true, 'ahmed')`;
+  await session(sql, 'orch@macbook', 'lead');
+  await handSession(sql, 'R5@devbox', 'devbox', 'w5:p1N');
+  await card(sql, { assignee: 'R5@devbox', status: 'in_progress' });
+  const h = handHerdr({ macbook: [{ name: 'orch-macbook', pane_id: 'orch@macbook', agent: 'claude', agent_status: 'idle' }],
+    devbox: [{ name: 'r5', pane_id: 'w5:p1N', agent: 'agy', agent_status: 'done' }] }, ['devbox/w5:p1N']);
+  const d = deps(sup, h.run);
+  const first = await agyTick(d);
+  assert.equal(d.memory.sighted.get('R5@devbox'), 'w5:p1N', `the banner stands where agy prints it: ${first.join('\n')}`);
+  const second = await agyTick(d);
+  assert.equal(d.memory.sighted.get('R5@devbox'), 'w5:p1N', 'seen again at the next check, in the same pane');
+  const out = [...first, ...second].join('\n');
+  assert.deepEqual((await events(sql, 'quota')).map((e: any) => e.data.session), ['R5@devbox'], out);
+  assert.equal((await tells(sql)).length, 1, 'the lead is told once');
+  assert.deepEqual([exits(h.calls), starts(h.calls).length], [[], 0], out);
+  // not even tried: a close begins with herdr's agent get, and says what it did or skipped
+  assert.deepEqual(h.calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'get'), [], out);
+  assert.ok(![...first, ...second].some((l) => /\b(clos\w*|switch\w*)\b/i.test(l)), out);
+  assert.ok(!h.calls.some((c) => c.args[0] === 'pane' && c.args[1] === 'close'), 'no pane is closed');
+  assert.deepEqual([(await events(sql, 'switch')).length, (await events(sql, 'close')).length, (await events(sql, 'start')).length], [0, 0, 0], out);
+  assert.equal((await sql`select count(*)::int as n from cb.seat_backups`)[0].n, 0);
+  assert.equal((await sql`select count(*)::int as n from cb.sessions where closing_at is not null`)[0].n, 0, 'never marked closing');
+});
+
 // ---------------- #4787 (Q3157): the switch to a backup, where Ahmed turned it on
 const HAIKU = { agent: 'claude', model: 'haiku' }, OPUS = { agent: 'claude', model: 'opus' };
 async function switchSetup(fallback: object[] = [HAIKU], on = true) {
@@ -1684,4 +1711,32 @@ test('#6857: a switch a paused project plans leaves this tick\'s starts to the n
   assert.ok(out.includes('sv: paused: would switch sv-B1@macbook to its backup 1'), out.join('\n'));
   assert.deepEqual(exits(h.calls), [], out.join('\n'));
   assert.deepEqual(starts(h.calls).map((c) => c.args[2]).sort(), ['sw-b1-macbook', 'sw-b2-macbook', 'sw-b3-macbook'], out.join('\n'));
+});
+
+// #6902: the retry memory survives a supervisor restart (a new process: a fresh memory), through the project's view
+test('#6902: a restarted supervisor does not retry a start that failed minutes ago', async () => {
+  const { sql, sup } = await setup();
+  await card(sql);
+  const h = fakeHerdr({ start: () => ({ status: 1, stdout: '', stderr: 'model missing' }) });
+  await tick(deps(sup, h.run));
+  h.live.clear();
+  const out = await tick(deps(sup, h.run, { now: Date.now() + 60_000 })); // a fresh memory: a new supervisor process
+  assert.equal(h.calls.filter((c) => c.args[1] === 'start' && c.args[2] === 'sv-b1-macbook').length, 1, out.join('\n'));
+  const [row] = await sql`select view from cb.supervisor_view where project = 'sv'`;
+  assert.ok('sv-B1@macbook' in row.view.memory.failedAt); // B2 took the card instead
+  // the memory names seats of every project the supervisor runs: the web's read of the view never carries it
+  const v = (await viewOf(sql)).view;
+  assert.ok(v.why && !('memory' in v), JSON.stringify(v));
+});
+
+test('#6902: a restarted supervisor does not refuse the same restart again', async () => {
+  const { sql, sup } = await setup();
+  await sql`update cb.projects set squad = jsonb_set(squad, '{roles,builder,seats}', ${sql.json({ 1: { agent: 'codex', model: 'gpt-6.1-sol' } })}) where slug = 'sv'`;
+  await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 6, model: 'sonnet' });
+  const h = fakeHerdr();
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  await tick(deps(sup, h.run));
+  const again = await tick(deps(sup, h.run)); // a fresh memory
+  assert.ok(!again.some((l) => l.includes('cannot start here')), again.join('\n'));
+  assert.equal((await events(sql, 'restart')).length, 1);
 });

@@ -90,7 +90,7 @@ export async function get<T>(path: string): Promise<T> {
  *  arguments). test/settings-web.test.ts checks the list against db/schema.sql. */
 export const NO_ACTOR = new Set(['page_get', 'page_list', 'digest', 'seen', 'goal_opened', 'goal_preview', 'goal_propose',
   'squad_page', 'squad_options', 'role_text_page', 'github_watches', 'project_role_page', 'project_state_preview',
-  'supervisor_rules_of', 'supervisor_view_of'])
+  'supervisor_rules_of', 'supervisor_view_of', 'role_library', 'role_history'])
 
 /** Every write goes through the same cb.* SQL functions the agents use. The UI acts as "ahmed". */
 export async function rpc<T = unknown>(fn: string, args: Record<string, unknown>): Promise<T> {
