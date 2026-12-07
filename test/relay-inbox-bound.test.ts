@@ -48,3 +48,16 @@ test('a full batch is delivered at once, never held; the relay reads a bounded b
   assert.equal(holdStep({ ...box, more: true }, []).action, 'deliver');
   assert.ok(INBOX_MAX_LINES >= 20 && INBOX_MAX_LINES <= 100, String(INBOX_MAX_LINES));
 });
+
+test('a read reads after the lines the relay pasted whose cursor mark is pending, for the same binding only', async () => {
+  const sql = await db();
+  const sent: number[] = [];
+  for (let k = 0; k < 5; k++) sent.push(Number((await sql`select cb.tell('B1@pc', ${`line ${k}`}, 'L1@pc') as id`)[0].id));
+  const read = async (pasted: any) => ids((await sql`select cb.inbox_ping('pc', 'p1', 0, null, 1, max_lines => 2, pasted => ${pasted === null ? null : sql.json(pasted)}) as i`)[0].i);
+  assert.deepEqual(await read({ upto: sent[1], actor: 'B1@pc', project: 'demo' }), sent.slice(2, 4));
+  assert.deepEqual(await read({ upto: sent[1], actor: 'L1@pc', project: 'demo' }), sent.slice(0, 2), 'another name: the row cursor');
+  assert.deepEqual(await read({ upto: sent[1], actor: 'B1@pc', project: 'other' }), sent.slice(0, 2), 'another project: the row cursor');
+  assert.deepEqual(await read(null), sent.slice(0, 2));
+  const [{ seen }] = await sql`select broadcast_seen as seen from cb.sessions where pane = 'p1'`;
+  assert.ok(Number(seen) < sent[0]!, 'a read moves no cursor');
+});

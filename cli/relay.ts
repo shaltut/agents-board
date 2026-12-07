@@ -682,7 +682,10 @@ async function check(repairReceipt = false) {
       const gen = bindGen, n = ++pings, sid = sessionNow();
       vouch.sent(n);
       lastSession = sid;
-      const i = await mark('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n, max_lines: INBOX_MAX_LINES });
+      // #6687: lines pasted whose cursor mark is still pending: the board reads after them, so a bounded read moves on
+      const floorUpto = Math.max(0, ...(receipt?.marks ?? []).filter((m) => m.fn === 'broadcast_seen').map((m) => Number(m.args.upto)));
+      const floor = floorUpto > 0 ? { upto: floorUpto, actor: receipt!.scope.actor, project: receipt!.scope.project } : null;
+      const i = await mark('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n, max_lines: INBOX_MAX_LINES, pasted: floor });
       requireSeat();
       seat.actor = i.actor ?? undefined;
       heard = true;
@@ -840,7 +843,9 @@ async function check(repairReceipt = false) {
         await call('relay_fault', { machine: M, pane: PANE, why: null }, board).catch(() => {});
       }
       await sendCode();
-      if (i.more === true) again = true; // #6687: the board left lines for the next read: read them now, not at the next poll
+      // #6687: the board left lines for the next read: read them now, not at the next poll. Only after a push: a read
+      // that pushed nothing (all of it pasted before) waits for the mark retry or the poll, never spins
+      if (i.more === true && push) again = true;
     } while (again && !restarting && !stopping);
     // said once: without this line a log whose last words are a failure reads as a relay that died there (#4942)
     if (failed && heard) {

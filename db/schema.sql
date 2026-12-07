@@ -2137,7 +2137,11 @@ $$;
 -- session: the agent session the relay serves (#4379; Claude: its session id), or null when its agent names none.
 -- max_lines (#6687): at most this many of the lines read from broadcast_seen (messages, broadcasts, huddle lines, bugs),
 -- the oldest; more: true when some were left for the next read. Null (an older relay): all of them.
-create function cb.inbox(machine text, pane text, after_event bigint default 0, session text default null, max_lines int default null)
+-- pasted: the relay's own receipt, {upto, actor, project}, of lines it pasted whose broadcast_seen mark the board has not
+-- taken yet (a rejected mark is retried later): read after upto, so the next batch is new lines, not the pasted ones again.
+-- Only for the same binding: another name or project reads from the row's cursor.
+create function cb.inbox(machine text, pane text, after_event bigint default 0, session text default null, max_lines int default null,
+                         pasted jsonb default null)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare m text := lower(trim(machine)); sid text := nullif(trim(session), ''); me text; proj text; seen bigint; myrepo text; ag text;
@@ -2175,6 +2179,9 @@ begin
   returning cb.sessions.actor, cb.sessions.project, cb.sessions.broadcast_seen, cb.sessions.agent, cb.sessions.hold_from, cb.sessions.hold_at
        into me, proj, seen, ag, hf, ha;
   myrepo := cb._repo(me);  -- once, not per event row (next_work)
+  if pasted ->> 'actor' = me and (pasted ->> 'project') is not distinct from proj and pasted ->> 'upto' ~ '^[0-9]{1,18}$' then
+    seen := greatest(seen, (pasted ->> 'upto')::bigint);
+  end if;
   r := jsonb_build_object(
     'actor', me,
     'project', proj, -- with actor: the binding the relay hands to cb (#3256)
@@ -9786,10 +9793,10 @@ drop function if exists cb.schema_check cascade;
 -- notice goes out after any cb_bind notice the read itself sent, and arrives after every change committed before the
 -- read: the relay keeps the binding it read once it hears its ping (cli/relay.ts bindNotice).
 create function cb.inbox_ping(machine text, pane text, after_event bigint default 0, session text default null, n bigint default 0,
-                               max_lines int default null)
+                               max_lines int default null, pasted jsonb default null)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare i jsonb := cb.inbox(machine, pane, after_event, session, max_lines);
+declare i jsonb := cb.inbox(machine, pane, after_event, session, max_lines, pasted);
 begin
   perform pg_notify('cb_bind', 'ping:' || trim(machine) || ':' || trim(pane) || '#' || n);
   return i;

@@ -1473,7 +1473,7 @@ test('a relay on a board without cb.inbox_ping says to deploy the board first, a
   await inbox.ready;
   let relay: ReturnType<typeof spawn> | undefined;
   try {
-    await sql`alter function cb.inbox_ping(text, text, bigint, text, bigint, int) rename to inbox_ping_later`; // inside: a failure here must not leave the fake inbox open, which keeps the run alive
+    await sql`alter function cb.inbox_ping(text, text, bigint, text, bigint, int, jsonb) rename to inbox_ping_later`; // inside: a failure here must not leave the fake inbox open, which keeps the run alive
     await sql`select cb.ask(project => 'demo', body => 'Old board?', reply_to => ${sql.json({ machine: M, pane })}, actor => 'W9')`;
     writeClaudeEndpoint(M, pane, { socket: path, token: 'tok', sessionId: 'S1' });
     relay = spawn('node', ['cli/relay.ts', '--child', '--pane', pane, '--agent', 'claude'], { stdio: 'ignore', env: seatEnv(null) });
@@ -1481,12 +1481,12 @@ test('a relay on a board without cb.inbox_ping says to deploy the board first, a
     await sql`select cb.answer('1', 'still served')`;
     assert.ok(await until(() => fs.existsSync(f.log) && /check failed: .*inbox_ping.*deploy the board first/.test(fs.readFileSync(f.log, 'utf8')), 8000), 'the log says what to do');
     assert.equal(inbox.got.length, 0);
-    await sql`alter function cb.inbox_ping_later(text, text, bigint, text, bigint, int) rename to inbox_ping`;
+    await sql`alter function cb.inbox_ping_later(text, text, bigint, text, bigint, int, jsonb) rename to inbox_ping`;
     assert.ok(await until(() => inbox.got.length > 0, 40_000), 'the answer reached the session'); // the next notice or the 30 s poll
     assert.match(inbox.got[0].message.content, /Q1.*still served/s);
   } finally {
-    const [{ left }] = await sql`select to_regprocedure('cb.inbox_ping_later(text,text,bigint,text,bigint,int)') is not null as left`;
-    if (left) await sql`alter function cb.inbox_ping_later(text, text, bigint, text, bigint, int) rename to inbox_ping`;
+    const [{ left }] = await sql`select to_regprocedure('cb.inbox_ping_later(text,text,bigint,text,bigint,int,jsonb)') is not null as left`;
+    if (left) await sql`alter function cb.inbox_ping_later(text, text, bigint, text, bigint, int, jsonb) rename to inbox_ping`;
     await inbox.close();
     await stopSeat(pane, relay);
   }
