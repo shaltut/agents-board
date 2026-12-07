@@ -51,7 +51,9 @@ test('#7065: builder can submit the reported commit and pull request with quoted
     "EOF",
     ")\" 2>&1 | rg '^https'",
   ].join('\n');
-  assert.deepEqual(run(shell(command), { ...SEAT, CB_PROTECTED_BRANCHES: 'main' }).out, {});
+  const builder = { ...SEAT, CB_PROTECTED_BRANCHES: 'main' };
+  assert.deepEqual(run(shell(command.replace("| rg '^https'", "| grep '^https'")), builder).out, {}, 'existing display filter');
+  assert.deepEqual(run(shell(command), builder).out, {}, 'reported display filter');
 });
 
 test('allow prints exactly {}; deny is {"decision":"deny","reason":...} and nothing else', () => {
