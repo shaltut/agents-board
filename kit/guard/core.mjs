@@ -6512,7 +6512,7 @@ function positionalCode(text, script = false, scope = null) {
       if (parts.some(([seg], k) => fed(k) && input.test(seg))) return ARG_CODE;
     }
   }
-  if (definition && script && scope === null) {
+  if (definition && (script || bashOnly) && scope === null) {
     const parts = helperParts(command);
     if (parts) {
       for (const [part, inside] of parts) {
