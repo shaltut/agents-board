@@ -1157,6 +1157,10 @@ ${body}`, json: pg };
       return { code: r.status ?? 1 };
     }
     case 'supervise': { // the supervisor daemon (node cli/supervise.ts), run in herdr tab `supervisor` on the PC
+      // #6949: only `start`, or a flag that reads (--dry-run) or acts once (--once) with no word, runs it: a bare or mistyped
+      // `cb supervise` used to start the daemon in the foreground of the seat that typed it and take the board's lease
+      if (!(args[0] === 'start' && args.length === 1) && !(args.length === 0 && (o['dry-run'] || o.once)))
+        throw new Error('usage: cb supervise start [--dry-run|--once]  (start runs the supervisor until it is stopped; --dry-run and --once also work without it). Details: cb help supervise');
       const flags = [...(o['dry-run'] ? ['--dry-run'] : []), ...(o.once ? ['--once'] : [])];
       return { code: await runDaemon(join(import.meta.dirname, 'supervise.ts'), flags) }; // #6356: it stays until the child has given the lease back
     }
