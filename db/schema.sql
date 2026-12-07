@@ -10454,13 +10454,21 @@ drop function if exists cb.project_close_on_merge cascade;
 
 -- The cards a PR is the work of: its head branch <prefix>/<card>, alone or then -word (one number: fix/4201-4205-x and
 -- dates name nothing), and each body line that is only "Fixes #<card>" or "Closes #<card>" (any case, a period allowed).
--- More than 3: none, as a PR naming many cards names none (#4334).
+-- A line between fence markers (``` or ~~~, a language tag allowed) is a pasted example, not a close (#6682). A leading
+-- zero is not a card id: Fixes #06644 and fix/06644-x name nothing, so they cannot close 6644. More than 3: none, as a
+-- PR naming many cards names none (#4334).
 create function cb._pr_own_cards(head text, body text) returns bigint[] language sql immutable as $$
+  with lines as (
+    select line, sum((line ~ '^[ \t]{0,3}(?:```|~~~)')::int) over (order by i) as depth
+      from regexp_split_to_table(replace(coalesce(body, ''), E'\r', ''), E'\n') with ordinality as t(line, i)
+  ), plain as (
+    select line from lines where depth % 2 = 0 and line !~ '^[ \t]{0,3}(?:```|~~~)'
+  )
   select case when count(*) between 1 and 3 then array_agg(n order by n) else '{}'::bigint[] end
     from (select distinct n::bigint as n from (
-      select (regexp_match(coalesce(head, ''), '^(?:fix|feat|chore|docs|test|refactor|perf|hotfix|ci|build|style|revert)/([0-9]{1,9})(?:-(?![0-9])|$)', 'i'))[1] as n
+      select (regexp_match(coalesce(head, ''), '^(?:fix|feat|chore|docs|test|refactor|perf|hotfix|ci|build|style|revert)/([1-9][0-9]{0,8})(?:-(?![0-9])|$)', 'i'))[1] as n
       union all
-      select m[1] from regexp_matches(coalesce(body, ''), '^[ \t]*(?:fixes|closes)[ \t]+#([0-9]{1,9})[ \t]*\.?[ \t\r]*$', 'gin') m
+      select (regexp_match(line, '^[ \t]*(?:fixes|closes)[ \t]+#([1-9][0-9]{0,8})[ \t]*\.?[ \t]*$', 'i'))[1] from plain
     ) x where n is not null) y
 $$;
 

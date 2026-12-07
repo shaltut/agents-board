@@ -66,12 +66,23 @@ test('_pr_own_cards: the branch <prefix>/<card>-word, or a body line that is onl
     [null, 'see #6566'], [null, 'card 6566'], [null, 'Card: 6566'], [null, 'Fixes #6566 and #6567'], [null, 'This fixes #6566'],
     [null, 'Fixes 6566'], [null, '- Fixes #6566'], [null, 'Fixes #'], [null, 'Fixes #1234567890'],
     [null, 'Fixes #1\nFixes #2\nFixes #3\nFixes #4'],  // more than 3 cards: none
+    // #6682: a Fixes line inside a fence is a pasted example; a leading zero is not a card id (06644 must not close 6644)
+    [null, '```md\nFixes #6644\n```'], [null, '~~~\nCloses #6644\n~~~'], [null, 'Fixes #06644'], ['fix/06644-x', ''],
   ] as [string | null, string][]) assert.deepEqual(await own(head, body), [], JSON.stringify([head, body]));
+  assert.deepEqual(await own(null, '```\nFixes #1\n```\nFixes #8'), [8], 'a Fixes line after the fence still counts');
   // GitHub's longest body (65,536 characters) of lines parses quickly
   const t0 = performance.now();
   assert.deepEqual(await own(null, '\n'.repeat(65_535) + 'x'), []);
   assert.deepEqual(await own(null, ' \n'.repeat(30_000) + 'Fixes #9'), [9]);
   assert.ok(performance.now() - t0 < 1000, `took ${Math.round(performance.now() - t0)} ms`);
+});
+
+test('#6682: a PR that only Fixes a card closes that card and makes no mirror card', async () => {
+  const { sql, watch, add } = await board();
+  const c = await add('the work');
+  await poll(fakeGh(() => [merged(50, { body: `Fixes #${c}` })]), watch);
+  assert.equal(await status(sql, c), 'done');
+  assert.deepEqual((await sql`select title from cb.tasks where created_by = 'github'`).map((t: any) => t.title), []);
 });
 
 test('the level: p2 by default (off | p2 | all); only Ahmed changes it, from the dashboard; the settings page shows it', async () => {
