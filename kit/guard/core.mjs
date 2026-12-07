@@ -7005,7 +7005,9 @@ function positionalCode(text, script = false, scope = null) {
   // An imported function or generated source carries its own code inside a data word.
   if (/\bBASH_FUNC_[^\s=]+%%=/.test(command)) return ARG_CODE;
   const generated = /(?:\bsource\b|(?:^|\s)\.)\s/i.test(command);
-  const definition = scope ?? (STAND_IN.test(command) || /\bfunction\b/i.test(command));
+  // A completed .NET method call has no function body. Its arguments still receive the ordinary role and stdin checks.
+  const definition = scope ?? (STAND_IN.test(command.includes(']::') ? command.replace(/\[[\w.]+\]::\w+\([ \t]*\)(?=[ \t]*(?:;|$))/g, ' ') : command)
+    || /\bfunction\b/i.test(command));
   if (!script && !generated && !definition) return null;
   const segments = [...command.matchAll(SEGMENT)];
   if (generated && (command.includes('|') || command.includes('<'))) {
