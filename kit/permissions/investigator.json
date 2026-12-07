@@ -115,6 +115,8 @@
       "Read(//**/.claude-board/keys/**)",
       "Read(//**/.pi/agent/**)",
       "Read(//**/.claude-board/pi-agent/**)",
+      "Read(//**/.grok/auth.json)",
+      "Read(//**/.grok/unified-install-secret)",
       "Read(//**/.env.ci)",
       "Read(//**/.env.uat)",
       "Read(//**/.env.sit)",
@@ -181,6 +183,9 @@
       "Edit(//**/Users/*/.config/opencode/**)",
       "Edit(//**/home/*/.config/opencode/**)",
       "Edit(//root/.config/opencode/**)",
+      "Edit(//**/.grok/**)",
+      "Edit(//**/.cursor/hooks.json)",
+      "Edit(//**/.cursor/mcp.json)",
       "Edit(//**/.agents/skill/**)",
       "Edit(//**/.agents/skills/**)"
     ],

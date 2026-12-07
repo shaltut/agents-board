@@ -58,7 +58,7 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'export "A=1" "B=2"', 'echo "$CB_ROLE"', 'env "FOO=1" ls',
     // PR 329 third check: a command end resets, an escaped quote does not end a string, a mention after another command is a mention
     'export A=1; echo "CB_ROLE=x"', 'export A=1 && echo "CB_ROLE=x"', 'export A=1 || echo "CB_ROLE=x"', 'export A=1\necho "CB_ROLE=x"', 'env | grep "CB_ROLE="',
-    'unset TMPX; printenv "CB_ROLE"', 'export A="x \\" y"; echo "CB_ROLE=x"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export A=$(a); echo "CB_ROLE=x"', 'n=$(env | grep -c CB_ROLE)', 'x=$(grep -c export a.sh; echo CB_ROLE)', 'x=$(unset -v FOO; echo CB_ROLE)', 'x=$(declare -p CB_ROLE)', 'x=$(typeset -p CB_ROLE)', 'declare -p CB_ROLE', 'typeset -p CB_ROLE', 'x="$(date)"; export A=1', 'export A="$(date)"; echo CB_ROLE', 'x=$(env | grep CB_ROLE; echo b)', 'x=$(export A=1; echo CB_ROLE)', 'x=$(unset A; echo "CB_ROLE")', 'x=`cb log 1 "unset CB_AGENT in a child"`', 'x=$(cb log 1 "unset CB_AGENT in a child")', 'x=$(cb log 1 \'export CB_ROLE=x is refused\')',
+    'unset TMPX; printenv "CB_ROLE"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export A=$(a); echo "CB_ROLE=x"', 'n=$(env | grep -c CB_ROLE)', 'x=$(grep -c export a.sh; echo CB_ROLE)', 'x=$(unset -v FOO; echo CB_ROLE)', 'x=$(declare -p CB_ROLE)', 'x=$(typeset -p CB_ROLE)', 'declare -p CB_ROLE', 'typeset -p CB_ROLE', 'x="$(date)"; export A=1', 'export A="$(date)"; echo CB_ROLE', 'x=$(env | grep CB_ROLE; echo b)', 'x=$(export A=1; echo CB_ROLE)', 'x=$(unset A; echo "CB_ROLE")', 'x=`cb log 1 "unset CB_AGENT in a child"`', 'x=$(cb log 1 "unset CB_AGENT in a child")', 'x=$(cb log 1 \'export CB_ROLE=x is refused\')',
     'export A=${#x}; echo "CB_ROLE=x"', 'x=$(case a in a) echo 1;; esac); echo "CB_ROLE=x"', 'x=$(echo "a b"; echo c); echo "CB_ROLE=x"', 'export A=1 `\nB=2 `\nC=3; echo "CB_ROLE=x"', 'Write-Host a `\n  b `\n  c; export D=1; echo "CB_ROLE=x"', 'export A `', 'echo a `\r\necho "CB_ROLE=x"', 'export A=$(case x in x) echo a;; esac); echo "CB_ROLE=x"', 'export <(a); echo "CB_ROLE=x"', 'export A=$(echo }); echo "CB_ROLE=x"', 'export A=${A:-a}; echo "CB_ROLE=x"; echo b',
     'export A=$(a # )\n); echo "CB_ROLE=x"', 'export A="$(echo "a; b")"; echo "CB_ROLE=x"', 'export A=`echo a`; echo "CB_ROLE=x"', 'export A=${A:-a}; echo "CB_ROLE=x"', 'export A=$((1|2)); echo "CB_ROLE=x"', 'export A=`a`; echo "CB_ROLE=x"', 'export A=1 | tee x; echo "CB_ROLE"', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
     'export "PATH=$PATH:/x"', 'f() { echo "CB_ROLE=lead"; }', 'grep "export CB_ROLE" notes.md',
@@ -66,6 +66,9 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
   for (const role of ['builder', 'lead']) {
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`),
       ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+    // #6951: \" is an escaped quote to bash only; PowerShell (and a line whose shell is not named) ends the string there
+    const bashOnly = 'export A="x \\" y"; echo "CB_ROLE=x"';
+    assert.equal((evaluate({ tool: 'shell', command: bashOnly, role, shell: 'bash', protectedBranches: ['main'] }) as { allow: boolean }).allow, true, bashOnly);
   }
 });
 

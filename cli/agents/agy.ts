@@ -9,7 +9,7 @@ import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { agyPreseed } from './trust.ts';
 import { join } from 'node:path';
 import { checkedEffort } from './effort.ts';
-import { refuseTooBig, sendInParts } from './herdr-prompt.ts';
+import { partResume, refuseTooBig, sendInParts } from './herdr-prompt.ts';
 
 const STATES = new Set<string>(['idle', 'working', 'blocked', 'done']);
 const CLAUDE_ALIASES = new Set(['opus', 'sonnet', 'haiku', 'fable']);
@@ -53,6 +53,7 @@ const ok = (r: { status: number | null; error?: unknown }) => r.status === 0 && 
 
 /** `run` is the herdr runner; a test passes a fake. */
 export function createAgyAdapter(run: Runner): AgentAdapter {
+  const resume = partResume(); // #6702: a retry after a failed part goes on from that part
   return {
     kind: 'agy',
     // No session hook can hand a relay anything (agy has no inbox socket), so the relay is started with the pane.
@@ -90,7 +91,7 @@ export function createAgyAdapter(run: Runner): AgentAdapter {
         const r = run(seat.herdr ?? null, ['agent', 'prompt', name, part], 30_000);
         refuseTooBig(r);
         if (!ok(r)) throw new Error(`herdr agent prompt failed: ${String(r.error?.message ?? r.stderr ?? r.stdout ?? '').trim().slice(0, 200)}`);
-      });
+      }, { state: resume, seat: seat.machine + '/' + name });
     },
 
     // `herdr agent get`: exit 0 running, agent_not_found gone, anything else unknown (counts as alive: never kill a healthy relay).

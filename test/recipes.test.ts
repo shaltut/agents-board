@@ -74,6 +74,15 @@ test('passIfNothingRan is a boolean, false unless given', () => {
   assert.throws(() => loadConfig(withRecipe({ passIfNothingRan: 'yes' })), /projects\.p\.recipes\.r\.passIfNothingRan: must be true or false/);
 });
 
+// #6588: whether skipped cases pass a test job: pass (default), warn (passed, the summary leads with them) or fail
+test('skips is pass, warn or fail, pass unless given', () => {
+  const base = JSON.parse(cfgWith({ steps: [['a']] }));
+  const withRecipe = (r: object) => { const c = structuredClone(base); Object.assign(c.projects.p.recipes.r, r); return JSON.stringify(c); };
+  assert.equal(loadConfig(withRecipe({})).projects.p!.repos.main!.recipes.r!.skips, 'pass');
+  for (const v of ['pass', 'warn', 'fail']) assert.equal(loadConfig(withRecipe({ skips: v })).projects.p!.repos.main!.recipes.r!.skips, v);
+  for (const v of ['Fail', true, '']) assert.throws(() => loadConfig(withRecipe({ skips: v })), /projects\.p\.recipes\.r\.skips: must be "pass", "warn" or "fail"/);
+});
+
 test('checkParams refuses flag- and path-shaped values and the pattern', () => {
   const test_ = example().projects.iris!.repos.main!.recipes.test!;
   const bad = (files: string[]) => checkParams(test_, { app: ['claims-api'], files });

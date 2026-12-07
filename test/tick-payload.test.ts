@@ -127,3 +127,21 @@ test('tick merged: a card of a merged PR is left out unless it is still open; ve
   assert.deepEqual(await tick([]), all);
   assert.deepEqual(await tick(['acme/app#30', 'acme/app#31']), { ids: [3, 4, 5, 7, 8], verdicts: [32] });
 });
+
+// #6739: tick's unreviewed list called cb._has_reviewer for every card in review, each a scan of the project's cards (4 of
+// tick's 6 s at board size); it reads cb._reviewed_ids once, which the test above holds to the same answer
+test('tick lists unreviewed cards without a per-card cb._has_reviewer scan', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('demo')`;
+  for (const [title, pr] of [['fix A', 201], ['fix B', 202], ['Review #2', null]] as const)
+    await sql`select cb.task_add(project => 'demo', title => ${title}, status => 'review', assignee => 'W7@m',
+                                 links => ${sql.json(pr ? { pr: URL + pr } : {})}, actor => 'W7@m')`;
+  const [r] = await sql.begin(async (tx: any) => {
+    await tx`set local track_functions = 'all'`;
+    const [{ t }] = await tx`select cb.tick('demo', 'orch@test') as t`;
+    const [{ n }] = await tx`select coalesce(pg_stat_get_xact_function_calls('cb._has_reviewer(cb.tasks)'::regprocedure), 0)::int as n`;
+    return [{ ids: t.unreviewed.map((x: any) => Number(x.id)), n }];
+  });
+  assert.deepEqual(r.ids, [1], 'card 2 has its review card, card 3 is one');
+  assert.equal(r.n, 0, 'cb._has_reviewer calls');
+});
