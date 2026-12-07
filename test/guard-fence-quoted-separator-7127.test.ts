@@ -32,6 +32,19 @@ test('#7127: the shapes of the card, for every role that can run a shell', () =>
   }
 });
 
+test('#7127: an escaped quote before the separator does not end the holding, with bash named or no shell named (R2 at 383c021e)', () => {
+  for (const shell of [undefined, 'bash']) {
+    for (const c of [String.raw`echo k | tee "a\"" x\;y ~/.bashrc`, String.raw`tee "a\"b" "c;d" ~/.bashrc`, String.raw`tee x\;y "a\"" ~/.bashrc`,
+      String.raw`sed "\$a k;x" -i ~/.bashrc`, 'tee "$(echo)a;b" ~/.bashrc', String.raw`bash -c "echo a"; tee x\;y ~/.bashrc`, `bash -c "a"; sed '$a x;y' -i ~/.bashrc`]) {
+      assert.equal(verdict(c, 'builder', { shell }), false, `${shell}: ${c}`);
+    }
+    // the pinned #5086 rows, read in each shell's way
+    for (const c of [String.raw`python -c "print(\"(\"); print('opencode.json'); open('/tmp/o','w')"`, 'bash -c "cp a b; cat .claude/settings.json"', 'echo "$(cp a b; cat opencode.json)"']) {
+      assert.equal(verdict(c, 'builder', { shell }), true, `${shell}: ${c}`);
+    }
+  }
+});
+
 test('#7127: the same separators in the PowerShell reading', () => {
   for (const c of [String.raw`Set-Content -Path $HOME\.claude\settings.json -Value "a;b"`, String.raw`Add-Content $PROFILE "a;b"`, String.raw`Set-Content "a;b" $PROFILE`]) {
     assert.equal(verdict(c, 'builder', { shell: 'powershell' }), false, c);
