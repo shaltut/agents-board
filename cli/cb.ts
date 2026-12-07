@@ -39,6 +39,7 @@ import { cardBlock, formatPassReport, resumeText } from './resume-text.ts';
 import { help, unknownHelp, unknownCommand, COMMANDS, flagsOf, backWhy, reaskHint, flat, namesCommand } from './help.ts';
 import { doctorCmd } from './doctor.ts';
 import { worktreeCmd } from './worktree.ts';
+import { hostDetail, hostLine } from './host.ts';
 import { startedAs } from './started-as.ts';
 import { needAddress, updateCheck } from './update.ts';
 import { askSchema, install, rollback } from './update-install.ts';
@@ -727,7 +728,15 @@ async function run(): Promise<unknown> {
         return [head, ...deaf, ...(drift ? [drift] : []),...(r.doing.length ? r.doing.map((t: any) => `  #${t.id} ${t.title} [${t.part ? `part ${t.part}: ` : ''}${t.status}]`) : ['  (nothing in progress)'])].join('\n');
       });
       const quiet = rows.length - open.length;
+      // #6867: the health of the machines these seats run on, above them (an older board has no readings: none shown)
+      const on = new Set(open.map((r: any) => r.machine));
+      const hosts = ((await call('hosts_list', {}).catch(() => [])) as any[]).filter((h) => on.has(h.machine)).map(hostLine);
+      if (hosts.length) out.unshift(hosts.join('\n'));
       return { out: (out.join('\n') || 'no sessions') + (quiet ? `\n(${quiet} quiet sessions hidden: no relay, nothing open)` : ''), json: rows };
+    }
+    case 'hosts': { // #6867
+      const hosts: any[] = await call('hosts_list', {});
+      return { out: hosts.map(hostDetail).join('\n') || 'no host readings yet: each relay sends one every 5 minutes', json: hosts };
     }
     case 'session': {
       need(1, 'session <name>   e.g. cb session W6@macbook');
@@ -1310,7 +1319,7 @@ ${body}`, json: pg };
       return await tick(project, actor);
     }
     case 'verdict':
-      need(2, 'verdict GO|NO-GO|PASS|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]  |  cb verdict withdraw <id>   e.g. cb verdict GO 433 --sha <full head sha> -t 6643');
+      need(2, 'verdict GO|NO-GO|PASS|FAIL|LEAD|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]  |  cb verdict withdraw <id>   e.g. cb verdict GO 433 --sha <full head sha> -t 6643');
       return await verdictCmd(args[0], args[1], o, sessionProject, actor);
     case 'verdicts':
       need(1, 'verdicts <pr> [-t <card>] [--repo <owner/name>]   e.g. cb verdicts 433');
