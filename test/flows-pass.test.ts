@@ -76,3 +76,18 @@ test('named approval protects the page and follows both answers', async () => {
     assert.deepEqual({ ...(await sql`select stage, assignee from cb.tasks where id = ${id}`)[0] }, { stage: target, assignee: holder });
   }
 });
+
+test('successive approval steps each require their own owner answer', async () => {
+  const sql = await setup([step('spec', 'page', 'build'), step('first', 'approve', null), step('second', 'approve', null), step('make', 'change', 'build')]);
+  const id = await card(sql, 'spec', 'B1@mac');
+  await sql`select cb.page_set('plan', task => ${String(id)}, actor => 'B1@mac')`;
+  assert.equal(await pass(sql, id, 'B1@mac'), 'first');
+  for (const next of ['second', 'make']) {
+    const open = await sql`select id, page_version from cb.questions where approval_for = ${id} and status = 'open'`;
+    assert.equal(open.length, 1);
+    assert.equal(open[0].page_version, 1);
+    await sql`select cb.answer(${String(open[0].id)}, 'Approve', 'ahmed')`;
+    assert.equal((await sql`select stage from cb.tasks where id = ${id}`)[0].stage, next);
+  }
+  assert.equal((await sql`select id from cb.questions where approval_for = ${id} and status = 'delivered'`).length, 2);
+});
