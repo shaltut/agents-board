@@ -68,3 +68,23 @@ test('#7021: a remote command, or ssh that does not run stdin, stays as it was',
   }
   assert.deepEqual(differ, []);
 });
+
+// R3 speed read: the behaviour tests do not grow the input. Twice the words must stay well under twice a quadratic.
+test('#7021: a long pipe into ssh grows in linear time', () => {
+  const cases: [string, (k: number) => string][] = [
+    ['words piped to ssh', (k) => 'echo ' + 'x '.repeat(16000 * k) + '| ssh host'],
+    ['segments piped to ssh', (k) => 'true; '.repeat(8000 * k) + 'echo x | ssh host'],
+    ['ssh options before the host', (k) => 'echo x | ssh ' + '-o BatchMode=yes '.repeat(8000 * k) + 'host'],
+  ];
+  const time = (command: string) => {
+    const from = performance.now();
+    ask(command);
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    const t1 = time(make(1)), t2 = time(make(2));
+    if (t2 >= 2000 || (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2)) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+});
