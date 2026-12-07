@@ -34,7 +34,7 @@ const agentFiles = (agents = []) => agents.map((a) => {
   if (!Object.hasOwn(AGENT_SHIMS, a)) throw new Error(`unknown agent "${a}" (known: ${Object.keys(AGENT_SHIMS).join(', ')})`);
   return AGENT_SHIMS[a];
 });
-const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK'];
+const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_CAPS', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK'];
 const DANGER = 'Blocked dangerous command: ';
 const BUILDER = 'Blocked by role (builder): ';
 const PROBES = [

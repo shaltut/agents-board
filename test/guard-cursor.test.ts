@@ -11,7 +11,7 @@ import { HANDLED_TOOLS, deny, parseCursorInput, runCursorShim } from '../kit/gua
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
 const SHIM = join(GUARD, 'shim-cursor.mjs');
-const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK'];
+const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_CAPS', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK'];
 function cleanEnv(extra: Record<string, string> = {}) {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const k of Object.keys(env)) if (CB_ENV.includes(k.toUpperCase())) delete env[k];
@@ -205,4 +205,13 @@ test('delete_file: target_file is its target: an ordinary file passes, a secret 
     assert.match(reason(run(call('delete_file', { target_file: f }), SEAT).out) ?? '', /^Blocked by role \(builder\): /, f);
   }
   assert.match(reason(run(call('delete_file', {}), SEAT).out) ?? '', /^Blocked: guard could not read the edit's target path/);
+});
+
+// #6854 (PR 509, R2 on 439): the guard judges a seat by its capabilities, CB_CAPS in the pane's env. A role that is not built
+// in has no table to fall back on: without CB_CAPS every tool is blocked, and the shim must pass the variable on
+test('a role that is not built in is judged by CB_CAPS, which the shim passes to the guard', () => {
+  const seat = (caps?: string) => ({ CB_ROLE: 'scribe', CB_AGENT: 'cursor', ...(caps === undefined ? {} : { CB_CAPS: caps }) });
+  assert.equal(run(shell('git commit -m x'), seat('build,write')).stdout, '{}');
+  assert.match(reason(run(shell('git commit -m x'), seat('none')).out) ?? '', /^Blocked by role \(scribe\)/);
+  assert.match(reason(run(shell('git commit -m x'), seat()).out) ?? '', /^Blocked: unknown CB_ROLE "scribe".*no CB_CAPS/);
 });

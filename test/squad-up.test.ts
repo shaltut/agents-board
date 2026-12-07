@@ -5,6 +5,7 @@ import { SILENT_MS, TICK_MS } from '../cli/supervise.ts';
 import { squadShow } from '../cli/squad-show.ts';
 import { ADAPTERS, AGENT_KINDS } from '../cli/agents/index.ts';
 import { help } from '../cli/help.ts';
+import { capsEnv } from '../cli/roles.ts';
 import { readFileSync } from 'node:fs';
 import { opencodeEnv } from '../cli/agents/opencode.ts';
 import { NO_RELAY_FIX } from '../cli/tick.ts';
@@ -106,7 +107,7 @@ test('orch@<machine> leading another project: this project\'s lead starts as <pr
   assert.deepEqual(was, { name: 'demo-orch@shaltoot', role: 'lead', repo: 'main', model: 'opus', machine: 'shaltoot', herdr: null,
     cwd: '/Users/me/Work/demo', settings: 'C:/b/kit/permissions/lead.json',
     prompt: 'cb iam demo-orch@shaltoot demo --role lead --model opus --effort default, then cb role lead, then cb next' });
-  assert.deepEqual({ seatKey, agent, board, env }, { seatKey: '1', agent: 'claude', board: 'C:/b', env: { CB_ROLE: 'lead', CB_AGENT: 'claude' } });
+  assert.deepEqual({ seatKey, agent, board, env }, { seatKey: '1', agent: 'claude', board: 'C:/b', env: { CB_ROLE: 'lead', CB_CAPS: 'lead,merge,write', CB_AGENT: 'claude' } });
   // the next run: the alternate lead is live in demo, skipped as live like any squad name
   const again = planSquad('demo', squad, [{ actor: 'orch@shaltoot', machine: 'shaltoot', project: 'other', role: 'lead' },
     { actor: 'demo-orch@shaltoot', machine: 'shaltoot', project: 'demo', role: 'lead' }], {});
@@ -299,12 +300,12 @@ test('squad up: a quiet lead: no lead started, one line names it and how to fix 
   const quietRow = (min: number) => ({ actor: 'QO@shaltoot', project: 'demo', live: false, machine: 'shaltoot', role: 'lead', last_seen: ago(min) });
   const f = fake((c) => (c.args[1] === 'get' ? GONE : undefined));
   const out = await squadUp('demo', true, callFn([...rows([['orch@shaltoot', 'other', true, 'lead']]), quietRow(10)]), f.run);
-  assert.match(out, /^skip lead: QO@shaltoot leads demo but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_AGENT=claude', or cb iam <name> demo --role lead$/m);
+  assert.match(out, /^skip lead: QO@shaltoot leads demo but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write' --env 'CB_AGENT=claude', or cb iam <name> demo --role lead$/m);
   assert.doesNotMatch(out, /start \S*orch/);
   assert.ok(!f.calls.some((c) => c.args[1] === 'get' && /orch/.test(c.args[2]!)));
   // squad up never starts it, so never gives it the protected list: the line says how (#3746)
   const prot = await squadUp('demo', true, async (fn: string) => (fn === 'squad_get' ? { ...squad, protected: ['development', 'releases/*'] } : [quietRow(10)]), fake(() => GONE).run);
-  assert.match(prot, /^skip lead: QO@shaltoot leads demo but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_AGENT=claude' --env 'CB_PROTECTED_BRANCHES=development,releases\/\*', or cb iam <name> demo --role lead$/m);
+  assert.match(prot, /^skip lead: QO@shaltoot leads demo but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write' --env 'CB_AGENT=claude' --env 'CB_PROTECTED_BRANCHES=development,releases\/\*', or cb iam <name> demo --role lead$/m);
   assert.match(await squadUp('demo', true, callFn([quietRow(125)]), fake(() => GONE).run), /\(last seen 2h 5m ago\)/);
   // #3779: the board's clock ahead of this one: never "last seen -3 min ago"
   assert.match(await squadUp('demo', true, callFn([quietRow(-3)]), fake(() => GONE).run), /\(last seen 0 min ago\)/);
@@ -423,7 +424,7 @@ test('repos: one name per repo, folders from the repo paths', () => {
 // the iris squad as saved today (no repos): captured from wantList and launchFor on the base commit (3d2e210)
 const IRIS: any = {"areas":["claims","preauth","fwa","kb","platform"],"roles":{"qa":{"count":1,"model":"sonnet","machine":"macbook"},"lead":{"count":1,"model":"opus","machine":"shaltoot"},"owner":{"model":"opus","machine":"shaltoot"},"builder":{"count":3,"model":"sonnet","machine":"macbook"},"reviewer":{"count":2,"model":"opus","machine":"macbook"},"architect":{"count":1,"model":"opus","machine":"shaltoot"},"investigator":{"count":1,"model":"opus","machine":"macbook"}},"machines":{"macbook":{"repo":"/Users/me/work/acme/widgets","board":"/Users/me/work/claude-board","herdr":"macbook"},"shaltoot":{"repo":"C:/work/acme/widgets","board":"C:/work/claude-board","herdr":null}},"supervise":true};
 const IRIS_WANT = [{"name":"orch@shaltoot","role":"lead"},{"name":"iris-A1@shaltoot","role":"architect"},{"name":"iris-O-claims@shaltoot","role":"owner","area":"claims"},{"name":"iris-O-preauth@shaltoot","role":"owner","area":"preauth"},{"name":"iris-O-fwa@shaltoot","role":"owner","area":"fwa"},{"name":"iris-O-kb@shaltoot","role":"owner","area":"kb"},{"name":"iris-O-platform@shaltoot","role":"owner","area":"platform"},{"name":"iris-B1@macbook","role":"builder"},{"name":"iris-B2@macbook","role":"builder"},{"name":"iris-B3@macbook","role":"builder"},{"name":"iris-R1@macbook","role":"reviewer"},{"name":"iris-R2@macbook","role":"reviewer"},{"name":"iris-Q1@macbook","role":"qa"},{"name":"iris-I1@macbook","role":"investigator"}];
-const IRIS_LAUNCH = [{"name":"orch@shaltoot","role":"lead","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/lead.json","prompt":"cb iam orch@shaltoot iris --role lead --model opus --effort default, then cb role lead, then cb next"},{"name":"iris-A1@shaltoot","role":"architect","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/architect.json","prompt":"cb iam iris-A1@shaltoot iris --role architect --model opus --effort default, then cb role architect, then cb next"},{"name":"iris-O-claims@shaltoot","role":"owner","area":"claims","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/owner.json","prompt":"cb iam iris-O-claims@shaltoot iris --role owner --area claims --model opus --effort default, then cb role owner, then cb next"},{"name":"iris-O-preauth@shaltoot","role":"owner","area":"preauth","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/owner.json","prompt":"cb iam iris-O-preauth@shaltoot iris --role owner --area preauth --model opus --effort default, then cb role owner, then cb next"},{"name":"iris-O-fwa@shaltoot","role":"owner","area":"fwa","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/owner.json","prompt":"cb iam iris-O-fwa@shaltoot iris --role owner --area fwa --model opus --effort default, then cb role owner, then cb next"},{"name":"iris-O-kb@shaltoot","role":"owner","area":"kb","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/owner.json","prompt":"cb iam iris-O-kb@shaltoot iris --role owner --area kb --model opus --effort default, then cb role owner, then cb next"},{"name":"iris-O-platform@shaltoot","role":"owner","area":"platform","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/owner.json","prompt":"cb iam iris-O-platform@shaltoot iris --role owner --area platform --model opus --effort default, then cb role owner, then cb next"},{"name":"iris-B1@macbook","role":"builder","model":"sonnet","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-B1@macbook iris --role builder --model sonnet --effort default, then cb role builder, then cb next"},{"name":"iris-B2@macbook","role":"builder","model":"sonnet","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-B2@macbook iris --role builder --model sonnet --effort default, then cb role builder, then cb next"},{"name":"iris-B3@macbook","role":"builder","model":"sonnet","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-B3@macbook iris --role builder --model sonnet --effort default, then cb role builder, then cb next"},{"name":"iris-R1@macbook","role":"reviewer","model":"opus","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/reviewer.json","prompt":"cb iam iris-R1@macbook iris --role reviewer --model opus --effort default, then cb role reviewer, then cb next"},{"name":"iris-R2@macbook","role":"reviewer","model":"opus","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/reviewer.json","prompt":"cb iam iris-R2@macbook iris --role reviewer --model opus --effort default, then cb role reviewer, then cb next"},{"name":"iris-Q1@macbook","role":"qa","model":"sonnet","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/qa.json","prompt":"cb iam iris-Q1@macbook iris --role qa --model sonnet --effort default, then cb role qa, then cb next"},{"name":"iris-I1@macbook","role":"investigator","model":"opus","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/investigator.json","prompt":"cb iam iris-I1@macbook iris --role investigator --model opus --effort default, then cb role investigator, then cb next"}];
+const IRIS_LAUNCH = [{"name":"orch@shaltoot","role":"lead","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/lead.json","prompt":"cb iam orch@shaltoot iris --role lead --model opus --effort default, then cb role lead, then cb next"},{"name":"iris-A1@shaltoot","role":"architect","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-A1@shaltoot iris --role architect --model opus --effort default, then cb role architect, then cb next"},{"name":"iris-O-claims@shaltoot","role":"owner","area":"claims","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-O-claims@shaltoot iris --role owner --area claims --model opus --effort default, then cb role owner, then cb next"},{"name":"iris-O-preauth@shaltoot","role":"owner","area":"preauth","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-O-preauth@shaltoot iris --role owner --area preauth --model opus --effort default, then cb role owner, then cb next"},{"name":"iris-O-fwa@shaltoot","role":"owner","area":"fwa","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-O-fwa@shaltoot iris --role owner --area fwa --model opus --effort default, then cb role owner, then cb next"},{"name":"iris-O-kb@shaltoot","role":"owner","area":"kb","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-O-kb@shaltoot iris --role owner --area kb --model opus --effort default, then cb role owner, then cb next"},{"name":"iris-O-platform@shaltoot","role":"owner","area":"platform","model":"opus","machine":"shaltoot","herdr":null,"cwd":"C:/work/acme/widgets","settings":"C:/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-O-platform@shaltoot iris --role owner --area platform --model opus --effort default, then cb role owner, then cb next"},{"name":"iris-B1@macbook","role":"builder","model":"sonnet","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-B1@macbook iris --role builder --model sonnet --effort default, then cb role builder, then cb next"},{"name":"iris-B2@macbook","role":"builder","model":"sonnet","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-B2@macbook iris --role builder --model sonnet --effort default, then cb role builder, then cb next"},{"name":"iris-B3@macbook","role":"builder","model":"sonnet","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/builder.json","prompt":"cb iam iris-B3@macbook iris --role builder --model sonnet --effort default, then cb role builder, then cb next"},{"name":"iris-R1@macbook","role":"reviewer","model":"opus","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/reviewer.json","prompt":"cb iam iris-R1@macbook iris --role reviewer --model opus --effort default, then cb role reviewer, then cb next"},{"name":"iris-R2@macbook","role":"reviewer","model":"opus","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/reviewer.json","prompt":"cb iam iris-R2@macbook iris --role reviewer --model opus --effort default, then cb role reviewer, then cb next"},{"name":"iris-Q1@macbook","role":"qa","model":"sonnet","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/reviewer.json","prompt":"cb iam iris-Q1@macbook iris --role qa --model sonnet --effort default, then cb role qa, then cb next"},{"name":"iris-I1@macbook","role":"investigator","model":"opus","machine":"macbook","herdr":"macbook","cwd":"/Users/me/work/acme/widgets","settings":"/Users/me/work/claude-board/kit/permissions/reviewer.json","prompt":"cb iam iris-I1@macbook iris --role investigator --model opus --effort default, then cb role investigator, then cb next"}];
 const IRIS_RESUME = ["cb iam orch@shaltoot iris --role lead --model opus --effort default, then cb role lead, then cb resume","cb iam iris-A1@shaltoot iris --role architect --model opus --effort default, then cb role architect, then cb resume","cb iam iris-O-claims@shaltoot iris --role owner --area claims --model opus --effort default, then cb role owner, then cb resume","cb iam iris-O-preauth@shaltoot iris --role owner --area preauth --model opus --effort default, then cb role owner, then cb resume","cb iam iris-O-fwa@shaltoot iris --role owner --area fwa --model opus --effort default, then cb role owner, then cb resume","cb iam iris-O-kb@shaltoot iris --role owner --area kb --model opus --effort default, then cb role owner, then cb resume","cb iam iris-O-platform@shaltoot iris --role owner --area platform --model opus --effort default, then cb role owner, then cb resume","cb iam iris-B1@macbook iris --role builder --model sonnet --effort default, then cb role builder, then cb resume","cb iam iris-B2@macbook iris --role builder --model sonnet --effort default, then cb role builder, then cb resume","cb iam iris-B3@macbook iris --role builder --model sonnet --effort default, then cb role builder, then cb resume","cb iam iris-R1@macbook iris --role reviewer --model opus --effort default, then cb role reviewer, then cb resume","cb iam iris-R2@macbook iris --role reviewer --model opus --effort default, then cb role reviewer, then cb resume","cb iam iris-Q1@macbook iris --role qa --model sonnet --effort default, then cb role qa, then cb resume","cb iam iris-I1@macbook iris --role investigator --model opus --effort default, then cb role investigator, then cb resume"];
 
 test('no repos: names, folders and prompts exactly as before', () => {
@@ -435,12 +436,13 @@ test('no repos: names, folders and prompts exactly as before', () => {
   assert.deepEqual(w.map((x) => x.seatKey), ['1', '1', 'claims', 'preauth', 'fwa', 'kb', 'platform', '1', '2', '3', '1', '2', '1', '1']);
   const ls = w.map((x) => launchFor('iris', IRIS, x));
   assert.ok(ls.every((x) => x.repo === 'main'));
-  // the snapshot stays byte for byte; the agent-neutral fields (#4002) are checked on their own
+  // the snapshot stays byte for byte, but the settings file, picked by capability since #6854 (a file with the same bytes);
+  // the agent-neutral fields (#4002) are checked on their own
   assert.deepEqual(ls.map(({ repo, seatKey, agent, board, env, ...x }) => x), IRIS_LAUNCH);
   for (const l of ls) {
     assert.equal(l.agent, 'claude', l.name);
     assert.equal(l.board, IRIS.machines[l.machine].board, l.name);
-    assert.deepEqual(l.env, { CB_ROLE: l.role, CB_AGENT: 'claude' }, l.name);
+    assert.deepEqual(l.env, { CB_ROLE: l.role, CB_CAPS: capsEnv(l.role), CB_AGENT: 'claude' }, l.name);
   }
   assert.deepEqual(w.map((x) => launchFor('iris', IRIS, x, 'resume').prompt), IRIS_RESUME);
 });
@@ -797,20 +799,20 @@ function launchFour(s: any) {
 }
 
 // every pane also gets its session's role and agent (#4002), in launchFour's order: B1, B2, R1, the lead
-const ROLE_ENV = ['builder', 'builder', 'reviewer', 'lead'].map((r) => ['--env', `CB_ROLE=${r}`, '--env', 'CB_AGENT=claude']);
+const ROLE_ENV = ['builder', 'builder', 'reviewer', 'lead'].map((r) => ['--env', `CB_ROLE=${r}`, '--env', `CB_CAPS=${capsEnv(r)}`, '--env', 'CB_AGENT=claude']);
 
 test('protected branches: tab create, pane split and workspace create each carry --env CB_PROTECTED_BRANCHES (#3746)', () => {
   const { f, launch } = launchFour({ ...wsSquad, protected: ['development', 'releases/*'] });
-  assert.deepEqual(launch('demo-B1@macbook').env, { CB_ROLE: 'builder', CB_AGENT: 'claude', CB_PROTECTED_BRANCHES: 'development,releases/*' });
-  f.calls.filter(paneMaker).forEach((c, i) => assert.deepEqual(c.args.slice(-6), [...ROLE_ENV[i]!, ...ENV], c.args.join(' ')));
+  assert.deepEqual(launch('demo-B1@macbook').env, { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'claude', CB_PROTECTED_BRANCHES: 'development,releases/*' });
+  f.calls.filter(paneMaker).forEach((c, i) => assert.deepEqual(c.args.slice(-8), [...ROLE_ENV[i]!, ...ENV], c.args.join(' ')));
   assert.ok(f.calls.filter((c) => !paneMaker(c)).every((c) => !c.args.includes('--env')), 'only the calls that make a pane');
 });
 
 test('protected branches: a squad without them, or with an empty list, passes no CB_PROTECTED_BRANCHES; CB_ROLE and CB_AGENT always (#3746, #4002)', () => {
   for (const s of [wsSquad, { ...wsSquad, protected: [] }]) {
     const { f, launch } = launchFour(s);
-    assert.deepEqual(launch('demo-B1@macbook').env, { CB_ROLE: 'builder', CB_AGENT: 'claude' });
-    f.calls.filter(paneMaker).forEach((c, i) => assert.deepEqual(c.args.slice(-4), ROLE_ENV[i], c.args.join(' ')));
+    assert.deepEqual(launch('demo-B1@macbook').env, { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'claude' });
+    f.calls.filter(paneMaker).forEach((c, i) => assert.deepEqual(c.args.slice(-6), ROLE_ENV[i], c.args.join(' ')));
     assert.ok(f.calls.every((c) => !c.args.some((a) => a.startsWith('CB_PROTECTED_BRANCHES'))));
     assert.ok(f.calls.filter((c) => !paneMaker(c)).every((c) => !c.args.includes('--env')), 'only the calls that make a pane');
   }
@@ -833,7 +835,7 @@ test('launchFor sets CB_ROLE and CB_AGENT and defaults missing agent to claude',
   for (const w of wantList('demo', squad)) {
     const l = launchFor('demo', squad, w);
     assert.equal(l.agent, 'claude', w.name);
-    assert.deepEqual(l.env, { CB_ROLE: w.role, CB_AGENT: 'claude' }, w.name);
+    assert.deepEqual(l.env, { CB_ROLE: w.role, CB_CAPS: capsEnv(w.role), CB_AGENT: 'claude' }, w.name);
     assert.equal(l.board, squad.machines[l.machine as 'shaltoot' | 'macbook'].board, w.name);
     assert.ok(!l.prompt.includes('--agent'), l.prompt);
     assert.ok(!('fallback' in l), w.name);
@@ -863,7 +865,7 @@ test('seatSpec resolves per-seat overrides and non-Claude prompt includes --agen
   assert.equal(b3.agent, 'codex');
   assert.equal(b3.model, 'gpt-6.1-sol');
   assert.deepEqual(b3.fallback, [{ agent: 'opencode', model: 'anthropic/claude-opus-5-5' }]);
-  assert.deepEqual(b3.env, { CB_ROLE: 'builder', CB_AGENT: 'codex' });
+  assert.deepEqual(b3.env, { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'codex' });
   assert.equal(b3.prompt, 'cb iam demo-B3@macbook demo --role builder --model gpt-6.1-sol --effort default --agent codex, then cb role builder, then cb next');
   // a Claude seat's override changes its model only: the prompt has no --agent
   assert.equal(launchFor('demo', MIXED, mixedWant('demo-B2@macbook'), 'resume').prompt, 'cb iam demo-B2@macbook demo --role builder --model opus --effort default, then cb role builder, then cb resume');
@@ -906,15 +908,15 @@ test('launchFor (#4429): a non-claude seat carries the launching machine\'s CB_M
   const prot = { ...MIXED, protected: ['main'] };
   // injected env: forwarded as mcpGateOk reads it (trimmed, lowercased), before CB_PROTECTED_BRANCHES, which stays last
   assert.deepEqual(launchFor('demo', prot, b3, 'next', { CB_MCP_GATE_OK: ' Codex, agy ' }).env,
-    { CB_ROLE: 'builder', CB_AGENT: 'codex', CB_MCP_GATE_OK: 'codex,agy', CB_PROTECTED_BRANCHES: 'main' });
+    { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'codex', CB_MCP_GATE_OK: 'codex,agy', CB_PROTECTED_BRANCHES: 'main' });
   assert.deepEqual(Object.keys(launchFor('demo', prot, b3, 'next', { CB_MCP_GATE_OK: 'codex' }).env).at(-1), 'CB_PROTECTED_BRANCHES');
   assert.equal(launchFor('demo', MIXED, agy, 'next', { CB_MCP_GATE_OK: 'agy' }).env.CB_MCP_GATE_OK, 'agy');
   // agent names only: the restart hint single-quotes the value, so a quote or a command never travels
   assert.equal(launchFor('demo', MIXED, b3, 'next', { CB_MCP_GATE_OK: "codex,it's; rm -rf ~" }).env.CB_MCP_GATE_OK, 'codex');
   // never a default: unset, empty, only commas or no agent name give no key
-  for (const env of [{}, { CB_MCP_GATE_OK: '' }, { CB_MCP_GATE_OK: ' , ' }, { CB_MCP_GATE_OK: "it's; rm -rf ~,grok" }]) assert.deepEqual(launchFor('demo', MIXED, b3, 'next', env).env, { CB_ROLE: 'builder', CB_AGENT: 'codex' });
+  for (const env of [{}, { CB_MCP_GATE_OK: '' }, { CB_MCP_GATE_OK: ' , ' }, { CB_MCP_GATE_OK: "it's; rm -rf ~,grok" }]) assert.deepEqual(launchFor('demo', MIXED, b3, 'next', env).env, { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'codex' });
   // a Claude seat: claude has no MCP gate, its launch stays byte-identical
-  assert.deepEqual(launchFor('demo', MIXED, b1, 'next', { CB_MCP_GATE_OK: 'codex' }).env, { CB_ROLE: 'builder', CB_AGENT: 'claude' });
+  assert.deepEqual(launchFor('demo', MIXED, b1, 'next', { CB_MCP_GATE_OK: 'codex' }).env, { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'claude' });
   // squad up (planSquad) and the supervisor (supervise-plan) pass no env: this process's is read, so the PC's or the Mac's
   // value rides on the herdr --env of a local or a --machine launch alike
   process.env.CB_MCP_GATE_OK = 'codex';
@@ -931,7 +933,7 @@ test('launchFor (#4429): a non-claude seat carries the launching machine\'s CB_M
     const lead = { ...squad, roles: { ...squad.roles, lead: { ...squad.roles.lead, agent: 'codex' } } };
     const out = await squadUp('demo', true, async (fn: string) => (fn === 'squad_get' ? lead
       : [{ actor: 'QO@shaltoot', project: 'demo', live: false, machine: 'shaltoot', role: 'lead', last_seen: ago(10) }]), fake(() => GONE).run);
-    assert.match(out, /herdr tab create --env 'CB_ROLE=lead' --env 'CB_AGENT=codex' --env 'CB_MCP_GATE_OK=codex', or cb iam/);
+    assert.match(out, /herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write' --env 'CB_AGENT=codex' --env 'CB_MCP_GATE_OK=codex', or cb iam/);
   } finally { delete process.env.CB_MCP_GATE_OK; }
 });
 
@@ -965,13 +967,13 @@ test('squad up --dry-run (#4585): four builders, one per agent, plan four launch
     const spec = (n: string) => launchSpec(launchFor('demo', FOUR, wantList('demo', FOUR).find((w) => w.name === n)!)).spec;
     const b1 = spec('demo-B1@pc'), b2 = spec('demo-B2@pc'), b3 = spec('demo-B3@pc'), b4 = spec('demo-B4@pc'), port = String(opencodePort('demo-B4@pc'));
     assert.deepEqual([b1.kind, b1.args, Object.keys(b1.env), b1.prestart], ['claude', ['--model', 'sonnet', '--permission-mode', 'bypassPermissions',
-      '--settings', 'C:/work/board/kit/permissions/builder.json', '--strict-mcp-config', '--mcp-config', 'C:/work/board/kit/mcp/none.json'], ['CB_ROLE', 'CB_AGENT'], undefined]);
+      '--settings', 'C:/work/board/kit/permissions/builder.json', '--strict-mcp-config', '--mcp-config', 'C:/work/board/kit/mcp/none.json'], ['CB_ROLE', 'CB_CAPS', 'CB_AGENT'], undefined]);
     assert.deepEqual([b2.kind, b2.args.slice(0, 8), Object.keys(b2.env), b2.prestart], ['codex', ['--no-daemon', '-m', 'gpt-6.1-sol', '-a', 'never',
-      '--dangerously-bypass-hook-trust', '-s', CODEX_BUILDER_SANDBOX], ['GIT_EDITOR', 'GIT_SEQUENCE_EDITOR', 'EDITOR', 'VISUAL', 'PAGER', 'GIT_PAGER', 'GH_PAGER', 'MANPAGER', 'GH_PROMPT_DISABLED', 'GIT_TERMINAL_PROMPT', 'CB_ROLE', 'CB_AGENT', 'CB_MCP_GATE_OK'], { args: [] }]);
+      '--dangerously-bypass-hook-trust', '-s', CODEX_BUILDER_SANDBOX], ['GIT_EDITOR', 'GIT_SEQUENCE_EDITOR', 'EDITOR', 'VISUAL', 'PAGER', 'GIT_PAGER', 'GH_PAGER', 'MANPAGER', 'GH_PROMPT_DISABLED', 'GIT_TERMINAL_PROMPT', 'CB_ROLE', 'CB_CAPS', 'CB_AGENT', 'CB_MCP_GATE_OK'], { args: [] }]);
     assert.ok(b2.args.includes('--disable') && b2.args.includes('plugins'), 'MCP off: plugins and apps disabled');
-    assert.deepEqual([b3.kind, b3.args, Object.keys(b3.env), b3.prestart], ['agy', AGY_ARGS, ['GIT_EDITOR', 'GIT_SEQUENCE_EDITOR', 'EDITOR', 'VISUAL', 'PAGER', 'GIT_PAGER', 'GH_PAGER', 'MANPAGER', 'GH_PROMPT_DISABLED', 'GIT_TERMINAL_PROMPT', 'CB_ROLE', 'CB_AGENT', 'CB_MCP_GATE_OK', 'AGY_CLI_DISABLE_AUTO_UPDATE'], { args: [] }]);
+    assert.deepEqual([b3.kind, b3.args, Object.keys(b3.env), b3.prestart], ['agy', AGY_ARGS, ['GIT_EDITOR', 'GIT_SEQUENCE_EDITOR', 'EDITOR', 'VISUAL', 'PAGER', 'GIT_PAGER', 'GH_PAGER', 'MANPAGER', 'GH_PROMPT_DISABLED', 'GIT_TERMINAL_PROMPT', 'CB_ROLE', 'CB_CAPS', 'CB_AGENT', 'CB_MCP_GATE_OK', 'AGY_CLI_DISABLE_AUTO_UPDATE'], { args: [] }]);
     assert.deepEqual([b4.kind, b4.args, Object.keys(b4.env), b4.prestart], ['opencode', ['C:/work/demo', '--hostname', '127.0.0.1', '--port', port, '-m', 'anthropic/claude-opus-5-5', '--auto'],
-      ['GIT_EDITOR', 'GIT_SEQUENCE_EDITOR', 'EDITOR', 'VISUAL', 'PAGER', 'GIT_PAGER', 'GH_PAGER', 'MANPAGER', 'GH_PROMPT_DISABLED', 'GIT_TERMINAL_PROMPT', 'CB_ROLE', 'CB_AGENT', 'CB_MCP_GATE_OK', 'CB_OPENCODE_PORT', 'OPENCODE_DISABLE_CLAUDE_CODE_PROMPT', 'OPENCODE_DISABLE_AUTOUPDATE'], { args: [port] }]);
+      ['GIT_EDITOR', 'GIT_SEQUENCE_EDITOR', 'EDITOR', 'VISUAL', 'PAGER', 'GIT_PAGER', 'GH_PAGER', 'MANPAGER', 'GH_PROMPT_DISABLED', 'GIT_TERMINAL_PROMPT', 'CB_ROLE', 'CB_CAPS', 'CB_AGENT', 'CB_MCP_GATE_OK', 'CB_OPENCODE_PORT', 'OPENCODE_DISABLE_CLAUDE_CODE_PROMPT', 'OPENCODE_DISABLE_AUTOUPDATE'], { args: [port] }]);
     // the port is the seat's own, stable across restarts, in range
     assert.ok(Number(port) >= 41000 && Number(port) <= 48999, port);
   } finally { delete process.env.CB_MCP_GATE_OK; }

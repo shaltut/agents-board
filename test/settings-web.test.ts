@@ -6,7 +6,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ADDITION_CAP, SESSION_NAME, additionState, askFirstLabel, askFirstOf, askFirstOk, askFirstUnknown, askFirstValue, handEdited, seedChanges,
-  CLAUDE_MODELS, OWNER_ONLY_MESSAGE, ROLES, ROLE_TEXT_CAP, RX, STALE_PREFIX, agentLabel, checkSquad, diffSquads, historyLines,
+  CLAUDE_MODELS, OWNER_ONLY_MESSAGE, ROLE_TEXT_CAP, libraryRoles, RX, STALE_PREFIX, agentLabel, checkSquad, diffSquads, historyLines,
   joinedModels, modelLabel, modelProblem, pathOk, roleLabel, roleTextLabel, roleTextState, saveError, seatNote, setCount, setRoleOn, summarizeSquad, toDocument,
   actorLabel, charCount, restoredHerdr, seatName, setSupervise,
   type Seat, type Squad, type SquadPage,
@@ -134,7 +134,14 @@ test('Load the new texts lists the roles whose saved text differs from the relea
   assert.match(page, /rpc<\{ changed: string\[\] \}>\('role_text_import', \{ texts: seeds\.data \}\)/, 'one call: every text or none');
   assert.match(page, /get<Record<string, string>>\('\/api\/role-text-seeds'\)/);
   const settings = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
-  assert.match(settings, /<ProjectRoleText project=\{project\} name=\{name\} \/>\s*<RoleTexts \/>/, 'the project part sits in the Role text section, first');
+  assert.match(settings, /<ProjectRoleText project=\{project\} name=\{name\} \/>/, 'the project part sits in the Role text tab');
+  // #6853: the texts every project shares are board-wide, not on one project's page; #6854 (page v6, 2.7): they and the
+  // role library sit on the Roles page, which the Projects list links to
+  assert.doesNotMatch(settings, /<RoleTexts \/>/);
+  const rolesPage = readFileSync(join(root, 'web', 'src', 'views', 'Roles.tsx'), 'utf8');
+  assert.match(rolesPage, /<RoleTexts \/>/);
+  assert.match(rolesPage, /<RoleLibrary \/>/);
+  assert.match(readFileSync(join(root, 'web', 'src', 'components', 'projects', 'ProjectsList.tsx'), 'utf8'), /href=\{href\(\{ view: 'roles' \}\)\}/);
 });
 
 test('Project settings is owner-only: registered as a screen, hidden from another admin, shown to the owner', () => {
@@ -182,6 +189,7 @@ test('the role text counter counts what role_text_set stores, against its 8000 c
 test('no stored codes on screen: role, agent and model names, the squad summary, history and seat notes', () => {
   // stored values that are not English words (lead, owner and the rest are, in lower case: "the lead", "Area owner")
   const codes = /\b(qa|claude|codex|opencode|opencode2|agy|opus|sonnet|haiku|fable|_common|null|undefined|true|false|NaN)\b|[{}"]|\b[a-z]+:\d/;
+  const ROLES = libraryRoles().map((x) => x.name); // no library set: the seven built-ins (#6922)
   for (const r of ROLES) { assert.doesNotMatch(roleLabel(r), codes, r); assert.match(roleLabel(r), /^[A-Z]/, r); assert.notEqual(roleLabel(r), r); }
   for (const r of ['_common', ...ROLES]) assert.doesNotMatch(roleTextLabel(r), codes, r);
   for (const a of opts.agents) assert.doesNotMatch(agentLabel(a.agent), codes, a.agent);
@@ -350,4 +358,20 @@ test('actorLabel: the lead by the sessions\' lead flag, not the orch@ name', () 
   assert.equal(actorLabel('ahmed', leads), 'Ahmed');
   assert.equal(actorLabel('orch@pc'), 'The lead', 'no sessions read yet: the old name rule');
   assert.equal(actorLabel('board', leads), 'board');
+});
+
+// #6875: the Switches panel keeps its drafts (the close-on-merge tags, the WIP limit) when another tab is shown: it stays
+// mounted and is hidden, so its state does not go with an unmount
+test('#6875: the Switches panel stays mounted when another settings tab is shown', () => {
+  const page = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
+  assert.doesNotMatch(page, /tab === 'switches' && <Switches/, 'Switches is unmounted with its tab: its drafts are lost');
+  assert.match(page, /hidden=\{tab !== 'switches'\}[^\n]*>\s*<Switches /, 'Switches sits in a panel hidden when its tab is not shown');
+});
+
+test('#6857 2.1: Sessions links a project\'s Supervisor tab, owner only; Settings opens the tab a link names', () => {
+  const sessions = readFileSync(join(root, 'web', 'src', 'views', 'Sessions.tsx'), 'utf8');
+  assert.match(sessions, /\{owner && route\.project && \(\s*<a href=\{`\$\{href\(\{ view: 'settings', project: route\.project \}\)\}&tab=supervisor`\}/);
+  const settings = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
+  assert.match(settings, /useState<Tab>\(\(\) => TABS\.find\(\(\[id\]\) => id === new URLSearchParams\(location\.hash\.split\('\?'\)\[1\]\)\.get\('tab'\)\)\?\.\[0\] \?\? 'squad'\)/);
+  assert.match(settings, /\['supervisor', 'Supervisor'\]/);
 });
