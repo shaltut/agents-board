@@ -1743,6 +1743,38 @@ function expandBraces(x, out = [], budget = { n: 16 }) {
   for (const alt of m[2].split(',')) expandBraces(m[1] + alt + m[3], out, budget);
   return out;
 }
+// The word splitter ends a word at `{`, so `gh{,2}` never reaches expandBraces. Write the group out in the text first
+// (outside quotes, not ${...}): gh{,2} is gh and gh2. At most 16 names, one pass.
+function expandBraceWords(text) {
+  const s = String(text ?? '');
+  if (!s.includes('{')) return s;
+  let out = '', i = 0, budget = 16, quote = '';
+  while (i < s.length) {
+    const c = s[i];
+    if (quote) {
+      out += c;
+      if (c === '\\' && quote === '"' && i + 1 < s.length) { out += s[++i]; }
+      else if (c === quote) quote = '';
+      i++;
+      continue;
+    }
+    if (c === '"' || c === '\'') { quote = c; out += c; i++; continue; }
+    if (c !== '{' || s[i - 1] === '$') { out += c; i++; continue; }
+    const end = s.indexOf('}', i + 1);
+    const inner = end < 0 ? '' : s.slice(i + 1, end);
+    if (end < 0 || !inner.includes(',') || /[\s{}"']/.test(inner) || budget <= 0) { out += c; i++; continue; }
+    let p = out.length;
+    while (p > 0 && !/[\s;|&<>()]/.test(out[p - 1])) p--;
+    let e = end + 1;
+    while (e < s.length && !/[\s;|&<>(){}"']/.test(s[e])) e++;
+    const alts = inner.split(',');
+    const words = alts.slice(0, budget).map((a) => out.slice(p) + a + s.slice(end + 1, e));
+    budget -= words.length;
+    out = out.slice(0, p) + words.join(' ');
+    i = e;
+  }
+  return out;
+}
 const GLOB_CHARS = /[*?[]/;
 function globNamesProgram(base) {
   if (!GLOB_CHARS.test(base) || base.length > 100) return false;
@@ -7956,7 +7988,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   // (read on the text with its brace groups too: unbrace drops {,2} and the name it makes)
   const programVars = programVariables(command);
   const rename = (w, i) => renamedProgram(w, i, programVars);
-  const renamed = scanCommands(unbrace(command), RENAMERS, rename, runnerArg) ?? scanCommands(command, RENAMERS, rename, runnerArg);
+  const renamed = scanCommands(unbrace(command), RENAMERS, rename, runnerArg) ?? scanCommands(expandBraceWords(command), RENAMERS, rename, runnerArg);
   if (renamed) return renamed;
   if (can(role, 'merge')) return null;
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
