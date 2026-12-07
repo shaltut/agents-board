@@ -6785,7 +6785,7 @@ function squadTrustRun(command) {
 // first argument is filled in as well (& $x @a). Linear: one pass per cb, one suffix scan per segment.
 export const CB_VALUE_OPTIONS = new Set(['--as', '--status', '-s', '--priority', '-p', '--body', '-b', '--labels', '-l', '--link', '--pr',
   '--commit', '--branch', '--title', '--assignee', '--project', '--task', '-t', '--option', '-o', '--image', '-i', '--to', '--context', '-c',
-  '--reply-to', '--tag', '--type', '--epic', '--by', '--after', '--if', '--area', '--role', '--model', '--effort', '--file', '-f', '--budget',
+  '--reply-to', '--tag', '--type', '--epic', '--parent', '--by', '--after', '--if', '--area', '--role', '--model', '--effort', '--file', '-f', '--budget',
   '--max', '--kind', '-k', '--review', '--machine', '--stage', '--why', '--sha', '--card', '--tail', '--repo', '--runner', '--ref', '--agent',
   '--cards-in', '--notify', '--watcher', '--since', '--root', '--manifest', '--from', '--report', '--train']);
 const MERGE_GREEN = `cb merge-green --go merges pull requests (cb runs gh pr merge itself): ${LEAD_MERGES}. Without --go it is a dry run that shows what it would merge`;
