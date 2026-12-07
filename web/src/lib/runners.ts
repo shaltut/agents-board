@@ -22,6 +22,7 @@ export interface Runner {
   mode: 'on' | 'paused' | 'draining'; mode_by: string | null; mode_at: string | null
   slots: number | null; db_lanes: number | null // reported by the runner at start; null = not reported yet
   slots_set: number | null; lanes_set: number | null; set_by: string | null; set_at: string | null // Ahmed's setting
+  stack_gap_set?: number | null // #6881: Ahmed's seconds between two database stack starts; null = the runner's 30; read at its start
   setting_refused?: boolean // the runner could not use that setting at its last start and kept its own file's counts
   busy: number; busy_db: number; cap: number | null; lanes: number | null
   docker_down_at?: string | null // #6745: since when its Docker engine has not answered; it claims no database job meanwhile
