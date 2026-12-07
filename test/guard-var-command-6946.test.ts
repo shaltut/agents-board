@@ -70,6 +70,11 @@ test('#6946: a bound interpreter can take a literal filename', () => {
   }
 });
 
+test('#4949: then in a message does not put its next argument in command position', () => {
+  assert.equal(ask('echo first line, then $label', 'builder', 'bash', false).allow, true);
+  assert.equal(ask('if true; then $label; fi', 'builder', 'bash', false).allow, false);
+});
+
 test('#6946: harmless variables, program names from the environment and printed text stay allowed', () => {
   const wrong = ['builder', 'lead'].flatMap((r) => SHELLS.flatMap((sh) => ALLOWED.filter((c) => !ask(c, r, sh).allow)
     .map((c) => `${r}/${sh ?? '-'} must allow: ${c} :: ${ask(c, r, sh).reason}`)));

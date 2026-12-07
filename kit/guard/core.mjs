@@ -10054,6 +10054,12 @@ function atCommand(u, i, methodParens) {
     let w = j;
     while (w >= 0 && !/[\s;&|()`]/.test(u[w])) w--;
     const word = u.slice(w + 1, j + 1);
+    // A literal argument before "then" makes it another argument ("first line, then $name").
+    if (word === 'then') {
+      let prev = w;
+      while (prev >= 0 && (u[prev] === ' ' || u[prev] === '\t')) prev--;
+      if (prev >= 0 && /[\w,]/.test(u[prev])) return false;
+    }
     if (CMD_WORDS.has(word)) return true;
     if (!/^[A-Za-z_]\w*\+?=/.test(word)) return false;
     j = w;
