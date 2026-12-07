@@ -84,6 +84,7 @@ test('ln, cp, mv, install, rsync, Copy-Item, New-Item and mklink: git, gh or az 
     'cp /usr/bin/gh{,2}',
     'cp /usr/bin/{gh,g}',
     'cp /usr/bin/gh /tmp/{g,h}',
+    'cp /usr/bin/gh{,{2}}',
     'ln -s /usr/bin/g? g',
     'ln -s /usr/bin/g[h] g',
     'ln -s /usr/bin/* g',
@@ -152,4 +153,16 @@ test('a lead may merge, so a pager that merges is no refusal for it; the push ru
   assert.equal(sh(`man -P "${MERGE}" ls`, 'lead').allow, true, 'a lead merges, so the pager carries no refusal');
   assert.equal(sh(`apt-get -o APT::Update::Pre-Invoke::='${MERGE}' update`, 'lead').allow, true);
   assert.equal(sh('man -P "git push origin main" ls', 'lead').allow, false, 'a push to main is refused for the lead too');
+});
+
+// PR 586 review: a run of { closed by one } must stay near plain text of the same size. Brace expansion runs only for a copy, link or move.
+test('a long run of braces is read in linear time, like plain text of the same size', () => {
+  const n = 800000;
+  const braces = `echo ${'{'.repeat(n)}}`;
+  const plain = `echo ${'a'.repeat(n)}`;
+  const once = (c: string) => { const t = performance.now(); sh(c); return performance.now() - t; };
+  once(plain); once(braces);
+  const plainMs = Math.min(once(plain), once(plain));
+  const braceMs = Math.min(once(braces), once(braces));
+  assert.ok(braceMs < plainMs * 3 + 400, `braces ${braceMs.toFixed(0)} ms, plain ${plainMs.toFixed(0)} ms`);
 });
