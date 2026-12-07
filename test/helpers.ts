@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import pgClient from 'postgres';
-import { testDbUrl } from '../db/pg.ts';
+import { testDbUrl, touchTestPg } from '../db/pg.ts';
 import { localAuth } from '../db/pg-auth.ts';
 import { loadRoleTexts } from '../db/roles.ts';
 
@@ -69,6 +69,7 @@ export async function freshDb() {
     setupTestDb();
     ready = true;
   }
+  touchTestPg(); // #6897: a cluster in use is not stopped as unused
   // tests seed as Ahmed too: they connect as his dashboard does (sessions can't act as ahmed)
   const sql = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-web' } });
   const tables = await sql`select tablename from pg_tables where schemaname = 'cb'`;

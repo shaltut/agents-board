@@ -63,7 +63,7 @@ test('cb verdict: a pane whose CB_ROLE may not record the kind is refused before
   }
   const pass = run('PASS', 'Q1@m', 'builder');
   assert.equal(pass.code, 1);
-  assert.match(pass.err, /qa seat/);
+  assert.match(pass.err, /qa or architect seat/);
   assert.equal((await sql`select id from cb.verdicts`).length, 0);
   // the right role, and none set (the owner's terminal), are not stopped here
   assert.equal(run('GO', 'R1@m', 'reviewer').code, 0);
