@@ -6099,7 +6099,7 @@ begin
   with items(grp, p0, id, line) as (
     -- 0 (#6704): no supervisor runs and this project has a squad: said in the digest whose window the outage began in
     select 0, false, 0::bigint,
-           format('supervisor not running %s: no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted until Ahmed starts it (cb supervise)',
+           format('supervisor not running %s: no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted until Ahmed starts it (cb supervise start)',
                   case when d.x ->> 'since' is null then '(it has never run on this board)'
                        else format('since %s (last run: %s)', to_char((d.x ->> 'since')::timestamptz at time zone 'UTC', 'HH24:MI"Z"'), coalesce(d.x ->> 'holder', 'unknown')) end)
       from (select cb._supervisor_untold(p) as x) d where d.x is not null
