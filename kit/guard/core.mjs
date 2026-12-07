@@ -1600,7 +1600,8 @@ function gitGrepAt(words, i) {
   }
   return -1;
 }
-// spans of pattern words to drop, or null when an option is not one this reading knows (blank nothing: fail closed)
+// spans of pattern words to drop (null: an option this reading does not know, so blank nothing), and the first word
+// not read. The caller continues there, so a segment is walked once (#7014 review)
 function searchPatterns(words, j, flagL, argL) {
   const spans = [];
   let positional = true;
@@ -1611,7 +1612,7 @@ function searchPatterns(words, j, flagL, argL) {
       if (bare.startsWith('--')) {
         const eq = bare.indexOf('='), name = eq < 0 ? bare : bare.slice(0, eq);
         if (name === '--regexp' && eq >= 0) { if (patternIsData(bare.slice(eq + 1))) spans.push(w); positional = false; continue; }
-        if (!SEARCH_LONG_FLAG.has(name) && !SEARCH_LONG_ARG.has(name)) return null;
+        if (!SEARCH_LONG_FLAG.has(name) && !SEARCH_LONG_ARG.has(name)) return { spans: null, at: j };
         if (SEARCH_LONG_ARG.has(name) && eq < 0) {
           j++;
           if (j >= words.length || words[j].sep) break;
@@ -1625,7 +1626,7 @@ function searchPatterns(words, j, flagL, argL) {
       for (let k = 1; k < bare.length; k++) {
         const c = bare[k];
         if (argL.has(c)) { take = { letter: c, rest: bare.slice(k + 1) }; break; }
-        if (!flagL.has(c)) return null;
+        if (!flagL.has(c)) return { spans: null, at: j };
       }
       if (!take) continue;
       if (take.letter === 'e') positional = false;
@@ -1640,24 +1641,26 @@ function searchPatterns(words, j, flagL, argL) {
       if (patternIsData(w.raw)) spans.push(w);
     }
   }
-  return spans;
+  return { spans, at: j };
 }
 function blankSearchPatterns(text) {
   if (!/grep|\brg\b/i.test(text)) return text;
   const words = commandWords(text), spans = [];
-  for (let i = 0; i < words.length; i++) {
-    if (words[i].sep) continue;
+  let i = 0;
+  while (i < words.length) {
+    if (words[i].sep) { i++; continue; }
     const name = cmdName(words[i].raw);
     let tool = SEARCH_TOOL.has(name) ? (name === 'rg' ? 'rg' : 'grep') : null, from = i;
     if (name === 'git') {
       const sub = gitGrepAt(words, i);
-      if (sub < 0) continue;
+      if (sub < 0) { i++; continue; }
       tool = 'gitgrep';
       from = sub;
     }
-    if (!tool) continue;
+    if (!tool) { i++; continue; }
     const found = searchPatterns(words, from + 1, tool === 'rg' ? RG_FLAG : tool === 'gitgrep' ? GIT_GREP_FLAG : GREP_FLAG, tool === 'rg' ? RG_ARG : tool === 'gitgrep' ? GIT_GREP_ARG : GREP_ARG);
-    if (found) spans.push(...found);
+    if (found.spans) spans.push(...found.spans);
+    i = found.at;
   }
   if (!spans.length) return text;
   spans.sort((a, b) => a.at - b.at);

@@ -83,6 +83,15 @@ test('#7014: a grep pattern or a cb message that names the exec-path folder is d
   eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)]);
 });
 
+// #7014 review: each word named grep restarted a scan to the end of its segment. One pass stays under 2 s.
+test('#7014: a long run of grep words is judged in linear time', () => {
+  const command = 'echo /usr/lib/git-core; ' + 'grep '.repeat(32000);
+  const from = performance.now();
+  ask(command);
+  const ms = performance.now() - from;
+  assert.ok(ms < 2000, `${Math.round(ms)} ms for 32000 grep words`);
+});
+
 test('#5251: lfs push uploads objects only: allowed for the roles that may push, refused for the read-only ones', () => {
   const pushes = ['git lfs push origin feat/x', 'git lfs push --all origin', 'git lfs push --object-id origin abc', 'git-lfs push origin x', 'git LFS push origin x', 'git -C x lfs push origin x'];
   const reads = ['git lfs pull', 'git lfs fetch', 'git lfs ls-files', 'git lfs status', 'git lfs track "*.png"', 'git lfs env'];
