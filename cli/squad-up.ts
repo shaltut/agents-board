@@ -456,8 +456,9 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
   const herdr = (m: string | null, args: string[], timeout?: number) => herdrJson(run, m, args, timeout);
   const squad = await callFn('squad_get', { project }) as Squad | null;
   if (!squad) throw new Error(`${project} has no squad yet: write one with cb squad set ${project} -f <file>`);
-  // #6854: the role library names and fences the seats; a board from before it gives none, and the built-ins stand
-  setLibrary(((await callFn('squad_options', {}).catch(() => null)) as { library?: LibRole[] } | null)?.library);
+  // #6854: the role library names and fences the seats; a board from before it gives none, and the built-ins stand. An
+  // error is not caught: a seat started with the built-in capabilities would get rights Ahmed may have taken away
+  setLibrary(((await callFn('squad_options', {})) as { library?: LibRole[] } | null)?.library);
   // #4559: a disabled or archived project starts no seats (its squad can still be edited on Project settings)
   const st = await callFn('project_state_preview', { project }) as { state?: unknown; words?: string } | null;
   if (typeof st?.state === 'string' && st.state !== 'enabled') throw new Error(`${st.words}; Ahmed enables it on Projects first, then cb squad up ${project}`);

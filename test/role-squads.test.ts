@@ -102,3 +102,13 @@ test('supervise_state: built-in keys unchanged; a custom role waits on the work 
   assert.deepEqual(st.kept.tester, {});
   assert.equal(st.library.find((r: any) => r.name === 'tester').scope, 'project');
 });
+
+test('supervise_state: a custom area role that designs covers its areas, so the architect waits as for owners', async () => {
+  const sql = await setup();
+  await set(sql, base({ architect: { count: 1, machine: 'mac' }, steward: { machine: 'mac' } }, { areas: ['claims'], supervise: true }));
+  const [{ id }] = await sql`select cb.task_add(project => 'sq', title => 'c', type => 'feature', status => 'next', actor => 'orch@pc') as id`;
+  await sql`update cb.tasks set stage = 'design', stage_since = now(), labels = '{claims}' where id = ${id}`;
+  const st = (await sql`select cb.supervise_state('sq') as r`)[0].r;
+  assert.equal(st.waiting.architect, 0);
+  assert.deepEqual(st.waiting.steward, { claims: 1 });
+});

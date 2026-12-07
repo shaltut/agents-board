@@ -8501,7 +8501,8 @@ create function cb.supervise_state(project text) returns jsonb language plpgsql 
 declare p text := cb.read_project(project); rs text[] := cb._repos_of(p); sq jsonb; owners boolean; areas text[]; res jsonb;
 begin
   select pr.squad into sq from cb.projects pr where pr.slug = p;
-  owners := coalesce(sq -> 'roles' ? 'owner', false);
+  -- #6854: areas are covered by any role of the squad that holds areas and designs (the owner, or one Ahmed defines)
+  owners := exists (select 1 from cb.roles lr where coalesce(sq -> 'roles' ? lr.name, false) and lr.scope = 'area' and 'design' = any(lr.caps));
   -- an area is a name, or {name, repo} in a squad with repos
   areas := coalesce(array(select coalesce(e ->> 'name', e #>> '{}') from jsonb_array_elements(sq -> 'areas') e), '{}');
   with free as (
