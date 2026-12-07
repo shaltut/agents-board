@@ -61,7 +61,8 @@ export function runClaudeShim(raw, env = process.env) {
     const protectedBranches = String(env.CB_PROTECTED_BRANCHES ?? '').split(',').map((s) => s.trim()).filter(Boolean);
     // #4669: a shell script the command runs is read from the hook's cwd and judged too; ssh to this machine's own name counts
     // cwd (#5012): a relative search counts from the folder the shell is in
-    const v = core.evaluate({ tool: p.tool, command: p.command, shell: p.shell, role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', cwd: p.cwd,
+    // psTool (#6375): the tool itself is PowerShell, so its here-strings are read as PowerShell reads them
+    const v = core.evaluate({ tool: p.tool, command: p.command, shell: p.shell, psTool: p.shell === 'powershell', role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', cwd: p.cwd,
       readScript: readerFor(p.cwd ?? process.cwd()), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';

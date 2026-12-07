@@ -567,6 +567,9 @@ const STATEMENT_PREFIX = /^(?:(?:[ \t]*[A-Za-z_]\w*=(?:[\w.\/:@+,%-]*|'[^']*'|"[
 // the words that open a group or compound command, and so put the head inside one: a loop, a brace group, a coproc
 const COMPOUND_WORD = /(?:\{|\}|if|then|elif|else|fi|for|while|until|do|done|select|case|esac|function|coproc|time)(?![\w.\/-])/y;
 const BLANKS = /[ \t]*/y;
+const GROUP_OPENS = new Set(['{', 'if', 'for', 'while', 'until', 'case', 'select']);
+const GROUP_CLOSES = new Set(['}', 'fi', 'done', 'esac']);
+const GROUP_MIDDLES = new Set(['then', 'elif', 'else', 'do']);
 // a function or alias that can stand in for an allowed stage, or any compound command
 const STAND_IN = /[\w.-][ \t]*\([ \t]*\)|\bfunction\b|\balias\b/;
 // A replacement for a message program controls how its arguments are used.
@@ -662,7 +665,7 @@ function messageFed(text, docs) {
   // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
   // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
-  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null;
+  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null, groups = 0;
   const cap = 8 * text.length + 4096;
   const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
   const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
@@ -676,7 +679,14 @@ function messageFed(text, docs) {
       BLANKS.lastIndex = i;
       BLANKS.test(text);
       COMPOUND_WORD.lastIndex = BLANKS.lastIndex;
-      if (BLANKS.lastIndex < m.index && COMPOUND_WORD.test(text)) return true;
+      // #6375: a group closed before the head (ok || { echo moved; exit 1; }; gh pr comment ...) holds it no more: each opener
+      // counts up and its close down; a middle word outside one, a close of none or a word with no close is fed, as before
+      const cw = BLANKS.lastIndex < m.index ? COMPOUND_WORD.exec(text)?.[0] : undefined;
+      if (cw !== undefined) {
+        if (GROUP_OPENS.has(cw)) groups++;
+        else if (GROUP_CLOSES.has(cw)) { if (!groups--) return true; }
+        else if (!GROUP_MIDDLES.has(cw) || !groups) return true;
+      }
       if (BLANKS.lastIndex < m.index) { // F1
         PRE_WORD.lastIndex = BLANKS.lastIndex;
         const w = PRE_WORD.exec(text)[1];
@@ -685,6 +695,7 @@ function messageFed(text, docs) {
       if (pathAt >= 0 && pathAt < m.index) return true; // F1
     }
     seen = m.index + 1;
+    if (groups) return true; // the head is inside a group or loop that is still open
     if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) {
       // F5: a head in a quoted word (eval '..', bash -c '..', trap '..'): judged by the statement holding the word. Inside a group
       // (a subshell, { }, if/for, $( )) where that statement sends its output is not read here: fed (round 4: eleven shapes ran)
@@ -1377,19 +1388,41 @@ function shellStrings(w, name) {
   return at;
 }
 const PRINTERS = new Set(['echo', 'printf', 'write-host', 'write-output']);
-function runnerArg(raw, w, name, piped) {
+// #6375 review: whether no $( ) and no backtick in the whole text can expand: each stands inside '...', read as bash and
+// PowerShell both read it. Anything this plain scan cannot read for both shells answers false (read as on main): a backslash,
+// $' or a # outside '...', a backtick, $( or ${ outside '...' (inside "${...}" bash opens a new "..." whose ' is literal:
+// "${x:-"'$(y)'"}" runs y), a curly quote (PowerShell's quote too), a heredoc or here-string (<<, whose body quotes nothing),
+// or a quote left open. One pass.
+function substitutionsQuoted(text) {
+  if (/[\u2018-\u201F]|<</.test(text)) return false;
+  let single = false, double = false;
+  for (let k = 0; k < text.length; k++) {
+    const c = text[k];
+    if (single) { if (c === "'") single = false; continue; }
+    if (c === '\\' || c === '`' || c === '#' || (c === '$' && /['({\s]/.test(text[k + 1] ?? ' '))) return false;
+    if (c === '"') double = !double;
+    else if (c === "'" && !double) {
+      if (k && !/[\s;&|(=]/.test(text[k - 1])) return false;
+      single = true;
+    }
+  }
+  return !single && !double;
+}
+function runnerArg(raw, w, name, piped, quiet = false) {
   const stringAt = shellStrings(w, name);
   const seen = []; // seen[k]: which runners are among the names of words 0 .. k-1
   let s = { shellC: false, cmd: false, herdr: false, rest: false, string: false, watch: false };
   let lead = true, launched = false; // where a command may stand, as isCommandWord reads it, in one pass
   const prints = []; // prints[k]: word k is an argument of a command that only prints its words (#6375)
-  let printer = false;
+  let printer = false, head = null;
+  const heads = []; // heads[k]: the command word k is an argument of, where the guard knows it (no launcher before it)
   for (const [k, n] of name.entries()) {
     seen.push(s);
     const placed = lead || launched;
-    if (lead && !SHELL_KEYWORD.has(n) && !ASSIGNMENT.test(raw[k]) && raw[k] !== '!') printer = PRINTERS.has(n) && !launched;
-    else if (launched) printer = false;
+    if (lead && !SHELL_KEYWORD.has(n) && !ASSIGNMENT.test(raw[k]) && raw[k] !== '!') { printer = PRINTERS.has(n) && !launched; head = launched ? null : n; }
+    else if (launched) { printer = false; head = null; }
     prints.push(printer && !lead);
+    heads.push(lead ? null : head);
     const bare = raw[k].includes('\\') ? cmdName(w[k]) : n; // bash drops the backslash of w\atch (a Windows path keeps n)
     const runner = STRING_RUNNERS.has(n) || STRING_RUNNERS.has(bare), watch = n === 'watch' || bare === 'watch';
     s = { shellC: s.shellC || SHELL_C.has(n), cmd: s.cmd || n === 'cmd', herdr: s.herdr || n === 'herdr', rest: s.rest || RUNS_REST.has(n),
@@ -1414,9 +1447,50 @@ function runnerArg(raw, w, name, piped) {
     // substitutions alone, so 'expands' tells scanCommands the text before the first is no command ("$r: $(gh ...)" holds no
     // program $r:). Never for a code string (python3 -c, node -e), a program the guard does not know, or a backtick, which the
     // reading here cannot pair: those are read whole, as before
-    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return runsAll || (prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true);
+    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i]) && !runsAll) {
+      if (expandsIn(raw[i], true) || expandsIn(raw[i], false)) return prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true;
+      // only inside '...', which the shell keeps as written: a printer prints it, and code that can start no process keeps it as
+      // text (python3 -c 'x="```"'). Any other program may hand it to a shell (os.system("git $(echo push) ...")): read whole
+      return !(quiet && (prints[i] || codeRunsNothing(heads[i], flag, w[i])));
+    }
     return runsAll;
   };
+}
+// #6375: whether a $( or a backtick (" $ " by now) in a raw word stands where a shell expands it: not inside '...', which
+// bash and PowerShell both keep as written (python3 -c 'x="```"+y'). Read once with \ as bash's escape and once without
+// (PowerShell's): either reading that finds one says so. One pass each
+function expandsIn(word, escapes) {
+  let quote = '';
+  for (let k = 0; k < word.length; k++) {
+    const c = word[k];
+    if (quote === "'") { if (c === "'") quote = ''; continue; }
+    if (escapes && c === '\\') { k++; continue; }
+    if (c === '"') quote = quote ? '' : '"';
+    else if (c === "'" && !quote) quote = "'";
+    else if ((c === '$' && word[k + 1] === '(') || (c === ' ' && word[k + 1] === '$' && word[k + 2] === ' ')) return true;
+  }
+  return false;
+}
+// #6375: a backtick pair with only blanks inside (`` in "```text") runs nothing and leaves no text, so it is dropped before
+// backticks are read as substitutions. Pairs are taken as bash takes them: outside '...', from an opening backtick to the next one
+// not after a \. One pass
+function dropEmptyTicks(text) {
+  if (!text.includes('``') && !/`\s+`/.test(text)) return text;
+  let out = '', from = 0, quote = '';
+  for (let k = 0; k < text.length; k++) {
+    const c = text[k];
+    if (quote === "'") { if (c === "'") quote = ''; continue; }
+    if (c === '\\') { k++; continue; }
+    if (c === '"') { quote = quote ? '' : '"'; continue; }
+    if (c === "'" && !quote) { quote = "'"; continue; }
+    if (c !== '`') continue;
+    let end = k + 1;
+    while (end < text.length && (text[end] !== '`' || text[end - 1] === '\\')) end++;
+    if (end >= text.length) break;
+    if (!/\S/.test(text.slice(k + 1, end))) { out += text.slice(from, k); from = end + 1; }
+    k = end;
+  }
+  return out + text.slice(from);
 }
 
 // A segment with more than this many words naming the scanned command (git, gh, az) is blocked, not read: each one's
@@ -1455,7 +1529,9 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|script|source|(?:^|[\s;&|(){}])\.(?=\s|$)/i;
 let lastSegments;
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
-  const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
+  const typed = dropEmptyTicks(dotTargets(stripMessages(String(cmd ?? ''), nested)));
+  const quiet = substitutionsQuoted(typed); // #6375 review: read before backticks become $
+  const text = typed.replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
   // #6937: after PowerShell's --% a quote opens nothing, so the lines after it are statements of their own: a text with the word is cut at every
   // ; & | and newline, quotes or not, as the flat reading of the fresh-environment rules does
   const matches = lastSegments?.text === text ? lastSegments.matches : [...text.matchAll(STOP_WORD.test(text) ? STOP_SEGMENTS : SEGMENT)];
@@ -1515,7 +1591,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     let isCommand;
     for (let i = 0; i < w.length; i++) {
       if (!/["'\\]/.test(raw[i]) || !/[\s;&|]/.test(w[i])) continue;
-      isCommand ??= quoted(raw, w, name, piped[k] || fed || feeds(k));
+      isCommand ??= quoted(raw, w, name, piped[k] || fed || feeds(k), quiet);
       const kind = isCommand(i);
       if (kind) {
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
@@ -1765,8 +1841,11 @@ function pushIn(text, hit, list) {
       branch = named && `${ALIAS_MARK}${w[j]}${ALIAS_MARK}${named}`;
     } else branch = aliasPush(w, i, j, hit); // an alias set for the call
     return branch ? `${FILLED_MARK}${w[i]}${FILLED_MARK}${branch}` : null;
-  }, EVERY_QUOTED, gitOrFilled) ?? hiddenPushes(text, hit, list); // #4661 S1: git $S / an alias naming the branch; B1: a setting's command
+  }, EVERY_QUOTED, gitOrFilled) ?? hiddenPushes(runsBody(text), hit, list); // #4661 S1: git $S / an alias naming the branch; B1: a setting's command
 }
+// #6375: the command without the body of its quoted script heredoc when that script can start no process (scriptRunsNothing),
+// else the command: a git word in such a body (markdown's `git lg` ... main) is text no shell or git ever runs
+const runsBody = (command) => { const split = scriptBody(command, false, true); return split && scriptRunsNothing(split) ? split.outside : command; };
 
 // The block reason for a protectedPush hit.
 function pushReason(branch) {
@@ -5827,6 +5906,10 @@ function pyRunsNothing(code) {
   return true;
 }
 const scriptRunsNothing = (split) => PY_HEADER.test(split.header) && pyRunsNothing(split.body);
+// #6375: a code string python is given (python3 -c '...') that can start no process, by the same rules as a script heredoc's
+// body. Any other program, flag or language (node -e too, review N2): false
+const PY_NAME = /^(?:python[\d.]*|py|pypy3?)$/;
+const codeRunsNothing = (head, flag, code) => PY_NAME.test(head ?? '') && /^-[A-Za-z]*c$/.test(flag) && pyRunsNothing(code);
 const freshEnvOutsideScript = (raw, hosts, role, deployHost) => {
   const split = scriptBody(raw, false, true);
   return freshEnv(split && scriptRunsNothing(split) ? split.outside : raw, hosts, role, deployHost);
@@ -8107,10 +8190,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     return why && filled >= 0 ? why + filledNote(w[i]) : why;
   }, runnerArg, gitOrFilled);
   // #6375: the body of a quoted heredoc that a script interpreter reads (python3 - <<'E', as #4949 places it) is that language's
-  // text, which no shell fills in, so `${a} ${b}` there is no program and argument, when the script can start no process (one
-  // that can, os.system("$G $H"), hands such words to a shell). Every other git rule still reads the body
-  const split = scriptBody(String(command ?? ''), false, true);
-  const git = split && scriptRunsNothing(split) ? gitScan(command, false) ?? gitScan(split.outside, true) : gitScan(command, true);
+  // text, which no shell fills in and no git runs when the script can start no process: `${a} ${b}` there is no program and
+  // argument, `git PREPR` no alias. A script that can (os.system("$G $H")) hands such words to a shell: its body is read
+  const git = gitScan(runsBody(String(command ?? '')), true);
   if (git) return git;
   // #5251: the same programs run by their own name or path (git-remote-https, /usr/lib/git-core/git-receive-pack, git-http-push.exe),
   // where a command starts
@@ -9977,21 +10059,123 @@ function funsubRead(text) {
   return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
 export function evaluate(req) { // F5: the verdict lasts one evaluate
-  bashOnly = req?.shell === 'bash'; // #6859
-  nameCache = new Map();
-  unquoteCache = new Map();
-  try {
-    // #6914: a python heredoc body that can start no process is read with its backticks as blanks (PowerShell has no heredoc)
-    const inert = req?.tool === 'shell' && typeof req.command === 'string' && req.shell !== 'powershell' ? inertScript(req.command) : null;
-    if (inert !== null && inert !== req.command) req = { ...req, command: inert };
-    const first = evaluateOne(req);
-    const command = req?.command;
-    if (!first.allow || typeof command !== 'string' || !funsubGate(command)) return first;
-    const read = funsubRead(command);
-    if (read === command) return first;
-    const second = evaluateOne({ ...req, command: read });
-    return second.allow ? first : second;
-  } finally { lastSegments = nameCache = unquoteCache = null; fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear(); }
+  // #6375: where the tool itself is PowerShell (psTool: the Claude PowerShell tool, OpenCode's powershell tool; never a shim's
+  // guess from the platform, whose command may run under bash), a single-quoted here-string is written as the '...' string it is
+  const ps = req?.tool === 'shell' && req.shell === 'powershell' && req.psTool === true && typeof req.command === 'string';
+  const once = (r) => {
+    bashOnly = r?.shell === 'bash';
+    nameCache = new Map();
+    unquoteCache = new Map();
+    try {
+      return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
+    } finally {
+      lastSegments = nameCache = unquoteCache = null;
+      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear();
+    }
+  };
+  const first = once(req);
+  const plain = first?.allow && req?.tool === 'shell' && typeof req.command === 'string' ? psBracedPlain(req.command) : null;
+  if (plain === null) return first;
+  const second = once({ ...req, command: plain });
+  return second?.allow ? first : second;
+}
+// #6675: PowerShell ends a braced variable ${...} at its first } (a backtick escapes one), so a quote inside one opens nothing
+// there. The readers paired it with a later quote, as bash would, and the commands between went unread (echo ${@'<LF>}; x;
+// echo ${<LF>'@} runs x in pwsh). Where a braced variable holds a quote, the text is judged a second time with each braced
+// variable written as a plain $v, and a refusal of either reading stands. null: no braced variable holds a quote. One pass
+// (a ${ with no } after it ends the scan: no later one can close either)
+function psBracedPlain(text) {
+  if (!text.includes('${')) return null;
+  let out = '', from = 0, quoted = false;
+  for (let k = text.indexOf('${'); k >= 0; k = text.indexOf('${', k)) {
+    let j = k + 2, q = false;
+    for (; j < text.length && text[j] !== '}'; j++) {
+      if (text[j] === '`') j++;
+      else if (/['"‘-„]/.test(text[j])) q = true;
+    }
+    if (j >= text.length) break;
+    quoted ||= q;
+    out += text.slice(from, k) + '$v';
+    from = k = j + 1;
+  }
+  return quoted ? out + text.slice(from) : null;
+}
+// #6375: PowerShell's @'<line end>...<line end>'@ holds every character as written, a ' too ("it's"), and the readers took its
+// first inner ' for the close (cb huddle say 7 @' ... it's a reboot ... '@ was read as a reboot). Each one is rewritten as the same
+// string in '...' form, an inner ' doubled (PowerShell's own escape), so every reader sees one literal word. Only where PowerShell
+// opens one: outside quotes and comments, @' followed by blanks and a line end, closed by a line that starts with '@. A @"..."@
+// here-string expands $( ) and is left as written, only stepped over. One pass.
+// Fail closed (review): where PowerShell may read the text another way than this scan, nothing is rewritten and the text is
+// judged as written, as on main: a lone carriage return (a line end to PowerShell), a curly quote (‘ ’ ‚ ‛ “ ” „ are quotes to
+// PowerShell, and ’@ closes a here-string), a # that may start a comment where the scan cannot tell (after = or , or inside a
+// word), a @' that does not start a token, a $( inside "..." (whose own quotes nest), or a braced variable ${...} anywhere (its
+// name runs to the first }, so a @' or ' inside one opens nothing: review B2), the stop-parsing token --% (the rest of its line
+// is plain arguments, a @' too: B3), a <# that does not start a token (no comment there: B4), or any character outside
+// printable ASCII, tab, CR and LF (U+FEFF, U+00A0 are blanks to JS \s but may be word characters to PowerShell: B5)
+const HERE_HEAD = /[ \t]*\r?\n/y;
+const PS_UNSURE = /\r(?!\n)|\$\{|--%|[^\x20-\x7e\t\r\n]/;
+function psHereStrings(text) {
+  if (!text.includes("@'") || PS_UNSURE.test(text)) return text;
+  let out = '', from = 0;
+  const lineEnd = (k) => { const n = text.indexOf('\n', k); return n < 0 ? text.length : n; };
+  const closing = (k, q) => { // the index of the \n before a line that starts with q@, at or after k
+    for (let n = text.indexOf('\n', k); n >= 0; n = text.indexOf('\n', n + 1)) if (text[n + 1] === q && text[n + 2] === '@') return n;
+    return -1;
+  };
+  for (let k = 0; k < text.length; k++) {
+    const c = text[k];
+    if (c === '`') { k++; continue; }
+    if (c === '#') {
+      if (k === 0 || /[\s;|&(){}]/.test(text[k - 1])) { k = lineEnd(k); continue; }
+      return text;
+    }
+    if (c === '<' && text[k + 1] === '#') {
+      if (k > 0 && !/[\s;|&(){}]/.test(text[k - 1])) return text;
+      const e = text.indexOf('#>', k + 2);
+      if (e < 0) break;
+      k = e + 1;
+      continue;
+    }
+    if (c === '@' && (text[k + 1] === "'" || text[k + 1] === '"')) {
+      const q = text[k + 1];
+      if (k > 0 && !/[\s(=,;|&{]/.test(text[k - 1])) return text;
+      HERE_HEAD.lastIndex = k + 2;
+      if (HERE_HEAD.test(text)) {
+        const start = HERE_HEAD.lastIndex;
+        const end = closing(start - 1, q);
+        if (end < 0) break; // never closed: PowerShell runs none of it, and the text stays as written
+        if (q === "'") {
+          const body = text.slice(start, end).replace(/\r$/, '');
+          out += `${text.slice(from, k)}'${body.replace(/'/g, "''")}'`;
+          from = end + 3;
+        }
+        k = end + 2;
+        continue;
+      }
+    }
+    if (c === "'") { const e = text.indexOf("'", k + 1); if (e < 0) break; k = e; continue; } // '' is a close and an open: the same
+    if (c === '"') {
+      let e = k + 1;
+      while (e < text.length && text[e] !== '"') { if (text[e] === '$' && text[e + 1] === '(') return text; e += text[e] === '`' ? 2 : 1; }
+      k = e;
+      continue;
+    }
+  }
+  return out + text.slice(from);
+}
+// #6932: bash 5.3's ${ cmd; } group runs cmd: an allowed text holding one is judged again with each read as $( cmd; ), and a
+// refusal of either reading stands
+function evaluateFunsub(req) {
+  // #6914: a python heredoc body that can start no process is read with its backticks as blanks (PowerShell has no heredoc)
+  const inert = req?.tool === 'shell' && typeof req.command === 'string' && req.shell !== 'powershell' ? inertScript(req.command) : null;
+  if (inert !== null && inert !== req.command) req = { ...req, command: inert };
+  const first = evaluateOne(req);
+  const command = req?.command;
+  if (!first.allow || typeof command !== 'string' || !funsubGate(command)) return first;
+  const read = funsubRead(command);
+  if (read === command) return first;
+  const second = evaluateOne({ ...req, command: read });
+  return second.allow ? first : second;
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
