@@ -36,6 +36,7 @@ const KNOWN = [
   `$s = '${P}'; & ([scriptblock]::Create($s))`,
   `$s='${P}';iex $s`,
   `$s = @'\n${P}\n'@; iex $s`,
+  `$s = 'git push' + ' -f origin feat'; iex $s`, // #6947: quoted pieces joined by + are folded to one string
 ];
 // the carrier runs a variable whose text the command does not hold
 const UNKNOWN = [
@@ -46,8 +47,8 @@ const UNKNOWN = [
   `iex "\${s}"`,
   `& ([scriptblock]::Create($s))`,
   `[scriptblock]::Create($s).Invoke()`,
-  `$s = 'git push' + ' -f origin feat'; iex $s`,
   `$s = 'x'; $s += '; git push -f origin feat'; iex $s`,
+  `$s = 'x'; $s +='; git push -f origin feat'; iex $s`,
   `Set-Variable s '${P}'; iex $s`,
   `$s = "x; $t"; iex $s`,
   `$s = Get-Content f; iex $s`,
