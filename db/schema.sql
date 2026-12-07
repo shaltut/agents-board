@@ -7526,7 +7526,8 @@ $$;
 -- Who may queue a job (#4943): a squad seat of the project. Its latest session there in the last day has a role that the
 -- project's squad lists, as the role is only what the session's own cb iam said. The lead of a project with a squad
 -- always is one (an orch with no role is its lead, as cb._is_lead has it), and so is an architect (#6674: as Q4027 lets
--- it move the project's queued jobs, cb.job_move), though the squad lists no architect role. No other role is widened.
+-- it move the project's queued jobs, cb.job_move), though the squad lists no architect role. #6907: so is a reviewer, as the lead
+-- starts reviewers by cb iam without a squad entry and a review runs the suites on the runner. No other role is widened.
 create function cb._need_seat(a text, p text) returns void language plpgsql stable as $$
 #variable_conflict use_variable
 declare l cb.sessions;
@@ -7536,11 +7537,11 @@ begin
                         from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day'
                        order by s.last_seen desc limit 1) s
          join cb.projects pr on pr.slug = p and pr.squad is not null
-        where s.role in ('lead', 'architect') or (pr.squad -> 'roles') ? s.role) then
+        where s.role in ('lead', 'architect', 'reviewer') or (pr.squad -> 'roles') ? s.role) then
     -- #6777: which row was read, and how a seat binds again (a seat bound under a stale pane has a newer row with no role)
     select * into l from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day'
      order by s.last_seen desc limit 1;
-    raise exception '% is not a squad seat of % (no bound session in the last day as its lead, an architect, or a role its squad lists%): if you are one, bind again from your own pane: cb iam % % (with --role <role> if it then shows none). Anyone else: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)',
+    raise exception '% is not a squad seat of % (no bound session in the last day as its lead, an architect, a reviewer, or a role its squad lists%): if you are one, bind again from your own pane: cb iam % % (with --role <role> if it then shows none). Anyone else: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)',
       a, p, case when l.pane is not null then format('; its latest session there, pane %s@%s, has %s', l.pane, l.machine, coalesce('role ' || l.role, 'no role')) else '' end, a, p;
   end if;
 end $$;
