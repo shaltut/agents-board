@@ -127,6 +127,11 @@ test('#7103: the key or config ssh is told to use (-i, -F) is read: git fetch wi
   mustBlock(['scp a ~/.ssh/authorized_keys', 'scp -i ~/.ssh/k a ~/.ssh/authorized_keys', 'rsync -e "ssh -i ~/.ssh/k" a ~/.ssh/authorized_keys',
     'rsync -e "ssh -i k; cp x ~/.ssh/authorized_keys" a host:b', 'scp host:~/.ssh/authorized_keys .']);
   mustAllow(['scp -i ~/.ssh/k a host:/tmp/', 'scp -F ~/.ssh/config a host:/tmp/', 'rsync -e "ssh -i ~/.ssh/k" a host:b', 'sftp -i ~/.ssh/k host']);
+  // R2 at 0eba68f0: a Windows path in the value (#4661, #4729 pin these spellings); a backslash that escapes a shell character is not one
+  mustAllow([String.raw`GIT_SSH_COMMAND="ssh -i $USERPROFILE\.ssh\k" git fetch`, String.raw`git -c core.sshCommand="ssh -i $USERPROFILE\.ssh\key" fetch`,
+    String.raw`GIT_SSH_COMMAND="ssh -i $HOME\.ssh\id_ed25519" git fetch origin`]);
+  mustBlock([String.raw`GIT_SSH_COMMAND="ssh -i k\;id" git fetch && echo k >> ~/.ssh/authorized_keys`,
+    String.raw`GIT_SSH_COMMAND="ssh -i $USERPROFILE\.ssh\k\" tee ~/.ssh/authorized_keys`, String.raw`GIT_SSH_COMMAND="ssh -i ~/.ssh/id" tee $USERPROFILE\.ssh\authorized_keys`]);
   mustAllow(['GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=no -i ~/.ssh/k" git fetch', 'FOO=1 GIT_SSH_COMMAND="ssh -i ~/.ssh/id" git fetch origin',
     'git -c core.sshCommand="ssh -F ~/.ssh/config" fetch']);
   mustAllow(['GIT_SSH_COMMAND="ssh -p 22 -i $HOME/.ssh/id" git fetch', "GIT_SSH_COMMAND='ssh -i ~/.ssh/id' git push origin x",

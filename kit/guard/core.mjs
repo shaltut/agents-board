@@ -6361,7 +6361,8 @@ const DIRECTORY_OPTION = new RegExp(String.raw`(?:^|\s)(?:-[0iv]*C|(?:${ENV_LONG
 const SSH_ONLY = /^ssh(?:[ \t]+(?:-[A-Za-z]\S*(?:[ \t]+[^\s-]\S*)?|\d+))*$/;
 const sshOnly = (raw) => {
   const v = /^(["'])([\s\S]*)\1$/.exec(raw)?.[2] ?? raw;
-  return !/[\\;&|<>\x60\n\r()"']/.test(v) && !/^["']|["']$/.test(raw.slice(1, -1)) && SSH_ONLY.test(v);
+  // a backslash is a Windows path separator ($USERPROFILE\.ssh\k) unless it escapes a shell character or ends the value
+  return !/[;&|<>\x60\n\r()"']|\\[;&|<>\x60()"'\s$\\]|\\$/.test(v) && !/^["']|["']$/.test(raw.slice(1, -1)) && SSH_ONLY.test(v);
 };
 function dropGitSshCommand(text) {
   if (!/(?:GIT_SSH_COMMAND|core\.sshCommand)=|\b(?:scp|sftp|rsync)\b/.test(text)) return text;
