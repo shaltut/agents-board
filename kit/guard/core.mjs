@@ -6387,13 +6387,19 @@ function binaryFile(f, fs) {
   return start.toString('latin1', 0, 2) !== '#!' && nul >= 0 && (line < 0 || nul < line);
 }
 /** The shims' readScript: a missing file is null; an existing script beyond the read limit fails closed. */
+// a shell given -n (bash -n x.sh) reads its script and runs nothing: that statement, to its end, is taken out where runs are looked for
+const SH_CHECK_ONLY = /\b(?:ba|z|da|k)?sh[ \t]+-n\b[^\n;&|]*/g;
 export function scriptReader(cwd, fs) {
   return (p) => {
     let f, st;
     // #5208: a script on a network share can stall a read for minutes: not read, so the command is refused
     if (/^[\\/]{2}[^\\/?.]/.test(String(p)) || /^[\\/]{2}[^\\/?.]/.test(String(cwd ?? ''))) throw new Error('a script on a network path (//host or \\host) is not read by the guard: copy it into the workspace first');
+    // PR 618 review: a leading ~ is the home folder (the shim's homedir, else HOME or USERPROFILE), not a folder named ~ under the cwd.
+    // With no home known it stays as written: read as missing, so refused (fail closed)
+    const home = typeof fs.homedir === 'function' ? fs.homedir() : (process.env.HOME || process.env.USERPROFILE || '');
+    const at = home && /^~(?=$|[\\/])/.test(String(p)) ? home + String(p).slice(1) : p;
     try {
-      f = fs.resolve(cwd || '.', p);
+      f = fs.resolve(cwd || '.', at);
       st = fs.statSync(f);
     } catch { return null; }
     if (!st.isFile()) return null;
@@ -8622,7 +8628,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (rgConfig) return rgConfig;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
-    let bytes = 0;
+    let bytes = 0, checkedOnly = null;
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
       const { path: p, cwd, deployHost: vps } = pending[i], key = `${cwd}\n${p}\n${vps}`;
@@ -8636,6 +8642,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
         // a device, or a feed's numeric argument (tail -n 5 ok.sh | sh): not a script. Anything else the command
         // runs and the reader cannot open is the script that will run, unread (#4852)
         if (/^(?:\/dev\/|\/proc\/)/.test(p) || /^(?:nul|\$null)$/i.test(p) || /^[+-]?\d+$/.test(p)) continue;
+        // PR 618 review (LOW): one named only after sh -n or bash -n is read, never run
+        if (!(checkedOnly ??= String(command ?? '').replace(SH_CHECK_ONLY, ' ')).includes(p)) continue;
         return `running ${p.slice(0, 120)}: the guard reads a script before the command runs, so it cannot see this one's text. Write the file in one command and run it in the next, or use your file editing tool`;
       }
       bytes += text.length;
@@ -10416,7 +10424,7 @@ function writtenAndRun(command) {
   const text = String(command ?? '');
   if (!/>|<<|\btee\b/.test(text)) return none;
   const lines = text.split('\n'), bodies = [], outside = [];
-  const scripts = new Set(scriptRuns(text.replace(/\b(?:ba|z|da|k)?sh[ \t]+-n\b[^\n;&|]*/g, ' ')).map(BASE_OF)); // a cd is not followed: names only
+  const scripts = new Set(scriptRuns(text.replace(SH_CHECK_ONLY, ' ')).map(BASE_OF)); // a cd is not followed: names only
   for (let i = 0; i < lines.length; i++) {
     const head = HEREDOC_HEAD.exec(lines[i]);
     if (!head || lines[i].includes('<<<')) { outside.push(lines[i]); continue; }

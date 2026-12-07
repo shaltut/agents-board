@@ -4317,13 +4317,13 @@ test('#4852: the reader reads ~ as the home folder; bash -n of a missing script 
     writeFileSync(join(home, '.bashrc'), 'echo hi\n');
     writeFileSync(join(home, '.profile'), 'echo hi\n');
     writeFileSync(join(home, 'x.sh'), 'echo hi\n');
-    writeFileSync(join(home, 'merge.sh'), 'gh pr merge 5\n');
+    writeFileSync(join(home, 'push.sh'), 'git push origin main\n');
     const readScript = scriptReader(cwd, { readFileSync, statSync, resolve, homedir: () => home });
     const ask = (command: string) => evaluate({ tool: 'shell', command, role: 'builder', shell: 'bash', readScript, protectedBranches: ['main'] }).allow;
     const wrong: string[] = [];
     for (const c of ['. ~/.bashrc', 'source ~/.bashrc', 'source ~/.profile && echo ok', 'bash ~/x.sh', 'bash -n scripts/missing.sh', 'sh -n ~/nope.sh'])
       if (!ask(c)) wrong.push(`must allow: ${c}`);
-    for (const c of ['bash ~/nope.sh', 'source ~/nope.sh', 'bash ~/merge.sh', 'bash -n ok.sh; bash scripts/missing.sh', 'bash -n scripts/missing.sh && bash scripts/missing.sh'])
+    for (const c of ['bash ~/nope.sh', 'source ~/nope.sh', 'bash ~/push.sh', 'bash -n ok.sh; bash scripts/missing.sh', 'bash -n scripts/missing.sh && bash scripts/missing.sh'])
       if (ask(c)) wrong.push(`must refuse: ${c}`);
     assert.deepEqual(wrong, []);
   } finally {
