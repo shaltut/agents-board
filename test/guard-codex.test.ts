@@ -373,6 +373,7 @@ const CODE_ONE_SHOTS = [
   'npx @types/node', 'pnpm dlx @scope/node@2', 'npx --call="tsc -b"', 'bun x prettier -w .', 'bun run build', `bun -e "console.log(1)"`, 'deno eval "console.log(1)"',
   `python -c "import subprocess; subprocess.run('bash', input=b'ls')"`, `node -e "require('child_process').spawnSync('bash', ['-c', 'ls'], { stdio: 'inherit' })"`,
   `python -c "import os; os.execv('/bin/sh', ['/bin/sh', '-c', 'ls'])"`,
+  `python -c "import os; os.execv('/bin/sh', ('sh', '-c', 'ls'))"`,
   `python -c "import os; os.system('cmd /c dir')"`, `node -e "require('child_process').execFileSync('cmd', ['/c', 'dir'])"`,
   `python -c "import subprocess; subprocess.run(['bash', '-c', 'ls'])"`, `python -c "import os; os.system('sh build.sh')"`,
   `python -c "print('code.interact is a function')"`, 'python -m pytest -q', 'python -m http.server --help', 'python -m pip list', 'python -c "import pty"',
