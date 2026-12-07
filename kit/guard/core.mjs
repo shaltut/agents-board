@@ -895,12 +895,15 @@ const DOWNLOAD_TO_IEX = { test: (text) => text.split(/[;&\n]/).some((seg) => {
 // \brm[ \t]+(?:--?[a-z-]+[ \t]+)*(?:-[a-z]*r[a-z]*|--recursive)(?:[ \t]+--?[a-z-]+)*[ \t]+ then the target, read --a two
 // ways (rm --a --a ...: 2^n) and retried every rm inside an option run (-rm -rm ...: count x length). Here each run is
 // read once: an rm start inside it (-rm) ends at the same word with a subset of its flags, so it cannot match either.
-const RM_RUN = /\brm(?:\.(?:exe|com|bat|cmd))?[ \t]+((?:-[a-z-]+[ \t]+)*)/gi; // #5120: rm.exe is rm
+// #6971: bash removes quotes, a backslash and $'' from a word before rm sees it, so "rm" '-rf' -'r'f \-rf $'-rf' are rm
+// and its options: an option word may hold them anywhere, and is read with them taken out. One way to split each word
+// still: its quote marks come before its one leading -, and no blank is in either part
+const RM_RUN = /\brm(?:\.(?:exe|com|bat|cmd))?["']?[ \t]+((?:[$"'\\]*-[a-z$"'\\-]*[ \t]+)*)/gi; // #5120: rm.exe is rm
 const RECURSIVE_WORD = /^(?:-[a-z]*r[a-z]*|--recursive)$/i;
 const ROOT_TARGET = /["']?(?:\/\*?|~(?:\/\.?\*)?\/?)(?=["'\s;&|)]|$)/iy;
 const RM_ROOT = { test: (text) => {
   for (const m of text.matchAll(RM_RUN)) {
-    if (!m[1] || !m[1].split(/[ \t]+/).some((x) => RECURSIVE_WORD.test(x))) continue;
+    if (!m[1] || !m[1].split(/[ \t]+/).some((x) => RECURSIVE_WORD.test(x.replace(/[$"'\\]/g, '')))) continue;
     ROOT_TARGET.lastIndex = m.index + m[0].length;
     if (ROOT_TARGET.test(text)) return true;
   }
@@ -2357,14 +2360,34 @@ const GH_RULE_WORD = /^(?:pr|merge|api|alias|extensions?|ext|workflow|repo|event
 // does the stray option at k matter? Wherever gh stands (an assignment, a call shape, a case arm, a wrapper the guard does not know:
 // the merge and api reads apply there too) when one of those words follows it; and where gh is a command, also when a value and
 // then another word follow (an alias or extension gh finds past it). gh as a program or package name (which gh -a, grep gh -i
-// docs, apt install gh -y, find . -name gh -type f) has neither
+// docs, apt install gh -y) has neither. (find . -name gh -type f is refused: find runs what follows -exec, so gh after it is
+// a command word, and -type stands before a value and a word: test/guard-gh-filled.test.ts pins it)
 function ghStrayMatters(w, i, k) {
   const after = w.slice(k + 1);
   return after.some((x) => GH_RULE_WORD.test(x)) || (isCommandWord(w, i) && after.filter((x) => !/^-|[<>]/.test(x)).length >= 2);
 }
+// #6656: gh where it is not the command word still runs behind a wrapper the guard does not know (caffeinate gh m 5), so the
+// command checks apply wherever gh stands, except after a program that takes gh as a word (which gh, apt install gh, grep gh
+// docs, echo gh ...): a closed list, so an unknown program before gh is read as a wrapper (fail closed)
+const GH_AS_DATA = new Set(['which', 'where', 'where.exe', 'whereis', 'type', 'man', 'help', 'tldr', 'apt', 'apt-get', 'brew', 'winget',
+  'choco', 'scoop', 'dnf', 'yum', 'pacman', 'snap', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'dir', 'cat', 'echo', 'printf', 'write-host',
+  'write-output', 'get-command', 'gcm', 'get-help', 'mkdir', 'md', 'cd', 'touch', 'rm', 'cp', 'mv', 'head', 'tail', 'wc', 'file', 'stat']);
+const ghMayRun = (w, i) => isCommandWord(w, i) || !w.slice(0, i).some((x) => GH_AS_DATA.has(cmdName(x).toLowerCase()));
+// #6656: programs that add words from stdin to the command they run (echo merge 5 | xargs gh pr)
+const ARG_FEEDERS = new Set(['xargs', 'parallel']);
+// gh pr's own subcommands: any other word there (one the shell fills in: gh pr $X, gh pr @a) is refused
+const GH_PR_COMMANDS = new Set(['checkout', 'checks', 'close', 'comment', 'create', 'diff', 'edit', 'list', 'lock', 'merge', 'ready', 'reopen',
+  'review', 'revert', 'status', 'unlock', 'update-branch', 'view', 'co', 'new', 'ls']);
 // gh's words w, gh at i, its command at j: why a non-lead role may not run it, or null
 function ghRuns(w, i, j) {
   const sub = w[j];
+  // #6656: words read from stdin are added after the last one written: a gh command left open there takes them (merge 5, -X PUT)
+  if (w.slice(0, i).some((x) => ARG_FEEDERS.has(cmdName(x).toLowerCase()))) {
+    const s = (sub ?? '').toLowerCase(), next = sub === undefined ? undefined : w[pastOpts(w, j + 1, GH_OPT_ARG)];
+    if (sub === undefined || s === 'api' || !GH_COMMANDS.has(s) || (GH_TWO_WORDS.test(s) && next === undefined)) {
+      return `gh run by ${w.slice(0, i).map(cmdName).find((x) => ARG_FEEDERS.has(x.toLowerCase()))} takes words from stdin after gh ${w.slice(j, j + 2).join(' ')}: they can make it gh pr merge or a gh api write past the merge rule; write the whole gh command out, and ${LEAD_MERGES}`;
+    }
+  }
   let k = ghStrayOpt(w, i + 1);
   if (k < 0 && sub !== undefined && GH_TWO_WORDS.test(sub)) k = ghStrayOpt(w, j + 1);
   if (k >= 0 && ghStrayMatters(w, i, k)) return `gh ${w[k]} is an option gh does not know before the subcommand: gh reads the next word as its value, so the command it runs is not the one it looks like (past the merge rule); put options after the subcommand (-R and --repo may stand before it)`;
@@ -2390,7 +2413,7 @@ function ghRuns(w, i, j) {
   if (s === 'event' && (next !== 'listen' || at !== j + 1)) {
     return `gh event ${next} is not a command the guard knows (gh event listen is allowed): use gh's own commands; a new one is Ahmed's (cb ask)`;
   }
-  if (isCommandWord(w, i) && !GH_COMMANDS.has(s)) {
+  if (ghMayRun(w, i) && !GH_COMMANDS.has(s)) {
     return `gh ${sub} is not a gh command (an extension or an alias runs its own code, past the merge rule): use gh's own commands; a new one is Ahmed's (cb ask)`;
   }
   return null;
@@ -7835,7 +7858,16 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       if (filledAt(k)) return filledMerge;
       if (w[k] === 'merge') return `gh pr merge: ${LEAD_MERGES}`;
     }
-    return readOnly ? ghChanges(w, i, j, role) : null; // #6638
+    if (w[j] !== 'pr') return readOnly ? ghChanges(w, i, j, role) : null; // #6638
+    const gh0 = j; // ghChanges reads the command word, not the pr verb the lines below move j to
+    j = pastOpts(w, j + 1, GH_OPT_ARG);
+    if (w[j] === 'merge') return `gh pr merge: ${LEAD_MERGES}`;
+    if (filledAt(j)) return filledMerge; // #6928
+    // #6656: a word the shell fills in (gh pr $X 5, gh pr @a) or none of gh pr's own can be merge when it runs
+    if (w[j] !== undefined && !GH_PR_COMMANDS.has(w[j]) && ghMayRun(w, i)) {
+      return `gh pr ${w[j]}: ${filledPart(w[j]) || w[j].startsWith('@') ? 'a subcommand the shell fills in' : 'not a gh pr subcommand'}, which can be merge when it runs: name the subcommand, and ${LEAD_MERGES}`;
+    }
+    return readOnly ? ghChanges(w, i, gh0, role) : null; // #6638
   };
   const unticked = psUnticked(String(command ?? ''), shell); // #6655: a second reading, which only adds refusals
   const gh = scanCommands(unbrace(command), GH, ghRule, runnerArg) ?? (unticked === null ? null : scanCommands(unbrace(unticked), GH, ghRule, runnerArg));

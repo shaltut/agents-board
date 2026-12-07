@@ -4179,6 +4179,17 @@ test('#6920: where the hook names no shell, a quoted message holding a smart quo
   mustAllow([`cb log 1 'x’; ${W}; '`, `cb log 1 "a ” ; gh pr merge 5 ; “x"`], 'builder', { shell: 'bash' });
 });
 
+// #6971: bash runs rm '-rf' /, "rm" "-rf" "/" and rm \-rf / as rm -rf /: the rule reads an option word with its quotes,
+// backslashes and $'' removed, for every role and both shells
+test('#6971: rm -rf / with its option or every word quoted or escaped is refused', () => {
+  const rows = [
+    "rm '-rf' /", '"rm" "-rf" "/"', "'rm' '-rf' '/'", 'rm "-rf" /', "rm -'rf' /", 'rm -"r"f /', "rm '-r' -f /", "rm -f '-r' /",
+    'rm "--recursive" /', 'rm \-rf /', "rm $'-rf' /", "rm '-rf' ~", 'rm "-rf" "/*"', "rm.exe '-rf' /",
+  ];
+  for (const role of ROLES) for (const shell of ['bash', 'powershell']) mustBlock(rows, role, { shell });
+  mustAllow(["rm '-rf' ./dist", 'rm "-r" build', "rm '-f' /tmp/x.log", 'rm "-rf" "./node_modules"'], 'builder', { shell: 'bash' });
+});
+
 test('#6696: the PR-comment form the reviewer role text gives passes the guard with a body line starting with at; cat piped into gh stays refused (#4834)', () => {
   const role = readFileSync(join(fileURLToPath(new URL('..', import.meta.url)), 'prompts/roles/reviewer.md'), 'utf8');
   const form = role.match(/`(gh pr comment <pr> -F - <<'EOF')`/)?.[1];
