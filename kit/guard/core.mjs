@@ -402,9 +402,9 @@ const SUBSTITUTES = /\$\(|\x60/;
 const SUBSTITUTES_INNER = /[$\x60]/;
 const substitutes = (text, inner) => (inner ? SUBSTITUTES_INNER : SUBSTITUTES).test(text);
 export function stripMessages(cmd, inner = false) {
-  if (stripLast && stripLast.in === cmd && stripLast.inner === inner) return stripLast.out;
+  if (stripLast && stripLast.in === cmd && stripLast.inner === inner && stripLast.shell === stripShell) return stripLast.out;
   const out = stripMessagesOnce(cmd, inner);
-  stripLast = { in: cmd, inner, out };
+  stripLast = { in: cmd, inner, shell: stripShell, out };
   return out;
 }
 let fedWhole = false; // F5
@@ -765,6 +765,9 @@ function substitutionsOf(q) {
   }
   return out + '"';
 }
+// #6919: the shell the hook names for the line being judged ('powershell' or null), set by evaluate for the typed line only;
+// a payload fed to another shell and check() or stripMessages() called alone read as before
+let stripShell = null;
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
 // its text, must be code to bashReader: not in a comment, not inside a quoted word, and not past something the reader
 // cannot follow (from there the text is judged as commands). docs: the heredocs already read, which it steps over.
@@ -795,6 +798,9 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
         if (!q) continue;
         if (!isCode(i)) break args;
         if (bash.open.length !== depth || bash.low < depth) continue;
+        // #6919: PowerShell ends a quote at a smart one of its kind ('x’; then commands, here-strings too), so where the line is
+        // PowerShell a piece holding one is not blanked: it is judged as commands
+        if (stripShell === 'powershell' && PS_QUOTE.test(q)) continue;
         // kept: a "$(...)" or backtick the shell runs, and a herdr prompt starting with ! (it runs as a shell command there)
         if ((/^herdr/.test(head) && /^["']!/.test(q)) || (inner && substitutes(q, inner))) continue;
         // #4932: a note with a substitution among its words keeps the substitution (it runs), not the words around it
@@ -8570,6 +8576,9 @@ function judge(name, args, fed, depth, vars = new Map()) {
 const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
 function readings(text, shell) {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
+  // #6919: PowerShell takes a smart quote for a plain one of its kind, to open and to close, so its line is also judged with
+  // them spelled plain: every rule (the lead-only ones, the seat variables) then sees where its quotes really end
+  if (shell === 'powershell' && PS_QUOTE.test(text)) read.push(...read.map((r) => r.replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"')));
   if (shell === 'powershell' || !/\\\r?\n/.test(text)) return read;
   return [...new Set([...read, ...read.map((r) => r.replace(LINE_JOIN, '$1'))])];
 }
@@ -8780,7 +8789,7 @@ function revealedByLine(text, shell) {
 }
 
 export function evaluate(req) { // F5: the verdict lasts one evaluate
-  try { return evaluateOne(req); } finally { fedWhole = false; stripLast = null; seatCaps = null; }
+  try { return evaluateOne(req); } finally { fedWhole = false; stripLast = null; stripShell = null; seatCaps = null; }
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
@@ -8808,13 +8817,15 @@ function evaluateOne(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
-      stripLast = null; fedWhole = false; fedWhole = fedOf(command); // F5
+      const typedShell = shell === 'powershell' ? 'powershell' : null; // #6919: the typed line's own shell
+      stripLast = null; fedWhole = false; stripShell = typedShell; fedWhole = fedOf(command); // F5
       // #4849: the shell rules a typed command gets (danger, protected push, role rules, an unplaceable redirect). A command
       // fed to a shell on its stdin (printf '...' | bash, bash <<< '...') is judged by all of them as the text it hands over,
       // as if typed; a payload the guard cannot read refuses. Each payload goes through this again, a few levels down and a
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       const judge = (command, depth) => {
+      stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       const spellings = readings(command, shell).flatMap((r) => unredirected(r)); // #4776, #4803
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
@@ -8859,6 +8870,7 @@ function evaluateOne(req) {
       };
       const verdict = judge(command, 0);
       if (verdict) return verdict;
+      stripShell = typedShell;
       // #4626: only where the tool keeps a stdin open (Codex's exec_command) and only in a role seat
       const typed = stdin === true && role ? readings(command).flatMap((r) => unredirected(r, outputOnly)) : [];
       const session = typed.map((text) => stdinSession(text, shell)).find(Boolean) ?? null;
