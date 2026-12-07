@@ -143,7 +143,8 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (train && !jobRepo) jobRepo = await call('actor_repo', { actor: o.actor, project: o.project }, sql);
   if (train) {
     const files: Record<string, string[]> = {};
-    // A named squad repo is not the default of a different name.
+    // A named squad repo is not the default of a different name. The owner/name is stored on the job, so the note at
+    // the end matches the repo whose files were listed, including when the only source was GITHUB_REPO_<PROJECT>.
     let repo = prRef('#1', o.project)?.repo;
     if (jobRepo && jobRepo !== 'main') {
       const watches = await call('github_watches', { project: o.project }, sql);
@@ -154,7 +155,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
         throw new Error(`could not list the files of PR #${n} (${e?.message ?? e}): run cb run --train from a checkout of the repo, with gh signed in`);
       }
     }
-    trainArgs = { train: train.map(Number), train_files: files }; // only for a train: a board from before trains takes no such names
+    trainArgs = { train: train.map(Number), train_files: files, ...(repo && jobRepo && jobRepo !== 'main' ? { github: repo.toLowerCase() } : {}) };
   }
   let added: any;
   try {

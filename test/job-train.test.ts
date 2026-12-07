@@ -155,6 +155,53 @@ test('#6683: a named repo lists its own GitHub repo, not the project default of 
   }
 });
 
+test('#6683: with no watch, notes use the project default that was listed, not another owner of the same name', async () => {
+  const { sql, runner } = await setup();
+  await sql`insert into cb.runner_recipes (runner, project, repo, recipe, params, db) values ('pc', 'demo', 'api', 'test', '{}', false)`;
+  const had = process.env.GITHUB_REPO_DEMO;
+  process.env.GITHUB_REPO_DEMO = 'acme/api';
+  const [{ own }] = await sql`insert into cb.tasks (project, title, links) values ('demo', 'acme api', '{"pr": "https://github.com/acme/api/pull/12"}') returning id as own`;
+  const [{ other }] = await sql`insert into cb.tasks (project, title, links) values ('demo', 'other api', '{"pr": "https://github.com/other/api/pull/12"}') returning id as other`;
+  try {
+    const r = await runCmd(sql, { recipe: 'test', train: '12,13', project: 'demo', repo: 'api', params: {}, wait: false, actor: 'B1@mac', prFiles: async (n) => [`f${n}.ts`] });
+    assert.equal(r.code, 0);
+    const job = (await sql`select id from cb.jobs order by id desc limit 1`)[0];
+    await runner`select cb.job_claim('pc', true)`;
+    await runner`select cb.job_finish(${job.id}, 'pc', 'passed', 0, 'ok')`;
+    const notes = async (t: number) => (await sql`select summary from cb.events where task_id = ${t} and kind = 'note'`).map((e: any) => e.summary);
+    const want = `train job #${job.id} (train 12,13) passed: cb job show ${job.id}`;
+    assert.deepEqual(await notes(own), [want], 'the default owner');
+    assert.deepEqual(await notes(other), [], 'another owner of the same name');
+    const again = (await sql`select cb.job_retry(${job.id}, 'B1@mac') as r`)[0].r;
+    assert.equal((await sql`select github from cb.jobs where id = ${again.id}`)[0].github, 'acme/api', 'a retry keeps the owner');
+  } finally {
+    if (had === undefined) delete process.env.GITHUB_REPO_DEMO; else process.env.GITHUB_REPO_DEMO = had;
+  }
+});
+
+test('#6683: a watch that only names this project in card_projects is the owner the notes use', async () => {
+  const { sql, runner } = await setup();
+  await sql`insert into cb.runner_recipes (runner, project, repo, recipe, params, db) values ('pc', 'demo', 'api', 'test', '{}', false)`;
+  await sql`insert into cb.settings (key, value) values ('github:acme/api', '{"project":"widgets","card_projects":["demo"]}')`;
+  const had = process.env.GITHUB_REPO_DEMO;
+  process.env.GITHUB_REPO_DEMO = 'acme/web';
+  const [{ own }] = await sql`insert into cb.tasks (project, title, links) values ('demo', 'acme api', '{"pr": "https://github.com/acme/api/pull/12"}') returning id as own`;
+  const [{ other }] = await sql`insert into cb.tasks (project, title, links) values ('demo', 'other api', '{"pr": "other/api#12"}') returning id as other`;
+  try {
+    const r = await runCmd(sql, { recipe: 'test', train: '12,13', project: 'demo', repo: 'api', params: {}, wait: false, actor: 'B1@mac', prFiles: async (n) => [`f${n}.ts`] });
+    assert.equal(r.code, 0);
+    const job = (await sql`select id from cb.jobs order by id desc limit 1`)[0];
+    await runner`select cb.job_claim('pc', true)`;
+    await runner`select cb.job_finish(${job.id}, 'pc', 'passed', 0, 'ok')`;
+    const notes = async (t: number) => (await sql`select summary from cb.events where task_id = ${t} and kind = 'note'`).map((e: any) => e.summary);
+    const want = `train job #${job.id} (train 12,13) passed: cb job show ${job.id}`;
+    assert.deepEqual(await notes(own), [want], 'the watched owner');
+    assert.deepEqual(await notes(other), [], 'another owner of the same name');
+  } finally {
+    if (had === undefined) delete process.env.GITHUB_REPO_DEMO; else process.env.GITHUB_REPO_DEMO = had;
+  }
+});
+
 test('#6683: omitting --repo uses the seat\'s repo for the file list and the job', async () => {
   const { sql } = await setup();
   await sql`insert into cb.runner_recipes (runner, project, repo, recipe, params, db) values ('pc', 'demo', 'api', 'test', '{}', false)`;
