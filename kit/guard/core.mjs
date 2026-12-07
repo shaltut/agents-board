@@ -8232,7 +8232,14 @@ function judge(name, args, fed, depth, vars = new Map()) {
 
 // #4776: Git Bash drops every carriage return, quoted ones too, in -c text, a script file and stdin, so a word split by
 // one runs. Text holding any is judged without them as well as as written, never instead: PowerShell ends a line at one
-function readings(text) { return text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text]; }
+// #6911: bash drops a backslash-newline (one not itself escaped) before it splits words, so gi<backslash-newline>t is git: under bash
+// and with no shell named, the text is judged joined too, never instead. PowerShell keeps a backslash as a plain character
+const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
+function readings(text, shell) {
+  const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
+  if (shell === 'powershell' || !/\\\r?\n/.test(text)) return read;
+  return [...new Set([...read, ...read.map((r) => r.replace(LINE_JOIN, '$1'))])];
+}
 
 // #4803: bash takes a redirect anywhere in a command. One before the command word was read as the command, and the & in
 // one (2>&1, &>log) cut the command in two. Text holding a redirect is judged without them too, never instead. << (a
@@ -8463,7 +8470,7 @@ function evaluateOne(req) {
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       const judge = (command, depth) => {
-      const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
+      const spellings = readings(command, shell).flatMap((r) => unredirected(r)); // #4776, #4803
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written, shell);
