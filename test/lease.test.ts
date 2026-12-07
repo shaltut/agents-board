@@ -249,7 +249,7 @@ function heldStart(renewal: ReturnType<typeof keepAliveApart>, ms: number) {
     return { status: 0, stdout: JSON.stringify({ result: { pane_id: 'p1' } }), stderr: '' } as ReturnType<Runner>;
   };
   const run = fenced(herdr, () => renewal); // as one tick's
-  return { calls, run, herdr, r: startOne(LAUNCH, run, {}, () => {}) };
+  return { calls, run, herdr, r: startOne(LAUNCH, run, () => {}) };
 }
 /** sends the query now, so that the database acts on it while this thread is held */
 async function meanwhile(sql: any, text: string) {

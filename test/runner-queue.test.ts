@@ -115,6 +115,16 @@ test('an architect of the project moves its jobs (next, up, down, back), never a
   assert.equal((await order())[0], d2.id);
 });
 
+// #6623: the lead's pin above, for an architect. The other project's job sits between the project's own, so a move
+// among them cannot put the project's jobs ahead of it.
+test('an architect moves only among its own project\'s jobs when another project\'s job sits between them (#6623)', async () => {
+  const { sql, session, add, order } = await setup();
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p8','A1@pc','demo','architect')`;
+  const d1 = await add('B1@mac'), o1 = await add('B2@mac', 'test', 'other'), d2 = await add('B1@mac', 'test', 'demo', 'b.ts');
+  await session`select cb.job_move(${d2.id}, 'next', 'A1@pc')`;
+  assert.deepEqual(await order(), [d2.id, o1.id, d1.id], 'd2 takes d1\'s place; the other project\'s job stays second');
+});
+
 test('a moved job no longer waiting is refused; a DB job moved to the front waits for a lane while plain jobs start', async () => {
   const { sql, add, claim } = await setup();
   const p1 = await add('B1@mac'), d1 = await add('B1@mac', 'itest');

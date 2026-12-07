@@ -71,6 +71,10 @@ test('two file-disjoint PRs are merged onto main in order and the recipe runs on
   assert.equal(slotGit('rev-parse', 'HEAD^2'), h22);
   assert.equal(slotGit('rev-parse', 'HEAD^1^2'), h21);
   assert.equal((log.match(/all there/g) ?? []).length, 1);
+  // #6683: the fetch refs do not stay in the slot clone
+  for (const name of ['refs/cb-train/21', 'refs/cb-train/22', 'refs/cb-pr/21', 'refs/cb-pr/22']) {
+    assert.throws(() => slotGit('show-ref', '--verify', '--quiet', name), `${name} is still in the slot`);
+  }
 });
 
 test('two PRs that change the same file are refused on the runner too, naming the pair and the file; nothing runs', async () => {

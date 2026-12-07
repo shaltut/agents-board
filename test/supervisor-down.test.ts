@@ -5,6 +5,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { postgres, freshDb, TEST_URL } from './helpers.ts';
 import { supervisorDownWords } from '../cli/supervisor-words.ts';
+import { help } from '../cli/help.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -176,6 +177,7 @@ test('#6704 review (R4): a board that never had a supervisor tells it once, afte
   const m = await told(sql);
   assert.equal(m.length, 1);
   assert.ok(m[0].summary.includes('supervisor not running (it has never run on this board)'), m[0].summary);
+  assert.match(m[0].summary, /\(cb supervise start\)/, m[0].summary);
   assert.equal(m[0].data.urgent, true);
   await tick(sql);
   assert.equal((await told(sql)).length, 1, 'not again');
@@ -184,7 +186,10 @@ test('#6704 review (R4): a board that never had a supervisor tells it once, afte
 test('#6704: the words: since when, how long, who ran last; never ran', () => {
   const now = Date.parse('2026-01-10T15:15:00Z');
   assert.equal(supervisorDownWords({ since: '2026-01-10T13:05:00Z', holder: 'box pid 7', projects: ['sv'] }, now),
-    '⚠ supervisor not running since 13:05Z (2h 10m; last run: box pid 7): no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted for sv until Ahmed starts it (cb supervise)');
+    '⚠ supervisor not running since 13:05Z (2h 10m; last run: box pid 7): no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted for sv until Ahmed starts it (cb supervise start)');
+  // #7032: the command in the warning is the one the CLI accepts. A bare `cb supervise` only prints the usage and exits 1.
+  const page = help('pending');
+  assert.match(page ?? '', /Ahmed starts it \(cb supervise start\)/);
   assert.match(supervisorDownWords({ since: '2026-01-09T23:00:00Z', holder: 'box pid 7', projects: ['sv', 'qa'] }, now), /since 01-09 23:00Z \(16h 15m;.*for sv, qa until/);
   assert.match(supervisorDownWords({ since: null, holder: null, projects: ['sv'] }, now), /^⚠ supervisor not running \(it has never run on this board\): no seat/);
 });
