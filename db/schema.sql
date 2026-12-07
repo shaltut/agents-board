@@ -329,10 +329,11 @@ create function cb._seed_roles() returns void language sql as $$
   on conflict (name) do nothing
 $$;
 select cb._seed_roles();
--- a session's role is a library row: an unknown one is refused, and a role a session holds cannot be dropped
+-- a session's role is a library row: an unknown one is refused, and a role a session holds cannot be dropped. The old
+-- fixed-list check goes on every run, not only with the new key: a rollback's schema run puts it back (PR 490 review)
+alter table cb.sessions drop constraint if exists sessions_role_check;
 do $$ begin
   if not exists (select 1 from pg_constraint where conname = 'sessions_role_fk') then
-    alter table cb.sessions drop constraint if exists sessions_role_check;
     alter table cb.sessions add constraint sessions_role_fk foreign key (role) references cb.roles (name);
   end if;
 end $$;
