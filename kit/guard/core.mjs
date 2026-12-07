@@ -5133,6 +5133,7 @@ function bashTicks(text, shell, depth = 0) {
       if (top === 'q' || pair !== '$(' + text.slice(i + 1, end) + ')') put(i, end + 1, pair);
       i = end;
     } else if (top === '{' && c === '}') modes.pop(); // #6925: a ) inside ${ } closes no $( )
+    else if (c === '$' && text[i + 1] === '$') i++; // $$ is the process id, one token: a { after it is plain text, and in $$${ the pairs are $$ and ${ (PR 536 review)
     else if (c === '$' && text[i + 1] === '{') { modes.push('{'); i++; }
     else if (top === 'q') {
       if (c === '"') modes.pop();

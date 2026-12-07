@@ -81,3 +81,13 @@ test('#6925: the same shapes with nothing that runs stay allowed, and an unclose
   for (const c of ['echo "$(case x in a) echo "it\'s"' + ' `x` '.repeat(50000), "echo 'a " + '`x` '.repeat(60000)]) ask(c, 'builder', 'bash');
   assert.ok(Date.now() - t < 10000, `took ${Date.now() - t} ms`);
 });
+
+// PR 536 review (R2): $$ is the process id, so the { after it opens no ${ }: bash then runs the next line
+test('#6925 (PR 536 review): $$ before a brace opens no ${ } mode', () => {
+  const rows = ['at now <<< y', 'batch <<< y', 'sudo -i id'].flatMap((p) => ['echo "$${\'"\necho "|PAIR|" "\'"', 'echo "$${"\necho "|PAIR|" "\'"', 'echo "$$${x:-a}" "$${\'"\necho "|PAIR|" "\'"'].map((c) => row(c.replace('PAIR', p))));
+  refusedAll(rows);
+  const ok = ['echo "$${\'"\necho "ok" "\'"', row('echo "${x:-a}" "|echo hi|"')];
+  const shut: string[] = [];
+  for (const role of ROLES) for (const shell of ['bash', undefined]) for (const c of ok) if (!ask(c, role, shell).allow) shut.push(`${role}/${shell}: ${JSON.stringify(c)}`);
+  assert.deepEqual(shut, [], 'these are refused');
+});
