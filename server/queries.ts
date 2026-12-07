@@ -10,6 +10,8 @@ const projLive = (p?: string) => (p ? proj(p) : sql`and cb._live(project)`);
  *  link to a disabled project still finds its name. Pickers keep only the enabled ones. */
 export const projects = () => sql`
   select p.slug, p.name, p.color, p.repo_path, p.pipeline, p.state, p.state_by, p.state_at,
+    -- #6853: the Projects list's Supervisor column and a project's settings strip (as saved, not a draft)
+    coalesce(p.squad ->> 'supervise' = 'true', false) as supervised, p.auto_backup,
     (select count(*)::int from cb.tasks t where t.project = p.slug and t.status not in ('done','cancelled','backlog')) as open_count,
     -- the Projects page's row counts (#4559 slice 2): cards held in progress, every card (an archived row), and seats seen
     -- in the last 90 seconds
