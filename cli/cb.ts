@@ -735,7 +735,7 @@ async function run(): Promise<unknown> {
     }
     case 'roles': { // #6854: the role library, read-only here (Ahmed edits it on the Roles page)
       const lib: any[] = await call('role_library', {});
-      const row = (r: any) => `${r.name}${r.builtin ? '' : ' (added)'}  ${r.caps.length ? r.caps.join(',') : 'none: reads and reports'}  scope ${r.scope}${r.letter ? `  letter ${r.letter}` : ''}  model ${r.model ?? 'opus'}`;
+      const row = (r: any) => `${r.name}${r.builtin ? '' : ' (added)'}  ${r.caps.length ? r.caps.join(',') : 'none: reads and reports'}  scope ${r.scope}${r.letter ? `  letter ${r.letter}` : ''}${r.agent ? `  agent ${r.agent}` : ''}  model ${r.model ?? 'opus'}`;
       return { out: lib.map(row).join('\n'), json: lib };
     }
     case 'hosts': { // #6867
