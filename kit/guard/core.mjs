@@ -8973,6 +8973,9 @@ const PS_QUOTED_CALL = /(?<=^|[\s;({|])[&.][ \t]*(['"])(?:iex|invoke-expression)
 const PS_MODULE = /(?<![\w.-])microsoft\.powershell\.utility\\(?=iex|invoke-expression)/gi;
 // a call by a variable (& $c args): the lead's rule, shared with #6946's bare $s in bash
 const PS_CALL_VAR = /(?<=^|[\s;({|])[&.][ \t]*(?=\$(?:\{|[\w:]))/g;
+const PS_CALL_STR = /(?<=^|[\s;({|])[&.][ \t]*(?=")/g;
+// a variable set through the engine's API, by a name the guard may not see
+const PS_SETS_BY_API = /psvariable|sessionstate|getvariable|setvariable/i;
 // a call operator whose program is an expression or a lookup (& ('ie'+'x') $s, &(gcm i?x) $s): a carrier the guard cannot name
 const PS_CALL_EXPR = /(?<=^|[\s;({|])[&.][ \t]*\$?\(/g;
 // a statement that is one plain assignment (export, local or readonly may stand before a bash one), and what may stand before a carrier
@@ -9061,7 +9064,7 @@ function psLiteral(t, start, end) {
 const createdIn = new Map();
 // the text the carriers run, with what the command sets put in (null: no carrier, or nothing to put in), or PS_UNREAD
 function psCodeStrings(text, freshShell = false, bash = true) {
-  if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*[$(]/i.test(text) && !SH_VAR_HINT.test(text)) return null;
+  if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*[$("]/i.test(text) && !SH_VAR_HINT.test(text)) return null;
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
   const base = text.includes('<<') ? stripMessages(text) : text;
   // a call of iex by its quoted or module-qualified name is iex (& 'iex' $s, Microsoft.PowerShell.Utility\iex $s)
@@ -9127,7 +9130,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     return i;
   };
   // the variables in t[from, to) that a carrier runs: bare, a string that is only the variable, or one inside a double-quoted string
-  const refsIn = (from, to) => {
+  const refsIn = (from, to, literal = false) => { // literal: a single-quoted string there is text (a -c word: the new shell reads it)
     for (let i = Math.max(from, done); i < to; i++) {
       const end = spans.get(i);
       if (end !== undefined) {
@@ -9135,7 +9138,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
           const whole = /^"\$(?:\{([^{}"]{1,200})\}|([\w:]{1,200}))"$/.exec(t.slice(i, end));
           if (whole) refs.push([i, end, psKey(whole[1] ?? whole[2]), 'whole']);
           else for (let k = t.indexOf('$', i); k >= 0 && k < end; k = t.indexOf('$', k + 1)) k = dollar(k, 'inner');
-        } else {
+        } else if (!literal) {
           // a single-quoted string is code to the carrier, and its variables are read when it runs (eval 'x; $s'): R2 round 1
           for (let k = t.indexOf('$', i); k >= 0 && k < end; k = t.indexOf('$', k + 1)) k = dollar(k, 'sq');
         }
@@ -9187,6 +9190,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     const marked = replaceHeredocs(t, (all, line) => line + all.slice(line.length).replace(/[^\n]/g, '\u0000'));
     if (marked.length === t.length) for (let i = 0; i < t.length; i++) if (marked[i] === '\u0000') inBody[i] = 1;
   }
+  const shellAt = refs.length; // (the refs a shell runs as its code: read by the command-position rule for a variable not set)
   for (const m of unmasked.matchAll(SH_SHELL)) {
     if (inBody[m.index] || !atCommand(unmasked, m.index)) continue; // (sh as an argument runs nothing)
     carriers.push([m.index, m.index + m[0].length]);
@@ -9196,7 +9200,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
       let s = p - 1;
       while (s >= done && !/[;\r\n|{]/.test(unmasked[s])) s--;
       piped.add(s + 1);
-      refsIn(s + 1, p);
+      refsIn(s + 1, p, true);
     }
     const end = stmtEnd(m.index + m[0].length);
     for (let k = m.index + m[0].length; k < end;) {
@@ -9205,7 +9209,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
       if (t.startsWith('<<<', k)) { // bash <<< "$s"
         k += 3;
         while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
-        refsIn(k, wordAt(k));
+        refsIn(k, wordAt(k), true);
         break;
       }
       const e = wordAt(k), w = t.slice(k, e);
@@ -9214,12 +9218,13 @@ function psCodeStrings(text, freshShell = false, bash = true) {
         let c = e;
         while (c < end && (t[c] === ' ' || t[c] === '\t')) c++;
         // (a single-quoted code word is literal: its variables are the new shell's own, and the -c rules read its text)
-        if (t[c] !== "'" && !(t[c] === '$' && t[c + 1] === "'")) refsIn(c, wordAt(c));
+        if (!(t[c] === '$' && t[c + 1] === "'")) refsIn(c, wordAt(c), true);
         break;
       }
       k = e;
     }
   }
+  const shellRefs = new Set(refs.slice(shellAt).map((r) => r[0]));
   for (const m of unmasked.matchAll(SH_SOURCE)) { // source <(echo "$s"), . <(printf ...)
     if (inBody[m.index] || !atCommand(unmasked, m.index)) continue;
     const open = m.index + m[0].length;
@@ -9240,6 +9245,18 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     const k = m.index + m[0].length, v = PS_VAR_AT.exec(t.slice(k, k + 204));
     if (v) progs.push([k, k + v[0].length, psKey(v[1] ?? v[2]), 'prog']);
   }
+  // R2 round 4, MEDIUM: a double-quoted program the shell fills in (& "${g}h"): a $( ) in it is computed; its variables count as
+  // called ones (the seat's own, or unread), never put in
+  for (const m of t.matchAll(PS_CALL_STR)) {
+    if (unmasked[m.index] !== m[0][0]) continue;
+    const k = m.index + m[0].length, end = spans.get(k);
+    if (end === undefined) continue;
+    for (let i = t.indexOf('$', k); i >= 0 && i < end; i = t.indexOf('$', i + 1)) {
+      if (t[i + 1] === '(') return PS_CALLED;
+      const v = PS_VAR_AT.exec(t.slice(i, i + 204));
+      if (v) { progs.push([i, i + v[0].length, psKey(v[1] ?? v[2]), 'progq']); i += v[0].length - 1; }
+    }
+  }
   let args = 0;
   const carried = new Set([...refs, ...progs].map((r) => r[0])); // (a variable a carrier above runs, or & or . calls, is read there)
   // (export, local and readonly with a value are plain assignments, read as such: PLAIN_ASSIGN; without one the name's other
@@ -9259,7 +9276,8 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     }
     if (!ref) continue;
     // ($env:X, $_ and a body's text are PowerShell's scope and pipeline item, and a heredoc's data)
-    if (inBody[i] || ref[2] === '_' || t[ref[1]] === ':') { i = ref[1] - 1; continue; }
+    // ($s.Replace(), $a[0]: PowerShell, unless the line sets the name bash's way)
+    if (inBody[i] || ref[2] === '_' || (/[:.[]/.test(t[ref[1]] ?? '') && !shAssigns.get(ref[2]))) { i = ref[1] - 1; continue; }
     // (a name the line sets PowerShell's way ($s = .., & $s) is PowerShell's, read by the carriers above)
     if (carried.has(i) || assigns.get(ref[2])) { i = ref[1] - 1; continue; }
     if (atCommand(unmasked, i)) { carriers.push([i, ref[1]]); refs.push([...ref, 'cmd']); }
@@ -9270,6 +9288,8 @@ function psCodeStrings(text, freshShell = false, bash = true) {
   }
   if (!carriers.length && !progs.length && !args) return null;
   carriers.sort((x, y) => x[0] - y[0]); // (in the order plainLine walks)
+  const progCount = new Map();
+  for (const p of progs) if (p[3] === 'prog') bump(progCount, p[2]);
   if (progs.length) {
     const at = new Set(refs.map((r) => r[0]));
     for (const p of progs) if (!at.has(p[0])) refs.push(p);
@@ -9302,7 +9322,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     }
   };
   let lineRead = false;
-  const edits = [...printed], setsNames = subexpr || PS_SETS_NAME.test(unmasked); // (once: not per variable)
+  const edits = [...printed], setsNames = subexpr || PS_SETS_NAME.test(unmasked), byApi = progs.length > 0 && PS_SETS_BY_API.test(t); // (once: not per variable)
   const setsAny = SH_SETS_ANY.test(unmasked) || SH_DEFAULT_SET.test(t); // ("${s:=..}" sets s from inside a double-quoted string)
   for (const [a, b, key, kind] of refs) {
     if (PS_CONSTS.has(key)) continue;
@@ -9310,14 +9330,20 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     if (kind === 'sq') return PS_UNREAD;
     // a called variable the line does not set is the seat's own (& $exe args); one set only to a script block ({ .. } or a Create,
     // whose code is read where it is made) runs that block
-    if (kind === 'prog') {
-      const sh = (shAssigns.get(key) ?? 0) + (bare.get(key) ?? 0);
-      if (!setsNames && !sh && (!assigns.get(key) || blocks.get(key))) continue;
+    // R2 round 4: only when the name stands nowhere else outside strings (no foreach ($g in ..), $g, $h = .., $g ??= ..), no setter by name
+    // or API is in the line, and it is no pipeline item ($_, $PSItem)
+    if (kind === 'prog' || kind === 'progq') {
+      if (key === '_' || key === 'psitem') return PS_UNREAD;
+      const alone = !setsNames && !(shAssigns.get(key) ?? 0) && !(bare.get(key) ?? 0) && !byApi
+        && (seen.get(key) ?? 0) === (assigns.get(key) ?? 0) + (progCount.get(key) ?? 0);
+      if (alone && (!assigns.get(key) || blocks.get(key))) continue;
+      if (kind === 'progq') return PS_UNREAD;
     }
     const value = vars.get(key);
     // #6946: a command-position variable the line never binds ($EDITOR, $GIT) is the seat's own environment, where every tool
     // call starts a fresh shell (freshShell, from the shim); anything in the line that can bind a name makes it unread
-    if (kind === 'cmd' && !vars.has(key) && freshShell && !setsNames && !setsAny && !bare.get(key)) continue;
+    // (a positional parameter is not the environment's: set -- can fill it in the line, so "$1" stays unread)
+    if ((kind === 'cmd' || kind === 'src' || shellRefs.has(a)) && /^[a-z_]/.test(key) && !vars.has(key) && freshShell && !setsNames && !setsAny && !bare.get(key)) continue;
     // (an argument's statement runs no text: what may write the variable is any other binding of its name, read below)
     // a command that names IFS anywhere may change how the value splits where it runs (IFS=x; s=gitxpush..; eval $s): R2 round 2
     if (/(?<![\w$])IFS(?!\w)/.test(t)) return PS_UNREAD;
@@ -9410,7 +9436,7 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
   try {
-    const { tool, command, role = null, caps, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell, cwd, searched, freshShell = false } = req ?? {};
+    const { tool, command, role = null, caps, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell, cwd, searched, freshShell = true } = req ?? {};
     seatCaps = null;
     if (role !== null && role !== undefined && role !== '') {
       // #6854: the seat's capabilities from CB_CAPS; without it only a built-in role, by today's table

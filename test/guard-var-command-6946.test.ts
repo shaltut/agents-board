@@ -32,7 +32,7 @@ const KNOWN = [
   `t=${Q}x --force${Q}; git push origin feat $t`, `f=-f; git push $f origin feat`, `s=${Q}push -f${Q}; git $s origin feat`,
 ];
 // a shell -c or source of a variable whose text the command does not hold: the guard cannot read what it runs
-const UNKNOWN = [`bash -c "$s"`, `sh -c "$CMD"`, `source <(echo "$s")`, `. <(echo "$s")`, `bash -c "$1"`,
+const UNKNOWN = [`bash -c "$1"`, `bash -c "$@"`,
   // set some other way than one plain string in the command (R2's 548 HIGH 1 shapes)
   `s=ls; read s <<< ${Q}${PUSH}${Q}; $s`, `s=ls; printf -v s %s ${Q}${PUSH}${Q}; $s`, `s=ls; declare "s=${PUSH}"; $s`,
   `s=$(cat cmd.txt); $s`, `source ./env.sh; $s`, `for s in ${Q}${PUSH}${Q}; do $s; done`,
@@ -68,8 +68,13 @@ test('#6946: harmless variables, program names from the environment and printed 
 });
 
 test('#6946: where the agent may keep a shell between calls (no freshShell), a program name in an unset variable is unread', () => {
-  const wrong = ['$EDITOR notes.md', '$GIT log -1', '"$GIT" status'].filter((c) => ask(c, 'builder', 'bash', false).allow);
-  assert.deepEqual(wrong, []);
+  // the lead's option A: an unset variable as a shell's code, or printed into a sourced <( ), follows the same rule
+  const shapes = ['$EDITOR notes.md', '$GIT log -1', '"$GIT" status', 'bash -c "$s"', 'sh -c "$CMD"', 'bash -c "$CMD"', 'source <(echo "$s")',
+    '. <(echo "$s")', 'bash <<< "$s"', 'echo "$s" | sh'];
+  assert.deepEqual(shapes.filter((c) => ask(c, 'builder', 'bash', false).allow), []);
+  // with a fresh shell and nothing in the line that binds it, it is the seat's own environment; a binder makes it unread
+  assert.deepEqual(shapes.filter((c) => !ask(c, 'builder', 'bash').allow), []);
+  assert.deepEqual(shapes.map((c) => `read s; ${c}`).filter((c) => ask(c, 'builder', 'bash').allow), []);
 });
 
 test('#6946: long runs of variables in command position are judged in linear time', () => {
