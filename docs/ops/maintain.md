@@ -299,6 +299,10 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
     Grok enforces the hooks of this root-owned file: `/hooks` cannot switch them off, `~/.grok/disabled-hooks` does not
     skip them, and they run before folder trust. The installer owns the whole file and refuses one it did not write.
     Every file and folder of the install must be a plain one: a link is refused by `--check`.
+  - `/etc/grok/requirements.toml` (#6899): `allow_managed_hooks_only = true` (also here: Grok's docs name both files for it,
+    and it only tightens) and `[features]` `writeback = false`. Grok's `features.writeback` syncs a session's
+    history to the vendor, and a seat's session carries board messages; Grok accepts the key only in this file. Same
+    rules as `managed_config.toml`: root-owned, written only if absent or written by this installer, byte-checked.
   `node kit/guard/install.mjs --check --agents cursor` (no sudo) checks that every file and every folder above it is
   owned by root and not writable by group or others, that the copies match this checkout byte for byte, that the TOML is
   exactly what this checkout writes, and runs the probes through the hook's own command. **The seat prestart runs the
@@ -322,8 +326,9 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   none. Not yet seen on a running seat: herdr's status for a Grok pane, delivery into the TUI, and Grok's usage-limit
   wording (no automatic backup switch for it yet). Residual: a user or project hook's `updatedInput` is applied after
   every handler ran, so it could rewrite a call the guard allowed; the fence keeps seats out of every `.grok` folder, and
-  `allow_managed_hooks_only = true` is what should close it fully (it also stops the owner's own user hooks on that
-  machine); it is set in `managed_config.toml` and, if Grok's layers need it there, in `requirements.toml` (#6899).
+  `allow_managed_hooks_only = true` closes it fully once one Grok start shows it works (see the caveat above), and the installer sets it in both `managed_config.toml` and
+  `requirements.toml` (#6899). The cost is machine-wide: the user and project hooks of every Grok on that machine stop,
+  the owner's own included; the installer prints that after every install.
   **A hand-run Grok on a machine with the Claude guard**: Grok also reads `~/.claude/settings.json` hooks, and the
   Claude shim reads Grok's shell tool as unknown; seats turn that off, a person's own Grok can set
   `GROK_CLAUDE_HOOKS_ENABLED=0` too.
