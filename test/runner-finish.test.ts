@@ -84,3 +84,17 @@ test('handBack: queued means the job is back in the queue; cap, gone, a refusal 
   assert.equal(old.back, false);
   assert.match(old.said.join('\n'), /job_requeue/);
 });
+
+// #6745: a job handed back because Docker is down waits in the queue with a reason that says so, and no lane is set aside
+test('handBack: a Docker hand-back tells the board why the job waits and sets no lane aside', async () => {
+  const R3: Result = { state: 'error', exit_code: null, summary: 'error: Docker is not running on the runner machine. Start Docker there, then run the job again', requeue: { docker: true } };
+  const calls: [string, Record<string, unknown>][] = [];
+  const said: string[] = [];
+  const board = async (fn: string, a: Record<string, unknown>) => { calls.push([fn, a]); return 'queued'; };
+  assert.equal(await handBack(board, 'pc', 9, R3, (m) => said.push(m)), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]![0], 'job_requeue');
+  assert.match(String(calls[0]![1].reason), /Docker was not running on the runner machine.*waits in the queue/);
+  assert.match(said.join('\n'), /job #9.*back in the queue/);
+  assert.doesNotMatch(said.join('\n'), /lane/);
+});

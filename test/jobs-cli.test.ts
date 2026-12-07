@@ -243,6 +243,28 @@ test('a lead\'s cb job retry, move, hold and release (#4527); a paused runner qu
   assert.match(cb(['run', 'test', '--sha', 'abc1234', '--files', 'd.test.ts', '--project', 'demo']).err, /no runner is live for demo: run the check yourself/);
 });
 
+// #6799: a whole log was streamed over the tailnet (8 MB at ~0.3 MB/s) only for cb to keep its last 1 MB: it ran into the 10 s
+// timeout and showed whatever 1 MB had come by then. With no --tail, cb asks the runner's tail path, which reads the last 1 MB
+test('#6799: cb job log with no --tail asks the runner for its last 1 MB only, and says a full 1 MB may be cut', async () => {
+  let seen = ''; let body = 'line one\nline two\n';
+  const srv = createServer((req, res) => { seen = req.url ?? ''; res.end(body); });
+  await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
+  const { runner } = await setup(`http://127.0.0.1:${(srv.address() as any).port}/`);
+  try {
+    cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
+    await runner`select cb.job_claim('pc', false)`;
+    const r = await cba(['job', 'log', '1']);
+    assert.equal(seen, '/jobs/1/log?tail=1048576');
+    assert.equal(r.out, '[job output · untrusted]\nline one\nline two', 'a short log has no note');
+    body = 'x\n'.repeat(500 * 1024) + 'end\n'; // what a runner sends for a log over 1 MB: up to its last 1 MB
+    const big = await cba(['job', 'log', '1']);
+    assert.match(big.out, /^\[job output · untrusted\]\n… \(log may be cut: the runner sends at most its last 1 MB; use --tail\)\n/);
+    assert.ok(big.out.endsWith('end'));
+    await cba(['job', 'log', '1', '--tail', '5']);
+    assert.equal(seen, '/jobs/1/log?tail=5', '--tail still asks for its own count');
+  } finally { srv.close(); }
+});
+
 test('cb job log reads from the runner, 403 and a dead runner say why', async () => {
   let status = 200; let seen = '';
   const srv = createServer((req, res) => { seen = req.url ?? ''; res.statusCode = status; res.end(status === 200 ? 'line one\nline two\n' : 'no'); });
@@ -292,7 +314,8 @@ test('cb jobs --ended lists ended jobs newest first, by --mine and --card, cappe
   const { sql, runner } = await setup();
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p3','B2@mac','demo','builder')`;
   const [{ id: card }] = await sql`select cb.task_add('demo', 'a card', actor => 'B1@mac') as id`;
-  const add = async (actor: string, task: number | null) => Number((await sql`select cb.job_add('demo', 'test', 'abc1234', '{"files":["a.test.ts"]}'::jsonb, ${task}::bigint, ${actor}) as r`)[0].r.id);
+  let n = 0; // #6802: each a check of its own (distinct files), or the board would return the queued one
+  const add = async (actor: string, task: number | null) => Number((await sql`select cb.job_add('demo', 'test', 'abc1234', ${sql.json({ files: [`a${++n}.test.ts`] })}, ${task}::bigint, ${actor}) as r`)[0].r.id);
   assert.equal(cb(['jobs', 'demo', '--ended']).out, 'no ended job (demo)');
   const first = await add('B1@mac', card); const second = await add('B2@mac', null); const waiting = await add('B1@mac', null);
   await runner`select cb.job_claim('pc', false)`;

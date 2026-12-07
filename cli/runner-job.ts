@@ -2,19 +2,22 @@
 // the recipe's steps and finally steps, and build the board summary. The daemon (cli/runner.ts) claims and finishes.
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
-  closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync,
+  closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync,
 } from 'node:fs';
-import { uptime } from 'node:os';
+import { tmpdir, uptime } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { pgCtl } from '../db/pg.ts';
 import type { Board } from './runner-board.ts';
-import { checkParams, expand, jobCwd, jobEnv, missingPaths, recipeFolder, relPaths, type RunnerConfig } from './recipes.ts';
+import { checkParams, expand, jobCwd, jobEnv, missingPaths, recipeFolder, relPaths, REVIEW, type Review, type RunnerConfig } from './recipes.ts';
+import { agentPrompt, agentsJson, AGENT_MAX, dropSecretFiles, claudeCommand, claudeReviewArgs, DIFF_FILE, DIFF_MAX, FILE_MAX, readAnswer, reviewAsk, reviewNote } from './runner-review.ts';
+import { childEnv, SECRET } from './triage-agent.ts';
 import { dropLinks } from './slot-links.ts';
-import { afterCounts, cut, logTail, mask, summarize } from './summary.ts';
+import { afterCounts, cut, logTail, mask, nothingRan, summarize } from './summary.ts';
 import { retryEbusy } from './test-retry.ts';
 import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
 import { reapWindows, stopOwnedWindows, type ReapRoot } from './runner-reap.ts';
+import { mergeOnMain } from './runner-merge.ts';
 
 const WIN = process.platform === 'win32';
 const SHA = /^[0-9a-f]{7,40}$/;
@@ -36,12 +39,21 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   try { return await mine; } finally { if (cacheLocks.get(key) === mine) cacheLocks.delete(key); }
 }
 
-export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown };
+export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; fresh?: unknown; train?: unknown };
 // requeue (#6368): the job's DB lane could not start its test stack because a host port is taken; the runner hands the job back
 // to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
+// requeue.docker (#6745): the Docker engine did not answer, before the recipe ran or after a step failed: the machine's fault, not the
+// job's. The runner hands the job back and claims no DB job until Docker answers (cli/runner-docker.ts); no lane is set aside.
 // superseded (#6430): the board already ended the job (cb.job_supersede answered 'superseded': a newer job covers its sha) and it was
 // not run; there is nothing to finish
-export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: { lane: number; port: string | null }; superseded?: true };
+// note (#6654): a review job's findings, for the card (cb.job_note) before the job is finished
+// memory (#6673): handed back because free memory was under runner.json's minFreeMb at its stack turn; its lane is not at fault
+export type Requeue = { lane: number; port: string | null; memory?: true } | { docker: true };
+export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: Requeue; superseded?: true; note?: string };
+// #6745: what a Docker hand-back says. The summary is the end an older board, or the 4th hand-back, gives the job; the reason is what
+// the queued job shows meanwhile
+export const DOCKER_DOWN = 'error: Docker is not running on the runner machine. Start Docker there, then run the job again';
+export const DOCKER_REQUEUED = 'Docker was not running on the runner machine: the job waits in the queue until Docker answers';
 type Ran = { code: number | null; out: string; timedOut: boolean; startFailed: boolean; stopped: boolean };
 // a job's log fd, its slot's pid record (<home>/state/slot-<n>.pids: the commands running now, pid → program) and the
 // `$ argv` lines written to its log; reset puts the slot clone's .git/config back
@@ -272,7 +284,7 @@ const linkedGit = (gitDir: string) => { try { return dropLinks(gitDir, new Set()
 const isLists = (v: unknown): v is Record<string, string[]> =>
   typeof v === 'object' && v !== null && !Array.isArray(v) && Object.values(v).every((a) => Array.isArray(a) && a.every((x) => typeof x === 'string'));
 
-type Draft = { state: Result['state']; exit_code: number | null; text: string; requeue?: Result['requeue']; superseded?: true } | null; // null: cancelled
+type Draft = { state: Result['state']; exit_code: number | null; text: string; requeue?: Result['requeue']; superseded?: true; note?: string } | null; // null: cancelled
 const err = (text: string): Draft => ({ state: 'error', exit_code: null, text });
 
 /** #4710: a DB recipe's first step brings its test stack up (claims-integration.mjs up: compose up --wait, then
@@ -344,8 +356,12 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 // dockerInfo: the Docker-is-running probe, for a test with no Docker
 // supersede (#6430): asks the board to end a job whose branch moved on: 'superseded' when it did (a newer job covers the sha), else
 // the job runs. Absent (a test, a runner without a board call): the job runs.
+// memHeld (#6673): why no DB stack may start now (free memory under the minimum), or null; absent: no memory check
+// recordMerge (#6652): tells the board the default branch's tip and the PR head a PR job's merge was built from, before the recipe runs. It never
+// throws (the caller logs a failure): the job runs on, and a job with none recorded is no proof for merge-on-green
 type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[];
-  supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'> };
+  memHeld?: () => string | null;
+  supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'>; recordMerge?: (base: string, head: string) => Promise<void> };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
   const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: new Set() };
@@ -356,7 +372,7 @@ export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
     const note = { text: '' }; // #6388: a PR job's merge and parents, first in whatever the job says
     const d = await steps(j, o, io, log, note);
     // mask can lengthen the text and the board refuses over 1000: cut last
-    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask((note.text + d.text).replaceAll('\0', ''))), ...(d.requeue ? { requeue: d.requeue } : {}), ...(d.superseded ? { superseded: true as const } : {}) }; // Postgres text refuses NUL
+    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask((note.text + d.text).replaceAll('\0', ''))), ...(d.requeue ? { requeue: d.requeue } : {}), ...(d.superseded ? { superseded: true as const } : {}), ...(d.note ? { note: d.note } : {}) }; // Postgres text refuses NUL
   } catch (e: any) {
     if (io.fd >= 0) try { writeSync(io.fd, `runner: ${e?.message ?? e}\n`); } catch {}
     return { state: 'error', exit_code: null, summary: `error: runner fault: see cb job log ${j.id}` };
@@ -380,6 +396,11 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   if (typeof j.sha !== 'string' || !SHA.test(j.sha) || !p || !recipe || !isLists(j.params)) return err('error: bad job row');
   const pr = j.pr === undefined || j.pr === null ? null : Number.isSafeInteger(j.pr) && (j.pr as number) > 0 ? (j.pr as number) : undefined;
   if (pr === undefined) return err('error: bad job row');
+  // #6647: a train is 2 to 10 distinct PR numbers and no single pr (the board's own rule, checked again: the row is not trusted)
+  const train = j.train === undefined || j.train === null ? null
+    : Array.isArray(j.train) && j.train.length >= 2 && j.train.length <= 10 && j.train.every((n) => Number.isSafeInteger(n) && n > 0)
+      && new Set(j.train).size === j.train.length && pr === null ? (j.train as number[]) : undefined;
+  if (train === undefined) return err('error: bad job row');
   // #4338: a path given from the repo root counts as the same path from the recipe's folder
   const params = relPaths(recipe, j.params);
   const bad = checkParams(recipe, params);
@@ -514,7 +535,22 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if (ls.code !== 0 && ls.code !== 2) return err('error: could not fetch from origin');
   }
   let full: string;
-  if (pr === null) {
+  let review: Target | null = null;
+  if (j.recipe === REVIEW) {
+    // #6654: the review job: no merge ref, no install, no steps. The PR head is checked out below as any job's commit is
+    if (!p.review || pr === null) return err('error: a review job needs a PR (cb run review --pr) and a review block for the repo in runner.json');
+    const t = await reviewTarget(git, stop, pr, params.agent![0]!, p.review);
+    if (t === null) return null;
+    if ('error' in t) return err(t.error);
+    review = t;
+    full = t.head;
+  } else if (train) {
+    const t = await mergeOnMain(git, train, stop);
+    if (t === null) return null;
+    if ('error' in t) return err(t.error);
+    full = t.merge;
+    note.text = t.note;
+  } else if (pr === null) {
     const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
     if (stop.aborted) return null;
     if (rv.code !== 0) return err('error: push it first');
@@ -528,13 +564,10 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     // #6430: the branch that held this sha has moved on: ask the board whether a newer job covers it, and when it does not run this one
     if (o.supersede) {
       const held = br.out.split('\n').map((l) => l.trim()).filter((l) => l && l !== 'HEAD');
-      const tipsOut = await git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=3)', 'refs/remotes/origin/'], true);
-      const headRef = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
+      const known = await originBranches(git);
       if (stop.aborted) return null;
-      if (tipsOut.code === 0) {
-        const tips = new Map(tipsOut.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2 && w[1] !== 'HEAD').map(([sha, name]) => [name!, sha!] as [string, string]));
-        const base = headRef.code === 0 && headRef.out.trim() ? headRef.out.trim().replace(/^origin\//, '') : ['main', 'master'].find((n) => tips.has(n)) ?? null;
-        const sup = supersededBy(full, held, tips, base);
+      if (known) {
+        const sup = supersededBy(full, held, known.tips, known.dflt);
         const answer = sup ? await o.supersede(sup.branch, sup.tip) : 'run';
         if (answer === 'gone') return null; // the board no longer holds this job as running here: start nothing
         if (sup && answer === 'superseded') {
@@ -544,26 +577,21 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       }
     }
   } else {
-    // #6388: GitHub's merge ref of the pull request (refs/pull/<n>/merge: the base tip merged with the head). Kept outside
-    // refs/remotes, so the merge commit itself never counts as "on a branch". The trust gate is on its two parents: each must
-    // be on a branch of origin (a fork's head is on none), so the job runs only code this repo's branches already hold
-    const pf = await git(['fetch', '--no-tags', 'origin', `+refs/pull/${pr}/merge:refs/cb-pr/${pr}`]);
+    // #6652: the PR head merged on the current origin main, built in the runner (mergeOnMain, a train of one, #6647). GitHub's
+    // refs/pull/<n>/merge is never read: GitHub makes it when it gets to it, and one sat on a main 234 files behind while gh still said
+    // MERGEABLE. The head must be on a branch of origin (#6388: a fork's is on none); main was fetched just above. Commits only: the
+    // link drop, checkout and clean below then bring the slot to the merge
+    const t = await mergeOnMain(git, [pr], stop);
+    if (t === null) return null;
+    if ('error' in t) return err(t.error);
+    full = t.merge;
+    const head = t.heads[0]!.sha;
+    writeSync(io.fd, `runner: PR #${pr}: head ${head}, origin/${t.branch} ${t.base}, merge ${full}\n`);
+    // all three in full (#6438): a result cites them, and 12 characters name no commit a reader can check out
+    const asked = SHA.test(j.sha) && !/^0+$/.test(j.sha) && !head.startsWith(j.sha.toLowerCase());
+    note.text = `PR #${pr} merge ${full} = base ${t.base} + head ${head} (the head merged on origin/${t.branch} by the runner)${asked ? ` (the PR head moved since it was queued at ${j.sha})` : ''}. `;
+    await o.recordMerge?.(t.base, head);
     if (stop.aborted) return null;
-    if (pf.code !== 0) return err(`error: PR #${pr} has no merge ref on origin (it conflicts with its base, or GitHub has not computed it yet): rebase it or try again in a minute`);
-    const ps = await git(['rev-list', '--parents', '-n', '1', `refs/cb-pr/${pr}`], true);
-    if (stop.aborted) return null;
-    const [merge, ...parents] = ps.out.trim().split(/\s+/);
-    if (ps.code !== 0 || !merge || parents.length !== 2 || ![merge, ...parents].every((x) => /^[0-9a-f]{40}$/.test(x))) {
-      return err(`error: the merge ref of PR #${pr} is not a merge of two commits: it is not run`);
-    }
-    for (const x of parents) {
-      const on = await git(['for-each-ref', '--count=1', '--contains', x, '--format=%(refname)', 'refs/remotes/origin/'], true);
-      if (stop.aborted) return null;
-      if (on.code !== 0 || !on.out.trim()) return err(`error: PR #${pr} is not from a branch of this repo (its head or base is on no branch of origin: a fork, or a deleted branch): its merge ref is not run`);
-    }
-    full = merge;
-    const asked = SHA.test(j.sha) && !/^0+$/.test(j.sha) && !parents[1]!.startsWith(j.sha.toLowerCase());
-    note.text = `PR #${pr} merge ${merge.slice(0, 12)} = base ${parents[0]!.slice(0, 12)} + head ${parents[1]!.slice(0, 12)}${asked ? ` (the PR head moved since it was queued at ${j.sha.slice(0, 12)})` : ''}. `;
   }
   // #3776: a link a job left in the worktree (a junction over a tracked folder survives checkout --force on Windows) would
   // let the clean delete what it points at, outside the slot. Every link goes first; the checkout puts tracked ones back.
@@ -585,7 +613,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     await run([pgCtl, '-D', pgdata, 'stop', '-m', 'immediate', '-w'], { cwd: dir, env: genv, io, ms: DOCKER_MS, stop });
     if (stop.aborted) return null;
   }
-  for (const args of [['checkout', '--force', '--detach', full], ['clean', '-ffdx', '-e', 'node_modules']]) {
+  // #6862: .turbo is turbo's cache (root and per package); cleaned, every job of a turbo project rebuilt everything. A link there went with dropLinks
+  for (const args of [['checkout', '--force', '--detach', full], ['clean', '-ffdx', '-e', 'node_modules', '-e', '.turbo']]) {
     const r = await git(args);
     if (stop.aborted) return null;
     if (r.code !== 0) throw new Error(`git ${args[0]} exited ${r.code}`);
@@ -605,6 +634,19 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if (real !== join(root, dirname(f), 'node_modules')) continue;
     rmSync(join(nm, '.cache'), { recursive: true, force: true, maxRetries: 3 });
   }
+  // #6882: the clean keeps .turbo (#6862), so turbo's cache would only grow. Drop root .turbo/cache files not written in 14 days
+  // (a hit does not refresh a file's time: a hot entry is rebuilt once a fortnight). Same rule as above: only a real folder in the slot
+  try {
+    const cache = join(dir, '.turbo', 'cache');
+    if (realpathSync.native(cache) === join(root, '.turbo', 'cache')) {
+      const cut = Date.now() - 14 * 86_400_000;
+      for (const e of readdirSync(cache)) {
+        const f = join(cache, e), st = lstatSync(f);
+        if (st.isFile() && st.mtimeMs < cut) rmSync(f, { force: true });
+      }
+    }
+  } catch { /* no turbo cache here, or one a job tampered with: leave it */ }
+  if (review) return reviewRun(review, { dir, git, io, stop, review: p.review!, pr: pr!, job: j.id });
 
   // #4338: every path parameter names something in the recipe's folder at this sha (a test tool drops a name it cannot
   // find and passes on the rest, so a green job would not prove the named tests ran). Before the install: it is cheap.
@@ -637,20 +679,44 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     writeFileSync(lockState, blob);
   }
 
-  // 4. DB recipes need Docker
+  // 4. DB recipes need Docker. #6745: down is handed back (requeue.docker), never the job's failure: the runner stops claiming DB jobs
+  const dockerUp = async (capture = false) => { // capture: keep its report out of the job log
+    const d = await run(o.dockerInfo ?? ['docker', 'info'], { cwd: dir, env: genv, io, ms: DOCKER_MS, stop, capture });
+    return !d.startFailed && d.code === 0;
+  };
+  const dockerDown = (): Draft => {
+    writeSync(io.fd, '\nrunner: Docker is not running: handing the job back to the queue\n');
+    return { state: 'error', exit_code: null, text: DOCKER_DOWN, requeue: { docker: true } };
+  };
   if (recipe.db) {
-    const d = await run(o.dockerInfo ?? ['docker', 'info'], { cwd: dir, env: genv, io, ms: DOCKER_MS, stop });
+    const up = await dockerUp();
     if (stop.aborted) return null;
-    if (d.startFailed || d.code !== 0) return err('error: Docker is not running');
+    if (!up) return dockerDown();
   }
 
   // 5. steps under one deadline; 6. finally steps always run once steps have started, even after a throw
   const cwd = jobCwd(dir, recipe, params);
   // #4710: a DB job brings its stack up in its turn, before its deadline starts (the last of 9 lanes waits minutes)
-  if (recipe.db && o.stackTurn) {
+  // #6913: a recipe whose first step only reuses the lane's running stack (and clones a template database) starts none:
+  // its check says so, and it does not wait. The check's stdout is captured; its command line and stderr go to the log.
+  // The check and the first step are not one step: a stack that stops between them is cold-started with no gap (rare:
+  // one job per lane)
+  const running = recipe.db && o.stackTurn && recipe.stackRunning
+    ? await run(expand(recipe.stackRunning, params), { cwd, env, io, ms: DOCKER_MS, stop, capture: true }) : null;
+  if (stop.aborted) return null;
+  if (running && !running.startFailed && running.code === 0) writeSync(io.fd, "runner: this lane's test stack already runs: no stack gap\n");
+  else if (recipe.db && o.stackTurn) {
     const waited = await o.stackTurn(stop);
     if (stop.aborted) return null;
     if (waited) writeSync(io.fd, `runner: waited ${Math.ceil(waited / 1000)} s so this runner's test stacks do not start together\n`);
+  }
+  // #6673: jobs claimed together all saw the same free memory at claim time, and a stack takes its memory only once it is up:
+  // read it again in the job's turn, and hand the job back (its lane is not at fault) when another stack would go under the minimum
+  const held = recipe.db && o.lane !== undefined ? o.memHeld?.() : null;
+  if (held && o.lane !== undefined) {
+    const text = `DB lane ${o.lane} did not start its test stack: ${held}`;
+    writeSync(io.fd, `runner: ${text}; handed back for a runner with free memory\n`);
+    return { state: 'error', exit_code: null, text, requeue: { lane: o.lane, port: null, memory: true } };
   }
   const down = async () => {
     for (const argv of recipe.finally) {
@@ -660,11 +726,15 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   const from = fstatSync(io.fd).size;
   const deadline = Date.now() + recipe.timeout * 1000;
   let out: Draft | undefined, retried = false, view: string | undefined, testRetries = 0;
+  // #6913: each step's time, to compare recipes step by step (its place and program only, as in the failure text); written
+  // once the steps are over, so it is never in a step's own last lines
+  const times: string[] = [];
   try {
     for (const [i, argv] of recipe.steps.entries()) {
       const a = expand(argv, params);
       const before = view ?? tail(from);
       let at = fstatSync(io.fd).size; // where this step's own output starts
+      const stepAt = Date.now();
       const step = () => run(a, { cwd, env, io, ms: Math.max(0, deadline - Date.now()), stop });
       let r: Ran;
       if (i === 0 && recipe.db) { // the stack-up step: one more try when only a container's health check ran out
@@ -694,6 +764,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       }, () => stop.aborted);
       r = tests.r;
       testRetries += tests.retried.length;
+      times.push(`${i + 1} (${basename(a[0]!)}) ${((Date.now() - stepAt) / 1000).toFixed(1)} s`);
       if (view !== undefined || tests.retried.length) view = (before + '\n' + tests.out).slice(-TAIL);
       if (r.stopped) { out = null; break; }
       if (r.startFailed) { out = err(`error: could not start ${a[0]}`); break; }
@@ -704,18 +775,30 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
         // of the counts, so the board's 1000-char cut takes the counts first. No failing name anywhere either: counts
         // are last-wins, so an earlier block that failed shows only in its names
         const s = summarize(view ?? tail(from));
-        const text = s.failed === 0 && s.named === 0
+        // #6697: vitest without passWithNoTests exits 1 when no file matched: say that, not "no test failed"
+        const text = s.none ? `${nothingRan(s)} ${s.text}` : s.failed === 0 && s.named === 0
           ? `step ${i + 1} of ${recipe.steps.length} (${basename(a[0]!)}) exited ${r.code}, but no test failed. Its last lines:\n${afterCounts(tail(at)) || '(no output)'}\n${s.text}`
           : s.text;
         out = { state: 'failed', exit_code: r.code, text };
+        // #6745: a DB step that failed because Docker died under it is handed back, not failed. One probe, on a failed DB step only,
+        // after the summary is read: its own lines must not become the step's "last lines"
+        if (recipe.db && !(await dockerUp(true))) out = stop.aborted ? null : dockerDown();
         break;
       }
     }
     if (out === undefined) {
       const s = summarize(view ?? tail(from));
-      out = s.ran === 0 ? { state: 'failed', exit_code: 0, text: `no tests ran: ${s.text}` } : { state: 'passed', exit_code: 0, text: s.text };
+      // #6697: every test skipped (a DB test without DATABASE_URL), no test file found, or no test at all is not a pass, unless the
+      // recipe says such a run is fine (runner.json passIfNothingRan)
+      const none = recipe.passIfNothingRan ? null : nothingRan(s);
+      // #6588: skipped cases among the rest, as the recipe says (runner.json skips); first in the text, ahead of the board's 1000-char cut
+      const skipped = !none && s.skipped > 0 ? recipe.skips : 'pass';
+      out = none ? { state: 'failed', exit_code: 0, text: `${none} ${s.text}` }
+        : skipped === 'fail' ? { state: 'failed', exit_code: 0, text: `${s.skipped} cases skipped: run them under a recipe that provides what they need (a database: itest). ${s.text}` }
+        : { state: 'passed', exit_code: 0, text: skipped === 'warn' ? `PASSED WITH ${s.skipped} SKIPPED. ${s.text}` : s.text };
     }
   } finally {
+    if (times.length) writeSync(io.fd, `runner: step times: ${times.join(', ')}\n`);
     await down();
   }
   if (out?.requeue) return stop.aborted ? null : out; // handed back untouched: the board's reason is its own text
@@ -728,13 +811,138 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   return stop.aborted ? null : out;
 }
 
-/** #6368: hands a job whose lane's port is taken back to the queue. True when the board queued it again; false when the caller
+// #6654: what a review job reviews, read in the slot clone after its fetch of origin's branches
+type Target = { agent: string; head: string; base: string; main: string; tip: string; diff: string; cutAt: number | null; text: { description: string; prompt: string } };
+type Git = (args: string[], capture?: boolean) => Promise<Ran>;
+const AGENT_SETUP = /(?:^|\/)(?:\.claude\/|CLAUDE(?:\.local)?\.md$)/i;
+
+/** The PR head (refs/pull/<n>/head, kept outside refs/remotes), which must be on a branch of origin (a fork's is on none, as for
+ *  PR jobs); the main tip and its merge base with the head (not GitHub's merge ref: it goes stale); the diff between them; the
+ *  agent's text from the main tip, so a PR cannot rewrite its own reviewer. null: stopped. */
+async function reviewTarget(git: Git, stop: AbortSignal, pr: number, agent: string, cfg: Review): Promise<Target | { error: string } | null> {
+  if (!cfg.agents.includes(agent)) return { error: `error: ${agent} is not one of the reviewers runner.json allows here` };
+  const out = async (args: string[]) => { const r = await git(args, true); return stop.aborted ? null : r.code === 0 ? r.out : ''; };
+  const hf = await git(['fetch', '--no-tags', 'origin', `+refs/pull/${pr}/head:refs/cb-review/${pr}`]);
+  if (stop.aborted) return null;
+  if (hf.code !== 0) return { error: `error: PR #${pr} has no head on origin (a wrong number, or GitHub has not made it yet)` };
+  const head = (await out(['rev-parse', '--verify', '--quiet', `refs/cb-review/${pr}^{commit}`]))?.trim();
+  if (head === undefined) return null;
+  if (!/^[0-9a-f]{40}$/.test(head)) return { error: `error: PR #${pr} has no head on origin` };
+  const on = await out(['for-each-ref', '--count=1', '--contains', head, '--format=%(refname)', 'refs/remotes/origin/']);
+  if (on === null) return null;
+  if (!on.trim()) return { error: `error: PR #${pr} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): it is not reviewed` };
+  // the default branch as origin says it now: the slot's own refs/remotes/origin/HEAD is never refreshed, and an earlier job's
+  // code could point it at its branch, whose agent text would then be "main's". The branch ref itself the fetch above forced
+  const sym = await out(['ls-remote', '--symref', 'origin', 'HEAD']);
+  if (sym === null) return null;
+  let main = /^ref: refs\/heads\/([A-Za-z0-9._/-]{1,200})\tHEAD$/m.exec(sym)?.[1] ?? '', tip = '';
+  if (main.split('/').includes('..')) main = '';
+  for (const n of main ? [main] : ['main', 'master']) {
+    const t = await out(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${n}^{commit}`]);
+    if (t === null) return null;
+    if (/^[0-9a-f]{40}$/.test(t.trim())) { main = n; tip = t.trim(); break; }
+  }
+  if (!tip) return { error: 'error: origin has no main branch to review against' };
+  const base = (await out(['merge-base', tip, head]))?.trim();
+  if (base === undefined) return null;
+  if (!/^[0-9a-f]{40}$/.test(base)) return { error: `error: PR #${pr} shares no history with ${main}` };
+  const file = `.claude/agents/${agent}.md`;
+  const af = await git(['cat-file', 'blob', `${tip}:${file}`], true);
+  if (stop.aborted) return null;
+  if (af.code !== 0) return { error: `error: no ${file} on ${main} at ${tip.slice(0, 12)}: the reviewer must be merged before it reviews` };
+  const text = af.out.length <= AGENT_MAX ? agentPrompt(af.out) : null;
+  if (!text) return { error: `error: ${file} on ${main} at ${tip.slice(0, 12)} is empty or too large to be a prompt` };
+  // no external diff or textconv: a repo's .gitattributes must not run a program here
+  const whole = await out(['diff', '--no-color', '--no-ext-diff', '--no-textconv', base, head]);
+  if (whole === null) return null;
+  const diff = dropSecretFiles(whole); // the copy leaves those files out: their changes stay out of the diff too
+  const cutAt = diff.length > DIFF_MAX ? DIFF_MAX : null;
+  return { agent, head, base, main, tip, text, cutAt, diff: cutAt ? `${diff.slice(0, DIFF_MAX)}\n[the diff is cut here at ${DIFF_MAX} characters]\n` : diff };
+}
+
+/** Runs the reviewer agent once in a copy of the head's tracked files (no .git, no install, no secret-shaped names, no links), with
+ *  the diff beside them; claude gets an allow-listed env (no CB_*, no tokens, no database URL), read-only tools, no settings and no
+ *  MCP server. The copy goes afterwards. */
+async function reviewRun(t: Target, o: { dir: string; git: Git; io: Io; stop: AbortSignal; review: Review; pr: number; job: number }): Promise<Draft> {
+  const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'cb-review-')));
+  try {
+    const tree = join(tmp, 'tree');
+    mkdirSync(tree);
+    const ls = await o.git(['ls-tree', '-r', '-l', '-z', t.head], true);
+    if (o.stop.aborted) return null;
+    if (ls.code !== 0) throw new Error(`git ls-tree exited ${ls.code}`);
+    const root = realpathSync.native(o.dir) + sep;
+    let skipped = 0;
+    for (const e of ls.out.split('\0')) {
+      const m = /^(\d{6}) (\w+) [0-9a-f]+ +(-|\d+)\t([^]+)$/.exec(e);
+      // regular files only: never a link (120000) or a submodule (160000)
+      if (!m || m[2] !== 'blob' || (m[1] !== '100644' && m[1] !== '100755')) continue;
+      const f = m[4]!;
+      // the PR's own agent setup (.claude/, CLAUDE.md) stays out too: claude runs with no settings, but a PR must not be able to
+      // define agents or memory for the run that reviews it. The diff still shows any change to them
+      if (SECRET.test(f) || AGENT_SETUP.test(f) || f === DIFF_FILE || Number(m[3]) > FILE_MAX) { skipped++; continue; }
+      try {
+        const src = join(o.dir, f);
+        if (!lstatSync(src).isFile()) continue;
+        const real = realpathSync.native(src);
+        if (!real.startsWith(root)) continue;
+        mkdirSync(dirname(join(tree, f)), { recursive: true });
+        copyFileSync(real, join(tree, f));
+      } catch {}
+    }
+    writeFileSync(join(tree, DIFF_FILE), t.diff);
+    const agents = join(tmp, 'agents.json'), mcp = join(tmp, 'mcp.json');
+    writeFileSync(agents, agentsJson(t.agent, t.text));
+    writeFileSync(mcp, '{ "mcpServers": {} }\n');
+    if (skipped) writeSync(o.io.fd, `runner: ${skipped} file(s) not copied for the reviewer (secret-shaped names, agent setup, or over ${FILE_MAX} bytes)\n`);
+    const env = childEnv();
+    const claude = claudeCommand(env);
+    if (!claude) return err('error: claude is not installed for the runner\'s user (not on its PATH, nor in ~/.local/bin): install Claude Code there, signed in');
+    const args = claudeReviewArgs({ ask: reviewAsk(t, t.cutAt), model: o.review.model, budgetUsd: o.review.budgetUsd, agents, agent: t.agent, mcp });
+    const r = await run([...claude, ...args], { cwd: tree, env, io: o.io, ms: o.review.timeout * 1000, stop: o.stop, capture: true,
+      show: `claude -p <review of PR #${o.pr}> --agent ${t.agent} --model ${o.review.model} --max-budget-usd ${o.review.budgetUsd.toFixed(2)} --tools Read,Grep,Glob` });
+    if (r.stopped || o.stop.aborted) return null;
+    if (r.startFailed) return err('error: could not start claude: install Claude Code for the runner\'s user, signed in');
+    if (r.timedOut) return err(`error: the reviewer did not finish within ${o.review.timeout} s`);
+    const a = readAnswer(r.out, r.code);
+    writeSync(o.io.fd, `runner: reviewer ${t.agent} ${a.ok ? 'answered' : 'stopped'}${a.cost !== null ? ` (cost $${a.cost.toFixed(2)})` : ''}\n`);
+    if (!a.ok) return err(`error: ${a.why}`);
+    const findings = mask(a.text);
+    writeSync(o.io.fd, `runner: review findings:\n${findings}\n`);
+    const note = reviewNote({ agent: t.agent, pr: o.pr, head: t.head, base: t.base, main: t.main, tip: t.tip, job: o.job, cost: a.cost }, a.text);
+    return { state: 'passed', exit_code: 0, text: `${t.agent} reviewed PR #${o.pr}: ${findings.replace(/\s+/g, ' ').trim().slice(0, 600)}`, note };
+  } finally {
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }); } catch (e: any) { writeSync(o.io.fd, `runner: could not remove the reviewer's copy ${tmp} (${e?.code ?? e})\n`); }
+  }
+}
+
+/** #6430: the branches of origin as the superseded check reads them: every branch's tip by name
+ *  (without refs/remotes/origin/; refs/remotes/origin/ alone, so a ref an earlier job planted under another remote's name never counts),
+ *  and the default branch (main, else master; null: neither). Never origin/HEAD: a job's code owns the slot's .git between the runner's
+ *  calls and the fetch never rewrites that symref, so a job could repoint it. null when the branches cannot be listed. */
+export async function originBranches(git: (args: string[], capture?: boolean) => Promise<{ code: number | null; out: string }>): Promise<{ tips: Map<string, string>; dflt: string | null } | null> {
+  const list = await git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=3)', 'refs/remotes/origin/'], true);
+  if (list.code !== 0) return null;
+  const tips = new Map(list.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2 && w[1] !== 'HEAD').map(([sha, name]) => [name!, sha!] as [string, string]));
+  const dflt = ['main', 'master'].find((n) => tips.has(n)) ?? null;
+  return { tips, dflt };
+}
+
+/** #6368: hands a job whose lane's port is taken (#6745: or that found Docker down; #6673: or that met too little free memory, not counted) back to the queue. True when the board queued it again; false when the caller
  *  ends it as an error (the 4th hand-back, a job that ended meanwhile, a refusal, a board from before job_requeue). */
 export async function handBack(board: Board, runner: string, id: number, r: Result, say: (m: string) => void): Promise<boolean> {
-  const lane = r.requeue?.lane;
+  const q = r.requeue;
+  const docker = !!q && 'docker' in q;
+  const memory = !!q && 'lane' in q && !!q.memory;
   try {
-    const answer = await board('job_requeue', { id, runner, reason: r.summary });
-    if (answer === 'queued') { say(`job #${id}: ${r.summary}; back in the queue, DB lane ${lane} set aside for a while`); return true; }
+    // #6673: a memory hand-back is not counted toward the cap (rv455); a port or Docker hand-back sends the 3 arguments an older board takes
+    const answer = await board('job_requeue', { id, runner, reason: docker ? DOCKER_REQUEUED : r.summary, ...(memory ? { counted: false } : {}) });
+    if (answer === 'queued') {
+      say(`job #${id}: ${docker ? 'Docker is not running; back in the queue until it answers'
+        : memory ? `${r.summary}; back in the queue, for a runner with free memory`
+        : `${r.summary}; back in the queue, DB lane ${q && 'lane' in q ? q.lane : '?'} set aside for a while`}`);
+      return true;
+    }
     if (answer === 'cap') say(`job #${id}: handed back 3 times already (cap): ending it as an error`);
     else say(`job #${id}: not handed back (it is no longer this runner's running job)`);
   } catch (e: any) {
@@ -763,6 +971,24 @@ export function supersededBy(sha: string, held: string[], tips: Map<string, stri
 export async function finish(board: Board, runner: string, id: number, r: Result, say: (m: string) => void, wait = 30_000): Promise<'done' | 'gone' | 'gave-up'> {
   const withheld = `summary withheld: see cb job log ${id}`;
   let { exit_code, summary } = r;
+  // #6654: a review's findings go on its card first, while the job is still this runner's running job (job_note checks that).
+  // A refusal (a sensitive-looking text, P0001) is final; a connection or load error is tried 3 times, as the run is paid for.
+  // What does not land is said in the summary and the runner log
+  if (r.note) {
+    let why: string | null = null;
+    for (let k = 1; ; k++) {
+      try { why = await board('job_note', { id, runner, note: r.note }) === true ? null : 'the board no longer holds the job'; break; } catch (e: any) {
+        why = e?.message ?? String(e);
+        const transient = e?.name !== 'PostgresError' || /^(08|40|53|57|25)/.test(e.code ?? ''); // as the finish loop below reads them
+        if (!transient || k >= 3) break;
+        await new Promise((ok) => setTimeout(ok, wait));
+      }
+    }
+    if (why) {
+      say(`job #${id}: the review note did not reach the card (${why})`);
+      summary = cut(`The findings did not reach the card (see cb job log ${id}). ${summary}`, 1000);
+    }
+  }
   for (;;) {
     try {
       return await board('job_finish', { id, runner, state: r.state, exit_code, summary }) === true ? 'done' : 'gone';

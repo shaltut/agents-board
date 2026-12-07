@@ -4,7 +4,7 @@ You build one card from its approved design, test it and hand it to review.
 
 - `cb next` takes a card and prints the design and the finish command.
 - One worktree and branch per card (`git worktree add <short-path> -b <branch>`); push: `git push origin <branch>`. Before its first build, even on takeover, install both lockfiles: `pnpm install --frozen-lockfile` at the root, then `pnpm -C web install --frozen-lockfile`.
-- Build what the approved page says. If it is wrong, silent or needs no code: `cb log <id>` why, `cb tell` its designer, and ask the lead to send it back. Never edit an approved page or guess. Extra scope is a new card (`cb add`).
+- Build what the approved page says. If it is wrong, silent or needs no code: `cb log <id>` why, `cb tell` its designer, and ask the lead to send it back. Never edit an approved page or guess. Extra scope is a subtask of your card (`cb add` files it under the card you hold).
 - After pushing, check. While the runner is live (`cb jobs`): `cb run check --ws <workspace> --sha <sha>` (a test run may not type-check), and `cb run test --app <app> --files <files> --sha <sha>` for the tests of what you changed and of what calls it (`--wait` blocks for the result). Not live: run the same checks yourself in your worktree. Add or change a test that pins the new behaviour.
 - A test that needs a database touches only rows it creates: other tests share the job's database.
 - Handing over a card: commit and push your branch normally. `cb log <id>` on each card: branch and head SHA, what is done, what is left in order, test commands, rulings given; tell the lead.

@@ -357,16 +357,19 @@ test('#4559 slice 3: a supervised project that is not live winds down; running j
   assert.equal((await state(sup)).winding_down, false, 'a squad the supervisor does not run is left alone');
 });
 
-test('#4806: a project with no stages is supervised when its squad says so, with nothing counted as waiting', async () => {
+test('#4806, #6857 (Q4113): a project with no stages is supervised when its squad says so; every free Next card waits for a builder', async () => {
   const { sql, sup } = await setup();
   await card(sql, { stage: 'build' }); await card(sql, { stage: null }); await card(sql, { stage: null, type: 'research' });
+  await card(sql, { stage: null, assignee: 'sv-B9@macbook' }); // held: not waiting
+  await card(sql, { stage: null, labels: ['gated'] }); // never handed out: not waiting
   await sql`select cb.project_pipeline('sv', false, 'ahmed')`;
   let s = await state(sup);
   // said under its own key: a supervisor started before this change plans from 'supervised', and with nothing counted as
   // waiting it would close every idle seat here between the schema's upgrade and its own restart
   assert.deepEqual([s.supervised, s.supervised_unstaged, s.winding_down, s.pipeline], [false, true, false, false]);
-  // waiting by stage is the pipeline's: no stages, no seat is started for a card
-  assert.deepEqual(s.waiting, { builder: { main: 0 }, reviewer: { main: 0 }, qa: 0, investigator: 0, architect: 0, owner: { claims: 0 } });
+  // #6857 (Q4113): with no stages a builder takes any Next card (cb._claimable_role), research too; reviewer, qa and
+  // investigator seats take only cards assigned to them, so nothing waits for them
+  assert.deepEqual(s.waiting, { builder: { main: 3 }, reviewer: { main: 0 }, qa: 0, investigator: 0, architect: 0, owner: { claims: 0 } });
   await sql`select cb.project_state('sv', 'disabled', 'ahmed')`;
   s = await state(sup);
   assert.deepEqual([s.supervised, s.supervised_unstaged, s.winding_down], [false, false, true]);
@@ -422,4 +425,29 @@ test('#5008: refused log marks a seat stuck in supervise_state, sessions_overvie
   assert.equal((await b1State()).refused_told, false);
   assert.equal((await b1Overview()).stuck, null);
   assert.doesNotMatch(cbSessions(), /stuck \(provider refusal\)/);
+});
+
+test('#6857: the architect waits as long as Ahmed sets (architect_after_min)', async () => {
+  const { sql, sup } = await setup();
+  const id = await card(sql, { stage: 'design', labels: ['claims'] });
+  await sql`update cb.tasks set stage_since = now() - interval '16 minutes' where id = ${id}`;
+  await sql`select cb.supervisor_rule_set('sv', 'architect_after_min', '60'::jsonb, 'ahmed')`;
+  let s = await state(sup);
+  assert.deepEqual([s.waiting.architect, s.waiting.owner.claims], [0, 1]);
+  await sql`select cb.supervisor_rule_set('sv', 'architect_after_min', '0'::jsonb, 'ahmed')`;
+  await sql`update cb.tasks set stage_since = now() - interval '1 second' where id = ${id}`;
+  s = await state(sup);
+  assert.deepEqual([s.waiting.architect, s.waiting.owner.claims], [1, 0]);
+});
+
+test('#6888: a parked card (gated, parked, umbrella, plan, or with open subtasks) is not waiting work: no seat is started for it', async () => {
+  const { sql, sup } = await setup();
+  for (const tag of ['gated', 'parked', 'umbrella', 'plan']) { await card(sql, { stage: 'build', labels: [tag] }); await card(sql, { stage: 'qa', labels: [tag] }); }
+  const parent = await card(sql, { stage: 'build' });
+  await sql`select cb.task_add(project => 'sv', title => 'child', status => 'backlog', parent => ${String(parent)}, actor => 'orch@pc')`;
+  const s = await state(sup);
+  assert.deepEqual(s.waiting.builder, { main: 0 }, JSON.stringify(s.waiting));
+  assert.equal(s.waiting.qa, 0);
+  await card(sql, { stage: 'build' });
+  assert.deepEqual((await state(sup)).waiting.builder, { main: 1 });
 });
