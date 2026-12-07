@@ -1425,6 +1425,7 @@ function runnerArg(raw, w, name, piped) {
     else if (launched) printer = false;
     prints.push(printer && !lead);
     const bare = raw[k].includes('\\') ? cmdName(w[k]) : n; // bash drops the backslash of w\atch (a Windows path keeps n)
+    if (placed && bare === 'trap') stringAt[k + (w[k + 1] === '--' ? 2 : 1)] = true;
     const runner = STRING_RUNNERS.has(n) || STRING_RUNNERS.has(bare), watch = n === 'watch' || bare === 'watch';
     s = { shellC: s.shellC || SHELL_C.has(n), cmd: s.cmd || n === 'cmd', herdr: s.herdr || n === 'herdr', rest: s.rest || RUNS_REST.has(n),
       string: s.string || (placed && runner), watch: s.watch || (placed && watch) };
