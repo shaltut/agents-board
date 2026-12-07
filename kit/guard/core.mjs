@@ -1469,7 +1469,11 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     else if (gap === '&' && /[<>]$/.test(m[0])) piped[k] = piped[k + 1];
   }
   let lastMiss, lastMissFed;
-  for (const [k, { raw, name, grouped }] of segs.entries()) {
+  for (const [k, segment] of segs.entries()) {
+    const feedsShell = Boolean(piped[k] || fed || feeds(k));
+    const miss = feedsShell ? 'missFed' : 'missPlain';
+    if (segment[miss]) continue;
+    const { raw, name, grouped } = segment;
     const w = raw.map(unquote);
     if (grouped.size) w.grouped = grouped; // #6928 (only then: most segments have none)
     const found = w.map((_x, i) => isHit(w, name, i));
@@ -1477,12 +1481,13 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (hits > MAX_COMMANDS_PER_SEGMENT) {
       throw new Error(`${hits} ${[...names].join('/')} commands in one command segment are more than the guard reads (${MAX_COMMANDS_PER_SEGMENT}): split the command`);
     }
-    let isCommand;
+    let isCommand, hasNested = false;
     for (let i = 0; i < w.length; i++) {
       if (!/["'\\]/.test(raw[i]) || !/[\s;&|]/.test(w[i])) continue;
-      isCommand ??= quoted(raw, w, name, piped[k] || fed || feeds(k));
+      isCommand ??= quoted(raw, w, name, feedsShell);
       const kind = isCommand(i);
       if (kind) {
+        hasNested = true;
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
         let runs = w[i].slice(gluedLength(raw[i], w[i]));
         // #6375: an argument that only expands ('expands') runs its substitutions alone: the text before the first is cut and a plain
@@ -1492,7 +1497,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         let at = kind === 'expands' && i > 0 ? runs.search(/\$\(| \$ /) : -1;
         if (at > 0 && /\S/.test(runs[at - 1])) at = Math.max(runs.lastIndexOf(' ', at - 1), runs.lastIndexOf('\t', at - 1)) + 1;
         if (at > 0) runs = `_ ${runs.slice(at)}`;
-        const innerFed = piped[k] || fed || feeds(k);
+        const innerFed = feedsShell;
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
         if (runs === lastMiss && innerFed === lastMissFed) continue;
         let matched = false;
@@ -1504,6 +1509,8 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         if (!matched) { lastMiss = runs; lastMissFed = innerFed; }
       }
     }
+    // A repeated segment with the same pipe context has the same words and no rule or nested script to run.
+    if (!hits && !hasNested) { segment[miss] = true; continue; }
     // the segment as written, for a rule that must see what the words drop (#6635: a ( before a word)
     w.seg = matches[k][0];
     for (let i = 0; i < w.length; i++) {
