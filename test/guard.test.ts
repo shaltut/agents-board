@@ -6,7 +6,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
+import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, rootTargetAt, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
 import { parseClaudeInput, runClaudeShim } from '../kit/guard/shim-claude.mjs';
 import { runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { runOpencodeShim } from '../kit/guard/shim-opencode.mjs';
@@ -14,6 +14,12 @@ import { runAgyShim } from '../kit/guard/shim-agy.mjs';
 import { installGuard, checkWiring, hookPath } from '../kit/guard/install.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+test('#6985: leading quote and escape marks before a root target are ignored', () => {
+  for (const prefix of ["''", '""', "''".repeat(4), '\\', "''\\"]) {
+    assert.equal(rootTargetAt('x ' + prefix + '/', 2), true);
+    assert.equal(rootTargetAt('x ' + prefix + '/tmp/example', 2), false);
+  }
+});
 const SHIM = join(GUARD, 'shim-claude.mjs');
 const WRAPPER = fileURLToPath(new URL('../kit/hooks/block-dangerous.mjs', import.meta.url));
 const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK'];
@@ -4116,6 +4122,40 @@ test('#4923, #5061: long runs of search words, quotes and separators are read in
   }
 });
 
+// #6615: a PowerShell here-string (@'..'@, @".."@) given to a message command is its text, only where the hook says the
+// line is PowerShell. A quote or a power-off word in it was read as commands
+test('#6615: a PowerShell here-string is message text where the line is PowerShell; anything unclear stays refused', () => {
+  const W = 're' + 'boot', ps = { shell: 'powershell' };
+  const said = [`cb log 6615 @'\nit's a ${W} we need\n'@`, `cb huddle say 3 @"\nsay "${W}" now\n"@`,
+    `cb log 6615 @'\r\nit's a ${W}\r\n'@`, `cb log 6615 @'  \nit's a ${W}\n'@`, `cb tell orch@pc @'\nit's a ${W}\n'@ --as x`];
+  mustAllow(said, 'builder', ps);
+  mustAllow(said, '', ps); // no role: a hand-started session
+  // the same text in bash (or with no shell named) is read as before
+  mustBlock(said.slice(0, 2), 'builder', { shell: 'bash' });
+  mustBlock(said.slice(0, 2), 'builder');
+  mustBlock([
+    `cb log 1 @'\nx\n'@; ${W}`, // after its end the line is commands again
+    `cb log 1 @'\nx\r'@; ${W}; '\n'@`, // a carriage return alone ends a line for PowerShell: refused, not read
+    `cb log 1 @'\nx\n  '@; ${W}; '\n'@`, // blanks before the end: refused, not read (fail closed)
+    `cb log 1 @'\nit's a ${W}`, // never ended
+    `cb log 1 x@'\nit'; ${W}; '\n'@`, // glued to a word: no here-string
+    `cb log 1 @' y\nit's a ${W}\n'@`, // text after its header
+    `cb log 1 @"\n$(${W})\n"@`, // runs in a double-quoted one
+    `cb log 1 @"\nit\x60's a ${W}\n"@`, // a backtick in a double-quoted one is not read
+    `cb log 1 @'\nit's\n"@; ${W}; '\n'@`, // the other quote's end line: refused (fail closed)
+    `${W} @'\nx\n'@`, // not a message command
+  ], 'builder', ps);
+});
+
+test('#6615: many here-strings, unended headers and end-like lines are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (s: string, n = 200000) => s.repeat(Math.ceil(n / s.length));
+  for (const [name, command] of [['headers', 'cb log 1 ' + kb("x @'\n")], ['here-strings', kb("cb log 1 @'\nx\n'@; ")],
+    ['end-like lines', 'cb log 1 ' + kb("x @'\ny\n’@ ")], ['smart quotes', 'cb log 1 ' + kb("'x’' ")]] as const) {
+    withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', shell: 'powershell' }), budget);
+  }
+});
+
 // #6917: the compressed-file readers read plain files too (zgrep and the rest fall back to the file as it is; zcat -f,
 // zless and zdiff as well), so on a secret file they are refused like grep and cat
 test('#6917: zgrep, zcat, zless and their kin are secret readers', () => {
@@ -4173,6 +4213,17 @@ test('#6920: where the hook names no shell, a quoted message holding a smart quo
   ], 'builder', {});
   mustAllow([`cb log 1 'it’s done'`, `cb log 1 "the “fix”"`, `git commit -m "the “fix” lands"`], 'builder', {});
   mustAllow([`cb log 1 'x’; ${W}; '`, `cb log 1 "a ” ; gh pr merge 5 ; “x"`], 'builder', { shell: 'bash' });
+});
+
+// #6971: bash runs rm '-rf' /, "rm" "-rf" "/" and rm \-rf / as rm -rf /: the rule reads an option word with its quotes,
+// backslashes and $'' removed, for every role and both shells
+test('#6971: rm -rf / with its option or every word quoted or escaped is refused', () => {
+  const rows = [
+    "rm '-rf' /", '"rm" "-rf" "/"', "'rm' '-rf' '/'", 'rm "-rf" /', "rm -'rf' /", 'rm -"r"f /', "rm '-r' -f /", "rm -f '-r' /",
+    'rm "--recursive" /', 'rm \-rf /', "rm $'-rf' /", "rm '-rf' ~", 'rm "-rf" "/*"', "rm.exe '-rf' /",
+  ];
+  for (const role of ROLES) for (const shell of ['bash', 'powershell']) mustBlock(rows, role, { shell });
+  mustAllow(["rm '-rf' ./dist", 'rm "-r" build', "rm '-f' /tmp/x.log", 'rm "-rf" "./node_modules"'], 'builder', { shell: 'bash' });
 });
 
 test('#6696: the PR-comment form the reviewer role text gives passes the guard with a body line starting with at; cat piped into gh stays refused (#4834)', () => {

@@ -63,9 +63,26 @@ test('only a live runner that offers the recipe counts', async () => {
   const other = conn('cb-runner/test');
   await other`select cb.runner_hello('box', 'http://127.0.0.1:2', ${other.json([{ project: 'demo', recipe: 'check', params: {}, db: false }] as any)})`;
   await beatAgo(120);
-  await assert.rejects(add(), refusal(NOT_LIVE)); // box beats, but offers no test
+  // #6568: box is live and offers check, not test. pc offers test and is down. Not "no runner is live".
+  await assert.rejects(add(), refusal(/^no live runner offers test \(live: box; offered by: pc, not live\): run the check yourself in your own worktree \(own CB_TEST_DB, --test-concurrency=1\)$/));
   await other`select cb.runner_hello('box', 'http://127.0.0.1:2', ${other.json(RECIPES as any)})`;
   assert.ok((await add()).id);
+});
+
+test('#6568: live runners that lack the recipe are named, and so is each down runner that offers it', async () => {
+  const { sql, add, beatAgo } = await setup();
+  const other = conn('cb-runner/test');
+  const vps = conn('cb-runner/vps');
+  const check = [{ project: 'demo', recipe: 'check', params: {}, db: false }];
+  await other`select cb.runner_hello('box', 'http://127.0.0.1:2', ${other.json(check as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:3', ${vps.json(check as any)})`;
+  await beatAgo(120, 'pc');
+  await assert.rejects(add(), refusal(/^no live runner offers test \(live: box, vps; offered by: pc, not live\): run the check yourself in your own worktree \(own CB_TEST_DB, --test-concurrency=1\)$/));
+  // a second down runner that also offers it is listed with the first, by name
+  await sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'vps'`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:3', ${vps.json([...check, ...RECIPES] as any)})`;
+  await sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'vps'`;
+  await assert.rejects(add(), refusal(/no live runner offers test \(live: box; offered by: pc, vps, not live\)/));
 });
 
 test('refused for a session that is not a squad seat of the project: no role, or no squad', async () => {
@@ -134,6 +151,7 @@ test('help and the role texts carry the rule', () => {
   const run = help('run')!, jobs = help('jobs')!;
   assert.match(run, /only from a squad seat of the project, and only while a runner is live/);
   assert.match(run, /run the check yourself in your own worktree \(own CB_TEST_DB, --test-concurrency=1\)/);
+  assert.match(run, /names the recipe, who is live, and who offers it but is not live/); // #6568
   assert.match(run, /the lead, an architect and a reviewer of the project always count/); // #6674, #6907
   assert.doesNotMatch(run, /never run those on the Mac/);
   assert.match(jobs, /first line: runner: live, or runner: not live \(last seen <time>\)/);

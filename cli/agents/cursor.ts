@@ -11,6 +11,7 @@ import type { Runner } from '../squad-up.ts';
 import type { AgentAdapter, AgentState, QuotaSignal, TrustPreseed } from './types.ts';
 import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { checkedEffort } from './effort.ts';
+import { herdrKind } from './herdr-kind.ts';
 import { partResume, refuseTooBig, sendInParts } from './herdr-prompt.ts';
 
 /** The program a seat runs, and the version the prestart accepts: the hook contract (failClosed, the input's spellings)
@@ -96,7 +97,7 @@ export function createCursorAdapter(run: Runner = (m, a, t) => realRun(m, a, t))
       if (bad) throw new Error(`cursor seat ${l.name}: ${bad}`);
       const effort = checkedEffort('cursor', l.name, l.effort);
       return {
-        kind: 'grok',
+        kind: herdrKind(adapter.kind),
         args: [
           // never ask a person: hooks and deny rules still apply in this mode (permissions guide), and the guard is the fence
           '--always-approve',

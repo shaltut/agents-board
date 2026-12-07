@@ -1,4 +1,4 @@
-// Signal-path regression only. Every termination request is intercepted and ends only an owned ChildProcess handle.
+// Signal-path regression only. Trace owned process stops and orphan inspections separately.
 import cp from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -7,9 +7,26 @@ if (action && trace) {
   const roots = new Map(), spawn = cp.spawn, exec = cp.execFile;
   cp.spawn = (...args) => {
     const child = spawn(...args), marker = args[1]?.find((x) => typeof x === 'string' && x.endsWith('.nostart'));
-    if (marker && child.pid) roots.set(child.pid, { child, marker });
+    if (child.pid && (marker || (process.platform !== 'win32' && args[2]?.detached))) {
+      roots.set(child.pid, { child, marker });
+      child.once('exit', () => roots.delete(child.pid));
+    }
     return child;
   };
+  if (process.platform !== 'win32') {
+    const kill = process.kill, read = fs.readFileSync;
+    process.kill = (pid, signal) => {
+      if (pid < 0 && signal === 'SIGKILL') {
+        if (!roots.has(-pid)) throw new Error('test runner tried to stop an unowned group');
+        fs.appendFileSync(trace, 'owned-stop\n');
+      }
+      return kill(pid, signal);
+    };
+    fs.readFileSync = (file, ...args) => {
+      if (typeof file === 'string' && file.endsWith('.pids')) fs.appendFileSync(trace, 'orphan-inspection-after-abort\n');
+      return read(file, ...args);
+    };
+  }
   cp.execFile = (command, args, options, done) => {
     if (command === 'taskkill') {
       fs.appendFileSync(trace, 'owned-stop\n');

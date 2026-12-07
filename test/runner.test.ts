@@ -521,13 +521,14 @@ test('#5230 review: a second signal stops the owned job, waits for it and never 
   try {
     await up(runner);
     const id = await add('multi');
-    await pidOf(id);
+    const pid = await pidOf(id);
     writeFileSync(trace, '');
     writeFileSync(action, 'SIGTERM');
     await until('the runner to drain', () => /draining/.test(runner.out) || undefined, 20_000);
     writeFileSync(action, 'SIGTERM');
     await runner.exited;
     assert.equal(readFileSync(trace, 'utf8'), 'owned-stop\n', 'only the owned job ends its tree; no orphan reap runs');
+    if (process.platform !== 'win32') assert.equal(alive(pid), false, 'the owned process exited');
     assert.match(runner.out, new RegExp(`job #${id} cancelled`), 'job cleanup completes before the runner exits');
     assert.deepEqual(readdirSync(join(HOME, 'state')).filter((f) => f.endsWith('.pids')), []);
   } finally {

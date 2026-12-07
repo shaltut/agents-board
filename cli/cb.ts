@@ -27,6 +27,7 @@ import { squadTrust } from './squad-trust.ts';
 import { modelDrift, quotaWords, squadShow } from './squad-show.ts';
 import { backupOn, mixWarnings } from './squad-mix.ts';
 import { setLibrary, type LibRole } from './roles.ts';
+import { supervisorDownWords } from './supervisor-words.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
 import { iamArgs } from './iam-args.ts';
 import { SETTLE_WINDOW_MS } from './notice-hold.ts';
@@ -722,6 +723,7 @@ async function run(): Promise<unknown> {
     }
     case 'sessions': {
       const rows: any = await call('sessions_overview', { project: args[0] ?? sessionProject ?? null });
+      const down: any = await supervisorDown({ project: args[0] ?? sessionProject ?? null }); // #6704
       const idle = (r: any) => (r.last ? (Date.now() - +new Date(r.last.at)) / 60000 : Infinity);
       const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable || r.stuck);
       const out = open.map((r: any) => {
@@ -739,7 +741,7 @@ async function run(): Promise<unknown> {
       const on = new Set(open.map((r: any) => r.machine));
       const hosts = ((await call('hosts_list', {}).catch(() => [])) as any[]).filter((h) => on.has(h.machine)).map(hostLine);
       if (hosts.length) out.unshift(hosts.join('\n'));
-      return { out: (out.join('\n') || 'no sessions') + (quiet ? `\n(${quiet} quiet sessions hidden: no relay, nothing open)` : ''), json: rows };
+      return { out: (down ? supervisorDownWords(down) + '\n' : '') + (out.join('\n') || 'no sessions') + (quiet ? `\n(${quiet} quiet sessions hidden: no relay, nothing open)` : ''), json: rows };
     }
     case 'roles': { // #6854: the role library, read-only here (Ahmed edits it on the Roles page)
       const lib: any[] = await call('role_library', {});
@@ -786,9 +788,12 @@ async function run(): Promise<unknown> {
       const outside = `node "${relayFile}" --pane "${here.pane}" --agent ${agent}`;
       if (r.status === 3) throw new Error(`the relay was not started: ${String(r.stderr).trim()}. Start it from a shell outside this agent (another herdr pane on this machine): ${outside}`);
       if (r.status === 4) throw new Error(`the relay started, but cb could not check whether this command's job will end it with the command (${String(r.stderr).trim()}). If this runs from an agent tool (the run_command of agy), start it from a shell outside this agent (another herdr pane on this machine): ${outside}`);
+      // #5266: the running relay kept its own code: the changed relay code on disk failed its load check
+      if (r.status === 6) throw new Error(`the relay was not restarted: ${String(r.stderr).trim()}. It keeps delivering with the code it runs. Fix or restore the change to the relay's files (the relay log, cb-relay-*.log in this machine's temp folder, says the check failed); the next change is checked again`);
       // #4429: a relay that refused this seat exits 1 (and told the project on the board when it could); never "relay on"
       if (r.status !== 0) throw new Error(`the relay did not start (exit ${r.status ?? r.signal}); its reason is in the relay log, cb-relay-*.log in this machine's temp folder. Without a relay, run cb mine and cb pending between steps`);
-      return { out: `${here.note}relay on for ${here.pane}@${machine()}: answers and changes to your tasks now arrive in this session`, json: { machine: machine(), pane: here.pane, agent, relay: 'on' } };
+      const already = /^relay already running \(pid \d+, live\)/.test(String(r.stderr)) ? ` (${String(r.stderr).trim()})` : '';
+      return { out: `${here.note}relay on for ${here.pane}@${machine()}${already}: answers and changes to your tasks now arrive in this session`, json: { machine: machine(), pane: here.pane, agent, relay: 'on' } };
     }
     case 'iam': {
       need(1, 'iam <name> [project] [--role <role>] [--area <area>] [--model <model>] [--effort <effort>] [--repo <repo>] [--agent <agent>] [--takeover]   e.g. cb iam W1@macbook iris --role builder');
@@ -1286,16 +1291,19 @@ ${body}`, json: pg };
     }
     case 'pending': {
       const rows: any = await call('answers_pending', { project: args[0] ?? sessionProject });
+      // #6704: a lead or the owner is told first when no supervisor runs for a project of theirs with a squad
+      const down: any = await supervisorDown({ project: args[0] ?? sessionProject ?? null, actor });
+      const head = down ? supervisorDownWords(down) + '\n' : '';
       const ids = rows.map((q: any) => q.parent_id).filter(Boolean);
       const parents = new Map((ids.length ? await call('questions_brief', { ids }) : []).map((p: any) => [p.id, p]));
-      return { out: rows.length ? rows.map((q: any) => { const p: any = parents.get(q.parent_id);
+      return { out: head + (rows.length ? rows.map((q: any) => { const p: any = parents.get(q.parent_id);
         if (q.status === 'sent_back') { const by = q.sent_back.by === 'ahmed' ? 'Ahmed' : `${q.sent_back.by} (not Ahmed)`;
           return `Q${q.id} sent back by ${by} to ${q.asked_by}: ${flat(backWhy(q.sent_back.reason, q.sent_back.note?.slice(0, 500)))}` +
             `\n  asked: ${flat(q.body)}\n  rewrite it: ${reaskHint(q.id, q.sent_back.reason)}`; }
         return `Q${q.id} → ${q.asked_by}${q.reply_to?.pane ? ` (pane ${q.reply_to.pane}@${q.reply_to.machine})` : ''}` +
           `${p ? `\n  follow-up to Q${p.id} (answered ${flat(p.answer)}): ${flat(p.body)}` : ''}\n  asked: ${flat(q.body)}\n  answer: ${flat(q.answer)}` +
           (q.answer_history?.length ? `\n  CHANGED: was "${flat(q.answer_history.at(-1).answer)}". Undo or redo what you did based on the old answer.` : ''); }).join('\n')
-        : 'no answers waiting', json: rows };
+        : 'no answers waiting'), json: rows };
     }
     case 'reask': {
       need(1, 'reask Q<id> ["<new question>"] [-o "<Label>=<why>" ... | --free] [--multi] [-c "<context>"] [-i "<Caption>=<picture>" ...]');
@@ -1403,6 +1411,13 @@ ${body}`, json: pg };
       throw new Error(unknownCommand(cmd!));
   }
 }
+
+/** #6704: cb.supervisor_down; null on a board older than it (42883 on the database, its bridge refuses the unknown
+ *  name), so cb sessions and cb pending work there as before. */
+const supervisorDown = (args: { project: string | null; actor?: string }) => call('supervisor_down', args).catch((e: any) => {
+  if (e?.code !== '42883' && !/^unknown board function supervisor_down\b/.test(String(e?.message))) throw e;
+  return null;
+});
 
 // The schema's errors name the problem; these add the command that fixes it.
 const HINTS: [RegExp, string][] = [

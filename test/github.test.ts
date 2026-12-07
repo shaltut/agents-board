@@ -373,6 +373,7 @@ test('cardRefs: "(card N)" in the title, then the branch, then a trailing "(#N)"
   assert.deepEqual(gh.cardRefs({ head: { ref: 'fix/5-step-wizard' }, title: 'fix: page (card 32)' }), [[32], [5]], 'an explicit (card N) comes first');
   assert.deepEqual(gh.cardRefs({ head: { ref: 'hotfix-prod' }, title: 'fix: totals (hotfix)', body: 'Notes\nCard: #263\nfixes #5800' }), [[263]]);
   assert.deepEqual(gh.cardRefs({ title: 'feat: y (#3555)', body: 'see #5800, discard 3 rows' }), [[3555]]);
+  assert.deepEqual(gh.cardRefs({ head: { ref: 'fix/06644-x' } }), [], 'a leading zero is not a card id');
   for (const p of [{ head: { ref: 'release/2026-11-27' }, title: 'Release' }, { head: { ref: 'chore/2026-11-27-cleanup' } },
     { title: 'fix(ui): spacing (1 and 2)' }, { title: 'Revert "feat: x (#5882)"' }, { title: 'Release 1.4 (#5800, #5801, #5802)' },
     { body: 'checks the member card 4111 and an ID card 2' }, pr(1)])
