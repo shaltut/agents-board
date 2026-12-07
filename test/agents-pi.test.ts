@@ -453,6 +453,7 @@ test('squad-up: launchFor and startOne launch a Pi seat with herdr --kind pi, --
   const run: Runner = (_m, args) => {
     calls.push(args);
     const [a, b] = args;
+    if (a === 'workspace' && b === 'list') return { status: 0, stdout: JSON.stringify({ workspaces: [{ label: l.workspace, workspace_id: 'w1' }] }) };
     if (a === 'tab' && b === 'create') return { status: 0, stdout: JSON.stringify({ result: { pane: { pane_id: 'w1:p1' } } }) };
     if (a === 'pane' && b === 'process-info') return { status: 0, stdout: JSON.stringify({ result: { process_info: { foreground_processes: [{ argv0: 'pwsh', name: 'pwsh' }] } } }) };
     if (a === 'pane' && b === 'wait-output') {
@@ -462,7 +463,7 @@ test('squad-up: launchFor and startOne launch a Pi seat with herdr --kind pi, --
     }
     return { status: 0, stdout: JSON.stringify({ result: { type: 'ok' } }) };
   };
-  const r = startOne(l as Launch, run, {}, () => {});
+  const r = startOne(l as Launch, run, () => {});
   assert.equal(r.ok, true, r.line);
   const start = calls.find((c) => c[0] === 'agent' && c[1] === 'start')!;
   assert.equal(start[start.indexOf('--kind') + 1], 'pi');

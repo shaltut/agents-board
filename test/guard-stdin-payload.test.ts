@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
 
-const ask = (command: string, role: string | null = 'builder') => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as { allow: boolean; kind?: string; reason?: string };
+const ask = (command: string, role: string | null = 'builder') => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'], freshShell: true }) as { allow: boolean; kind?: string; reason?: string };
 const refused = (rows: string[], role: string, why: RegExp) => {
   for (const c of rows) {
     const v = ask(c, role);

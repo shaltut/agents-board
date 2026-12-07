@@ -196,7 +196,8 @@ const relaunch = (pane = PANE) => spawn(process.execPath, [SELF, '--child', '--p
 const envInboxAnswers = async () => socketExists(SOCKET) && (process.platform === 'win32' || await probeSocket(SOCKET));
 /** Claude's endpoint file names a socket that is there. Never existsSync: a busy Windows pipe reads as missing. */
 const liveEndpoint = () => { const ep = readClaudeEndpoint(M, PANE); return !!ep && socketExists(ep.socket); };
-const handOver = (pid?: number) => {
+const handOver = () => {
+  const pid = adapter.selfInPane?.(process.env)?.pid;
   // the error's code only: the token is in the file, never in the log
   try { writeClaudeEndpoint(M, PANE, { socket: SOCKET, token: TOKEN, pid, sessionId: process.env.CLAUDE_CODE_SESSION_ID }); return true; }
   catch (e: any) { log(`endpoint not written: ${e?.code ?? 'error'}`); return false; }
@@ -223,7 +224,7 @@ function launch() {
 // The hook must return at once: hand Claude's inbox over, re-launch detached and exit. --restart replaces a running relay.
 if (!process.argv.includes('--child')) {
   if (claude) {
-    if (SOCKET && TOKEN) { if (await mayTakeSeat()) handOver(process.ppid); }
+    if (SOCKET && TOKEN) { if (await mayTakeSeat()) handOver(); }
     else if (!liveEndpoint()) process.exit(0); // no inbox to push to
   }
   if (process.argv.includes('--restart')) {
