@@ -26,6 +26,8 @@ const WRAPPERS = [
   // unshare -l takes a value; proxychains reads the second character of at most two dash words
   'rlwrap -p', 'rlwrap --prompt-colour', 'rlwrap -a', 'rlwrap -m', 'rlwrap -ee', 'rlwrap -ap', 'unshare -ww', 'unshare -wS',
   'unshare -l x', 'proxychains4 -qf', 'proxychains4 -q -q', 'nsenter -t 1 -mfile', 'torsocks -iq',
+  // round 2: --only-cook takes a value (required_argument in rlwrap's main.c)
+  'rlwrap --only-cook x',
 ];
 // each refused where typed, by the roles it is refused for
 const PAYLOADS = ['git push -f origin feat', 'git push origin main', 'git push', 'gh pr merge 1', 'cat .env', 'env -i claude', 'at now', 'sudo -i',
