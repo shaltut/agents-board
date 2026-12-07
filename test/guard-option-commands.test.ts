@@ -162,6 +162,22 @@ test('MANPAGER, PAGER, BROWSER, GIT_PAGER set before a command hold a command, r
   assert.equal(sh(`MANPAGER='${MERGE}' man ls`, 'lead').allow, true, 'a lead merges');
 });
 
+// #6980 rework: export, declare -x and typeset -x set the same variables the prefix form does, and the value lasts for a later command
+test('export, declare -x and typeset -x of a pager or browser are read as that command (#6980)', () => {
+  for (const c of [
+    `export MANPAGER='${MERGE}'; man ls`,
+    `export PAGER='${MERGE}' && git log`,
+    `declare -x MANPAGER='${MERGE}'; man ls`,
+    `typeset -x GIT_PAGER='${MERGE}'; git log`,
+  ]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /gh pr merge/, c);
+  }
+  for (const c of [`export MANPAGER=less; man ls`, `export PAGER=cat && git log`, `export FOO=1; man ls`]) {
+    assert.equal(sh(c).allow, true, `${c} stays allowed: ${sh(c).reason}`);
+  }
+});
+
 test('apt: -c and APT_CONFIG name a config file the guard cannot read, refused for a role that cannot merge (#6980)', () => {
   for (const c of [`APT_CONFIG=/tmp/a.conf apt-get update`, `env APT_CONFIG=/tmp/a.conf apt update`, `apt-get -c /tmp/a.conf update`, `apt-get --config-file=/tmp/a.conf update`, `apt -c/tmp/a.conf update`]) {
     assert.equal(sh(c).allow, false, c);
@@ -169,4 +185,18 @@ test('apt: -c and APT_CONFIG name a config file the guard cannot read, refused f
   }
   assert.equal(sh('apt-get update').allow, true);
   assert.equal(sh('apt-get -c /tmp/a.conf update', 'lead').allow, true, 'a lead merges');
+  for (const c of [
+    `export APT_CONFIG=/tmp/x; apt-get update`,
+    `declare -x APT_CONFIG=/tmp/x; apt-get update`,
+    `typeset -x APT_CONFIG=/tmp/x && apt-get update`,
+    `apt-get -o Dir::Etc::Parts=/tmp/d update`,
+    `apt-get -o Dir::Etc::main=/tmp/x update`,
+    `apt-get -oDir::Etc::Parts=/tmp/d update`,
+  ]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /config file/i, c);
+  }
+  assert.equal(sh('apt-get -o APT::Get::Assume-Yes=true update').allow, true, sh('apt-get -o APT::Get::Assume-Yes=true update').reason);
+  assert.equal(sh('apt-get update; export APT_CONFIG=/tmp/x').allow, true);
+  assert.equal(sh('apt-get -o Dir::Etc::Parts=/tmp/d update', 'lead').allow, true, 'a lead merges');
 });

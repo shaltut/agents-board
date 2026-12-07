@@ -1311,7 +1311,10 @@ function optionCutter(w, name) {
   for (let k = 0; k < name.length; k++) {
     man.push(m); apt.push(a); lead.push(l);
     m ||= name[k] === 'man'; a ||= APT_NAMES.has(name[k]);
-    l &&= ASSIGNMENT.test(w[k]) || name[k] === 'env' || (k > 0 && name[0] === 'env' && (w[k].startsWith('-') || /^(?:-u|-C|--unset|--chdir)$/.test(w[k - 1])));
+    // export, declare -x and typeset -x set the variable for a later command, the same as a prefix assignment (#6980)
+    l &&= ASSIGNMENT.test(w[k]) || name[k] === 'env' || name[k] === 'export' || name[k] === 'declare' || name[k] === 'typeset'
+      || (k > 0 && (name[k - 1] === 'declare' || name[k - 1] === 'typeset' || name[k - 1] === 'export') && /^-[A-Za-z]*x/.test(w[k]))
+      || (k > 0 && name[0] === 'env' && (w[k].startsWith('-') || /^(?:-u|-C|--unset|--chdir)$/.test(w[k - 1])));
   }
   return (i) => {
     const x = w[i];
@@ -1328,6 +1331,48 @@ function optionCutter(w, name) {
     }
     return -1;
   };
+}
+// export / declare -x / typeset -x NAME= in this segment. Flags and other assignments may sit between the verb and the name.
+function segmentExports(w, name, re) {
+  for (let k = 0; k < name.length; k++) {
+    const n = name[k];
+    let j = k + 1;
+    if (n === 'declare' || n === 'typeset') {
+      if (!/^-[A-Za-z]*x/.test(w[j] ?? '')) continue;
+      j++;
+    } else if (n !== 'export') continue;
+    for (; j < w.length; j++) {
+      if (re.test(w[j])) return true;
+      if (w[j].startsWith('-') || ASSIGNMENT.test(w[j])) continue;
+      break;
+    }
+  }
+  return false;
+}
+// an APT_CONFIG export in an earlier segment of this command, then apt. One linear pass, no walk into quoted text.
+function aptConfigFromExport(command) {
+  const text = dotTargets(stripMessages(String(command ?? ''))).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
+  let set = false;
+  for (const m of text.matchAll(SEGMENT)) {
+    const w = (m[0].match(WORD) ?? []).map(unquote);
+    const name = w.map((x) => cmdName(x));
+    if (set && name.some((n) => APT_NAMES.has(n))) return true;
+    if (segmentExports(w, name, /^APT_CONFIG=/i)) set = true;
+  }
+  return false;
+}
+// -c / --config-file, or -o / --option whose key is Dir:: (Dir::Etc, or any Dir subkey): apt reads that config
+function aptOptionHidesConfig(w, i) {
+  for (let k = i + 1; k < w.length; k++) {
+    const x = w[k];
+    if (/^(?:-[A-Za-z]*c$|-c.|--config-file(?:=|$))/.test(x)) return true;
+    const glued = /^(?:-[A-Za-z]*o|--option=)([\s\S]*)$/.exec(x);
+    let val = null;
+    if (glued && glued[1] !== '') val = glued[1];
+    else if (/^(?:-[A-Za-z]*o|--option)$/.test(x)) { val = w[++k] ?? ''; }
+    if (val != null && /^Dir::/i.test(val.split('=')[0])) return true;
+  }
+  return false;
 }
 const PRINTERS = new Set(['echo', 'printf', 'write-host', 'write-output']);
 function runnerArg(raw, w, name, piped) {
@@ -7808,10 +7853,11 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const renamed = scanCommands(unbrace(command), RENAMERS, renamedProgram, runnerArg);
   if (renamed) return renamed;
   if (can(role, 'merge')) return null;
-  // #6980: apt reads hook commands (Pre-Invoke, ProxyCommand) from a config file named by -c or APT_CONFIG, which the guard cannot read
+  // #6980: apt reads hook commands from a config file named by -c, APT_CONFIG, or -o Dir:: (Dir::Etc and any Dir subkey)
+  const aptFromExport = aptConfigFromExport(command);
   const apt = scanCommands(unbrace(command), APT_NAMES, (w, i) => {
-    const named = w.slice(0, i).some((x) => /^APT_CONFIG=/i.test(x)) || w.slice(i + 1).some((x) => /^(?:-[A-Za-z]*c$|-c.|--config-file(?:=|$))/.test(x));
-    return named ? `apt with a config file (-c, --config-file, APT_CONFIG) can run any command from its hooks, which the guard cannot read: ${LEAD_MERGES}` : null;
+    const named = aptFromExport || w.slice(0, i).some((x) => /^APT_CONFIG=/i.test(x)) || aptOptionHidesConfig(w, i);
+    return named ? `apt with a config file (-c, --config-file, APT_CONFIG, -o Dir::) can run any command from its hooks, which the guard cannot read: ${LEAD_MERGES}` : null;
   }, runnerArg);
   if (apt) return apt;
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
