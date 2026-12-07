@@ -8,7 +8,7 @@
 // Pure: every string is only asked of the guard, never run.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, ROLES } from '../kit/guard/core.mjs';
+import { evaluate, READ_ONLY_ROLES, ROLES } from '../kit/guard/core.mjs';
 
 const ask = (command: string, role: string, shell?: string) =>
   evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main', 'master'] }) as { allow: boolean; reason?: string };
@@ -75,6 +75,10 @@ test('#6635: the lead keeps gh aliases and filled words; other aliases, other gh
     'Set-Content notes.txt "alias: gh"', 'New-Item -ItemType Directory src',
     'git log --grep alias', 'grep -rn "Set-Alias" docs', 'echo "Set-Alias g gh"', 'cb log 6635 "Set-Alias g gh; g pr merge 5"'];
   const open: string[] = [];
-  for (const role of ROLES) for (const c of ok) { const r = ask(c, role); if (!r.allow) open.push(`${role}: ${c}: ${r.reason}`); }
+  // #6638 (Ahmed, Q4040): a read-only role posts a verdict but does not create a pull request
+  for (const role of ROLES) for (const c of ok) {
+    if (READ_ONLY_ROLES.includes(role) && /\bgh pr create\b/.test(c)) continue;
+    const r = ask(c, role); if (!r.allow) open.push(`${role}: ${c}: ${r.reason}`);
+  }
   assert.deepEqual(open, [], 'these are refused');
 });

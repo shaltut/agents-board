@@ -1059,7 +1059,7 @@ test('editTargets reads indented patch headers', () => {
 
 // #4551 (review 68-m1): git is judged in command position, so a read whose search text is "git" passes (these blocked
 // after PR 68), while git as the command, under any launcher or spelling, keeps every write form fenced.
-const shell = (command: string, role: string) => evaluate({ tool: 'shell', command, role }).allow;
+const shell = (command: string, role: string) => evaluate({ tool: 'shell', command, role, freshShell: true }).allow;
 test('the fence judges git as a command: a search for the word git is a read; git behind a launcher or spelled as a path still writes', () => {
   const reads = ['rg -n git opencode.json', 'grep git .codex/config.toml', 'node cli/cb.ts help git -- .codex', 'cb help git -- .codex',
     // #4923, #5061: text in a read-only search's pattern is not a command, whatever it says
@@ -1732,8 +1732,8 @@ test('every find action that writes a file is judged on a fenced path', () => {
 // whose target holds a space or a substitution
 const ALL_ROLES = ['builder', 'reviewer', 'lead'];
 const wrongRows = (refused: string[], allowed: string[]) => (role: string) => [
-  ...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
-  ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`),
+  ...refused.filter((c) => shell(c, role)).map((c) => `must refuse: ${c}`),
+  ...allowed.filter((c) => !shell(c, role)).map((c) => `must allow: ${c}`),
 ];
 const GUARD_FILE = '~/.claude-board/guard/core.mjs';
 test('every remover and linker is judged on a fenced path', () => {

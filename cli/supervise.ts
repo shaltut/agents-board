@@ -359,12 +359,11 @@ async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], ou
     const told = memory.capacityTold ??= new Map<string, string>();
     if (plan.capacity) told.set(project, plan.capacity); else told.delete(project);
   }
-  const tabs: Record<string, { pane: string; panes: number }> = {};
   // true: the agent started and has its first prompt
   const launch = async (what: 'restore' | 'start', l: Launch) => {
     const seen = classifyAgentGet(run(l.herdr, ['agent', 'get', herdrName(l.name)], 30_000));
     if (seen !== 'absent') { out.push(`skip ${l.name}: ${seen === 'live' ? 'running in herdr' : `could not check herdr on ${l.machine}`}`); return false; }
-    const r = startOne(l, run, tabs);
+    const r = startOne(l, run);
     out.push(what === 'restore' ? r.line.replace(/^started /, 'restored ') : r.line);
     if (r.ok || r.pane) memory.launched.add(l.name); // the agent exists (up, on a dialog, or its prompt not sent)
     // a startup dialog, or an agent up whose first prompt was not sent: a person finishes it; the lead is told once per block.

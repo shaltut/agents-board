@@ -142,6 +142,69 @@ test('pings_due: assigned blocked cards and blocked cards without open task bloc
   for (const id of [manual, historical]) assert.deepEqual(nudges.filter((m) => m.task === id).map((m) => m.recipient), ['orch@pc']);
 });
 
+// #7030: an unassigned blocked card is quiet only while its current block reason starts with "Waits on Ahmed:"
+// (#4961, #4963). Naming a question, even one that is still open, does not hold it. Restating that reason as
+// "No longer blocked on Q<n>; waiting for CI." brings the reminder back whether Q<n> is open or delivered.
+test('#7030: an unassigned blocked card waiting on the owner is not nudged hourly', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo'), cb.iam('pc', 'p1', 'W1@pc', 'demo'), cb.iam('pc', 'p2', 'orch@pc', 'demo')`;
+  const add = async (title: string, assignee: string | null = null) => String((await sql`
+    select cb.task_add(project => 'demo', title => ${title}, status => 'next', assignee => ${assignee}, actor => 'orch@pc') as id`)[0].id);
+  const owner = await add('Failover try');
+  const stillOpen = await add('Restated while the question is open');
+  const delivered = await add('Restated after the question was delivered');
+  const namedOpen = await add('Names an open question');
+  const negated = await add('Not waiting on the owner');
+  const near = await add('Waiting on Ahmed, other words');
+  const design = await add('Needs a design');
+  const held = await add('Held, waits on the owner', 'W1@pc');
+  // no task_id, so an open question does not hold the card by itself. The block reason would have to.
+  const [{ q: openId }] = await sql`select cb.ask(project => 'demo', body => 'Which way?', actor => 'orch@pc') as q`;
+  const [{ q: closedId }] = await sql`select cb.ask(project => 'demo', body => 'Later?', actor => 'orch@pc') as q`;
+  await sql`update cb.questions set status = 'delivered' where id = ${closedId}`;
+  const ownerWait = 'Waits on Ahmed: the failover try needs the owner present';
+  await sql`select cb.task_move(${owner}, 'blocked', ${ownerWait}, 'orch@pc')`;
+  await sql`select cb.task_move(${stillOpen}, 'blocked', ${ownerWait}, 'orch@pc')`;
+  await sql`select cb.task_move(${delivered}, 'blocked', ${ownerWait}, 'orch@pc')`;
+  await sql`select cb.task_move(${namedOpen}, 'blocked', ${'blocked on Q' + openId}, 'orch@pc')`;
+  await sql`select cb.task_move(${negated}, 'blocked', 'not waiting on Ahmed; a seat should take it', 'orch@pc')`;
+  await sql`select cb.task_move(${near}, 'blocked', 'Waiting on Ahmed: a seat can take this', 'orch@pc')`;
+  await sql`select cb.task_move(${design}, 'blocked', 'Needs a design page first', 'orch@pc')`;
+  await sql`select cb.task_move(${held}, 'blocked', 'Waits on Ahmed: the owner tries it once', 'orch@pc')`;
+  const quiet = [owner, stillOpen, delivered];
+  const asked = [namedOpen, negated, near, design];
+  const ids = [...quiet, ...asked, held];
+  for (const id of ids) await sql`select cb.task_ping_set(${id}, true, 'ahmed')`;
+  const age = async (id: string) => {
+    await sql`update cb.tasks set updated_at = now() - interval '3 hours' where id = ${id}`;
+    await sql`update cb.events set at = now() - interval '3 hours' where task_id = ${id} and not (data ? 'nudge')`;
+  };
+  for (const id of ids) await age(id);
+  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 6, 'four ordinary blockers, plus the held card to its seat and the lead');
+  const nudges = await sql`select task_id::text as task, data ->> 'to' as recipient from cb.events where task_id in ${sql(ids)} and data ? 'nudge'`;
+  for (const id of quiet) assert.deepEqual(nudges.filter((m) => m.task === id), [], `#${id}`);
+  for (const id of asked) assert.deepEqual(nudges.filter((m) => m.task === id).map((m) => m.recipient), ['orch@pc'], `#${id}`);
+  assert.deepEqual(nudges.filter((m) => m.task === held).map((m) => m.recipient).sort(), ['W1@pc', 'orch@pc']);
+  for (const id of quiet) assert.equal((await sql`select last_ping_at from cb.task_pings where task_id = ${id}`)[0].last_ping_at, null);
+
+  await sql`select cb.log('demo', 'Lead: still waits on the postponed question', ${owner}, '{}', 'orch@pc')`;
+  await age(owner);
+  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 0, 'the still-waits note does not start another hourly nudge');
+  assert.equal((await sql`select count(*)::int n from cb.events where task_id = ${owner} and data ? 'nudge'`)[0].n, 0);
+
+  // the question is still open. Naming it in a CI restatement does not keep the card quiet.
+  await sql`select cb.task_move(${stillOpen}, 'blocked', ${'No longer blocked on Q' + openId + '; waiting for CI.'}, 'orch@pc')`;
+  await age(stillOpen);
+  assert.equal((await sql`select status from cb.questions where id = ${openId}`)[0].status, 'open');
+  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 1, 'a CI restatement names an open question and is still asked');
+  assert.deepEqual((await sql`select data ->> 'to' as recipient from cb.events where task_id = ${stillOpen} and data ? 'nudge'`).map((m) => m.recipient), ['orch@pc']);
+
+  await sql`select cb.task_move(${delivered}, 'blocked', ${'No longer blocked on Q' + closedId + '; waiting for CI.'}, 'orch@pc')`;
+  await age(delivered);
+  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 1, 'the same restatement of a delivered question is asked');
+  assert.deepEqual((await sql`select data ->> 'to' as recipient from cb.events where task_id = ${delivered} and data ? 'nudge'`).map((m) => m.recipient), ['orch@pc']);
+});
+
 test('pings_due: a worker whose session is gone is not pinged, its orchestrator is told so', async () => {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`; // cb.iam refuses a project that does not exist
