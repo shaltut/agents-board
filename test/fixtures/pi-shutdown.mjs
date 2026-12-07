@@ -1,11 +1,11 @@
 // #5190(e): fake delivery/liveness plus delivered signal/crash events. No real herdr or Pi operation.
 import './pi-herdr.mjs';
+import './no-relaunch.mjs'; // #5857: every relaunch path, startDetached included
 import cp from 'node:child_process';
 import fs from 'node:fs';
-import { resolve } from 'node:path';
 import { registerHooks, syncBuiltinESMExports } from 'node:module';
 
-const exec = cp.execFile, spawn = cp.spawn;
+const exec = cp.execFile;
 cp.execFile = (command, args, options, callback) => {
   if (command === 'herdr' && args[0] === 'agent' && args[1] === 'get'
       && process.env.CB_TEST_PI_GONE && fs.existsSync(process.env.CB_TEST_PI_GONE)) {
@@ -14,12 +14,6 @@ cp.execFile = (command, args, options, callback) => {
     return { kill() {} };
   }
   return exec(command, args, options, callback);
-};
-cp.spawn = (command, args, options) => {
-  if (command === process.execPath && resolve(args[0]) === resolve('cli/relay.ts') && options?.detached) {
-    fs.appendFileSync(process.env.CB_TEST_RELAY_RELAUNCH, 'relaunch\n'); return { unref() {} };
-  }
-  return spawn(command, args, options);
 };
 syncBuiltinESMExports();
 const interval = globalThis.setInterval;

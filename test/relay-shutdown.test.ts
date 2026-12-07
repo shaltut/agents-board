@@ -138,7 +138,13 @@ test('#5190(e): an unresponsive fresh lock holder still has a bounded PID fallba
     assert.ok(await until(() => launcher!.exitCode !== null, 5000), 'bounded fallback launcher exits');
     assert.ok(await until(() => fake.exitCode !== null || fake.signalCode !== null), 'only test-owned fresh holder killed');
     assert.ok(existsSync(join(dir, 'relaunch')), 'fallback requests replacement');
+    // #5857: the replacement was only recorded: no real relay (one through startDetached included) took the seat
+    await new Promise((r) => setTimeout(r, 2000));
+    assert.equal(seatLockHolder(lock), 0, 'no real relay started');
   } finally {
+    // #5869: a lock holder that is neither the fake nor nobody is a real relay a missed interception started: stop it too
+    const holder = seatLockHolder(lock);
+    if (holder && holder !== fake.pid) try { process.kill(holder); } catch {}
     for (const p of [launcher, fake]) if (p && p.exitCode === null && p.signalCode === null) { p.kill(); await new Promise((r) => p.once('exit', r)); }
     for (const ext of ['pid', 'restart']) rmSync(join(tmpdir(), `cb-relay-${key}.${ext}`), { force: true });
     rmSync(dir, { recursive: true, force: true });

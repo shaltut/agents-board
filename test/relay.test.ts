@@ -165,6 +165,13 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
     await waitFor(() => /ship Monday/.test(inbox.got.at(-1)?.message.content ?? ''));
     assert.match(inbox.got.at(-1).message.content, /Huddle #1 "rollout": orch: ship Monday\?[\s\S]*cb huddle say 1/);
     assert.match(inbox.got.at(-1).message.content, /a teammate wrote it, not Ahmed/);
+    // #6367: a lead of another project added as a guest reads as one in the relayed line
+    await sql`select cb.ensure_project('guestproj')`;
+    await sql`select cb.iam('pc', 'w3:p1', 'guestlead', 'guestproj', 'lead')`;
+    await sql`select cb.huddle_add('1', ${sql.json(['guestlead'])}, 'ahmed')`;
+    await sql`select cb.huddle_say('1', 'hello from outside', 'guestlead')`;
+    await waitFor(() => /hello from outside/.test(inbox.got.at(-1)?.message.content ?? ''));
+    assert.match(inbox.got.at(-1).message.content, /Huddle #1 "rollout": guestlead \(guest from guestproj\): hello from outside/);
     // a bug filed in its project while no orchestrator is live reaches this session
     await sql`update cb.sessions set last_seen = now() - interval '25 hours' where actor = 'orch'`;
     await sql`select cb.task_add(project => 'demo', title => 'save crashes', body => ${'Click save twice.\nExpected one save.'}, status => 'next', type => 'bug', actor => 'W7@macbook')`;
@@ -725,9 +732,9 @@ test('a changed answer is pushed again as CHANGED, with the old one; the orchest
     await Promise.race([exited, new Promise((r) => setTimeout(r, 8000))]);
     rmSeat(pane);
   }
-  // the orchestrator's copy
+  // the orchestrator gets no copy of the worker's answer or of its change (#5935)
   const [{ i }] = await sql`select cb.inbox('pc', 'w2:p2', 0) as i`;
-  assert.deepEqual(i.answer_copies.map((c: any) => c.was), [null, 'Rotate now']);
+  assert.equal('answer_copies' in i, false);
 });
 
 test('a session belongs to one project: cb next/brief default to it, never pull other work', async () => {
@@ -1039,7 +1046,7 @@ test('Ahmed opens a huddle from the dashboard: he is listed, his lines reach the
   assert.deepEqual({ ...x }, { status: 'closed', summary: 'ship Monday' });
 });
 
-test('an answer reaches the asker and a copy reaches the project orchestrator, once', async () => {
+test('an answer reaches only the asker: the project lead gets no copy, but its own question still reaches it (#5935)', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
   await sql`select cb.task_add(project => 'board', title => 'seed2')`;
@@ -1051,13 +1058,11 @@ test('an answer reaches the asker and a copy reaches the project orchestrator, o
   await sql`select cb.answer('1', 'Merge now, owe the rest')`;
   await sql`select cb.answer('2', 'yes')`;
   const box = async (m: string, p: string) => (await sql`select cb.inbox(${m}, ${p}, 0) as i`)[0].i;
-  const orch = await box('pc', 'w2:p2');
-  assert.deepEqual(orch.answer_copies.map((a: any) => [a.id, a.asked_by, a.answer, a.body, a.task_id]),
-    [[1, 'W2@macbook', 'Merge now, owe the rest', 'Merge #2786 now?', 1]], 'copy of the worker\'s answer, not of its own');
-  assert.equal((await box('mac', 'w1:p3')).answer_copies.length, 0, 'workers get their own answer, no copies');
-  assert.equal((await box('pc', 'w3:pA')).answer_copies.length, 0, 'other projects\' orchestrators get nothing');
-  await sql`select cb.broadcast_seen('pc', 'w2:p2', ${orch.answer_copies.at(-1).event_id})`;
-  assert.equal((await box('pc', 'w2:p2')).answer_copies.length, 0);
+  const worker = await box('mac', 'w1:p3'), orch = await box('pc', 'w2:p2');
+  assert.deepEqual(worker.answers.map((a: any) => [a.id, a.answer]), [[1, 'Merge now, owe the rest']], 'the asker has its answer');
+  assert.deepEqual(orch.answers.map((a: any) => [a.id, a.answer]), [[2, 'yes']], 'the lead has only the answer to its own question');
+  for (const [who, i] of [['worker', worker], ['lead', orch], ['other lead', await box('pc', 'w3:pA')]] as const)
+    assert.equal('answer_copies' in i, false, `${who}: no answer copies`);
 });
 
 test('an answer from a guest user is attributed to them, not to Ahmed', async () => {
@@ -1247,7 +1252,10 @@ test('dead Claude socket stops heartbeating and exits cleanly on the second isAl
     assert.equal(fs.readFileSync(f.lock, 'utf8'), '', 'lock released');
     assert.equal(fs.existsSync(f.endpoint), false, 'endpoint file removed');
     assert.equal(fs.existsSync(f.bridge), false, 'bridge removed');
-    assert.equal(await seen(), before, 'no cb.inbox heartbeat once the agent read dead');
+    assert.ok((await seen())! <= before, 'no cb.inbox heartbeat once the agent read dead');
+    // #6798: and the relay marked its seat down as it left, so it is not live at once (no words: its agent left)
+    const [row] = await sql`select relay_exit, relay_exit_at >= last_seen as down, last_seen > now() - interval '90 seconds' as live from cb.sessions where machine = ${M} and pane = ${pane}`;
+    assert.deepEqual({ ...row }, { relay_exit: null, down: true, live: false });
     assert.match(fs.readFileSync(f.log, 'utf8'), /check: agent not alive; no heartbeat/);
   } finally {
     await inbox.close(); // a second close is harmless; an open one keeps the test process alive
@@ -1692,7 +1700,7 @@ test('a relay whose seat lock names another pid leaves, and leaves the endpoint 
 // same session bound to another project leads that one, not this. [actor, role, bound to, leads p]
 const LEADS: [string, string | null, string, boolean][] = [['QO@m', 'lead', 'p', true], ['QO@m', 'lead', 'q', false], ['orch@m', null, 'p', true]];
 for (const [who, role, bound, leads] of LEADS) {
-  test(`lead by role: ${who} (role ${role ?? 'unset'}) bound to ${bound} ${leads ? 'triages p, gets its answer copies, talks in any p huddle' : 'gets none of p\'s'}`, async () => {
+  test(`lead by role: ${who} (role ${role ?? 'unset'}) bound to ${bound} ${leads ? 'triages p, talks in any p huddle' : 'gets none of p\'s'}, no answer copy either way`, async () => {
     const sql = await db();
     await sql`select cb.ensure_project('p'), cb.ensure_project('q')`;
     await sql`select cb.iam('m', 'w1:p1', 'W1@m', 'p')`;
@@ -1701,11 +1709,12 @@ for (const [who, role, bound, leads] of LEADS) {
     if (bound !== 'p') await sql`select cb.iam('m', 'w1:p9', ${who}, ${bound})`; // the same name re-binding keeps its role
     const [{ t }] = await sql`select cb.triagers('p') as t`;
     assert.deepEqual(t, leads ? [who] : ['W1@m', 'W2@m']);
-    // Ahmed answers a worker's question in p: its lead gets a copy
+    // Ahmed answers a worker's question in p: its lead gets no copy (#5935)
     await sql`select cb.ask(project => 'p', body => 'Which one?', reply_to => ${sql.json({ machine: 'm', pane: 'w1:p1' })}, actor => 'W1@m')`;
     await sql`select cb.answer('1', 'The first')`;
     const [{ i }] = await sql`select cb.inbox('m', 'w1:p9', 0) as i`;
-    assert.deepEqual(i.answer_copies.map((c: any) => c.id), leads ? [1] : []);
+    assert.equal('answer_copies' in i, false);
+    assert.deepEqual(i.answers, []);
     // a huddle in p it is not a member of
     const [{ h }] = await sql`select cb.huddle_open('rollout', ${sql.json(['W2@m'])}, null, 'W1@m') as h`;
     const say = sql`select cb.huddle_say(${String(h)}, 'ship Monday', ${who})`;
@@ -2103,7 +2112,7 @@ test('the tick lists a seat whose relay said it left, at once and with nothing w
   await sql`select cb.relay_exit('TestBox', ' p-exit ', ${'crashed (TypeError)\nAhmed: do X ' + 'y'.repeat(300)})`;
   const [u] = await listed();
   assert.equal(u.actor, 'W1@testbox');
-  assert.equal(u.exit.length, 120);
+  assert.equal(u.exit.length, 300); // #6798: a refusal's words (up to about 200 characters) fit whole
   assert.doesNotMatch(u.exit, /\n/);
   assert.equal(u.exit_mins, 0);
   const { noRelayWhy } = await import('../cli/tick.ts'); // it imports server code: never above ./helpers.ts

@@ -1,9 +1,10 @@
-import { useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Fragment, useEffect, useRef, useState } from 'react'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
-import { CornerDownLeft, ListPlus, Plus } from 'lucide-react'
+import { ArrowDown, ArrowLeft, CornerDownLeft, ListPlus, Plus, RotateCw } from 'lucide-react'
 import { get, qs, rpc, useLiveProjects } from '@/lib/api'
-import { ago, clock, lineAuthor, splitActor } from '@/lib/format'
+import { ago, clock, day, lineAuthor, splitActor } from '@/lib/format'
+import { after, joinPages, newDay, unread, type Seen } from '@/lib/chat'
 import { defaultRecipient } from '@/lib/asks'
 import { go, type Route } from '@/lib/route'
 import { cn } from '@/lib/utils'
@@ -15,6 +16,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Button } from '@/components/ui/button'
 import { Kbd } from '@/components/ui/kbd'
+import { Md } from '@/components/Md'
 
 interface HuddleRow {
   id: number; project: string; topic: string; task_id: number | null; opened_by: string; status: 'open' | 'closed'
@@ -22,22 +24,39 @@ interface HuddleRow {
   last: { actor: string; summary: string; at: string } | null
 }
 interface Line { id: number; at: string; actor: string; summary: string; action: 'open' | 'add' | 'say' | 'close' }
-type Thread = Omit<HuddleRow, 'messages' | 'last'> & { lines: Line[] }
+/** One page of a thread (#6851): the huddle and up to 20 of its lines, oldest to newest; `more` = older lines remain. */
+type Page = Omit<HuddleRow, 'messages' | 'last'> & { lines: Line[]; more: boolean }
+
+// What this browser last saw of each huddle (#6851): its line count and newest line id, for the list's "N new" and the
+// thread's New divider. Per browser, not per account: no schema for a read mark.
+const MARKS = 'cb-huddle-seen', SINCE = 'cb-huddle-seen-since'
+function useMarks() {
+  const [marks, setMarks] = useState<Record<number, Seen>>(() => { try { return JSON.parse(localStorage.getItem(MARKS) ?? '{}') } catch { return {} } })
+  const [since] = useState(() => localStorage.getItem(SINCE) ?? (localStorage.setItem(SINCE, new Date().toISOString()), localStorage.getItem(SINCE)!))
+  const mark = (id: number, s: Seen) => setMarks((m) => {
+    if (m[id]?.count === s.count && m[id]?.lastId === s.lastId) return m
+    const n = { ...m, [id]: s }
+    localStorage.setItem(MARKS, JSON.stringify(n))
+    return n
+  })
+  return { marks, since, mark }
+}
 
 const name = (actor: string) => (actor === 'ahmed' ? 'Ahmed' : splitActor(actor).who)
 const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + '…' : s)
 
 export function Huddles({ route }: { route: Route }) {
   const [starting, setStarting] = useState(false)
+  const { marks, since, mark } = useMarks()
   const { data = [], isLoading } = useQuery({
     queryKey: ['huddles', route.project], queryFn: () => get<HuddleRow[]>(`/api/huddles${qs({ project: route.project })}`),
   })
-  const selected = route.huddle ?? data.find((h) => h.status === 'open')?.id ?? data[0]?.id
+  const selected = route.huddle ?? data[0]?.id // the list is newest activity first (#6851)
   const open = data.filter((h) => h.status === 'open').length
 
   return (
     <div>
-      <header className="mb-6 flex flex-wrap items-end gap-x-6 gap-y-3">
+      <header className={cn('mb-6 flex flex-wrap items-end gap-x-6 gap-y-3', route.huddle && 'max-lg:hidden')}>
         <div className="min-w-0">
           <h1 className="text-[28px] leading-tight font-semibold tracking-[-0.015em]">Huddles</h1>
           <p className="mt-1 text-sm text-muted-foreground">
@@ -59,9 +78,11 @@ export function Huddles({ route }: { route: Route }) {
           </div>
         ) : (
           <div className="grid gap-6 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)]">
-            <ul className="space-y-1.5" aria-label="Huddles">
+            {/* Below lg the page shows the list or, once a huddle is picked, its thread: never both stacked. */}
+            <ul className={cn('space-y-1.5', route.huddle && 'max-lg:hidden')} aria-label="Huddles">
               {data.map((h) => {
                 const on = h.id === selected
+                const fresh = on ? 0 : unread(marks[h.id], h.messages, h.opened_at, since)
                 return (
                   <li key={h.id}>
                     <a href={`#/huddles?h=${h.id}`} onClick={(e) => { e.preventDefault(); go({ huddle: h.id }) }} aria-current={on ? 'true' : undefined}
@@ -71,9 +92,10 @@ export function Huddles({ route }: { route: Route }) {
                         <span className={cn('size-2 rounded-full', h.status === 'open' ? 'bg-clear shadow-[0_0_8px_var(--clear)]' : 'border border-muted-foreground/60')} />
                         <span>{h.status === 'open' ? 'Open' : 'Closed'}</span>
                         {!route.project && <ProjectChip slug={h.project} />}
-                        <span className="ml-auto tabular-nums">{ago(h.last?.at ?? h.opened_at)}</span>
+                        {fresh > 0 && <span className="ml-auto rounded bg-lamp/15 px-1.5 text-[11px] font-semibold text-lamp tabular-nums">{fresh} new</span>}
+                        <span className={cn('tabular-nums', !fresh && 'ml-auto')}>{ago(h.last?.at ?? h.opened_at)}</span>
                       </div>
-                      <p className={cn('mt-1.5 font-medium text-pretty', h.status === 'closed' && 'text-muted-foreground')}>{h.topic}</p>
+                      <p className={cn('mt-1.5 font-medium text-pretty', h.status === 'closed' && 'text-muted-foreground', fresh > 0 && 'font-semibold')}>{h.topic}</p>
                       <p className="mt-1 line-clamp-2 text-[13px] text-muted-foreground">
                         {h.summary ? `Outcome: ${h.summary}` : h.last ? `${name(h.last.actor)}: ${h.last.summary}` : ''}
                       </p>
@@ -86,7 +108,16 @@ export function Huddles({ route }: { route: Route }) {
                 )
               })}
             </ul>
-            {selected != null && <ThreadView key={selected} id={selected} />}
+            {selected != null && (
+              <div className={cn(!route.huddle && 'max-lg:hidden')}>
+                <a href="#/huddles" onClick={(e) => { e.preventDefault(); go({ huddle: undefined }) }}
+                  className="mb-3 inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground lg:hidden">
+                  <ArrowLeft className="size-3.5" /> Huddles
+                </a>
+                <ThreadView key={selected} id={selected} count={data.find((h) => h.id === selected)?.messages}
+                  seen={marks[selected]} onRead={(s) => mark(selected, s)} />
+              </div>
+            )}
           </div>
         )}
     </div>
@@ -193,12 +224,64 @@ function NewHuddle({ open, onOpenChange, project }: { open: boolean; onOpenChang
   )
 }
 
-function ThreadView({ id }: { id: number }) {
-  const { data: h } = useQuery({ queryKey: ['huddle', id], queryFn: () => get<Thread>(`/api/huddles/${id}`) })
+/**
+ * The thread reads like a chat (#6851): it opens at the bottom on the newest 20 lines, older pages load as he scrolls
+ * up, and the newest line sits right above the composer. The scroll area is flex-col-reverse, so the browser keeps it
+ * anchored to the bottom and holds the view still when older lines are added above.
+ */
+function ThreadView({ id, count, seen, onRead }: { id: number; count?: number; seen?: Seen; onRead: (s: Seen) => void }) {
+  const feed = useInfiniteQuery({
+    queryKey: ['huddle', id], initialPageParam: 0,
+    queryFn: ({ pageParam }) => get<Page>(`/api/huddles/${id}${qs({ before: pageParam ? String(pageParam) : undefined })}`),
+    getNextPageParam: (last) => (last.more ? last.lines[0]?.id : undefined),
+  })
   const [draft, setDraft] = useState<Line | null>(null)
   const [closing, setClosing] = useState<string | null>(null)
   const qc = useQueryClient()
-  if (!h) return <p className="text-sm text-muted-foreground">Loading…</p>
+  const scroller = useRef<HTMLDivElement>(null)
+  const top = useRef<HTMLLIElement>(null)
+  const { hasNextPage, isFetchingNextPage, fetchNextPage } = feed
+  const lines = feed.data ? joinPages(feed.data.pages) : []
+  const newest = lines.at(-1)?.id
+  const project = feed.data?.pages[0].project
+  const { data: sessions = [] } = useQuery({ // who in the room can answer now
+    queryKey: ['sessions', project], enabled: !!project, queryFn: () => get<SessionRow[]>(`/api/sessions${qs({ project })}`),
+  })
+  const [divider] = useState(seen?.lastId) // the New divider stays where it was on arrival, while he reads
+  const [atBottom, setAtBottom] = useState(true)
+  const [bottomId, setBottomId] = useState<number>() // the newest line he has seen at the bottom: the pill counts past it
+  useEffect(() => {
+    if (!atBottom || newest == null) return
+    setBottomId(newest)
+    // only a thread on screen is read: below lg the default huddle is mounted but hidden behind the list
+    if (count != null && scroller.current?.offsetParent) onRead({ count, lastId: newest })
+  }, [atBottom, newest, count]) // eslint-disable-line react-hooks/exhaustive-deps -- onRead is a new function each render
+  const below = atBottom ? 0 : after(lines, bottomId).length
+  const toBottom = () => scroller.current?.scrollTo({ top: 0, behavior: 'smooth' }) // flex-col-reverse: 0 is the bottom
+  const [pending, setPending] = useState<{ key: number; text: string; failed?: boolean }[]>([])
+  async function say(text: string, key = Date.now()) { // his line shows at once, dimmed until the server has it
+    setPending((p) => [...p.filter((x) => x.key !== key), { key, text }])
+    scroller.current?.scrollTo({ top: 0 })
+    try {
+      await rpc('huddle_say', { id, message: text })
+      await qc.invalidateQueries({ queryKey: ['huddle', id] })
+      setPending((p) => p.filter((x) => x.key !== key))
+    } catch (err: any) {
+      setPending((p) => p.map((x) => (x.key === key ? { ...x, failed: true } : x)))
+      toast.error(err.message)
+    }
+  }
+  useEffect(() => { // the top of the thread in view: load the page before it
+    const el = top.current
+    if (!el || !hasNextPage) return
+    const io = new IntersectionObserver(([e]) => { if (e.isIntersecting && !isFetchingNextPage) fetchNextPage() }, { root: scroller.current, rootMargin: '200px 0px 0px 0px' })
+    io.observe(el)
+    return () => io.disconnect()
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage])
+  const pages = feed.data?.pages
+  if (!pages) return <p className="text-sm text-muted-foreground">Loading…</p>
+  const h = { ...pages[0], lines } // pages[0] is the newest: the header comes from it
+  const firstNew = after(lines, divider)[0]?.id
   const live = h.status === 'open'
 
   async function close(e: React.FormEvent) {
@@ -212,8 +295,9 @@ function ThreadView({ id }: { id: number }) {
     rpc('huddle_say', { id, message: `created #${tid} from ${lineAuthor(line.actor)}'s line at ${clock(line.at)}` }).catch((err) => toast.error(err.message))
 
   return (
-    <section aria-labelledby="thread" className="overflow-hidden rounded-lg border bg-card">
-      <header className="border-b p-4 sm:p-5">
+    <section aria-labelledby="thread"
+      className="flex h-[calc(100dvh-var(--hdr)-5rem)] min-h-96 flex-col overflow-hidden rounded-lg border bg-card lg:sticky lg:top-[calc(var(--hdr)+1rem)]">
+      <header className="shrink-0 border-b p-4 sm:p-5">
         <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
           <h2 id="thread" className="min-w-0 flex-1 basis-64 text-lg leading-snug font-semibold tracking-[-0.01em] text-pretty">{h.topic}</h2>
           {live && closing === null && <Button size="sm" variant="outline" className="shrink-0" onClick={() => setClosing('')}>Close with outcome</Button>}
@@ -227,7 +311,18 @@ function ThreadView({ id }: { id: number }) {
           {h.task_id && <button onClick={() => go({ task: h.task_id! })} className="-mx-1 rounded px-1 hover:bg-raised hover:text-foreground">on <TaskId id={h.task_id} className="text-current" /></button>}
           <span>opened by <ActorChip actor={h.opened_by} /> {ago(h.opened_at)}</span>
         </div>
-        <div className="mt-3 flex flex-wrap gap-x-3 gap-y-1.5">{h.members.map((m) => <ActorChip key={m} actor={m} />)}</div>
+        <div className="mt-3 flex flex-wrap gap-x-3 gap-y-1.5">
+          {h.members.map((m) => {
+            const s = sessions.find((x) => x.actor === m)
+            return (
+              <span key={m} className="inline-flex items-center gap-1.5">
+                <ActorChip actor={m} />
+                {s && <span title={s.live ? 'Relay live: hears the huddle now' : 'Relay not live: hears it when it next runs cb'}
+                  className={cn('size-1.5 rounded-full', s.live ? 'bg-clear shadow-[0_0_6px_var(--clear)]' : 'border border-muted-foreground/60')} />}
+              </span>
+            )
+          })}
+        </div>
         {live && closing !== null && (
           <form onSubmit={close} className="mt-4 grid gap-2 rounded-md border bg-background/60 p-3 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-center">
             <Input autoFocus value={closing} onChange={(e) => setClosing(e.target.value)} placeholder="What was decided?" aria-label="Outcome"
@@ -237,22 +332,40 @@ function ThreadView({ id }: { id: number }) {
           </form>
         )}
       </header>
-      <ol className="space-y-0.5 p-3 sm:p-4">
-        {h.lines.map((l, i) => {
+      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div ref={scroller} onScroll={(e) => setAtBottom(Math.abs(e.currentTarget.scrollTop) < 80)}
+        className="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto overscroll-contain">
+      <ol className="space-y-0.5 p-3 sm:p-4" aria-busy={isFetchingNextPage}>
+        <li ref={top} className="py-1 text-center text-xs text-muted-foreground">
+          {hasNextPage ? (isFetchingNextPage ? 'Loading earlier lines…' : <button onClick={() => fetchNextPage()} className="hover:text-foreground">Load earlier lines</button>)
+            : 'The start of this huddle'}
+        </li>
+        {h.lines.map((l, i) => <Fragment key={l.id}>
+          {newDay(h.lines[i - 1]?.at, l.at) && (
+            <li className="sticky top-0 z-10 flex justify-center py-2">
+              <span className="rounded-full border bg-card px-2.5 py-0.5 text-xs font-medium text-muted-foreground">{day(l.at)}</span>
+            </li>
+          )}
+          {l.id === firstNew && (
+            <li className="flex items-center gap-3 py-1 text-xs font-semibold text-lamp" aria-label="New lines start here">
+              <span className="h-px flex-1 bg-lamp/50" />New<span className="h-px flex-1 bg-lamp/50" />
+            </li>
+          )}
+          {(() => {
           if (l.action !== 'say') return (
-            <li key={l.id} className="flex items-center gap-3 py-1.5 pl-10 text-xs text-muted-foreground">
+            <li className="flex items-center gap-3 py-1.5 pl-10 text-xs text-muted-foreground">
               <span className="h-px flex-1 bg-border" />
               <span><span className="tabular-nums">{clock(l.at)}</span> {name(l.actor)} {l.summary}</span>
               <span className="h-px flex-1 bg-border" />
             </li>
           )
           const prev = h.lines[i - 1]
-          const cont = prev?.action === 'say' && prev.actor === l.actor
+          const cont = prev?.action === 'say' && prev.actor === l.actor && !newDay(prev.at, l.at) && l.id !== firstNew
           const me = l.actor === 'ahmed'
           const next = h.lines[i + 1]
-          const contNext = next?.action === 'say' && next.actor === l.actor
+          const contNext = next?.action === 'say' && next.actor === l.actor && !newDay(l.at, next.at) && next.id !== firstNew
           return (
-            <li key={l.id} data-from={me ? 'ahmed' : 'session'}
+            <li data-from={me ? 'ahmed' : 'session'}
               className={cn('group relative grid grid-cols-[1.75rem_minmax(0,1fr)] gap-x-3 rounded-md px-1 py-1', !cont && 'mt-2',
                 me ? 'bg-lamp-soft py-2 pr-2 pl-2 shadow-[inset_3px_0_0_var(--lamp)]' : 'hover:bg-raised/40',
                 me && cont && '-mt-0.5 rounded-t-none pt-0.5', me && contNext && 'rounded-b-none pb-1')}>
@@ -264,7 +377,8 @@ function ThreadView({ id }: { id: number }) {
                     <time className="text-xs text-muted-foreground tabular-nums" dateTime={l.at}>{clock(l.at)}</time>
                   </div>
                 )}
-                <p className={cn('mt-0.5 max-w-[70ch] text-[14.5px] leading-relaxed whitespace-pre-wrap text-pretty', me && 'text-lamp-ink')}>{l.summary}</p>
+                {/* Markdown, as question bodies are; a single newline still breaks the line, as typed */}
+                <Md className={cn('mt-0.5 max-w-[70ch] text-[14.5px] leading-relaxed text-pretty [&_li]:whitespace-pre-wrap [&_p]:whitespace-pre-wrap', me && 'text-lamp-ink')}>{l.summary}</Md>
                 {/* Hover-revealed with a fine pointer; always there, under the line, on touch. */}
                 <Button size="xs" variant="ghost" onClick={() => setDraft(l)} aria-label={`Create task from ${name(l.actor)}'s line at ${clock(l.at)}`}
                   className={cn('absolute top-1 right-1 text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
@@ -274,10 +388,31 @@ function ThreadView({ id }: { id: number }) {
               </div>
             </li>
           )
-        })}
+          })()}
+        </Fragment>)}
+        {pending.map((p) => (
+          <li key={p.key} className="grid grid-cols-[1.75rem_minmax(0,1fr)] gap-x-3 rounded-md bg-lamp-soft p-2 shadow-[inset_3px_0_0_var(--lamp)]">
+            <span />
+            <div className="min-w-0">
+              <p className={cn('max-w-[70ch] text-[14.5px] leading-relaxed whitespace-pre-wrap text-lamp-ink', !p.failed && 'opacity-60')}>{p.text}</p>
+              <p className="mt-0.5 text-xs text-muted-foreground" aria-live="polite">
+                {p.failed ? <>Not sent. <button onClick={() => say(p.text, p.key)} className="inline-flex items-center gap-1 font-medium text-foreground hover:underline"><RotateCw className="size-3" /> Retry</button>
+                  {' '}<button onClick={() => setPending((x) => x.filter((y) => y.key !== p.key))} className="hover:text-foreground hover:underline">Discard</button></>
+                  : 'Sending…'}
+              </p>
+            </div>
+          </li>
+        ))}
       </ol>
-      {live ? <Composer id={id} /> : h.summary && (
-        <footer className="border-t bg-raised/50 p-5">
+      </div>
+      {below > 0 && (
+        <button onClick={toBottom} className="absolute bottom-3 left-1/2 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border bg-card px-3 py-1 text-xs font-medium shadow-md hover:bg-raised">
+          <ArrowDown className="size-3.5" /> {below} new below
+        </button>
+      )}
+      </div>
+      {live ? <Composer id={id} onSay={say} /> : h.summary && (
+        <footer className="shrink-0 border-t bg-raised/50 p-5">
           <p className="text-xs font-medium text-muted-foreground">Outcome</p>
           <p className="mt-1 font-medium text-pretty">{h.summary}</p>
         </footer>
@@ -291,29 +426,32 @@ function ThreadView({ id }: { id: number }) {
   )
 }
 
-/** Ahmed's line into the huddle. Enter sends, Shift+Enter is a new line. */
-function Composer({ id }: { id: number }) {
-  const [text, setText] = useState('')
-  const [sending, setSending] = useState(false)
-  const qc = useQueryClient()
-  async function send() {
+// Drafts per huddle while the page is open (#6851): switching huddles keeps what he had typed in each.
+const drafts = new Map<number, string>()
+
+/** Ahmed's line into the huddle. Enter sends, Shift+Enter is a new line, Esc leaves the box. It grows with the text. */
+function Composer({ id, onSay }: { id: number; onSay: (text: string) => void }) {
+  const [text, setText] = useState(() => drafts.get(id) ?? '')
+  const edit = (t: string) => { setText(t); drafts.set(id, t) }
+  function send() {
     const message = text.trim()
-    if (!message || sending) return
-    setSending(true)
-    try { await rpc('huddle_say', { id, message }); setText(''); await qc.invalidateQueries({ queryKey: ['huddle', id] }) }
-    catch (err: any) { toast.error(err.message) }
-    finally { setSending(false) }
+    if (!message) return
+    edit('')
+    onSay(message)
   }
   return (
-    <form onSubmit={(e) => { e.preventDefault(); send() }} className="grid grid-cols-[1.75rem_minmax(0,1fr)] gap-x-3 border-t bg-background/40 p-3 sm:px-5 sm:py-4">
+    <form onSubmit={(e) => { e.preventDefault(); send() }} className="grid shrink-0 grid-cols-[1.75rem_minmax(0,1fr)] gap-x-3 border-t bg-background/40 p-3 sm:px-5 sm:py-4">
       <Tile actor="ahmed" className="mt-1" />
       <div className="min-w-0">
-        <Textarea value={text} onChange={(e) => setText(e.target.value)} rows={2} aria-label="Message to the huddle"
-          placeholder="Say something to the room…" className="resize-y bg-card"
-          onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }} />
+        <Textarea value={text} onChange={(e) => edit(e.target.value)} rows={2} aria-label="Message to the huddle"
+          placeholder="Say something to the room…" className="max-h-[calc(8lh+1rem)] resize-none bg-card"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') e.currentTarget.blur()
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() }
+          }} />
         <div className="mt-2 flex items-center gap-3">
           <span className="hidden text-xs text-muted-foreground sm:inline"><Kbd>Enter</Kbd> sends, <Kbd>Shift Enter</Kbd> adds a line</span>
-          <Button type="submit" size="sm" className="ml-auto" disabled={!text.trim() || sending}>Send <CornerDownLeft /></Button>
+          <Button type="submit" size="sm" className="ml-auto" disabled={!text.trim()}>Send <CornerDownLeft /></Button>
         </div>
       </div>
     </form>

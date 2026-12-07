@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { HOLD_MS, SETTLE_WINDOW_MS, holdStep } from '../cli/notice-hold.ts';
 
 const box = (o: any = {}) => ({ hold: null, messages: [], events: [], broadcasts: [], memory: [], answers: [], asks: [], sent_back: [],
-  answer_copies: [], bugs: [], huddles: [], next_work: [], ...o });
+  bugs: [], huddles: [], next_work: [], ...o });
 const runner = (id: number, o: any = {}) => ({ id, actor: 'runner', summary: `job #${id} test: passed`, raw: false, notice: null, urgent: false, ...o });
 const note = (o: any = {}) => ({ id: 50, kind: 'note', actor: 'orch', task_id: 1, urgent: false, ...o });
 const tell = (id: number, o: any = {}) => ({ id, actor: 'orch', summary: 'take #19', raw: false, notice: null, urgent: false, ...o });
@@ -43,7 +43,6 @@ test('anything urgent goes at once and takes the held items along', () => {
     'an answer': { answers: [{ id: 1 }] },
     'an ask from Ahmed': { asks: [{ id: 1 }] },
     'a send-back': { sent_back: [{ id: 1 }] },
-    'an answer copy': { answer_copies: [{ id: 1 }] },
     'a P0 bug to triage': { bugs: [{ event_id: 1, id: 1, priority: 'P0', actor: 'W1@pc' }] },
     'a huddle line': { huddles: [{ id: 1, actor: 'orch' }] },
     'a P0 Next offer': { next_work: [{ id: 3, priority: 'P0' }] },

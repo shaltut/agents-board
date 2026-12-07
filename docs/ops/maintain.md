@@ -127,8 +127,8 @@ Then the workers, right away, because their `cb` must match the schema:
   **Never copy `kit/hooks/block-dangerous.mjs` into `~/.claude/hooks/`.** It is now a thin wrapper that imports
   `../guard/core.mjs`; copied alone it cannot find it, and it blocks EVERY shell command on that machine.
 - **Restart the supervisor** (`cb supervise`, see [Supervisor](#supervisor)) after the PC has the new code.
-  After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise` (rule 3 under
-  [PC job runner](#pc-job-runner)).
+  After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` (drain it first: `cb runner --drain`, wait for its
+  exit; rule 3 under [PC job runner](#pc-job-runner)) and `cb supervise`.
   Relays restart themselves once when their code changes.
 - **Claude seats need no `~/.claude` change for the relay.** The live SessionStart hook already runs
   `node <checkout>/cli/relay.ts` (the launcher). It now hands Claude's messaging socket and token to the seat relay
@@ -203,6 +203,7 @@ the seat prestart, so until this runs those seats do not start.
 node kit/guard/install.mjs --agents codex,opencode                         # per machine
 node kit/guard/install.mjs --agents agy --seat <seat folder> [--seat ...]   # per agy seat folder
 node kit/guard/install.mjs --check --agents codex,agy,opencode --seat <seat folder>
+sudo "$(command -v node)" kit/guard/install.mjs --agents cursor && node kit/guard/install.mjs --check --agents cursor   # Grok seats, root-owned
 ```
 
 Each agent's shim is copied into the installed guard folder beside `core.mjs` and probed there (ls passes;
@@ -281,6 +282,51 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   harmless: a shell search for the words `.pi/agent`, and a recursive shell search of a repo's `.pi/`. Live Pi seats
   have run on Pi `1.7.0` since 30 Nov 2026 (e.g. `claude-board` builders B5, B6 and B8 on `anthropic/claude-sonnet-5-5`);
   see [Pi seats in use](#pi-seats-in-use-4964) for squad config, keys, launch flags, moving a busy seat, and quirks.
+- **Cursor, Grok build** (`--agents cursor`, #6639): the Cursor CLI's `grok` 2.0.13 build (the same program is
+  installed as `grok`, `agent` and sometimes `cursor-agent`; seats run `grok`, herdr `--kind grok`).
+  **A seat's guard is root-owned** (Ahmed, Q4041). Run once per machine, with sudo (the installer never calls sudo; run
+  as yourself it prints this exact line and writes nothing): `sudo "<node>" "<checkout>/kit/guard/install.mjs" --agents
+  cursor`. It writes:
+  - `/etc/grok/cb-guard/`: copies of `core.mjs`, `shim-cursor.mjs` and of the node that ran the installer, probed before
+    the swap, root-owned, mode 0644/0755. The hook runs these copies, never the checkout or a node in the user's home,
+    so nothing the seat's user can write sits between Grok and the shim.
+  - `/etc/grok/managed_config.toml`: `allow_managed_hooks_only = true` at the top (meant to make only this layer's hooks
+    run, so a nested Grok, a project or a user hook cannot rewrite a call after the guard judged it. The key is in the
+    config reference that ships with Grok (`26-config-reference.md`), not in the public docs.x.ai pages, which put
+    `managed_config.toml` at the lowest layer and let `requirements.toml` pin over it: until one Grok start on a
+    machine shows the user hooks stop, treat it as not yet proven), then one `[[hooks.PreToolUse]]`
+    group, matcher `.*`, `command` the node copy, `args` the shim copy (no shell), `timeout = 30`, `failClosed = true`.
+    Grok enforces the hooks of this root-owned file: `/hooks` cannot switch them off, `~/.grok/disabled-hooks` does not
+    skip them, and they run before folder trust. The installer owns the whole file and refuses one it did not write.
+    Every file and folder of the install must be a plain one: a link is refused by `--check`.
+  `node kit/guard/install.mjs --check --agents cursor` (no sudo) checks that every file and every folder above it is
+  owned by root and not writable by group or others, that the copies match this checkout byte for byte, that the TOML is
+  exactly what this checkout writes, and runs the probes through the hook's own command. **The seat prestart runs the
+  same check and refuses to start a Grok seat when it fails**, naming the sudo line; so squad up and the supervisor never
+  start one on such a machine. It also refuses an untrusted seat folder (Grok's trust dialog would stop the seat, and the
+  repo's `AGENTS.md` is read only once trusted: `cb squad trust`, after creating `~/.grok/trusted_folders.toml` empty if
+  Grok never wrote it), a `.grok` folder in the seat's repo (a project hook may rewrite a call after the guard judged it),
+  and any `grok` but 2.0.13. Windows has no root-owned Grok layer: no Grok seats there.
+  After a guard change, run the sudo line again on each machine (the check fails on drift, so seats stop until then).
+  A Homebrew node on macOS links libraries from a folder its user owns: use the official node package for the copy.
+  **`--user`** writes the old user-level hook (`$GROK_HOME` or `~/.grok/hooks/cb-guard.json`, same shape, as JSON) for a
+  hand-run Grok only; a seat is never started on it, since its user could switch it off.
+  A seat starts with `--always-approve --no-subagents --no-plan --no-memory`, `GROK_DISABLE_AUTOUPDATER=1`, and Grok's
+  reading of Claude's and Cursor's hook and MCP files off (`GROK_CLAUDE_HOOKS_ENABLED=0` and the three like it). The
+  shim takes Grok's input in both spellings (`toolName`/`tool_name`, `toolInput`/`tool_input`), refuses a cut input
+  (`toolInputTruncated`), and in a seat refuses any tool it does not judge, MCP tools and subagents included. Captured
+  from a real 2.0.13 run: `run_terminal_command {command, description}`, `read_file {target_file}`, `search_replace
+  {file_path, old_string, new_string}`. No seat writes into any `.grok` folder, `$GROK_HOME`, `.cursor/hooks.json` or
+  `.cursor/mcp.json`, or reads Grok's `auth.json`. MCP: Grok has no per-run off for servers in `~/.grok/config.toml` or a
+  plugin, so a seat starts only with `CB_MCP_GATE_OK` naming `cursor`, once `grok mcp list` from the seat folder lists
+  none. Not yet seen on a running seat: herdr's status for a Grok pane, delivery into the TUI, and Grok's usage-limit
+  wording (no automatic backup switch for it yet). Residual: a user or project hook's `updatedInput` is applied after
+  every handler ran, so it could rewrite a call the guard allowed; the fence keeps seats out of every `.grok` folder, and
+  `allow_managed_hooks_only = true` is what should close it fully (it also stops the owner's own user hooks on that
+  machine); it is set in `managed_config.toml` and, if Grok's layers need it there, in `requirements.toml` (#6899).
+  **A hand-run Grok on a machine with the Claude guard**: Grok also reads `~/.claude/settings.json` hooks, and the
+  Claude shim reads Grok's shell tool as unknown; seats turn that off, a person's own Grok can set
+  `GROK_CLAUDE_HOOKS_ENABLED=0` too.
 
 **These hooks are machine-wide** (agy's excepted: it is per seat folder), so they also run in the owner's own Codex and
 OpenCode. There, with neither `CB_ROLE` nor `CB_AGENT` set, Codex and OpenCode get exactly what Claude gets outside a
@@ -404,7 +450,10 @@ or an environment value.
   plain groups itself (wrong use by fewer than 3 sessions, the board unreachable), searches claude-board for cards that
   may hold the rest, and makes one `claude -p --model opus` call with Read, Grep and Glob only (no shell, no MCP
   servers, no settings or hooks, an allow-listed environment) in a temporary copy of the tracked code (never the
-  checkout's `.env`). The whole card as filed (the judge's text and cb's facts) passes the redaction check, or the
+  checkout's `.env`). It runs with `--permission-mode dontAsk` and `blockReadsOutsideWorkingDirectories`, so it
+  reads only that copy; the runner's review job (`cb run review`, #6654) runs the same way. Both need claude 2.1.302
+  or newer on that machine (`claude --version`): an older one could start a headless run in auto mode, which reads
+  outside the folder unasked. The whole card as filed (the judge's text and cb's facts) passes the redaction check, or the
   group is held. Bugs and misleading messages pass a
   redaction check and are filed as P2 bugs on claude-board ending `fault:ft-…`, or noted on the open card that carries
   that marker, under `pg_advisory_xact_lock` on the template: two machines never file one fault twice. Nothing else is
@@ -519,7 +568,7 @@ dc exec -e PGAPPNAME=cb-web db psql -U cb -d claude_board -c "select cb.key_revo
 never into a card, a message, a file in the repo or a chat. To replace a key, issue the new one, install it, then revoke
 the old one (two may be live). A revoked key is refused from its next request, and its open event streams end within
 25 s. Lost or leaked: revoke it. What a key did: `select * from cb.events where client = '<id>' order by id`, and
-`dc logs board | grep 'worker api: key <id>'`. `CB_API_RATE` in `.env` changes the limit of 1200 requests a minute per
+`dc logs board | grep 'worker api: key <id>'`. `CB_API_RATE` in `.env` changes the limit of 3600 requests a minute per
 key.
 
 From a machine with the database, `cb keys` prints the same list, one line a key. No worker key may list keys.
@@ -629,7 +678,7 @@ supervisor reach the board through its API with a per-machine key. **Every step 
   4. Check the name each seat's pane is bound as (`cb sessions`): it must be `<name>@<machine>`, the machine written
      **exactly as the machine key has it, case included** (`cb key check machine` prints it). Over the API the key takes
      nothing written for any other name: once an answer, an ask or a card offer waits for such a pane, nothing more is
-     pushed to it, and its relay's log says `nothing pushed: this pane is bound as ...`. Bind it again with `cb iam`, with the same project and role flags, then see that it still shows the work it held
+     pushed to it, and its relay's log says `nothing pushed: this pane is bound as ...`. Bind it again with `cb iam ... --takeover` (its relay keeps the old name in use), with the same project and role flags, then see that it still shows the work it held
      (`cb mine`). Check the names once more after step 2. More on the relay:
      [The seat relay on the worker API](#the-seat-relay-on-the-worker-api-3222).
 - **The Mac gate (HARD), on the worker API, before any real squad restarts on the Mac** and before the PC is switched.
@@ -642,9 +691,9 @@ supervisor reach the board through its API with a per-machine key. **Every step 
 - **The worker API under one machine key** (all the seats of a machine share it, and so its limits). The load test
   (card #4931) has reported: with the relay reading at most about once a second under a steady stream of changes
   (#4935), eight relays with a steady change every 300 ms peaked at **657 calls a minute with no rate-limit refusal**,
-  so the limits stay at 1200 a minute and 8 at once. That was on one machine's loopback with a nearly empty test
-  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: about 20 busy seats
-  could use the whole limit (computed, not measured). **Run its long scenarios once on the release before the
+  so the limits stayed at 1200 a minute and 8 at once (raised to 3600 a minute by #6669, below). That was on one machine's loopback with a nearly empty test
+  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: at 3600 a minute, about 60
+  busy seats could use the whole limit on reads alone, about 40 once their commands are counted too (computed, not measured). **Run its long scenarios once on the release before the
   cut-over** (`cb run test --sha <release sha> --files test/load-key.test.ts`, and read the `LOAD` lines: the run
   fails only if a line never arrives), and watch the board's log for 429s afterwards.
 
@@ -789,13 +838,13 @@ a new volume and a restore, never just a new image tag.
 | db won't start: "cannot assign requested address" | Tailscale wasn't up when Docker started, so `CB_PG_BIND` doesn't exist yet | `sudo systemctl enable tailscaled`; `dc up -d db` |
 | A worker's `cb` says "board unreachable at 100.x.y.z" | the VPS, Tailscale or Postgres is down, or the URL/password is wrong | `tailscale ping vps2`; `dc ps`; check the worker's URL |
 | The worker API answers 401 "unknown or revoked worker key" | a mistyped or revoked key | `cb.keys_list()` (Worker keys): issue a new one |
-| The worker API answers 429 "too many requests with this key" or "in flight" or "open streams" | one key made over 1200 requests in a minute, or holds too much at once ([README.md](README.md#security-in-one-place)) | the log names the key id; find what loops, or raise `CB_API_RATE` |
+| The worker API answers 429 "too many requests with this key" or "in flight" or "open streams" | one key made over 3600 requests in a minute, or holds too much at once ([README.md](README.md#security-in-one-place)) | the log names the key id; find what loops, or raise `CB_API_RATE` |
 | The worker API answers 429 "too many failed sign-ins from this address" | something there keeps sending a revoked or mistyped key, so a newly installed one is not looked up | stop it (the log's 401 lines name the key id); it clears within a minute |
 | The worker API answers 413 to `cb ask` with pictures | over 16 MB for the request | fewer or smaller pictures |
 | `cb runner` exits: "this machine's runner key is ... and this runner is ..." | the installed key was issued for another runner name or kind | issue one for this runner's name and install it ([the runner on the worker API](#the-job-runner-on-the-worker-api-3222)) |
 | The runner's pane says "the board's notice stream has not opened"; jobs start up to 30 s late | the proxy fails or buffers `/w/v1/events` while calls work | let it pass that path unbuffered ([deploy.md](deploy.md)); no restart |
 | A relay's log says "the board's notice stream has not opened"; messages arrive up to 30 s late | the same | the same |
-| A relay's log says "nothing pushed: this pane is bound as ..." | on the worker API, a name that is not `<name>@<this machine>` | bind the pane again: `cb iam <name>@<machine>` |
+| A relay's log says "nothing pushed: this pane is bound as ..." | on the worker API, a name that is not `<name>@<this machine>` | bind the pane again: `cb iam <name>@<machine> --takeover` |
 | A relay's log says "not started: CB_BOARD_URL is set but this machine has no machine key" | a board address, no key | install the machine key ([the relay on the worker API](#the-seat-relay-on-the-worker-api-3222)), then `cb relay --restart` or start the session again |
 | The runner's pane repeats "the board refused the notice stream" or "claim failed: the board refused this machine's key" | its key was revoked or mistyped | install a live one; no restart |
 | A worker's `cb` errors "function cb.x(...) does not exist" | the worker's code is older or newer than the VPS's schema | update the worker's checkout (Upgrade) |
@@ -803,15 +852,44 @@ a new volume and a restore, never just a new image tag.
 | Log: "another board server polls Telegram and GitHub" | a second server (the PC's?) holds the poller lock | stop it; this one takes over within a minute |
 | GitHub watch silent | gh signed out, or its token expired or was revoked | `dc exec board gh auth status`; `dc exec board cb github` shows the last error; log in again |
 | The board or db restarted on its own at night | Watchtower, if the opt-out label was lost | `docker inspect -f '{{.Config.Labels}}' claude-board-board-1` shows `watchtower.enable:false` |
+| Every `gh pr view` (and other pull-request calls) in a seat prints an 8-line `hint: ... gh event listen ...` | gh itself (seen from 2.106): it prints the hint on stderr when it sees an AI agent in the environment (`CLAUDECODE`, `AI_AGENT`, `CODEX_CI`, `OPENCODE`, `GEMINI_CLI`). No gh config key or `GH_*` variable turns it off | scripts that match gh's text read stdout only; to silence it on a machine, use [the gh wrapper](#gh-agent-hint-wrapper-6653) |
+
+### gh agent-hint wrapper (#6653)
+
+A machine-wide switch, applied on one worker so far. Changing a machine's gh is the owner's or a lead's call. Put a wrapper ahead of the real gh in `PATH` that runs it with the agent variables unset. Every agent and non-interactive shell gets it, and the guard still reads the command as `gh`:
+
+```sh
+mkdir -p ~/.local/lib/gh-real && mv ~/.local/bin/gh ~/.local/lib/gh-real/gh
+cat > ~/.local/bin/gh <<'EOF'
+#!/bin/sh
+# #6653: gh 2.106+ prints an agent hint on stderr when it sees these; the board's seats do not need it
+unset CLAUDECODE AI_AGENT CODEX_CI OPENCODE GEMINI_CLI
+exec "$HOME/.local/lib/gh-real/gh" "$@"
+EOF
+chmod +x ~/.local/bin/gh
+```
+
+- **Check:** `gh --version` shows the real version. A pull-request call made with `CLAUDECODE=1` set prints no hint.
+- **Undo:** `mv ~/.local/lib/gh-real/gh ~/.local/bin/gh`.
+- **Upgrades:** a gh upgrade that installs into `~/.local/bin` overwrites the wrapper, so apply it again. If gh lives elsewhere (`/usr/bin/gh`), put the wrapper in a folder that comes before it in `PATH` and point `exec` at the real path.
 
 ## PC job runner
 
 While the runner is live, squad seats run their heavy checks (type checks, test suites, builds, DB tests) on the PC:
 they queue them with `cb run` and get the result as a message. One runner serves all projects. Live: not paused or
 draining, and a beat in the last 90 s (`cb jobs` says it on its first line). The board queues nothing when no live
-runner offers the recipe, or for a session whose role the project's squad does not list (the lead always counts; Ahmed's
+runner offers the recipe, or for a session whose role the project's squad does not list (the lead and an architect of the project always count, #6674; Ahmed's
 "Run again" needs no seat): that session runs the check itself, in its own worktree (own `CB_TEST_DB`,
 `--test-concurrency=1`).
+
+The board never queues the same check twice (#6802): `cb.job_add` returns the job already waiting or running with the same
+project, repo, recipe, sha, parameters and train (any requester), or one that passed at that sha in the last 3 hours,
+and adds the caller to its `followers` (told its end). A pin (`--runner`) asks for that machine, with its own
+`runner.json` and OS: a pinned caller is served only by a job waiting with the same pin, or running on or passed by
+that runner; an unpinned caller takes any. A `--pr` or `--train` job is reused only while it waits, and a plain PR
+caller never follows a `--fresh` one; failed and cancelled jobs never are; `--fresh` always queues a new run. A job
+that ends between the read and the follower write (`job_finish` takes no queue lock) is never followed: a pass still
+serves, else a new job is queued.
 
 Set up, once, on the PC:
 
@@ -821,16 +899,45 @@ Set up, once, on the PC:
    and recipes. Logs live in `~/.claude-board/runner/logs` (override with `CB_RUNNER_HOME`), kept 7 days.
 2. Start `cb runner` in a herdr pane on the PC and leave it. It connects to the board, publishes its recipes
    (`cb jobs` shows them) and serves job logs. `itest` and `kbtest` need Docker running.
+   - Docker down (#6745): before a claim that may take a DB job, the runner asks the engine (`docker version`; the answer is kept 10 s,
+     so a busy queue costs no probe per claim). While Docker does not answer it claims only non-DB jobs, says
+     `DB lanes paused: Docker is not running` once in its pane, marks the runner on the board (`cb.runner_docker`, shown
+     on the Runners page and as the reason a waiting DB job waits), and asks Docker again after 5, 10, 20 and 40 s, then
+     every 60 s; a timer wakes a claim then, so queued DB jobs start without waiting for a notice. When Docker answers it
+     says `Docker answers again` and clears the mark. A DB job that finds Docker down itself (the check before its
+     recipe, or a failed step after which `docker info` fails) is handed back to the queue (`cb.job_requeue`, the same
+     cap of 3 as a taken lane port) and closes the gate at once. One the board does not take back ends
+     `error: Docker is not running on the runner machine. Start Docker there, then run the job again`. A restart clears
+     the mark (`runner_hello`) and asks Docker before its first DB claim.
    - Ahmed's slot and lane numbers on the board's Runners page (#4527) win over these two when set: the runner reads
      them at start (a higher number takes the next restart, and a new slot's first job clones fresh; a lower one applies
-     at the next claim; slots 1-64, lanes 1-9). Clearing them there falls back to this file. A setting this file cannot
+     at the next claim; slots 1-64, lanes 1-64 and never above the slots). Clearing them there falls back to this file. A setting this file cannot
      take (more lanes than its `laneEnv` allows) keeps the file's counts; the runner's pane logs why and the page shows
      that it was refused. A board older than the runner has no setting: the runner runs this file's counts.
-   - `slots` (1-10) is how many jobs run at once; `dbLanes` (1-9, default 1, at most `slots`) is how many of them may
+   - `slots` (1-10) is how many jobs run at once; `dbLanes` (1-64, default 1, at most `slots`) is how many of them may
      be DB jobs. Each DB job holds a lane, and `{lane}` in its recipe's env values becomes that lane's number, so every
-     lane gets its own test stack: `"TEST_STACK_PROJECT": "cb-runner-it-{lane}"`, `"TEST_STACK_PG_PORT": "2544{lane}"`,
-     `"TEST_STACK_REDIS_PORT": "2638{lane}"`, `"TEST_STACK_S3_PORT": "2901{lane}"`. Keep lane ports off the old
-     single-stack ports (55432, 56379, 59000) and any stack you start by hand.
+     lane gets its own test stack: `"TEST_STACK_PROJECT": "cb-runner-it-{lane}"`. Write a port as `{lane+N}`, N plus
+     the lane (#6424): `"TEST_STACK_PG_PORT": "{lane+25440}"` gives lanes 1-16 the ports 25441-25456. A port glued as
+     `"2544{lane}"` works for lanes 1-9 only (lane 10 makes it 254410), and the runner refuses it past 9 lanes. The
+     runner checks every lane at start: each port 1-65535, no two lanes or two values on one port, and on Windows none
+     in 15435-16453 (the test clusters of other worktrees, `db/pg.ts`). A setting from the board that fails this keeps
+     runner.json's counts. On Windows it also reads the excluded port ranges (`netsh int ipv4 show excludedportrange
+     protocol=tcp`) once at start and gives no job to a lane with a port in one, saying so in its pane. Keep lane ports
+     off the old single-stack ports (55432, 56379, 59000) and any stack you start by hand.
+   - `minFreeMb` (#6673; whole MB, 0-1048576) is the free memory a DB job's stack needs to start. Below it the runner
+     claims no DB job (plain jobs go on), so another runner takes them; `cb jobs` names it on the runner line ("no DB
+     job starts there: 9.6 GB of memory free, it keeps 16 GB free") and the Runners page on its waiting DB jobs. Absent:
+     16384 (16 GB), or a quarter of the machine's memory when that is less; 0 turns the check off; a runner with no DB
+     recipe never checks. While the check is on, a claim round takes one DB job at most, and memory is read again in each
+     DB job's stack turn, as jobs claimed together all saw the same number: under the minimum there, the job goes back to
+     the queue for another runner (its lane is not set aside). Such a hand-back is not one of the job's 3 hand-backs, so
+     low memory never ends a job as an error. Once DB jobs are held, they start again only 1 GB over the minimum, so memory
+     sitting at it does not start and hand back a job every round. A DB job that has waited 30 minutes while its runner
+     held DB jobs that long, with no other live runner for it, tells its requester once. Free memory is the OS's own measure:
+     MemAvailable on Linux, the total less Activity Monitor's used memory on macOS (`vm_stat`), the available physical
+     memory on Windows. Containers' memory is already counted there (on Windows and macOS, Docker Desktop's VM holds it),
+     but a Docker Desktop VM's own memory limit is a separate ceiling the runner does not read. Add the key only once the
+     runner and the supervisor run code that knows it: older code refuses an unknown key in runner.json.
    - Keep lane ports below 32768 (#4417). Docker Desktop binds a published port inside its Linux VM, where 32768-60999
      is the range the kernel hands to outgoing connections, so a fixed port in it is sometimes held by a connection at
      the moment a lane's `up` binds it: `failed to bind host port 0.0.0.0:<port>/tcp: address already in use`, and the
@@ -838,9 +945,13 @@ Set up, once, on the PC:
      Docker Desktop starts (it copies them to the VM's reserved ports then), so one added later protects nothing there
      until Docker Desktop restarts. Check the VM's view with
      `docker run --rm --network host redis:7 cat /proc/sys/net/ipv4/ip_local_port_range /proc/sys/net/ipv4/ip_local_reserved_ports`.
-   - With `dbLanes` above 1, `laneEnv` names those env values. Every DB recipe must set each of them with `{lane}`,
-     and all DB recipes must write each one the same way, so lane n is one stack whichever recipe runs in it. The
-     runner refuses to start otherwise.
+   - With `dbLanes` above 1, `laneEnv` names those env values. Every DB recipe must set each of them with `{lane}`.
+     Recipes may write them differently (#6883: a long-lived template-database lane beside the per-job compose lanes),
+     but every value must be its own: a stack name or host port may come from one lane number only (two recipes writing
+     the same value for the same lane is fine: one job holds a lane), and a host port is never two values' or two
+     lanes'. A template lane keeps its ports while another recipe's job runs in the same lane number, so write
+     different ports for it. A lane whose port any DB recipe cannot bind (a Windows excluded port range) is set aside
+     for all of them. The runner refuses to start otherwise, naming both values.
    - A DB recipe's first step brings its test stack up (#4710). The runner starts its stacks 30 s apart (the board's
      `cb.runners.stack_gap_set`, 0-300 s, read at the runner's start; no page control yet), because Postgres containers
      that initialise together miss compose's health deadline (27 Nov: 9 lanes claimed at once after a restart all died
@@ -861,9 +972,18 @@ Set up, once, on the PC:
      `finally` step `node db/setup.ts --test --stop` stops it. A cluster left running anyway (a runner crash, a commit
      older than #4756) is stopped before the slot's next `git clean`, which cannot delete its open log; only a postmaster
      whose command line names that slot's `.pgdata` is stopped.
+   - A test job that ran nothing ends failed with exit 0 (#6697): every test skipped (a DB test that skips without
+     `DATABASE_URL`), no test file found (vitest's `passWithNoTests`, jest's `--passWithNoTests`), or no test at all.
+     The summary starts `nothing ran: all <n> skipped (...)`, `nothing ran: no test file was found (...)` or
+     `nothing ran: no test ran.`, then the counts. The runner reads counts from node:test, vitest and jest output; a
+     recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
+     that skips off its platform) sets `"passIfNothingRan": true`.
 3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise`: the supervisor
    validates runner.json with the code it loaded at start.
-   Restarting the runner is safe: a job that was running ends `error: runner restarted`, the requester is told, queued jobs go on.
+   Restart the runner by draining it, not by stopping it: `cb runner --drain` (the lead or the owner; it refuses any other seat, and says
+   `no runner runs here` when nothing answers on the log port) stops it taking jobs, lets the running ones finish and report, then it exits;
+   start it again with `cb runner`. Ctrl+C in its pane drains the same way (a second one stops the running jobs now). A plain kill, or
+   the second Ctrl+C, ends the running jobs `error: runner restarted`: the requester is told, queued jobs go on.
 4. runner.json must follow a project merge (`cb.project_alias`): rename that project's key to the target and restart
    `cb runner` straight after. The merge moves the jobs and the published recipes on the board, but until then the
    runner has no config for the new name (a claimed job ends `error: bad job row`), and a restart under the old name
@@ -877,6 +997,15 @@ Set up, once, on the PC:
    - Slot clones are named `<project>-<slot>` for `main` and `<project>-<repo>-<slot>` for any other repo (`iris-1`
      becomes `iris-<repo>-1`). The old `<project>-<slot>` folders under `base` and their files in
      `~/.claude-board/runner/state` are orphaned: delete them by hand. The first job in each slot clones and installs again.
+     The clone comes from the runner's cache of that project and repo (`state/<project>.cache` or `<project>-<repo>.cache`, a bare
+     clone made once from origin while other new slots wait, #6186), not from origin: a runner that starts many fresh slots
+     makes one network clone. Delete a cache to have it made again; a moved origin in runner.json does that by itself.
+     The cache clone has its own limit of 60 minutes (`CACHE_CLONE_MS`). A clone that runs past it is stopped and removed, and
+     every slot waiting on it ends `error: could not fetch from origin` (the job log says `the cache clone was stopped at its
+     limit of 60 min`). A failed cache clone is not tried again for 3 minutes (the window is measured on a monotonic clock): jobs
+     that start in it end the same way at once, with `the cache clone failed <n> s ago (stopped at its limit of 60 min)`, instead
+     of each starting a clone of its own. A clone git finishes just as the limit fires is discarded too, and so is held against
+     the next 3 minutes: safe, and rare. A repo that cannot be cloned in an hour needs a faster route to origin, not a longer limit.
    - Jobs still queued as `main` at the switch are never claimed by the new runner: cancel them (`cb job cancel <id>`)
      and queue them again.
 
@@ -910,12 +1039,12 @@ What each result means:
 | `error: Docker is not running` | a DB recipe, no Docker on the PC | start Docker Desktop, queue again |
 | `error: runner restarted` | the runner stopped mid-job | queue again |
 | `error: could not start <cmd>` | the program is missing or is a `.cmd` file | fix `runner.json` or the PC's PATH |
-| `error: bad parameter <name>: <value>` | the runner's own check refused a value | fix the value; if it looks right, the recipe's pattern is too tight |
+| `error: bad parameter <name>: <value> does not match <pattern>` (or `is not a plain path ...`) | the runner's own check refused a value, and says what it expects. `cb run` / job_add say the same at submit time (`takes these parameters (<name>: <value> does not match <pattern>)`) now that runners publish their patterns | fix the value to fit the pattern; if it looks right, the recipe's pattern is too tight |
 | `error: not in the repo at <sha>: <paths>` | a path parameter (`files`, or one with `"paths": true`) is no file or folder tracked at that commit, read from the recipe's folder or from a package folder under it (one with a tracked `package.json`, where `pnpm --filter … exec` runs the tool), never as the tail of a deeper path (#4338) | fix the name; a path from the repo root that starts with the recipe's folder is taken too. It proves the names are real. A `node --test` recipe is fully covered when its names are paths from its folder: one whose folder holds packages could pass a package-relative name that `node --test` then drops, so give it its own `cwd`. vitest filters by substring, so it may run more. `"paths": false` on a parameter turns the check off |
-| `error: could not fetch from origin` | no network, or no access to the repo | check git credentials on the PC |
+| `error: could not fetch from origin` | no network, or no access to the repo; or the cache clone ran past its 60-minute limit (the job log then says `the cache clone was stopped at its limit of 60 min`) | check git credentials on the PC; for the limit see the cache note under the repos list above |
 | `error: bad job row` | the job row is malformed | `cb job show <id>`; report it |
 | `error: runner fault: see cb job log <id>` | the runner itself failed | read the log, then the runner's pane |
-| `no tests ran: <summary>` | the command exited 0 but ran nothing | the file list or app is wrong |
+| `nothing ran: <why>. <summary>` | the command exited 0 but every test skipped, no test file was found, or no test ran | the file list or app is wrong, or the tests need a database or a setting the recipe does not give (use the project's DB recipe) |
 | `step <n> of <m> (<program>) exited <code>, but no test failed. Its last lines: ...` | the step's test counts show no failure, yet it exited non-zero (a crash after the run, a hook runner's own failure); the lines are that step's last output (stdout and stderr share the log) | read them, then `cb job log <id>`; queue again if it looks like a flake |
 | `summary withheld: see cb job log <id>` | the output looked sensitive, so none of it went to the board | read the log from the PC or the MacBook |
 
@@ -929,7 +1058,7 @@ connection and its log's start line ends `on the worker API`.
 1. Check the names the machine's panes are bound as (`cb sessions`): each must be `<name>@<machine>`, the machine
    written exactly as the key has it (lower case). Over the API the key takes nothing written for another name. Such a
    pane still gets messages and card events, but once an answer, an ask or a card offer waits for it, nothing more is
-   pushed, and its relay's log says `nothing pushed: this pane is bound as ...`: bind it again with `cb iam`.
+   pushed, and its relay's log says `nothing pushed: this pane is bound as ...`: bind it again with `cb iam <name>@<machine> --takeover`.
 2. Issue the machine's key (kind `machine`) and pipe it into `cb key install machine` with `CB_BOARD_URL` set for that
    one command (the key is stored for that board); `cb key check machine`, with the same address, names it.
 3. Only then set `CB_BOARD_URL` for good (in `.env`, or in what starts the sessions).
@@ -942,9 +1071,13 @@ session, `cb relay --restart`) exits and its log says `not started:`: that seat 
 the key before the address. A replaced key needs no restart.
 
 **One key per machine, shared by all its seats.** The limits are per key ([README.md](README.md#security-in-one-place)):
-1200 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
-seats can reach both. A relay sends a refused call again for up to 10 s, then reads again within 30 s, so a refused
-read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
+3600 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
+seats can reach both. #6669: about 40 seats on dev-vps filled the old 1200 a minute (their commands alone made 180-290 calls
+a minute, and each relay reads up to about 60 times a minute under steady change), so the default is 3600, which fits about
+40 busy seats. A 429 says when to come back (Retry-After): a relay waits that plus a random spread of up to half of it
+again and 1 s, so a machine's relays refused together do not return together, and its log says `board busy (429 ...)`,
+not `check failed`. A refused read is tried again within 10 s, then read again when the 429 said (else within 30 s), so a
+refused read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
 still refused then has the same lines pushed again. What the load test measured, and what it did not, is in the
 [cut-over](#cut-over-workers-off-the-database-3222-s7), "Before the day". If the board's log shows many 429s for a
 machine key, raise `CB_API_RATE` (it moves the per-minute limit only).
@@ -961,7 +1094,7 @@ another kind of key in its place, it says so and exits. The board serves a super
 this paragraph (#4958): **upgrade the board before you start the supervisor on a key.**
 
 Start it by hand on the PC, in a herdr tab named `supervisor`, and leave it: `cb supervise`. After any change to
-`cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise` (it validates runner.json with the code
+`cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` (`cb runner --drain` first, so no job is cut) and `cb supervise` (it validates runner.json with the code
 it loaded at start). Only one runs at a time,
 on any machine: it holds the supervisor lease on the board (`cb.leases`, #3222 S5), taken for 180 s and renewed every
 30 s. A second says `another supervisor is running`, who holds the lease and for how long, and exits. Stopping it
@@ -1025,9 +1158,15 @@ new setting and wind-down work the same. The squad `count` per role is the most 
   `"supervise": true` gets only the disable message;
 - looks for a seat stopped by its model's quota (#4787). This one runs for **every enabled project with a squad**,
   with or without a pipeline or `"supervise": true`, since it only reads screens and tells (it still needs `cb
-  supervise` running): for each seat of the squad, and the lead, that herdr shows
+  supervise` running): for each seat of the squad, the lead, and any live seat bound to the project (#6689: also one a
+  lead started by hand), that herdr shows
   not working (`idle`, `done`, `blocked`), it reads the last lines of its screen (`herdr pane read`) and asks the
-  agent's adapter. A quota stop is a `quota` board event (`quota <seat> (herdr pane <id>)`, also a digest line), and
+  agent's adapter. A seat on a machine the squad file does not name is read on the herdr machine of the same name
+  (`B1@devbox` on herdr `devbox`; this machine's own seats on the local herdr); a seat whose herdr agent has
+  another name than the generated one (`b1`, not `b1-devbox`) is found by the board's pane for it, when herdr shows an
+  agent of the seat's kind there and no other seat of the project names that pane. Such a herdr that does not answer is
+  said once in the log. A quota stop is a `quota` board event (`quota <seat> (herdr pane <id>)`, also a digest line),
+  with the reset the CLI printed kept as a time (`cb sessions`: `⚠ stuck (quota until ~16:20Z)`, or `quota stop`), and
   the lead is told once: again only after the seat has done something on the board, or bound anew, and stopped again.
   A stopped lead is not told: the stop is a board event, and a digest line where the project has a digest. A rate
   limit the CLI retries is ignored, and no pane text goes to the board. Unless automatic backup is on (next point),
@@ -1090,6 +1229,13 @@ checks in or 24 h pass. A lost connection that nothing awaited is logged and sur
 the relay tries again after 2, 4, 8 and 16 s, then at its 30 s poll, and logs **reading the board again** once it works:
 a log that ends in `check failed` with no such line after it is a relay that never read the board again. A relay killed
 from outside (Windows `process.kill`, a closed process tree) can say nothing: only the rule above lists its seat.
+
+A relay that is refused at start (an unknown or unready agent kind, such as a seat name in `CB_AGENT`) or that leaves
+(its agent gone, a signal) marks its seat at once (#6798): `cb.relay_exit` sets the seat's check-in back to the edge of
+the 90 s window, so every live check reads it as down, and `cb iam` keeps it at that edge (still the name's newest row); only a relay checking in
+(`cb.inbox`) makes it live again. `cb sessions` and the Sessions page then say **relay refused: <why>** or
+**relay down: <why>** instead of relay live. A refused start while a relay already serves the pane marks nothing.
+`cb iam` with a `CB_AGENT` that names no agent kind binds without it and prints a warning with the fix.
 Crash cleanup fences new reads, pushes and marks. An inbox call, push or mark already in flight keeps the seat lock
 fresh until it settles; only then is the seat freed and the exit reported, so a replacement cannot overlap that work.
 An inbox call counts as a write: a late session id could otherwise reset the replacement's binding.
@@ -1291,7 +1437,7 @@ takes priority over preventing repeats when the marks cannot settle.
      edit keeping `"version"`, `cb squad set <project> -f <file>`, or on the Project settings page).
   2. Have the busy seat log a handoff note on its held card (`cb log <id> "..."`) and reach a clean stopping point.
   3. Close its current pane (`herdr agent list`, then `herdr pane close <pane>`).
-  4. Wait until `cb sessions` no longer shows its relay live (up to ~90 s; `cb squad up` skips any seat still live on
+  4. Wait until `cb sessions` no longer shows its relay live (at once when its relay saw the agent go, else up to ~90 s; `cb squad up` skips any seat still live on
      the board or still running in `herdr`).
   5. Verify with `cb squad up <project> --dry-run`, then run `cb squad up <project>` so the seat starts on Pi and
      resumes its held card from the handoff (`cb resume`).
@@ -1446,7 +1592,11 @@ Never on the VPS. The suite truncates whatever database it is given and expects 
 run it on the PC or the Mac against their own test databases (`CB_TEST_DB=claude_board_test`). On the PC each worktree
 tests on its own cluster and port (#4413); stop it (`node db/setup.ts --test --stop` in the worktree) before removing
 the worktree, or its Postgres keeps running and holds the folder (a forced delete under it crashes that cluster). Put
-that step in any worktree clean-up a squad or brief runs. Changing the code is
+that step in any worktree clean-up a squad or brief runs. A cluster nobody uses is also stopped (#6897): every test
+run's setup, at most once in 10 minutes per PC, stops the other worktrees' clusters with no client connected and no test
+run for 30 minutes (`CB_TEST_PG_IDLE_MIN` changes the 30); the next run there starts it again. `node db/setup.ts --test
+--list` shows every running worktree cluster with its idle time; `--reap [minutes] [--dry]` stops the unused ones now.
+The main checkout's 5434 cluster and a runner job's are never touched. Changing the code is
 in [CLAUDE.md](../../CLAUDE.md).
 
 ### The password of the PC's clusters (#4946)
