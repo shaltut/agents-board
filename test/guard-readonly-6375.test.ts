@@ -507,6 +507,22 @@ test('#6375 (20b): a review comment a quoted heredoc writes after a head check i
   assert.deepEqual(misjudged(allowed, refused, ['builder', 'lead', 'reviewer']), []);
 });
 
+// The fourth review of PR 435: python reads identifiers as NFKC, so os, system and __ can be spelled with no ASCII (fullwidth
+// ｏｓ, bold 𝐨𝐬, _＿class_＿). Any character outside printable ASCII (tab, CR, LF and FF aside) leaves the body read as written
+test('#6375 review C2: a python body with non-ASCII text is read as written', () => {
+  const wide = (s: string) => [...s].map((c) => String.fromCodePoint(c.charCodeAt(0) + 0xfee0)).join('');
+  const bold = (s: string) => [...s].map((c) => String.fromCodePoint(c.charCodeAt(0) - 97 + 0x1d41a)).join('');
+  const body = (lines: string[]) => `python3 - <<${Q}E${Q}\n${lines.join('\n')}\nE`;
+  const refused = [
+    body(['import glob', `glob.${wide('os')}.${wide('system')}("cat\${IFS}.env")`]),
+    body(['import glob', `glob.${bold('os')}.${bold('system')}("cat\${IFS}.env")`]),
+    body(['import random', `random._${wide('os')}.system("batch <<< y")`, 'batch = 15']),
+    body([`x = ()._${wide('_')}class_${wide('_')}`, 'batch = 15', 'batch <<< y']),
+    body([`m = _${wide('_')}import_${wide('_')}("os")`, 'batch = 15', 'batch <<< y']),
+  ];
+  assert.deepEqual(letThrough(refused, [undefined, 'bash'], ['builder', 'reviewer']), []);
+});
+
 test('#6375: shapes from the same night that already pass stay allowed', () => {
   const allowed = [
     `cat > /tmp/body.md <<${Q}EOF${Q}\nThe env var is read at start; unset it to fall back.\nEOF`,
