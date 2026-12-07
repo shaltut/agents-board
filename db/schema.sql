@@ -8114,10 +8114,11 @@ $$;
 -- after the normal jobs of its project, then the lowest coalesce(pos, id), then id), and whether its project's jobs are held.
 create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
   select jsonb_build_object('id', j.id, 'pin', j.pin, 'pr', j.pr, 'train', j.train,
-    -- #6388: a job pinned to another runner goes before a pinned job on its own runner, not on this one
+    -- #6388: a job pinned to another runner goes before a pinned job on its own runner, not on this one.
+    -- #6841: except a normal job of a low job's project, wherever it is pinned: it is what the low job waits for
     'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued'
                  and (cb._job_deferred(x), coalesce(x.pos, x.id), x.id) < (cb._job_deferred(j), coalesce(j.pos, j.id), j.id)
-                 and (j.pin is null or x.pin is null or x.pin = j.pin)),
+                 and (j.pin is null or x.pin is null or x.pin = j.pin or (j.low and not x.low and x.project = j.project))),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
 
@@ -8561,8 +8562,9 @@ begin
                            and cb._recipe_takes(o.params, x.params)))
     -- #4559: a project that gets no work keeps its jobs waiting. Its own condition, not a job_holds row a lead could release
     and not exists (select 1 from cb.projects pr where pr.slug = x.project and pr.state <> 'enabled')
-  -- #6841: a low job after every normal job of its project; within each, the lowest key (a moved job's pos)
-  order by cb._job_deferred(x), coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;
+    -- #6841: a low job waits while any normal job of its project is queued, even one only another runner can take
+    and not cb._job_deferred(x)
+  order by coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;
   if not found then return null; end if;
   update cb.jobs x set state = 'running', runner = job_claim.runner, started_at = now() where x.id = jid returning x.* into j;
   return to_jsonb(j) || jsonb_build_object('db', d);

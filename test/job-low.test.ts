@@ -81,3 +81,21 @@ test('#6841: a low job waits only for normal jobs of its own project', async () 
   assert.equal(Number((await mac`select cb.job_claim('mac', true) as j`)[0].j.id), pinned.id);
   assert.ok(JSON.stringify(help('run')).includes('--low'));
 });
+
+// R4 NO-GO #989: a normal job this runner cannot take (pinned to another) still holds the project's low job back
+test('#6841: a normal job pinned to another runner keeps a low job of its project waiting on every runner', async () => {
+  const { runner, mac } = await setup();
+  const claimPc = async () => (await runner`select cb.job_claim('pc', true) as j`)[0].j;
+  const normal = idOf(runCb(['run', 'test', '--sha', 'aaaaaaa', '--runner', 'mac', '--json'], demo));
+  const low = idOf(runCb(['run', 'test', '--sha', 'bbbbbbb', '--low', '--json'], demo));
+  const lowPc = idOf(runCb(['run', 'test', '--sha', 'ccccccc', '--low', '--runner', 'pc', '--json'], demo));
+  const unrelated = idOf(runCb(['run', 'test', '--sha', 'ddddddd', '--json'], other));
+  // the normal pinned to mac is why each low job waits: it counts ahead of them
+  assert.equal(low.ahead, 1);
+  assert.equal(lowPc.ahead, 2);
+  assert.equal(Number((await claimPc()).id), unrelated.id, 'another project\'s work still runs');
+  assert.equal(await claimPc(), null, 'pc leaves the low jobs while demo\'s normal job waits for mac');
+  assert.equal(Number((await mac`select cb.job_claim('mac', true) as j`)[0].j.id), normal.id);
+  assert.equal(Number((await claimPc()).id), low.id, 'once mac took the normal, the low jobs are eligible');
+  assert.equal(Number((await claimPc()).id), lowPc.id);
+});
