@@ -93,6 +93,21 @@ test('a role the squad does not list is no seat; the lead always is', async () =
   assert.ok((await add('L1@pc')).id, 'the squad lists no lead role here');
 });
 
+// #6674: an architect of the project queues like its lead (as Q4027 lets it move queued jobs), though the squad lists no
+// architect role; no other unlisted role is widened
+test('an architect session of the project queues though its squad lists no architect; an unlisted builder does not', async () => {
+  const { sql, add, jobs } = await setup();
+  await sql`update cb.projects set squad = '{"roles": {"qa": {}}}'::jsonb where slug = 'demo'`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('vps','p7','QLEAD@vps','demo','architect')`;
+  await assert.rejects(add('B1@mac'), refusal(NOT_SEAT), 'builder is not listed');
+  assert.equal(await jobs(), 0);
+  assert.ok((await add('QLEAD@vps')).id);
+  await sql`select cb.ensure_project('other')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role, last_seen) values ('vps','p8','A2@vps','other','architect', now()), ('vps','p9','A2@vps','demo','architect', now() - interval '2 days')`;
+  await assert.rejects(add('A2@vps'), refusal(NOT_SEAT), 'an architect of another project, its demo session older than a day');
+  assert.equal(await jobs(), 1);
+});
+
 test('Run again takes the seat check too: not for a caller who is no seat; Ahmed\'s from the dashboard is allowed', async () => {
   const { sql, session, add, jobs } = await setup();
   const { id } = await add();
@@ -119,6 +134,7 @@ test('help and the role texts carry the rule', () => {
   const run = help('run')!, jobs = help('jobs')!;
   assert.match(run, /only from a squad seat of the project, and only while a runner is live/);
   assert.match(run, /run the check yourself in your own worktree \(own CB_TEST_DB, --test-concurrency=1\)/);
+  assert.match(run, /the lead, an architect and a reviewer of the project always count/); // #6674, #6907
   assert.doesNotMatch(run, /never run those on the Mac/);
   assert.match(jobs, /first line: runner: live, or runner: not live \(last seen <time>\)/);
   assert.match(help('job')!, /retry[^.]*refused[^.]*no runner is live/);
@@ -154,4 +170,18 @@ test('cb jobs says first whether a runner is live', async () => {
 test('a board from before the rule sends no mode: the line says no more than when it was seen', () => {
   const old = [{ name: 'pc', last_seen: '2026-11-29T14:00:00Z', recipes: [{ project: 'demo' }] }];
   assert.equal(liveLine(old, 'demo'), 'runner: not live (last seen 2026-11-29T14:00:00Z)');
+});
+
+// #6907: a reviewer seat of the project queues though its squad file lists no reviewer role (the lead starts reviewers by cb iam,
+// and a guard review must run the guard suites on the runner, not one by one on the PC). qa and builder stay as the squad lists them.
+test('a reviewer session of the project queues though its squad lists no reviewer; one of another project, one older than a day, or one with no squad does not', async () => {
+  const { sql, add, jobs } = await setup();
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p10','R2@pc','demo','reviewer')`;
+  assert.ok((await add('R2@pc')).id);
+  await sql`select cb.ensure_project('other')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role, last_seen) values ('pc','p11','R3@pc','other','reviewer', now()), ('pc','p12','R3@pc','demo','reviewer', now() - interval '2 days')`;
+  await assert.rejects(add('R3@pc'), refusal(NOT_SEAT), 'a reviewer of another project, its demo session older than a day');
+  await sql`update cb.projects set squad = null where slug = 'demo'`;
+  await assert.rejects(add('R2@pc'), refusal(NOT_SEAT), 'no squad at all');
+  assert.equal(await jobs(), 1);
 });

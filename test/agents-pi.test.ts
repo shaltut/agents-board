@@ -144,7 +144,8 @@ test('deliver, isAlive, readStatus, close, quota: herdr-backed like codex/agy; c
 });
 
 test('#5158: Pi waits for activity; stalled or timed-out pastes are unconfirmed, never pasted twice', async () => {
-  const text = '[Agents Board]\nMessage from builder: ' + 'synthetic body '.repeat(1000) + '\nAct on this when needed.';
+  // under one part's cap (#6667: a longer text goes in parts, test/herdr-prompt.test.ts)
+  const text = '[Agents Board]\nMessage from builder: ' + 'synthetic body '.repeat(700) + '\nAct on this when needed.';
   for (const routing of [null, 'macbook']) for (const reason of ['stalled', 'timeout'] as const) {
     const calls: Call[] = [];
     const run: Runner = (m, args, ms) => {

@@ -14,17 +14,28 @@ export function modelDrift(r: { model?: string | null; running_model?: string | 
   return r.model_differs ? `  ⚠ model: started on ${r.model}, now runs ${r.running_model}` : null;
 }
 
+/** #6689: cb sessions' words for a standing quota stop: when it resets (UTC, from the board's parsed time; the date too
+ *  when not today), or a plain stop when no reset was read. */
+export function quotaWords(until: string | null | undefined, now = Date.now()): string {
+  const t = until ? Date.parse(until) : NaN;
+  if (!Number.isFinite(t)) return 'quota stop';
+  const iso = new Date(t).toISOString(), day = iso.slice(0, 10) === new Date(now).toISOString().slice(0, 10) ? '' : `${iso.slice(5, 10)} `;
+  return t > now ? `quota until ~${day}${iso.slice(11, 16)}Z` : `quota stop, its reset was due ~${day}${iso.slice(11, 16)}Z`;
+}
+
 export function squadShow(sq: any): string {
   // with repos, builder and reviewer counts are per repo ({"api": 2}) and areas are {name, repo}
   const count = (c: any) => (typeof c === 'object' ? Object.entries(c).map(([k, n]) => `${k} ${n}`).join(', ') : c);
-  const lines = ROLES.filter((r) => sq.roles[r]).flatMap((r) => {
+  // #6854: the built-ins in their order, then the library roles the squad picks, by name
+  const order = [...ROLES, ...Object.keys(sq.roles).filter((r) => !ROLES.includes(r)).sort()];
+  const lines = order.filter((r) => sq.roles[r]).flatMap((r) => {
     const role = sq.roles[r], agent: string = role.agent ?? 'claude';
     const seats = Object.entries((role.seats ?? {}) as Record<string, Spec>).map(([k, s]) => {
       const a = s.agent ?? agent; // a seat names its agent when it is not claude or not its role's
       const effort = s.effort ?? (a === agent ? role.effort : undefined); // as seatSpec (cli/squad-up.ts)
       return `  seat ${k}: ${runs({ agent: a, model: s.model ?? role.model, effort }, a !== 'claude' || a !== agent)}${fallback(s.fallback)}`;
     });
-    return [`${r}  ${r === 'owner' ? sq.areas.length : count(role.count)} × ${runs({ agent, model: role.model, effort: role.effort }, agent !== 'claude')} on ${role.machine}${fallback(role.fallback)}`, ...seats];
+    return [`${r}  ${role.count === undefined ? sq.areas.length : count(role.count)} × ${runs({ agent, model: role.model, effort: role.effort }, agent !== 'claude')} on ${role.machine}${fallback(role.fallback)}`, ...seats];
   });
   const repos = sq.repos ? [`repos: ${Object.entries(sq.repos).sort(([a, x]: any, [b, y]: any) => (y.home - x.home) || a.localeCompare(b))
     .map(([k, v]: any) => v.home ? `${k} (home)` : k).join(', ')}`] : [];

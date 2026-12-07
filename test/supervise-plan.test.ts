@@ -24,7 +24,7 @@ const tick = (st: State, o: Partial<TickInput> = {}) => planTick({ state: st, he
 const names = (l: { name: string }[]) => l.map((x) => x.name);
 
 test('not supervised: empty plan', () => {
-  assert.deepEqual(tick(state({ supervised: false, waiting: { builder: { main: 5 } } })), { restore: [], start: [], close: [], notes: [], leaving: [], restart: [], refused: [], settled: [] });
+  assert.deepEqual(tick(state({ supervised: false, waiting: { builder: { main: 5 } } })), { restore: [], start: [], close: [], notes: [], leaving: [], restart: [], refused: [], settled: [], why: [], groups: [] });
 });
 
 test('starts up to the count', () => {
@@ -125,7 +125,7 @@ test('restore, down_again, herdr down, and no reuse of a holding name', () => {
   assert.deepEqual([again.restore, again.notes], [[], [{ what: 'down_again', session: 'sv-B1@macbook' }]]);
   assert.deepEqual(tick(state({ sessions: [{ ...down, last_restore: ago(10), down_again_logged: true }] })).notes, []);
   assert.equal(tick(state({ sessions: [{ ...down, last_restore: ago(31) }] })).restore.length, 1);
-  assert.deepEqual(tick(state({ sessions: [down] }), { herdrDown: new Set(['macbook']) }), { restore: [], start: [], close: [], notes: [], leaving: [], restart: [], refused: [], settled: [] });
+  assert.deepEqual({ ...tick(state({ sessions: [down] }), { herdrDown: new Set(['macbook']) }), why: [], groups: [] }, { restore: [], start: [], close: [], notes: [], leaving: [], restart: [], refused: [], settled: [], why: [], groups: [] });
   const quiet = sess('sv-B2@macbook', 'builder', { last_event: ago(21) });
   const idleB2 = { herdrStatus: { 'sv-b2-macbook': 'idle' } };
   assert.deepEqual(tick(state({ sessions: [quiet] }), { ...idleB2, herdrDown: new Set(['macbook']) }).close, []);
@@ -456,4 +456,96 @@ test('#4806: with no stages a configured seat stays open when idle; restores, le
   assert.deepEqual(names(down.restore), ['sv-B2@macbook']);
   const old = tick(plain([{ ...idle, model: 'haiku' }]), { herdrStatus: status });
   assert.deepEqual(old.restart.map((r) => r.launch.name), ['sv-B1@macbook']);
+});
+
+// ---------------- #6857 slice 1: the supervisor's rules, as Ahmed sets them per project (absent: today's constants)
+test('#6857: rules change the close, restore, restart and wind-down times', () => {
+  const withRules = (st: State, rules: State['rules']): State => ({ ...st, rules });
+  const quiet = (min: number) => sess(B1, 'builder', { last_event: ago(min) });
+  // close after: default 20; set to 45
+  assert.deepEqual(tick(withRules(state({ sessions: [quiet(21)] }), { close_after_min: 45 }), ready(B1)).close, []);
+  assert.deepEqual(tick(withRules(state({ sessions: [quiet(46)] }), { close_after_min: 45 }), ready(B1)).close, [B1]);
+  assert.deepEqual(tick(withRules(state({ sessions: [quiet(6)] }), { close_after_min: 5 }), ready(B1)).close, [B1]);
+  // restore every: default 30; set to 60
+  const down = sess(B1, 'builder', { live: false, holds: 1, last_restore: ago(31) });
+  assert.equal(tick(withRules(state({ sessions: [down] }), { restore_every_min: 60 })).restore.length, 0);
+  assert.equal(tick(withRules(state({ sessions: [{ ...down, last_restore: ago(61) }] }), { restore_every_min: 60 })).restore.length, 1);
+  // restart after: default 5; set to 15
+  const old = sess(B1, 'builder', { model: 'opus', last_event: ago(6) });
+  assert.equal(tick(withRules(state({ sessions: [old] }), { restart_after_min: 15 }), ready(B1)).restart.length, 0);
+  assert.equal(tick(withRules(state({ sessions: [{ ...old, last_event: ago(16) }] }), { restart_after_min: 15 }), ready(B1)).restart.length, 1);
+  // wind down after: default 10; set to 30
+  const w = sess(B1, 'builder', { last_event: ago(11) });
+  assert.deepEqual(tick(winding([w], { rules: { wind_down_after_min: 30 } }), ready(B1)).close, []);
+  assert.deepEqual(tick(winding([{ ...w, last_event: ago(31) }], { rules: { wind_down_after_min: 30 } }), ready(B1)).close, [B1]);
+});
+
+test('#6857: start, close, restore and restart switched off do nothing of that kind; the rest goes on', () => {
+  const off = (k: string, st: State, t: Partial<TickInput> = {}) => tick({ ...st, rules: { [k]: false } }, t);
+  assert.equal(off('start', state({ waiting: { builder: { main: 2 } } })).start.length, 0);
+  assert.equal(off('close', state({ sessions: [sess(B1, 'builder', { last_event: ago(30) })] }), ready(B1)).close.length, 0);
+  const down = sess(B1, 'builder', { live: false, holds: 1 });
+  assert.equal(off('restore', state({ sessions: [down] })).restore.length, 0);
+  assert.equal(off('restart', state({ sessions: [sess(B1, 'builder', { model: 'opus', last_event: ago(30) })] }), ready(B1)).restart.length, 0);
+  // start off: a down seat holding cards is still restored; close off: a start still happens
+  assert.equal(off('start', state({ sessions: [down] })).restore.length, 1);
+  assert.equal(off('close', state({ waiting: { builder: { main: 1 } } })).start.length, 1);
+  // leaving seats are closes too
+  const leavingSquad = { ...squad, roles: { ...squad.roles, builder: { count: 1, model: 'sonnet', machine: 'macbook' } } };
+  const st = { ...state({ sessions: [sess(B2, 'builder', { last_event: ago(30) })] }), squad: leavingSquad };
+  assert.deepEqual(tick(st, { ...ready(B2), pastSeats: new Set([B2]) }).close, [B2]);
+  assert.deepEqual(tick({ ...st, rules: { close: false } }, { ...ready(B2), pastSeats: new Set([B2]) }).close, []);
+});
+
+test('#6857: restart off still forgets a settled seat; a rule of 0 or less runs the constant', () => {
+  const now = sess(B1, 'builder', { model: 'sonnet', last_event: ago(30) });
+  const p = tick({ ...state({ sessions: [now] }), rules: { restart: false } }, { ...ready(B1), restartTried: new Map([[B1, 'claude sonnet']]) });
+  assert.deepEqual(p.settled, [B1]);
+  assert.deepEqual(tick({ ...state({ sessions: [sess(B1, 'builder', { last_event: ago(19) })] }), rules: { close_after_min: 0 } }, ready(B1)).close, []);
+  assert.deepEqual(tick({ ...state({ sessions: [sess(B1, 'builder', { last_event: ago(19) })] }), rules: { close_after_min: -5 } }, ready(B1)).close, []);
+});
+
+// ---------------- #6857 slice 2: what the supervisor did not do, and why (the live view)
+const why = (p: ReturnType<typeof tick>, what: string, who?: string) => p.why.filter((w) => w.what === what && (!who || w.seat === who || w.group === who)).map((w) => w.why);
+
+test('#6857: each role group says what waits, what is live and idle', () => {
+  const p = tick(state({ waiting: { builder: { main: 3 } }, sessions: [sess(B1, 'builder', { holds: 1 })] }));
+  assert.deepEqual(p.groups.find((g) => g.role === 'builder'), { role: 'builder', repo: 'main', waiting: 3, live: 1, idle: 0, seats: 2 });
+  assert.deepEqual(p.groups.find((g) => g.role === 'reviewer'), { role: 'reviewer', repo: 'main', waiting: 0, live: 0, idle: 0, seats: 1 });
+  assert.equal(p.groups.find((g) => g.role === 'owner' && g.area === 'kb')?.seats, 1);
+});
+
+test('#6857: a start held back says why: switched off, every seat up, Mac cap, the tick\'s starts, a recent failure', () => {
+  const st = state({ waiting: { builder: { main: 5 } } });
+  assert.deepEqual(why(tick({ ...st, rules: { start: false } }), 'start', 'builder/main'), ['starting is off for this project']);
+  assert.deepEqual(why(tick(st), 'start', 'builder/main'), ['3 cards wait beyond the 2 seats the squad allows']);
+  assert.deepEqual(why(tick(st, { macLive: 12 }), 'start', 'builder/main'), ['the Mac is at its cap of 12 sessions']);
+  assert.deepEqual(why(tick(st, { startsLeft: 0 }), 'start', 'builder/main'), ['this tick\'s starts are used up; next tick']);
+  const failed = tick(state({ waiting: { builder: { main: 1 } } }), { failedAt: new Map([[B1, NOW - 4 * 60_000], [B2, NOW - 4 * 60_000]]) });
+  assert.deepEqual(why(failed, 'start', B1), ['it failed to start 4 min ago; tried again after 10']);
+  assert.deepEqual(why(tick(state()), 'start'), [], 'nothing waits: nothing to explain');
+});
+
+test('#6857: an idle seat not closed says why: quiet too short, work waits, closing off, not ready', () => {
+  const idle = (min: number) => state({ sessions: [sess(B1, 'builder', { last_event: ago(min) })] });
+  assert.deepEqual(why(tick(idle(14), ready(B1)), 'close', B1), ['idle 14 of 20 min']);
+  assert.deepEqual(why(tick({ ...idle(30), waiting: { ...idle(30).waiting, builder: { main: 1 } } }, ready(B1)), 'close', B1), ['work for its role waits']);
+  assert.deepEqual(why(tick({ ...idle(30), rules: { close: false } }, ready(B1)), 'close', B1), ['closing is off for this project']);
+  assert.deepEqual(why(tick(idle(30), { herdrStatus: { 'sv-b1-macbook': 'working' } }), 'close', B1), ['herdr shows it working']);
+  assert.deepEqual(why(tick(idle(30), ready(B1)), 'close', B1), [], 'closed: nothing to explain');
+  assert.deepEqual(why(tick(state({ sessions: [sess(B1, 'builder', { holds: 1 })] }), ready(B1)), 'close'), [], 'busy: not a close candidate');
+});
+
+test('#6857: a restore held back says why', () => {
+  const down = sess(B1, 'builder', { live: false, holds: 1 });
+  assert.deepEqual(why(tick({ ...state({ sessions: [down] }), rules: { restore: false } }), 'restore', B1), ['restoring is off for this project']);
+  assert.deepEqual(why(tick(state({ sessions: [{ ...down, last_restore: ago(10) }] })), 'restore', B1), ['restored 10 min ago; at most every 30']);
+  assert.deepEqual(why(tick(state({ sessions: [{ ...down, down_again_since_bind: true }] })), 'restore', B1), ['down again after a restore: restore it by hand']);
+});
+
+test('#6857: a restart waiting says why', () => {
+  const old = sess(B1, 'builder', { model: 'opus', last_event: ago(3) });
+  assert.deepEqual(why(tick(state({ sessions: [old] }), ready(B1)), 'restart', B1), ['on opus, its seat says sonnet: quiet 3 of 5 min']);
+  assert.deepEqual(why(tick(state({ sessions: [{ ...old, holds: 1 }] }), ready(B1)), 'restart', B1), ['on opus, its seat says sonnet: waits until it is idle']);
+  assert.deepEqual(why(tick({ ...state({ sessions: [old] }), rules: { restart: false } }), 'restart', B1), ['on opus, its seat says sonnet: restarting is off for this project']);
 });
