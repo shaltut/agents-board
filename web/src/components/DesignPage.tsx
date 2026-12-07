@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { rpc, usePage, usePipeline, type Task } from '@/lib/api'
+import { go } from '@/lib/route'
 import { ago } from '@/lib/format'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
@@ -45,6 +46,7 @@ export function DesignPage({ t }: { t: Pick<Task, 'id' | 'project' | 'stage' | '
         <h3 className="text-sm font-semibold">{title}</h3>
         {page && <span className="callsign text-xs text-muted-foreground">v{shown?.version}</span>}
         {page && shown && <span className="text-xs text-muted-foreground">by <ActorChip actor={shown.by} /> {ago(shown.at)}</span>}
+        {page && <button onClick={() => go({ view: 'pages', page: String(t.id), task: undefined })} className="rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-raised hover:text-foreground">Versions</button>}
         {page && locked && <span className="ml-auto text-xs text-muted-foreground">Locked while it waits for your approval</span>}
         {page && !locked && !edit && <button onClick={() => { setErr(''); setBase(page.version); setEdit(true) }} className="ml-auto rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-raised hover:text-foreground">Edit</button>}
       </div>

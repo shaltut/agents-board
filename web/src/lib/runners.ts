@@ -10,6 +10,8 @@ export type Why =
   | { reason: 'held'; by: string; at: string }
   | { reason: 'paused' | 'draining'; runner: string; by: string | null; at: string | null }
   | { reason: 'down'; runner: string; since: string | null }
+  | { reason: 'memory'; runner: string; free_mb: number; min_mb: number } // #6673: the runner starts no DB job under its minimum
+  | { reason: 'docker'; runner: string; since: string | null } // #6745: the runner's Docker engine is not answering
 export interface Job {
   id: number; project: string; repo: string; recipe: string; params: Record<string, string[]>; sha: string; requester: string
   task_id: number | null; state: JobState; summary: string | null; runner: string | null; retry_of: number | null
@@ -21,8 +23,11 @@ export interface Runner {
   mode: 'on' | 'paused' | 'draining'; mode_by: string | null; mode_at: string | null
   slots: number | null; db_lanes: number | null // reported by the runner at start; null = not reported yet
   slots_set: number | null; lanes_set: number | null; set_by: string | null; set_at: string | null // Ahmed's setting
+  stack_gap_set?: number | null // #6881: Ahmed's seconds between two database stack starts; null = the runner's 30; read at its start
   setting_refused?: boolean // the runner could not use that setting at its last start and kept its own file's counts
   busy: number; busy_db: number; cap: number | null; lanes: number | null
+  db_held_free_mb?: number | null; db_held_min_mb?: number | null // #6673: no DB job starts while free memory is under the minimum
+  docker_down_at?: string | null // #6745: since when its Docker engine has not answered; it claims no database job meanwhile
 }
 export interface Queue {
   now: string; project: string | null; hours: number; supervisor: boolean
@@ -62,6 +67,7 @@ const KNOWN: [JobState, RegExp, (m: RegExpExecArray) => string, number?][] = [
     (m) => `Nothing ran: ${m[1]}`, 2],
   ['error', /^error: runner restarted$/, () => 'Stopped because the runner restarted. Run it again.'],
   ['error', /^error: timed out after (\d+) min$/, (m) => `Took longer than ${m[1]} minutes and was stopped.`],
+  ['error', /^error: Docker is not running on the runner machine\./, () => 'Docker was not running on the runner machine. Start it there, then run the job again.'], // #6745
   ['error', /^error: Docker is not running$/, () => 'Docker was not running on the runner machine.'],
   ['error', /^error: not in the repo at \S+: (.+?)(?: \(paths are relative.*)?$/s, (m) => `A file it was asked to run is not in that commit: ${m[1]}`],
   ['error', /^error: bad parameter (\S+): /, (m) => `A value given for ${m[1]} is not allowed.`],
@@ -91,13 +97,18 @@ export function waitWords(why: Why | undefined, at: (iso: string) => string = cl
     case 'no_runner': return 'No runner offers this check now'
     case 'held': return `This project's jobs are held by ${who(why.by)}`
     case 'down': return 'The runner is not answering'
+    case 'docker': return `Waiting for Docker on the runner machine${why.since ? ` (not answering since ${at(why.since)})` : ''}`
     case 'paused': return `The runner is paused${why.by ? ` by ${who(why.by)}` : ''}${why.at ? ` since ${at(why.at)}` : ''}`
     case 'draining': return 'The runner is finishing its jobs before a restart'
     case 'lane': return `Waiting for a database lane (${why.busy} of ${why.of} busy)`
     case 'slot': return `Starts when a slot frees (${why.busy} of ${why.of} busy)`
+    case 'memory': return `Waiting for free memory on ${why.runner} (${gb(why.free_mb)} GB free; database jobs start there from ${gb(why.min_mb)} GB)`
     default: return 'Waiting'
   }
 }
+
+/** 16384 → "16", 9830 → "9.6" (as cli/free-memory.ts writes it) */
+export const gb = (mb: number) => (mb / 1024).toFixed(1).replace(/\.0$/, '')
 
 export const clockOf = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
 
@@ -109,6 +120,12 @@ export function modeWords(r: Runner, at: (iso: string) => string = clockOf): { t
     ? { text: `Finishing ${r.busy} ${r.busy === 1 ? 'job' : 'jobs'} before a restart: takes no new jobs`, tone: 'warn' }
     : { text: 'Ready to restart: nothing is running', tone: 'ok' }
   return { text: 'Taking jobs', tone: 'ok' }
+}
+
+/** #6745: the card's line while the runner's Docker engine is not answering (null: it answers, or the runner itself is not answering). */
+export function dockerWords(r: Runner, at: (iso: string) => string = clockOf): string | null {
+  if (!r.alive || !r.docker_down_at) return null
+  return `Database jobs paused: Docker is not answering on this machine since ${at(r.docker_down_at)}. Other jobs still run; database jobs start again when Docker answers`
 }
 
 /** "7 of 10 in use", and what Ahmed's setting changes: a lower one applies now, a higher one when the runner restarts.
@@ -171,6 +188,7 @@ export function actionError(e: unknown): string {
   if (/not waiting any more|already ended|has not ended/.test(m)) return 'That job has moved on since the page loaded. The list is up to date now.'
   if (/^no recipe /.test(m)) return 'No runner offers that check any more, so it cannot run again.'
   if (/^no runner is live /.test(m)) return 'No runner can take this check right now, so it was not queued. Resume or start the runner first.'
+  if (/^no live runner offers /.test(m)) return 'No live runner offers this check, so it was not queued. Resume or start the runner that offers it.'
   if (/must be 1 to (64|9)|cannot be more than slots/.test(m)) return m.charAt(0).toUpperCase() + m.slice(1) + '.'
   return 'That did not go through. Try again in a moment.'
 }

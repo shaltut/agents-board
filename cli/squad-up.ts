@@ -7,9 +7,11 @@ import type { AgentAdapter, LaunchSpec } from './agents/types.ts';
 import { homeTrust, type TrustCheck } from './squad-trust.ts';
 import { EFFORTS } from './agents/effort.ts';
 import { MAC_CAP } from './squad-limits.ts';
+import { backupOn, mixWarnings } from './squad-mix.ts';
+import { capsEnv, leads, libraryRoles, roleDef, setLibrary, settingsRole, type LibRole } from './roles.ts';
 
 // machine.repo: the one repo's folder of a squad without repos; with repos each repo lists its own paths (#3703)
-// machine.workspace: the herdr workspace (its label) new sessions open in; none: herdr's focused one (#3719)
+// Older squad files can still name a machine workspace. Automatic seat placement is derived at launch.
 type Machine = { herdr: string | null; repo?: string; board: string; workspace?: string };
 // #4002: a role's agent (absent: claude, never stored), its ranked fallback, and per-seat overrides of either; #4763: an
 // effort on each (absent: the agent's own default). A seat's
@@ -20,7 +22,7 @@ type Role = { count?: number | Record<string, number>; model: string; machine: s
 type Repo = { home: boolean; paths: Record<string, string> };
 // protected (#3746): branch names or * globs; each session's pane gets CB_PROTECTED_BRANCHES, read by the push hook
 export type Squad = { machines: Record<string, Machine>; roles: Record<string, Role>; repos?: Record<string, Repo>;
-  areas: (string | { name: string; repo: string })[]; supervise?: boolean; protected?: string[] };
+  areas: (string | { name: string; repo: string })[]; supervise?: boolean; protected?: string[]; workspace_prefix?: string };
 // seatKey: the lead 1, an owner its area, builders and reviewers <repo>:<n> in a squad with repos, else the number
 // (as cb.squad_set saves seats and cb._expected_model reads them)
 export type Want = { name: string; role: string; area?: string; repo: string; seatKey: string };
@@ -28,10 +30,8 @@ export type Want = { name: string; role: string; area?: string; repo: string; se
 // CB_MCP_GATE_OK for another agent than claude when it is set where the launch is planned (gateEnv), and
 // CB_PROTECTED_BRANCHES when the squad has a list. board: the board checkout on the machine (the adapter's kit path)
 export type Launch = { name: string; role: string; area?: string; repo: string; seatKey: string; agent: AgentKind; model: string; effort?: string; fallback?: Fallback;
-  machine: string; herdr: string | null; board: string; cwd: string; settings: string; prompt: string; workspace?: string; env: Record<string, string> };
+  machine: string; herdr: string | null; board: string; cwd: string; settings: string; prompt: string; workspace?: string; tabLabel?: string; env: Record<string, string> };
 
-const LETTER: Record<string, string> = { architect: 'A', builder: 'B', reviewer: 'R', qa: 'Q', investigator: 'I' };
-const ORDER = ['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator'];
 const MAC = 'macbook';
 
 type Live = { actor: string; machine: string; project?: string | null; role?: string | null };
@@ -52,12 +52,12 @@ const DAY_MS = 24 * 3600_000; // cb.triagers' window: a lead seen within it stil
 function wantNow(project: string, squad: Squad, live: Live[], quiet: Seen[] = [], now = Date.now()): { want: Want[]; quietLead: QuietLead | null } {
   let quietLead: QuietLead | null = null;
   const want = wantList(project, squad).flatMap((w): Want[] => {
-    if (w.role !== 'lead') return [w];
+    if (!leads(w.role)) return [w];
     const here = live.filter((x) => x.project === project), alt = { ...w, name: `${project}-${w.name}` };
     for (const c of [w, alt]) if (here.some((x) => x.actor === c.name)) return [c];
-    if (here.some((x) => roleOf(x) === 'lead')) return [];
+    if (here.some((x) => leads(roleOf(x)))) return [];
     const q = quiet.map((x) => ({ actor: x.actor, project: x.project, role: x.role, at: Date.parse(x.last_seen ?? '') }))
-      .filter((x) => x.project === project && roleOf(x) === 'lead' && now - x.at < DAY_MS) // no last_seen: NaN, never in
+      .filter((x) => x.project === project && leads(roleOf(x)) && now - x.at < DAY_MS) // no last_seen: NaN, never in
       .sort((a, b) => b.at - a.at)[0];
     if (q) {
       for (const c of [w, alt]) if (q.actor === c.name) return [c];
@@ -80,21 +80,24 @@ export function reposOf(squad: Squad): Record<string, Repo> {
 export const homeRepo = (squad: Squad) => Object.entries(reposOf(squad)).find(([, r]) => r.home)?.[0] ?? 'main';
 
 // Names: the home repo keeps today's (demo-B1@m); another repo's builders and reviewers carry it (demo-dashboard-B1@m)
+// #6854: by the role library: a lead-capable single role is orch@<m>; an area role one seat per area; a repo role a count
+// per repo; the rest numbered, all with the role's own letter. In the library's order (the built-ins first, as before)
 export function wantList(project: string, squad: Squad): Want[] {
   const want: Want[] = [], home = homeRepo(squad);
-  for (const role of ORDER.filter((r) => squad.roles[r])) {
+  for (const r of Object.keys(squad.roles)) roleDef(r); // a role not in the library is refused by name
+  for (const { name: role, scope, letter, caps } of libraryRoles().filter((r) => squad.roles[r.name])) {
     const m = squad.roles[role].machine, count = squad.roles[role].count;
-    if (role === 'lead') want.push({ name: `orch@${m}`, role, repo: home, seatKey: '1' });
-    else if (role === 'owner') for (const a of squad.areas) {
+    if (caps.includes('lead')) want.push({ name: `orch@${m}`, role, repo: home, seatKey: '1' });
+    else if (scope === 'area') for (const a of squad.areas) {
       const area = typeof a === 'string' ? a : a.name;
-      want.push({ name: `${project}-O-${area}@${m}`, role, area, repo: typeof a === 'string' ? home : a.repo, seatKey: area });
+      want.push({ name: `${project}-${letter}-${area}@${m}`, role, area, repo: typeof a === 'string' ? home : a.repo, seatKey: area });
     }
-    else if (role === 'builder' || role === 'reviewer') {
+    else if (scope === 'repo') {
       const per = typeof count === 'object' ? count : { [home]: count ?? 1 };
       for (const repo of Object.keys(reposOf(squad))) for (let i = 1; i <= (per[repo] ?? 0); i++)
-        want.push({ name: `${project}-${repo === home ? '' : `${repo}-`}${LETTER[role]}${i}@${m}`, role, repo, seatKey: squad.repos ? `${repo}:${i}` : String(i) });
+        want.push({ name: `${project}-${repo === home ? '' : `${repo}-`}${letter}${i}@${m}`, role, repo, seatKey: squad.repos ? `${repo}:${i}` : String(i) });
     }
-    else for (let i = 1; i <= (typeof count === 'number' ? count : 1); i++) want.push({ name: `${project}-${LETTER[role]}${i}@${m}`, role, repo: home, seatKey: String(i) });
+    else for (let i = 1; i <= (typeof count === 'number' ? count : 1); i++) want.push({ name: `${project}-${letter}${i}@${m}`, role, repo: home, seatKey: String(i) });
   }
   return want;
 }
@@ -140,11 +143,13 @@ export function launchFor(project: string, squad: Squad, w: Want, first: 'next' 
     ? `. Repos: ${Object.entries(repos).filter(([, r]) => r.paths[machine]).map(([k, r]) => `${k} ${r.paths[machine]}`).join(', ')}` : '';
   return {
     ...w, agent, model, ...(effort ? { effort } : {}), ...(fallback ? { fallback } : {}), machine, herdr: mc.herdr, board: mc.board, cwd: repos[w.repo]?.paths[machine] ?? '',
-    ...(mc.workspace ? { workspace: mc.workspace } : {}),
+    workspace: `${squad.workspace_prefix ?? project}-${agent}-${w.role}-${effort === 'medium' ? 'med' : effort ?? 'default'}`,
+    tabLabel: (w.name.startsWith(project + '-') ? w.name.slice(project.length + 1) : w.name).split('@')[0]!.toLowerCase(),
     // CB_PROTECTED_BRANCHES last: the pane-making call ends with it, as before #4002
-    env: { CB_ROLE: w.role, CB_AGENT: agent, ...gateEnv(agent, env), ...(agent === 'opencode' || agent === 'opencode2' ? { CB_OPENCODE_PORT: String(opencodePort(w.name)) } : {}),
+    // CB_CAPS (#6854): the library's capabilities, which the guard reads before its own built-in table
+    env: { CB_ROLE: w.role, CB_CAPS: capsEnv(w.role), CB_AGENT: agent, ...gateEnv(agent, env), ...(agent === 'opencode' || agent === 'opencode2' ? { CB_OPENCODE_PORT: String(opencodePort(w.name)) } : {}),
       ...(squad.protected?.length ? { CB_PROTECTED_BRANCHES: squad.protected.join(',') } : {}) },
-    settings: `${mc.board.replace(/[\/]+$/, '')}/kit/permissions/${w.role}.json`,
+    settings: `${mc.board.replace(/[\/]+$/, '')}/kit/permissions/${settingsRole(w.role)}.json`,
     // --agent only for another agent than claude: a Claude seat's cb iam stays the 8-argument call (cli/iam-args.ts).
     // --effort (#4766) always for an agent that takes one, 'default' included: a seat that says nothing is never judged
     prompt: `cb iam ${w.name} ${project} --role ${w.role}${w.area ? ` --area ${w.area}` : ''} --model ${model}${EFFORTS[agent]?.length ? ` --effort ${effort ?? 'default'}` : ''}${squad.repos ? ` --repo ${w.repo}` : ''}${agent !== 'claude' ? ` --agent ${agent}` : ''}, then cb role ${w.role}, then cb ${first}${across}`,
@@ -301,10 +306,10 @@ function promptOnScreen(screen: string, text: string): boolean {
   return shown.includes(want.slice(0, 24)) || shown.includes(want.slice(-24));
 }
 // #4895: the longest one seat's start takes by the timeouts in this file and its caller's, every herdr call at its own:
-// the supervisor's check that the seat is not running (30 s); workspace list, create, prestart's process-info and run
+// the supervisor's check that the seat is not running (30 s); workspace list, the first tab rename (30 s), create, prestart's process-info and run
 // (180 s each, realRun's) and its wait (40 s); the agent start (180 s) after busy refusals' pauses (2 x 5 x 2 s); then
 // the longer end, a failed start's pane read and close (10 + 180 s), over a stalled first prompt (93 s). A test pins it
-export const START_MAX_MS = (30 + 4 * 180 + 40 + 180 + 20 + 190) * 1000;
+export const START_MAX_MS = (30 + 30 + 4 * 180 + 40 + 180 + 20 + 190) * 1000;
 /** 'ok' once the agent took the prompt; 'unconfirmed' when that is not known (a person checks the pane). Other herdr
  *  errors throw (the prompt was not sent). */
 function sendFirstPrompt(l: Launch, text: string, pane: string, run: Runner, pause: (ms: number) => void): 'ok' | 'unconfirmed' {
@@ -386,11 +391,11 @@ function prestartPane(l: Launch, pane: string, args: string[], run: Runner, paus
   if (line !== `cb-seat-ready:${nonce}`) throw new Error(`prestart: ${line.replace(`:${nonce}`, '') || 'no answer'}`);
 }
 
-/** Start one session: a pane (a new tab, or a split of a tab in `tabs`, two panes per tab), the agent its adapter
+/** Start one session: a new tab, the agent its adapter
  *  launches, its first prompt. ok: the agent is up (blocked: up but waiting on a startup dialog; the pane is kept). A
  *  launch that did not come up has its own pane closed, never any other. "started, prompt not sent" is ok: false with
  *  its pane. An agent with no adapter fails before any pane. */
-export function startOne(l: Launch, run: Runner, tabs: Record<string, { pane: string; panes: number }>, pause: (ms: number) => void = sleep, gate: AdapterGate = {}): { line: string; pane?: string; blocked?: boolean; unconfirmed?: boolean; ok: boolean } {
+export function startOne(l: Launch, run: Runner, pause: (ms: number) => void = sleep, gate: AdapterGate = {}): { line: string; pane?: string; blocked?: boolean; unconfirmed?: boolean; ok: boolean } {
   const herdr = (m: string | null, args: string[], timeout?: number) => herdrJson(run, m, args, timeout);
   if (!validHerdrName(herdrName(l.name))) return { ok: false, line: `failed ${l.name}: herdr name ${herdrName(l.name)} is invalid` };
   // the seat's agent adapter, before any pane (#4002): an agent without one fails here, never started as Claude instead
@@ -400,17 +405,20 @@ export function startOne(l: Launch, run: Runner, tabs: Record<string, { pane: st
   // the launch's env goes on every call that makes its pane: herdr starts the agent there, and the agent inherits it
   const env = Object.entries(spec.env).flatMap(([k, v]) => ['--env', `${k}=${v}`]);
   try {
-    const t = tabs[l.machine];
-    if (t && t.panes < 2) pane = find(herdr(l.herdr, ['pane', 'split', '--pane', t.pane, '--direction', 'right', '--cwd', l.cwd, '--no-focus', ...env]), 'pane_id');
-    else if (l.workspace) {
-      // the squad's workspace by label; missing: made here, and its first pane takes this session
+    const label = l.tabLabel ?? l.name;
+    if (l.workspace) {
       const list = find(herdr(l.herdr, ['workspace', 'list']), 'workspaces');
       if (!Array.isArray(list)) throw new Error('herdr workspace list gave no workspaces'); // never a second workspace by mistake
       const ws = list.find((w: any) => w.label === l.workspace)?.workspace_id;
-      pane = ws ? find(herdr(l.herdr, ['tab', 'create', '--workspace', ws, '--cwd', l.cwd, '--label', l.name, '--no-focus', ...env]), 'pane_id')
-        : find(find(herdr(l.herdr, ['workspace', 'create', '--cwd', l.cwd, '--label', l.workspace, '--no-focus', ...env]), 'root_pane'), 'pane_id');
-    }
-    else pane = find(herdr(l.herdr, ['tab', 'create', '--cwd', l.cwd, '--label', l.name, '--no-focus', ...env]), 'pane_id');
+      if (ws) pane = find(herdr(l.herdr, ['tab', 'create', '--workspace', ws, '--cwd', l.cwd, '--label', label, '--no-focus', ...env]), 'pane_id');
+      else {
+        const created = herdr(l.herdr, ['workspace', 'create', '--cwd', l.cwd, '--label', l.workspace, '--no-focus', ...env]);
+        pane = find(find(created, 'root_pane'), 'pane_id');
+        const tab = find(created, 'tab_id');
+        if (!pane || !tab) throw new Error('herdr returned no first tab or pane id');
+        herdr(l.herdr, ['tab', 'rename', tab, label], 30_000);
+      }
+    } else pane = find(herdr(l.herdr, ['tab', 'create', '--cwd', l.cwd, '--label', label, '--no-focus', ...env]), 'pane_id');
     if (!pane) throw new Error('herdr returned no pane id');
     if (spec.prestart) prestartPane(l, pane, spec.prestart.args, run, pause);
     let blocked = false;
@@ -432,7 +440,6 @@ export function startOne(l: Launch, run: Runner, tabs: Record<string, { pane: st
       blocked = true;
     }
     started = true;
-    if (t && t.panes < 2) t.panes++; else tabs[l.machine] = { pane, panes: 1 }; // tab state only once the agent is up
     // the hint names the agent's own dialog; the platform is this machine's (a dialog's name does not depend on it for claude)
     if (blocked) return { ok: true, blocked, pane, line: `blocked ${l.name}: a startup dialog is waiting (${adapter.trustSpec([l.cwd], process.platform).dialogHint}). Answer it in herdr pane ${pane}${l.herdr ? ` on ${l.herdr}` : ''}, then run: ${promptCommand(l)}` };
     if (sendFirstPrompt(l, adapter.promptText?.(l.prompt) ?? l.prompt, pane, run, pause) === 'unconfirmed')
@@ -453,6 +460,9 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
   const herdr = (m: string | null, args: string[], timeout?: number) => herdrJson(run, m, args, timeout);
   const squad = await callFn('squad_get', { project }) as Squad | null;
   if (!squad) throw new Error(`${project} has no squad yet: write one with cb squad set ${project} -f <file>`);
+  // #6854: the role library names and fences the seats; a board from before it gives none, and the built-ins stand. An
+  // error is not caught: a seat started with the built-in capabilities would get rights Ahmed may have taken away
+  setLibrary(((await callFn('squad_options', {})) as { library?: LibRole[] } | null)?.library);
   // #4559: a disabled or archived project starts no seats (its squad can still be edited on Project settings)
   const st = await callFn('project_state_preview', { project }) as { state?: unknown; words?: string } | null;
   if (typeof st?.state === 'string' && st.state !== 'enabled') throw new Error(`${st.words}; Ahmed enables it on Projects first, then cb squad up ${project}`);
@@ -461,7 +471,7 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
     project: (r.project ?? null) as string | null, role: (r.role ?? null) as string | null }));
   const quiet = rows.filter((r) => !r.live).map((r) => ({ actor: r.actor as string, project: (r.project ?? null) as string | null,
     role: (r.role ?? null) as string | null, last_seen: (r.last_seen ?? null) as string | null }));
-  const lines: string[] = [];
+  const lines: string[] = mixWarnings(squad, await backupOn(callFn('squad_backup_on', { project }))); // #6701: a warning only; every start below goes ahead
   let macAgents = 0, macDown = false;
   const macKey = Object.keys(squad.machines).find((k) => squad.machines[k].herdr === MAC);
   if (macKey) {
@@ -489,10 +499,11 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
   // role (the guard reads CB_ROLE), the agent (the lead role's, claude by default), a non-claude lead's CB_MCP_GATE_OK and the
   // protected list, in launchFor's order.
   // Single-quoted: no shell expands the * (zsh would refuse an unmatched glob); list entries never hold a quote
-  const leadAgent = squad.roles.lead?.agent ?? 'claude';
-  const envFlags = [`CB_ROLE=lead`, `CB_AGENT=${leadAgent}`, ...Object.entries(gateEnv(leadAgent)).map(([k, v]) => `${k}=${v}`), ...(squad.protected?.length ? [`CB_PROTECTED_BRANCHES=${squad.protected.join(',')}`] : [])];
+  // #6854: the squad's lead-capable role (lead unless the library gives another), with its capabilities
+  const leadRole = Object.keys(squad.roles).find(leads) ?? 'lead', leadAgent = squad.roles[leadRole]?.agent ?? 'claude';
+  const envFlags = [`CB_ROLE=${leadRole}`, `CB_CAPS=${capsEnv(leadRole)}`, `CB_AGENT=${leadAgent}`, ...Object.entries(gateEnv(leadAgent)).map(([k, v]) => `${k}=${v}`), ...(squad.protected?.length ? [`CB_PROTECTED_BRANCHES=${squad.protected.join(',')}`] : [])];
   const how = `in a tab made with herdr tab create ${envFlags.map((e) => `--env '${e}'`).join(' ')}`;
-  if (q) lines.push(`skip lead: ${q.actor} leads ${project} but is not live (last seen ${minsAgo(q.mins)}): restart it by hand ${how}, or cb iam <name> ${project} --role lead`);
+  if (q) lines.push(`skip lead: ${q.actor} leads ${project} but is not live (last seen ${minsAgo(q.mins)}): restart it by hand ${how}, or cb iam <name> ${project} --role ${leadRole}`);
   const herdrOnly = new Set(plan.herdrOnly.map((l) => l.name));
   for (const n of plan.skip) {
     if (plan.heldBy[n]) lines.push(`skip ${n}: lead name held by project ${plan.heldBy[n]}`);
@@ -509,8 +520,6 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
     if (dryRun) try { launchSpec(l); } catch (e) { lines.push(`  would fail: ${(e as Error).message}`); }
   }
   if (dryRun) return lines.join('\n');
-  // Only tabs made in this run are reused: two panes per tab, never an existing pane.
-  const tabs: Record<string, { pane: string; panes: number }> = {};
-  for (const l of toStart) if (!untrusted.get(l.name)) lines.push(startOne(l, run, tabs).line);
+  for (const l of toStart) if (!untrusted.get(l.name)) lines.push(startOne(l, run).line);
   return lines.join('\n');
 }

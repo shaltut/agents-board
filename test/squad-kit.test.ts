@@ -63,11 +63,11 @@ test('cb.role_text refuses an unknown role', async () => {
 
 test('every command a role file names exists', async () => {
   const help = readFileSync('cli/help.ts', 'utf8');
-  const known = new Set([...help.matchAll(/^    ([a-z-]+): \{/gm)].map((m) => m[1]));
+  const known = new Set([...help.matchAll(/^    '?([a-z-]+)'?: \{/gm)].map((m) => m[1])); // a hyphenated command's key is quoted ('merge-green')
   for (const f of readdirSync('prompts/roles')) {
     const text = readFileSync(join('prompts/roles', f), 'utf8');
     assert.ok(text.split('\n').length <= 60, `${f} is over 60 lines`);
-    for (const m of text.matchAll(/\bcb ([a-z]+)(?: ([a-z]+))?/g)) {
+    for (const m of text.matchAll(/\bcb ([a-z]+(?:-[a-z]+)*)(?: ([a-z]+))?/g)) {
       assert.ok(known.has(m[1]), `${f}: cb ${m[1]} is not a command`);
       // commands whose help lists subcommands: the second word must be one of them
       const subs = ({ page: ['show', 'set'], huddle: ['open', 'say', 'add', 'show', 'close'], lock: ['take', 'release', 'queue'] } as Record<string, string[]>)[m[1]];
@@ -156,6 +156,8 @@ test('squad_set refuses each invalid squad with the field named', async () => {
     [mod((s) => { s.areas = ['claims', 'claims']; }), /area claims is listed twice/],
     [mod((s) => { s.roles.builder.count = 8; s.roles.reviewer = { count: 3, machine: 'macbook' }; }), /macbook would run 13 sessions; the cap is 12/],
     [mod((s) => { s.extra = 1; }), /unknown key: only machines, roles, areas and supervise .*protected/],
+    [mod((s) => { s.workspace_prefix = '--focus'; }), /workspace_prefix must be a slug/],
+    [mod((s) => { s.workspace_prefix = null; }), /workspace_prefix must be a slug/],
     [mod((s) => { s.roles.builder.extra = 1; }), /role builder has an unknown key/],
     [mod((s) => { s.machines.macbook.extra = 1; }), /machine macbook has an unknown key/],
     [mod((s) => { s.roles.owner.count = 2; }), /owner takes no count/],
@@ -208,12 +210,16 @@ test('#5212: the cap module used by squad up ships in a worker release', () => {
   assert.ok(releasePath(posix.normalize(posix.join('cli', specifier))), 'the cap dependency must ship to workers');
 });
 
-test('squad_set keeps a machine workspace label (#3719)', async () => {
+test('squad_set round-trips the optional workspace prefix and legacy machine label', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  const s = mod((x) => { x.machines.macbook.workspace = 'Iris Squad'; });
+  const s = mod((x) => { x.machines.macbook.workspace = 'Iris Squad'; x.workspace_prefix = 'board'; });
   await sql`select cb.squad_set('demo', ${sql.json(s)}, 'ahmed')`;
-  assert.equal((await sql`select cb.squad_get('demo') as s`)[0].s.machines.macbook.workspace, 'Iris Squad');
+  const saved = (await sql`select cb.squad_get('demo') as s`)[0].s;
+  assert.equal(saved.machines.macbook.workspace, 'Iris Squad');
+  assert.equal(saved.workspace_prefix, 'board');
+  await sql`select cb.squad_set('demo', ${sql.json(SQUAD)}, 'ahmed')`;
+  assert.ok(!('workspace_prefix' in (await sql`select cb.squad_get('demo') as s`)[0].s));
 });
 
 test('squad_set keeps protected branches; a squad without them saves no protected key (#3746)', async () => {
@@ -300,7 +306,7 @@ test('squad_set saves complete: areas [] and models filled; show prints', async 
   assert.deepEqual((await sql`select data from cb.events where summary = 'squad updated'`)[0].data, { squad: saved, version: 1, via: 'page' });
   const show = cb(['squad', 'show', 'demo']);
   assert.equal(show.code, 0, show.err);
-  assert.equal(show.out, 'lead  1 × opus on shaltoot\nbuilder  2 × sonnet on macbook\nreviewer  1 × opus on macbook\nareas: none');
+  assert.equal(show.out, 'lead  1 × opus on shaltoot\nbuilder  2 × sonnet on macbook\nreviewer  1 × opus on macbook\nareas: none\n⚠ builder: 2 of 2 seats run on claude with no fallback off it, so one claude quota stops 2 builders at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.'); // #6701
 });
 
 test('cb squad set reads stdin', async () => {
@@ -343,7 +349,18 @@ test('cb squad show prints Claude roles unchanged and prints seats and fallback 
     '  seat 2: opus',
     'reviewer  1 × opus on macbook',
     '  seat 1: opus; fallback anthropic/claude-opus-5-5 (opencode)',
-    'areas: none'].join('\n'));
+    'areas: none',
+    // #6701 (rv463 S1): automatic backup is off by default, so the codex fallback is no way out yet
+    '⚠ builder: 2 of 2 seats run on claude with no fallback off it in use, so one claude quota stops 2 builders at once. Their fallback is used only with automatic backup on in a supervised squad (Project settings), and it is off here. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.'].join('\n'));
+  // the switch the supervisor reads: automatic backup on, in a supervised squad, and only then
+  const on = async () => (await sql`select cb.squad_backup_on('demo') as v`)[0].v;
+  assert.equal(await on(), false);
+  await sql`update cb.projects set auto_backup = true where slug = 'demo'`;
+  assert.equal(await on(), false, 'backup on, but the supervisor does not run this squad');
+  await sql`update cb.projects set squad = squad || '{"supervise": true}' where slug = 'demo'`;
+  assert.equal(await on(), true);
+  assert.doesNotMatch(cb(['squad', 'show', 'demo']).out, /⚠/, 'backup on: the fallback is a way out');
+  await assert.rejects(sql`select cb.squad_backup_on('nope')`, /unknown project/);
 });
 
 // ---- agent-neutral core (#4002): a session and a squad seat carry an agent; claude is the default and never written ----
@@ -422,7 +439,7 @@ test('squad_set validates agent gate, per-agent models in fallback, and seats (#
 
   const fb = (f: any) => mod((s) => { s.roles.builder.fallback = f; });
   const bad: [any, RegExp][] = [
-    [mod((s) => { s.roles.builder.agent = 'grok'; }), /: builder agent must be one of claude, codex, opencode, opencode2, agy, pi \(got "grok"\)$/],
+    [mod((s) => { s.roles.builder.agent = 'grok'; }), /: builder agent must be one of claude, codex, opencode, opencode2, agy, pi, cursor \(got "grok"\)$/],
     [mod((s) => { s.roles.builder.agent = 5; }), /: builder agent must be one of claude, codex, opencode, opencode2, agy, pi/],
     [mod((s) => { s.roles.owner.agent = 'opencode'; }), /: owner model for opencode must be provider\/model/],
     [mod((s) => { s.roles.owner.agent = 'opencode2'; }), /: owner model for opencode2 must be provider\/model/],
@@ -626,4 +643,21 @@ test('role texts name the repo rules', () => {
   has('reviewer', 'az rest --method post --resource 499b84ac-1321-427f-aa17-267ca6975798');
   has('reviewer', 'git rev-parse pr/<n>^2');
   has('lead', 'az repos pr update --id <n> --status completed');
+});
+
+// R1 on PR 463: a role Ahmed added to the library (#6854) gets the one-quota warning from cb squad show and cb squad set too,
+// not only from squad up: the CLI reads the library before it prints
+test('#6701: cb squad show and set warn for a library role whose seats all spend one quota', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.role_set('security', '{review}'::text[], 'project', 'S', 'opus', null, 'ahmed')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p2','orch@pc','demo',null)`;
+  const squad = mod((s) => { s.roles.security = { count: 3, agent: 'agy', model: 'gemini-x', machine: 'shaltoot' }; });
+  const warn = /⚠ security: 3 of 3 seats run on agy with no fallback off it, so one agy quota stops 3 security seats at once\./;
+  const set = runCb(['squad', 'set', 'demo', '-f', '-'], { CB_ACTOR: 'orch@pc' }, JSON.stringify(squad));
+  assert.equal(set.code, 0, set.err);
+  assert.match(set.out, warn);
+  const show = cb(['squad', 'show', 'demo']);
+  assert.equal(show.code, 0, show.err);
+  assert.match(show.out, warn);
 });

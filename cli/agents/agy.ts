@@ -9,6 +9,7 @@ import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { agyPreseed } from './trust.ts';
 import { join } from 'node:path';
 import { checkedEffort } from './effort.ts';
+import { partResume, refuseTooBig, sendInParts } from './herdr-prompt.ts';
 
 const STATES = new Set<string>(['idle', 'working', 'blocked', 'done']);
 const CLAUDE_ALIASES = new Set(['opus', 'sonnet', 'haiku', 'fable']);
@@ -30,9 +31,18 @@ const TAIL_LINES = 6;
 const QUOTA = /exhausted your quota on this model|third-party\s+quota\s+reached\.\s+please\s+switch\s+to\s+gemini\s+models|^\W*(?:AI:\s*)?out of credits\b|prepaid balance is insufficient|spend(?:ing)? cap (?:reached|exceeded|hit)/im;
 const RATE = /rate limit active for [^\s;.,]+|^\W*(?:error:?\s*)?(?:429\b|RESOURCE_EXHAUSTED\b)/im;
 // #4787: the limit message as agy prints it, at the start of its line; the third-party one may follow its transport
-// error and wrap over lines
-const BANNER = /^[ \t]*(?:AI:[ \t]*)?(?:(?:you have |you['’]ve )?exhausted your quota on this model|(?:(?:generating and executing:[ \t]*)?(?:transport error[ \t]*)?\(ResourceExhausted[^)\n]*\):\s*)?third-party\s+quota\s+reached\.\s+please\s+switch\s+to\s+gemini\s+models|out of credits\b|(?:your organization['’]s )?prepaid balance is insufficient|spend(?:ing)? cap (?:reached|exceeded|hit))/i;
+// error and wrap over lines. #6689: agy 1.5.x puts a warning glyph before it
+const BANNER = /^[ \t]*(?:⚠️?[ \t]*)?(?:AI:[ \t]*)?(?:(?:you have |you['’]ve )?exhausted your quota on this model|(?:(?:generating and executing:[ \t]*)?(?:transport error[ \t]*)?\(ResourceExhausted[^)\n]*\):\s*)?third-party\s+quota\s+reached\.\s+please\s+switch\s+to\s+gemini\s+models|out of credits\b|(?:your organization['’]s )?prepaid balance is insufficient|spend(?:ing)? cap (?:reached|exceeded|hit))/i;
 const RETRY = /retry in (\d+)\s*s/i;
+// #6689: "Resets in 3h15m3s." after the third-party quota words, on the banner's line or the next (any part may be absent)
+const RESETS = /\bresets in (?=\d)(?:(\d{1,3})h)?[ \t]*(?:(\d{1,4})m)?[ \t]*(?:(\d{1,6})s)?(?![a-z\d])/i;
+/** The seconds a quota banner says it resets in, read from the banner's own words onward; undefined when it says none. */
+function resetsIn(fromBanner: string): number | undefined {
+  const m = RESETS.exec(fromBanner.split('\n').slice(0, 2).join('\n'));
+  if (!m || (!m[1] && !m[2] && !m[3])) return undefined;
+  const s = Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0);
+  return s > 0 ? s : undefined;
+}
 
 // The footer: "<mode> · <model's display name> · <effort>", the whole line (reported from a seat on agy 1.5.19)
 const FOOTER_LINES = 3;
@@ -43,6 +53,7 @@ const ok = (r: { status: number | null; error?: unknown }) => r.status === 0 && 
 
 /** `run` is the herdr runner; a test passes a fake. */
 export function createAgyAdapter(run: Runner): AgentAdapter {
+  const resume = partResume(); // #6702: a retry after a failed part goes on from that part
   return {
     kind: 'agy',
     // No session hook can hand a relay anything (agy has no inbox socket), so the relay is started with the pane.
@@ -72,10 +83,15 @@ export function createAgyAdapter(run: Runner): AgentAdapter {
     // relay keeps the message. A leading "-" is safe: herdr takes it as the text (run against a missing agent, which
     // answered agent_not_found, not a usage error). A leading "/" opening slash autocomplete was fixed in agy 1.1.9
     // (report E); not re-checked on a live 1.5.17.
-    async deliver(seat, text) {
+    // #6667: a long text goes in parts (one herdr argument has a size limit), each queued on its own, in order.
+    async deliver(seat, text, opts) {
       if (!seat.herdrName) throw new Error('no herdr agent name for this seat');
-      const r = run(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, text], 30_000);
-      if (!ok(r)) throw new Error(`herdr agent prompt failed: ${String(r.error?.message ?? r.stderr ?? r.stdout ?? '').trim().slice(0, 200)}`);
+      const name = seat.herdrName;
+      return sendInParts(text, opts?.raw, (part) => {
+        const r = run(seat.herdr ?? null, ['agent', 'prompt', name, part], 30_000);
+        refuseTooBig(r);
+        if (!ok(r)) throw new Error(`herdr agent prompt failed: ${String(r.error?.message ?? r.stderr ?? r.stdout ?? '').trim().slice(0, 200)}`);
+      }, { state: resume, seat: seat.machine + '/' + name });
     },
 
     // `herdr agent get`: exit 0 running, agent_not_found gone, anything else unknown (counts as alive: never kill a healthy relay).
@@ -104,7 +120,10 @@ export function createAgyAdapter(run: Runner): AgentAdapter {
       if (!paneTail) return null;
       paneTail = paneTail.split(/\r?\n/).filter((l) => l.trim()).slice(-TAIL_LINES).join('\n');
       const q = QUOTA.exec(paneTail);
-      if (q) return { kind: 'quota', raw: q[0] };
+      if (q) {
+        const reset = resetsIn(paneTail.slice(q.index));
+        return { kind: 'quota', raw: q[0], ...(reset ? { retryAfterSec: reset } : {}) };
+      }
       const m = RATE.exec(paneTail);
       if (!m) return null;
       const retry = RETRY.exec(paneTail);

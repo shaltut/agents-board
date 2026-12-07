@@ -6,11 +6,12 @@
 // both by --no-approve and by seat-prestart.ts. Verified in Pi 1.7.0 dist/core/extensions/runner.js (emitToolCall) and live:
 // -e extensions load first, any tool_call { block: true } short-circuits and wins, and a later extension cannot undo it.
 import { join } from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, type ExecFileException } from 'node:child_process';
 import { classifyAgentGet, type Runner } from '../squad-up.ts';
 import { checkedEffort } from './effort.ts';
 import { stripClaudeOnly, withNoPrompt } from './env.ts';
-import type { AgentAdapter, AgentState, DisableAskSpec, LaunchInput, QuotaSignal, SeatHandle } from './types.ts';
+import type { AgentAdapter, AgentState, DeliveryResult, DisableAskSpec, LaunchInput, QuotaSignal, SeatHandle } from './types.ts';
+import { partResume, refuseTooBig, sendInParts } from './herdr-prompt.ts';
 
 /** Pinned Pi CLI version: prestart refuses any other until live guard cases are re-verified on an upgrade. */
 export const PI_VERSION = '1.7.0';
@@ -38,20 +39,53 @@ export function checkPiModel(model: string): void {
 type PiRunner = (...args: Parameters<Runner>) => ReturnType<Runner> | Promise<ReturnType<Runner>>;
 // #5168: a prompt can wait for 10-15 s. Keep the event loop free so the relay's 2 s seat-lock heartbeat still runs,
 // including when one inbox read contains several separate submissions. Tests may still inject a synchronous runner.
-const runHerdr: PiRunner = (machine, args, timeout = 15_000) => new Promise<ReturnType<Runner>>((resolve) => {
-  execFile('herdr', [...(machine ? ['--machine', machine] : []), ...args], { encoding: 'utf8', timeout, windowsHide: true },
-    (error, stdout, stderr) => {
-      if (!error) return resolve({ status: 0, stdout, stderr });
-      // A killed child can also report a numeric exit code. It is still an uncertain submission, not a refusal.
-      if (!error.killed && typeof error.code === 'number') return resolve({ status: error.code, stdout, stderr });
-      resolve({ status: null, stdout, stderr,
-        // execFile's error.message may include the whole argv (the prompt). Keep only the system code or signal.
-        error: error.killed ? Object.assign(new Error('herdr timed out'), { code: 'ETIMEDOUT' })
-          : Object.assign(new Error(`herdr failed (${error.code ?? error.signal ?? 'unknown'})`), { code: error.code }) });
-    });
+type ExecFile = (file: string, args: string[], opts: { encoding: 'utf8'; timeout: number; windowsHide: boolean },
+  cb: (error: ExecFileException | null, stdout: string, stderr: string) => void) => unknown;
+/** The real runner; exec is execFile, or a stand-in in tests. */
+export const herdrRunner = (exec: ExecFile = execFile as ExecFile): PiRunner => (machine, args, timeout = 15_000) => new Promise<ReturnType<Runner>>((resolve) => {
+  try {
+    exec('herdr', [...(machine ? ['--machine', machine] : []), ...args], { encoding: 'utf8', timeout, windowsHide: true },
+      (error, stdout, stderr) => {
+        if (!error) return resolve({ status: 0, stdout, stderr });
+        // A killed child can also report a numeric exit code. It is still an uncertain submission, not a refusal.
+        if (!error.killed && typeof error.code === 'number') return resolve({ status: error.code, stdout, stderr });
+        resolve({ status: null, stdout, stderr,
+          // execFile's error.message may include the whole argv (the prompt). Keep only the system code or signal.
+          error: error.killed ? Object.assign(new Error('herdr timed out'), { code: 'ETIMEDOUT' })
+            : Object.assign(new Error(`herdr failed (${error.code ?? error.signal ?? 'unknown'})`), { code: error.code }) });
+      });
+  } catch (e) {
+    // #6702: execFile throws at once, with no callback, when the system refuses the command line (E2BIG, ENAMETOOLONG).
+    // Resolved the way spawnSync reports it, so refuseTooBig sees the code and the relay stops trying the same push.
+    // Code only: the thrown message is "spawn <code>" today, but nothing promises it leaves the argv out.
+    const code = (e as NodeJS.ErrnoException)?.code;
+    resolve({ status: null, error: Object.assign(new Error(`herdr could not start (${code ?? 'unknown'})`), { code }) });
+  }
 });
 
+const runHerdr = herdrRunner();
+
 export function createPiAdapter(run: PiRunner = runHerdr): AgentAdapter {
+  const resume = partResume(); // #6702: a retry after a failed part goes on from that part
+  // One submission, waited for until the turn starts (or blocks).
+  const submit = async (seat: SeatHandle, name: string, text: string): Promise<DeliveryResult> => {
+    const r = await run(seat.herdr ?? null, ['agent', 'prompt', name, text,
+      '--wait', '--until', 'working', '--until', 'blocked', '--timeout', '10000'], 15_000);
+    refuseTooBig(r);
+    if (!ok(r)) {
+      const codes = [r.stderr, r.stdout].flatMap((output) => {
+        const text = String(output ?? '');
+        // Herdr can print a log line before/after its JSON, or pretty-print it. Only match a code field or a bare
+        // code line: prose such as "invalid option: timeout" is still a real refusal, not an uncertain submission.
+        return [...text.split(/\r?\n/).map((line) => line.trim()),
+          ...Array.from(text.matchAll(/"code"\s*:\s*"(agent_prompt_stalled|timeout)"/g), (m) => m[1])];
+      });
+      if (codes.includes('agent_prompt_stalled')) return { unconfirmed: 'stalled' } as const;
+      if ((r.error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT' || codes.includes('timeout'))
+        return { unconfirmed: 'timeout' } as const;
+    }
+    if (!ok(r)) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
+  };
   const adapter: AgentAdapter = {
     kind: 'pi',
     relayStart: 'pane-prestart',
@@ -86,23 +120,14 @@ export function createPiAdapter(run: PiRunner = runHerdr): AgentAdapter {
     // #5158: a plain prompt confirms only the write. Wait briefly for working/blocked, not the end of a turn (a busy
     // seat takes a steer). A stall/timeout may have left text in the editor: report it without a second paste.
     // Message text is never logged or included in the error.
-    async deliver(seat: SeatHandle, text: string) {
+    // #6667: a long text goes in parts (one herdr argument has a size limit), each waited for on its own.
+    // #6702: a part that comes back unconfirmed (stalled or timed out) does not stop the rest: the parts after it still go
+    // out, each with its own wait, and the relay reports the first unconfirmed one once. If part 2 stalled because the
+    // turn never started, parts 3.. may queue behind it in Pi's editor; none is pasted twice.
+    async deliver(seat: SeatHandle, text: string, opts?: { raw?: boolean }) {
       if (!seat.herdrName) throw new Error('no herdr name for this pi seat');
-      const r = await run(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, text,
-        '--wait', '--until', 'working', '--until', 'blocked', '--timeout', '10000'], 15_000);
-      if (!ok(r)) {
-        const codes = [r.stderr, r.stdout].flatMap((output) => {
-          const text = String(output ?? '');
-          // Herdr can print a log line before/after its JSON, or pretty-print it. Only match a code field or a bare
-          // code line: prose such as "invalid option: timeout" is still a real refusal, not an uncertain submission.
-          return [...text.split(/\r?\n/).map((line) => line.trim()),
-            ...Array.from(text.matchAll(/"code"\s*:\s*"(agent_prompt_stalled|timeout)"/g), (m) => m[1])];
-        });
-        if (codes.includes('agent_prompt_stalled')) return { unconfirmed: 'stalled' } as const;
-        if ((r.error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT' || codes.includes('timeout'))
-          return { unconfirmed: 'timeout' } as const;
-      }
-      if (!ok(r)) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
+      const name = seat.herdrName;
+      return sendInParts(text, opts?.raw, (part) => submit(seat, name, part), { state: resume, seat: seat.machine + '/' + name });
     },
 
     // `herdr agent get`: exit 0 running, agent_not_found gone, anything else counts as alive.

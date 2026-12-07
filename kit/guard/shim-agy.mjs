@@ -260,7 +260,7 @@ export function runAgyShim(raw, env = process.env, platform = process.platform) 
     const callCwd = p.tool === 'shell' ? p.call.args?.Cwd : undefined;
     const cwd = typeof callCwd === 'string' && callCwd ? callCwd
       : isObject(p.input) && typeof p.input.cwd === 'string' && p.input.cwd ? p.input.cwd : process.cwd();
-    const v = core.evaluate({ tool: p.tool, command: p.command, shell: platform === 'win32' ? 'powershell' : 'bash', role, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', cwd,
+    const v = core.evaluate({ tool: p.tool, command: p.command, freshShell: false, shell: platform === 'win32' ? 'powershell' : 'bash', role, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', cwd,
       paths: p.tool === 'edit' ? editPaths(p.call, p.input) : undefined, readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) {
       if (p.tool === 'edit') {

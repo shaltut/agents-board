@@ -113,8 +113,9 @@ export function runCodexShim(raw, env = process.env, platform = process.platform
     const paths = p.tool === 'edit' ? editPaths(p.input, p.cwd) : p.tool === 'read' ? [...new Set(core.editPathForms(p.path, p.cwd, FS))] : undefined;
     // #4669: a shell script the command runs is read from the hook's cwd and judged too; ssh to this machine's own name counts
     // stdin: Codex's exec_command keeps a process's input open for write_stdin, which no hook sees (#4626)
+    // freshShell (#6946): each exec_command is a new process (the write_stdin session it may keep is refused, #4626)
     // shell (#4914): Codex names its one shell tool Bash everywhere; on Windows what runs the line is PowerShell
-    const v = core.evaluate({ tool: p.tool, command: p.command, shell: platform === 'win32' ? 'powershell' : 'bash', role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths, cwd: p.cwd,
+    const v = core.evaluate({ tool: p.tool, command: p.command, shell: platform === 'win32' ? 'powershell' : 'bash', freshShell: true, role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths, cwd: p.cwd,
       readScript: readerFor(p.cwd ?? process.cwd()), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS, stdin: p.tool === 'shell' });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';

@@ -135,6 +135,29 @@ test('detectQuotaStop: real-looking banner text at the tail', () => {
   assert.equal(agyAdapter.detectQuotaStop(seat(), null, ''), null);
 });
 
+// #6689: the third-party quota stop as agy 1.5.x draws it after a delivered message: a warning glyph before the words, the
+// reset time on the same line, an error id, then its input box (rule, empty prompt, rule) and the footer
+const RULE = '─'.repeat(60);
+const STOPPED = ['  a delivered message, as the seat received it',
+  '⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h15m3s.',
+  'Error ID: 00000000-0000-0000-0000-000000000000-1', '', RULE, '>', RULE,
+  '? for shortcuts                                                   Claude Opus 5.5 · high'].join('\n');
+
+test('#6689: the third-party quota stop with its warning glyph, error id, input box and footer is a stop at the banner spot, with its reset', () => {
+  assert.deepEqual(agyAdapter.detectQuotaStop(seat(), { agent_status: 'done' }, STOPPED),
+    { kind: 'quota', raw: 'Third-party quota reached. Please switch to Gemini models', retryAfterSec: 3 * 3600 + 15 * 60 + 3 });
+  assert.equal(agyAdapter.atQuotaBanner(STOPPED), true, 'the warning glyph is the CLI\'s own, not the agent\'s output');
+  // the reset in other shapes agy prints: minutes and seconds only, hours only; none at all says nothing of a reset
+  const at = (resets: string) => agyAdapter.detectQuotaStop(seat(), null, STOPPED.replace('Resets in 3h15m3s.', resets));
+  assert.equal(at('Resets in 4m10s.')?.retryAfterSec, 250);
+  assert.equal(at('Resets in 2h.')?.retryAfterSec, 7200);
+  assert.deepEqual(at(''), { kind: 'quota', raw: 'Third-party quota reached. Please switch to Gemini models' });
+  // a reset time in the agent's own text above the banner is not the banner's
+  assert.equal(agyAdapter.detectQuotaStop(seat(), null, STOPPED.replace('a delivered message', 'resets in 9h').replace(' Resets in 3h15m3s.', ''))?.retryAfterSec, undefined);
+  // the glyph alone does not make the agent's own warning a banner
+  assert.equal(agyAdapter.atQuotaBanner(STOPPED.replace('⚠ Third-party quota reached. Please switch to Gemini models', '⚠ the tests found no problem')), false);
+});
+
 test('detectQuotaStop: the agent\'s own output is not a stop (a 429 or "rate limit" in normal output, banner text far above the tail)', () => {
   const q = (t: string) => agyAdapter.detectQuotaStop(seat(), null, t);
   assert.equal(q('quota exhausted? no: all fine, 200 files read'), null);

@@ -5,11 +5,20 @@ import { resolve, sep } from 'node:path';
 export type Param = { pattern: string; min: number; max: number; paths: boolean };
 // passIfNothingRan (#6697): a run whose tests all skip, or that finds no test file, passes (a smoke that skips off its platform);
 // otherwise the runner ends it failed, "nothing ran"
-export type Recipe = { steps: string[][]; finally: string[][]; cwd: string; env: Record<string, string>; timeout: number; db: boolean; params: Record<string, Param>; passIfNothingRan: boolean };
-export type Repo = { git: string; lockfile: string; install: string[]; installTimeout: number; recipes: Record<string, Recipe> };
+// skips (#6588): a run with skipped cases among the others passes (pass, the default), passes with the summary leading "PASSED WITH N
+// SKIPPED" (warn), or ends failed (fail): DB-gated cases skip quietly under a recipe with no database
+export type Skips = 'pass' | 'warn' | 'fail';
+const SKIPS: Skips[] = ['pass', 'warn', 'fail'];
+export type Recipe = { steps: string[][]; finally: string[][]; cwd: string; env: Record<string, string>; timeout: number; db: boolean; params: Record<string, Param>; passIfNothingRan: boolean; skips: Skips;
+  stackRunning: string[] | null }; // #6913: exits 0 when the lane's test stack already runs: no stack gap then
+// #6654: a repo's review block: the read-only reviewer agents a review job may run (an allow-list), their model, the cap on one
+// run's spend and its time limit. It becomes the built-in recipe review.
+export type Review = { agents: string[]; model: string; budgetUsd: number; timeout: number };
+export type Repo = { git: string; lockfile: string; install: string[]; installTimeout: number; recipes: Record<string, Recipe>; review?: Review };
 // a flat project in runner.json (git, lockfile, ... at its top) is one repo, main (#3703)
 export type Project = { base: string; repos: Record<string, Repo> };
-export type RunnerConfig = { name?: string; slots: number; dbLanes: number; laneEnv: string[]; log: { host: string; port: number; peers: string[] }; passEnv: string[]; projects: Record<string, Project> };
+// minFreeMb (#6673): no DB-lane job starts while free memory is under it (cli/free-memory.ts); absent: the runner's default
+export type RunnerConfig = { name?: string; slots: number; dbLanes: number; minFreeMb?: number; laneEnv: string[]; log: { host: string; port: number; peers: string[] }; passEnv: string[]; projects: Record<string, Project> };
 
 const NAME = /^[a-z][a-z0-9-]*$/;
 // {name} is a parameter placeholder; {{ and }} are literal braces (#3773).
@@ -18,6 +27,18 @@ const BRACE_HINT = 'write {{ and }} for literal braces';
 const VALUE = /^[A-Za-z0-9@._/-]{1,200}$/;
 const MAX_VALUES = 20;
 const LANE = '{lane}'; // a DB recipe's env names its lane: two DB jobs at once each get their own test stack and ports
+// #6424: {lane} is the lane's number; {lane+N} is N plus it, so a port fits every lane ("2545{lane}" is 254510 at lane 10)
+const LANE_FORM = /\{lane(?:\+(\d{1,5}))?\}/g;
+const hasLane = (v: string) => v.search(LANE_FORM) >= 0;
+const fillLane = (v: string, lane: number) => v.replace(LANE_FORM, (_m, n?: string) => String(n === undefined ? lane : Number(n) + lane));
+// the host port a lane value publishes: the port (25451), host:container (25451:5432) or addr:host:container, maybe /tcp
+function hostPort(v: string): number | null {
+  const parts = v.replace(/\/\w+$/, '').split(':');
+  const host = parts.length === 3 ? parts[1] : parts.length === 2 ? (/^\d+$/.test(parts[0]!) ? parts[0] : parts[1]) : parts[0];
+  return host !== undefined && /^\d{1,9}$/.test(host) ? Number(host) : null;
+}
+// db/pg.ts testPgPort: the private test clusters of Windows worktrees (#4413)
+const CLUSTERS = [15435, 16453] as const;
 const BASE_ENV = ['PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'NUMBER_OF_PROCESSORS', 'VOLTA_HOME'];
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -71,7 +92,7 @@ function argvList(v: unknown, path: string, params: Record<string, Param>, requi
 
 function loadRecipe(raw: unknown, path: string, dbLanes: number, laneEnv: string[]): Recipe {
   if (!isObj(raw)) fail(path, 'must be an object');
-  only(raw, path, ['params', 'cwd', 'steps', 'finally', 'env', 'timeout', 'db', 'passIfNothingRan']);
+  only(raw, path, ['params', 'cwd', 'steps', 'finally', 'env', 'timeout', 'db', 'passIfNothingRan', 'skips', 'stackRunning']);
   const params: Record<string, Param> = {};
   if (raw.params !== undefined && !isObj(raw.params)) fail(`${path}.params`, 'must be an object');
   for (const [n, pr] of Object.entries(raw.params ?? {})) {
@@ -99,21 +120,48 @@ function loadRecipe(raw: unknown, path: string, dbLanes: number, laneEnv: string
   if (!isObj(env) || Object.values(env).some((x) => typeof x !== 'string')) fail(`${path}.env`, 'must be an object of strings');
   if (raw.db !== undefined && typeof raw.db !== 'boolean') fail(`${path}.db`, 'must be true or false');
   if (raw.passIfNothingRan !== undefined && typeof raw.passIfNothingRan !== 'boolean') fail(`${path}.passIfNothingRan`, 'must be true or false');
-  const lane = Object.values(env).some((x) => (x as string).includes(LANE));
+  if (raw.skips !== undefined && !SKIPS.includes(raw.skips as Skips)) fail(`${path}.skips`, 'must be "pass", "warn" or "fail"');
+  if (raw.stackRunning !== undefined && raw.db !== true) fail(`${path}.stackRunning`, 'is for DB recipes only');
+  const lane = Object.values(env).some((x) => hasLane(x as string));
   if (lane && raw.db !== true) fail(`${path}.env`, `${LANE} is for DB recipes only`);
   // with lanes, every laneEnv value (the test stack's name and ports) holds {lane}: one shared value is enough for
   // two lanes to tear down each other's stack
   if (raw.db === true && dbLanes > 1) for (const n of laneEnv) {
     const v = (env as Record<string, unknown>)[n];
-    if (typeof v !== 'string' || !v.includes(LANE)) fail(`${path}.env.${n}`, `needs ${LANE}: dbLanes is ${dbLanes}, and two DB jobs at once must not share a test stack`);
+    if (typeof v !== 'string' || !hasLane(v)) fail(`${path}.env.${n}`, `needs ${LANE}: dbLanes is ${dbLanes}, and two DB jobs at once must not share a test stack`);
   }
   return {
     steps: argvList(raw.steps, `${path}.steps`, params, true),
     finally: argvList(raw.finally, `${path}.finally`, params, false),
     cwd, env: env as Record<string, string>,
     timeout: int(raw.timeout, `${path}.timeout`, 1, 7200),
-    db: raw.db === true, params, passIfNothingRan: raw.passIfNothingRan === true,
+    db: raw.db === true, params, passIfNothingRan: raw.passIfNothingRan === true, skips: (raw.skips as Skips | undefined) ?? 'pass',
+    stackRunning: raw.stackRunning === undefined ? null : argvList([raw.stackRunning], `${path}.stackRunning`, params, true)[0]!,
   };
+}
+
+export const REVIEW = 'review';
+const AGENT = /^[a-z][a-z0-9-]{0,63}$/;
+const MODEL = /^[a-z0-9][a-z0-9.-]{0,63}$/;
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function loadReview(raw: unknown, path: string): Review {
+  if (!isObj(raw)) fail(path, 'must be an object');
+  only(raw, path, ['agents', 'model', 'budgetUsd', 'timeout']);
+  const agents = strList(raw.agents, `${path}.agents`);
+  if (!agents.length) fail(`${path}.agents`, 'must name at least one agent');
+  for (const a of agents) if (!AGENT.test(a)) fail(`${path}.agents`, `"${a}" is not an agent name (${AGENT})`);
+  const model = raw.model === undefined ? 'opus' : str(raw.model, `${path}.model`);
+  if (!MODEL.test(model)) fail(`${path}.model`, 'must be a model name (letters, digits, . and -)');
+  const b = raw.budgetUsd === undefined ? 3 : raw.budgetUsd;
+  if (typeof b !== 'number' || !Number.isFinite(b) || b < 0.1 || b > 50) fail(`${path}.budgetUsd`, 'must be a number 0.1-50');
+  return { agents: [...new Set(agents)], model, budgetUsd: b, timeout: int(raw.timeout, `${path}.timeout`, 60, 3600, 900) };
+}
+
+/** The built-in review recipe: no steps of its own (the runner runs the agent), one agent parameter that only the allow-list matches. */
+function reviewRecipe(r: Review): Recipe {
+  return { steps: [], finally: [], cwd: '.', env: {}, timeout: r.timeout, db: false, passIfNothingRan: false, skips: 'pass', stackRunning: null,
+    params: { agent: { pattern: `^(?:${r.agents.map(escapeRe).join('|')})$`, min: 1, max: 1, paths: false } } };
 }
 
 function loadRepo(p: Record<string, unknown>, pp: string, dbLanes: number, laneEnv: string[]): Repo {
@@ -122,18 +170,22 @@ function loadRepo(p: Record<string, unknown>, pp: string, dbLanes: number, laneE
   const recipes: Record<string, Recipe> = {};
   for (const [rn, r] of Object.entries(p.recipes)) {
     if (!NAME.test(rn)) fail(`${pp}.recipes`, `name "${rn}" must match ${NAME}`);
+    if (rn === REVIEW) fail(`${pp}.recipes.${rn}`, 'review is the built-in review job: give a review block ({ agents, model, budgetUsd, timeout }) instead');
     recipes[rn] = loadRecipe(r, `${pp}.recipes.${rn}`, dbLanes, laneEnv);
   }
+  const review = p.review === undefined ? undefined : loadReview(p.review, `${pp}.review`);
+  if (review) recipes[REVIEW] = reviewRecipe(review);
   return {
     git: str(p.git, `${pp}.git`), lockfile: str(p.lockfile, `${pp}.lockfile`),
     install: p.install as string[], installTimeout: int(p.installTimeout, `${pp}.installTimeout`, 1, 7200), recipes,
+    ...(review ? { review } : {}),
   };
 }
 
 /** Ahmed's slot setting on the board (#4527, Q2984: cb.runners slots_set and lanes_set; null keeps runner.json's). It
  *  goes beyond runner.json's old cap of 10, up to the same 64 the board's columns hold (runners_slots_set_check): the
- *  runner builds a slot list of that size. Lanes stay 1-9, as a lane is one digit in its stack's ports, and never above
- *  the slots; with only slots set, the lanes follow runner.json's, cut to the slots. */
+ *  runner builds a slot list of that size. Lanes go to the same 64 (#6424: a port written {lane+N} fits any lane; the load
+ *  checks every lane's ports), never above the slots; with only slots set, the lanes follow runner.json's, cut to the slots. */
 export type BoardLimits = { slots?: number | null; dbLanes?: number | null };
 export const BOARD_MAX_SLOTS = 64;
 
@@ -148,18 +200,18 @@ export function withBoard(text: string, cfg: RunnerConfig, board: BoardLimits, s
   }
 }
 
-export function loadConfig(text: string, board: BoardLimits = {}): RunnerConfig {
+export function loadConfig(text: string, board: BoardLimits = {}, platform: string = process.platform): RunnerConfig {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (e) { throw new Error(`runner.json: not valid JSON (${(e as Error).message})`); }
   if (!isObj(raw)) fail('runner.json', 'must be an object');
-  only(raw, 'runner.json', ['name', 'slots', 'dbLanes', 'laneEnv', 'log', 'passEnv', 'projects']);
+  only(raw, 'runner.json', ['name', 'slots', 'dbLanes', 'minFreeMb', 'laneEnv', 'log', 'passEnv', 'projects']);
   if (!isObj(raw.log)) fail('log', 'is required: { host, port, peers }');
   only(raw.log, 'log', ['host', 'port', 'peers']);
   const log = { host: str(raw.log.host, 'log.host'), port: int(raw.log.port, 'log.port', 1, 65535), peers: strList(raw.log.peers, 'log.peers') };
   const slots = board.slots != null ? int(board.slots, "the board's slots", 1, BOARD_MAX_SLOTS) : int(raw.slots, 'slots', 1, 10, 2);
-  // DB jobs at once, each in its own lane 1-9 (a single digit, so a port can be written "2544{lane}")
-  const fileLanes = int(raw.dbLanes, 'dbLanes', 1, 9, 1);
-  const dbLanes = board.dbLanes != null ? int(board.dbLanes, "the board's DB lanes", 1, 9) : board.slots != null ? Math.min(fileLanes, slots) : fileLanes;
+  // DB jobs at once, each in its own lane (1 up to the slots); every lane's ports are checked below (#6424)
+  const fileLanes = int(raw.dbLanes, 'dbLanes', 1, BOARD_MAX_SLOTS, 1);
+  const dbLanes = board.dbLanes != null ? int(board.dbLanes, "the board's DB lanes", 1, BOARD_MAX_SLOTS) : board.slots != null ? Math.min(fileLanes, slots) : fileLanes;
   if (dbLanes > slots) fail('dbLanes', `is above slots (${slots})`);
   // the env values that set one lane's test stack apart from another's (its compose name and ports)
   const laneEnv = strList(raw.laneEnv, 'laneEnv', []);
@@ -173,7 +225,7 @@ export function loadConfig(text: string, board: BoardLimits = {}): RunnerConfig 
     if (!isObj(p)) fail(pp, 'must be an object');
     const repos: Record<string, Repo> = {};
     if (p.repos === undefined) {
-      only(p, pp, ['git', 'base', 'lockfile', 'install', 'installTimeout', 'recipes']);
+      only(p, pp, ['git', 'base', 'lockfile', 'install', 'installTimeout', 'recipes', 'review']);
       repos.main = loadRepo(p, pp, dbLanes, laneEnv);
     } else {
       only(p, pp, ['base', 'repos']);
@@ -181,7 +233,7 @@ export function loadConfig(text: string, board: BoardLimits = {}): RunnerConfig 
       for (const [rn, r] of Object.entries(p.repos)) {
         if (!NAME.test(rn)) fail(`${pp}.repos`, `name "${rn}" must match ${NAME}`);
         if (!isObj(r)) fail(`${pp}.repos.${rn}`, 'must be an object');
-        only(r, `${pp}.repos.${rn}`, ['git', 'lockfile', 'install', 'installTimeout', 'recipes']);
+        only(r, `${pp}.repos.${rn}`, ['git', 'lockfile', 'install', 'installTimeout', 'recipes', 'review']);
         repos[rn] = loadRepo(r, `${pp}.repos.${rn}`, dbLanes, laneEnv);
       }
     }
@@ -193,20 +245,71 @@ export function loadConfig(text: string, board: BoardLimits = {}): RunnerConfig 
       stems.set(stem, who);
     }
   }
-  // lane n is one stack whatever the recipe: every DB recipe writes each laneEnv value the same way
-  if (dbLanes > 1) for (const n of laneEnv) {
-    let first: [string, string] | undefined;
-    for (const [pn, pr] of Object.entries(projects)) for (const [rn, rp] of Object.entries(pr.repos)) for (const [cn, rc] of Object.entries(rp.recipes)) {
-      if (!rc.db) continue;
-      const at = rn === 'main' ? `projects.${pn}.recipes.${cn}` : `projects.${pn}.repos.${rn}.recipes.${cn}`;
-      if (!first) first = [at, rc.env[n]!];
-      else if (rc.env[n] !== first[1]) fail(`${at}.env.${n}`, `is "${rc.env[n]}" but ${first[0]} has "${first[1]}": every DB recipe writes it the same way`);
-    }
-  }
+  if (dbLanes > 1) checkLanePorts(projects, laneEnv, dbLanes, platform);
   return {
     ...(raw.name === undefined ? {} : { name: str(raw.name, 'name') }),
+    ...(raw.minFreeMb === undefined ? {} : { minFreeMb: int(raw.minFreeMb, 'minFreeMb', 0, 1048576) }),
     slots, dbLanes, laneEnv, log, passEnv: strList(raw.passEnv, 'passEnv', []), projects,
   };
+}
+
+// Every DB recipe and where it is (#6883: each may write its own laneEnv values, so each is checked and none speaks for the others)
+function dbRecipes(projects: Record<string, Project>): { at: string; env: Record<string, string> }[] {
+  const out: { at: string; env: Record<string, string> }[] = [];
+  for (const [pn, pr] of Object.entries(projects)) for (const [rn, rp] of Object.entries(pr.repos)) for (const [cn, rc] of Object.entries(rp.recipes))
+    if (rc.db) out.push({ at: rn === 'main' ? `projects.${pn}.recipes.${cn}` : `projects.${pn}.repos.${rn}.recipes.${cn}`, env: rc.env });
+  return out;
+}
+/** #6424: every lane's values are its own: each port 1-65535, no two lanes or two values on one port, and (Windows) none in the
+ *  range the test clusters of other worktrees take. A glued "2545{lane}" is named with the form to write instead. */
+function checkLanePorts(projects: Record<string, Project>, laneEnv: string[], lanes: number, platform: string) {
+  const dbs = dbRecipes(projects);
+  // #6883: a value (a stack name or a host port) belongs to one lane number only. Two DB recipes writing the same value for the
+  // same lane is fine: one job holds a lane. A host port is also never two keys' (names are told apart by their key)
+  const taken = new Map<number, { n: string; lane: number; at: string; sig: string }>(), names = new Map<string, { lane: number; at: string }>();
+  const who = (at: string, here: string) => (at === here ? '' : ` of ${at}`);
+  // the stack names a recipe writes in a lane: two recipes on one port of one lane are one stack only when these are the same
+  const sigOf = (env: Record<string, string>, l: number) => laneEnv.map((k) => fillLane(env[k]!, l)).filter((v) => hostPort(v) === null).join('|');
+  for (const { at, env } of dbs) for (const n of laneEnv) {
+    const tmpl = env[n]!, where = `${at}.env.${n}`;
+    for (let l = 1; l <= lanes; l++) {
+      const v = fillLane(tmpl, l), port = hostPort(v);
+      if (port === null) { // a stack name: no two lanes the same
+        const k = `${n}=${v}`, was = names.get(k);
+        if (was && was.lane !== l) fail(where, `lane ${l} is "${v}", as lane ${was.lane} is${was.at === at ? '' : ` in ${was.at}`}: two lanes would share a test stack`);
+        names.set(k, { lane: l, at });
+        continue;
+      }
+      if (port < 1 || port > 65535) {
+        const glued = /^(\d+)\{lane\}$/.exec(tmpl.replace(/\/\w+$/, '').split(':').find((x) => x.includes('{lane')) ?? '');
+        fail(where, `lane ${l} makes it ${port}, above 65535: ${glued ? `write the port as {lane+${glued[1]}0}` : 'lower N in {lane+N}'}, so every lane gets a port`);
+      }
+      if (platform === 'win32' && port >= CLUSTERS[0] && port <= CLUSTERS[1])
+        fail(where, `lane ${l} makes it ${port}, in ${CLUSTERS[0]}-${CLUSTERS[1]}, the range the test clusters of other worktrees take (db/pg.ts): pick ports outside it`);
+      const other = taken.get(port);
+      if (other && (other.n !== n || other.lane !== l)) fail(where, `lane ${l} is ${port}, as ${other.n} is in lane ${other.lane}${who(other.at, at)}: two lanes would share a port`);
+      if (other && other.at !== at && other.sig !== sigOf(env, l)) fail(where, `lane ${l} is ${port}, as it is in ${other.at} under another stack name: two stacks would share a port`);
+      taken.set(port, { n, lane: l, at, sig: sigOf(env, l) });
+    }
+  }
+}
+
+/** #6424: the DB lanes whose host port lies in a Windows excluded port range (`netsh int ipv4 show excludedportrange
+ *  protocol=tcp`): docker cannot bind it there, so the runner sets the lane aside. One entry a lane, its first such port. */
+export function excludedLanes(cfg: RunnerConfig, netsh: string): { lane: number; port: number; range: string }[] {
+  const ranges = [...netsh.matchAll(/^\s*(\d{1,5})\s+(\d{1,5})\b/gm)].map((m) => [Number(m[1]), Number(m[2])] as const);
+  const dbs = dbRecipes(cfg.projects);
+  if (!dbs.length || !ranges.length) return [];
+  const out: { lane: number; port: number; range: string }[] = [];
+  for (let l = 1; l <= cfg.dbLanes; l++) {
+    // #6883: a lane that any DB recipe cannot bind is set aside for all of them: the first such port names it
+    found: for (const { env } of dbs) for (const n of cfg.laneEnv) {
+      const port = env[n] === undefined ? null : hostPort(fillLane(env[n]!, l));
+      const r = port === null ? undefined : ranges.find(([a, b]) => port >= a && port <= b);
+      if (r) { out.push({ lane: l, port: port!, range: `${r[0]}-${r[1]}` }); break found; }
+    }
+  }
+  return out;
 }
 
 // The runner's own check of a job row's parameters (SQL applies the same value rule at queue time). First problem wins.
@@ -307,7 +410,7 @@ export function jobEnv(from: NodeJS.ProcessEnv, cfg: RunnerConfig, recipe: Pick<
   // NoDefaultCurrentDirectoryInExePath: on Windows the process that looks a program up (the launcher, or a job's own
   // child) must not take a committed git.exe / docker.exe from its cwd before PATH. Inert elsewhere.
   const extra = lane === undefined ? recipe.env
-    : Object.fromEntries(Object.entries(recipe.env).map(([k, v]) => [k, v.replaceAll(LANE, String(lane))]));
+    : Object.fromEntries(Object.entries(recipe.env).map(([k, v]) => [k, fillLane(v, lane)]));
   // CB_RUNNER_JOB: the checkout is a runner's slot, so its tests get their own Postgres (db/pg.ts ownTestPg, #4756)
   return { ...out, NO_COLOR: '1', FORCE_COLOR: '0', CI: '1', CB_RUNNER_JOB: '1', NoDefaultCurrentDirectoryInExePath: '1', ...extra };
 }

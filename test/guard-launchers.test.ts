@@ -4,7 +4,7 @@ import { evaluate } from '../kit/guard/core.mjs';
 
 // #5131: taskset and chrt launch the next command, an attached -c string (script -qc'...') is a string a shell runs, and env -C takes a
 // value before -i. Only judged with evaluate(), never run.
-const ask = (command: string, role = 'builder') => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+const ask = (command: string, role = 'builder') => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'], freshShell: true }) as { allow: boolean; reason?: string };
 const run = (refused: string[], allowed: string[]) => {
   for (const role of ['builder', 'reviewer', 'lead']) {
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
