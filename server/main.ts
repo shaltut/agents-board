@@ -250,7 +250,7 @@ async function signInRule(admin: Who, fn: string, args: Record<string, unknown>)
 // call them. The pipeline switch and the reminders keep their guard (any admin, as on Board and Backlog).
 // #4559: a project's state (enabled, disabled, archived) is Ahmed's alone too
 const OWNER_ONLY = new Set(['squad_set', 'role_text_set', 'role_text_import', 'project_role_set', 'github_watch_add', 'github_watch_remove', 'github_mute',
-  'project_state', 'project_auto_backup']);
+  'project_state', 'project_auto_backup', 'project_wip_set', 'project_close_on_merge']);
 // The Runners page (#4527) is for every admin to read (Q2978); managing the queue is Ahmed's and each project's lead's
 // (Q2982), and a lead is a session (cb job ...), never a signed-in admin. The SQL checks the same (cb._is_owner: exactly
 // ahmed on the dashboard; cb._is_lead); this refuses another admin before the database is asked.
@@ -372,7 +372,12 @@ app.get('/api/goals/:id', async (c) => {
 // Ahmed's asks (#936): open threads and those closed in the last day. Guests never reach it (default-deny above).
 app.get('/api/asks', async (c) => c.json(await callFn('asks_list', { project: opt(c.req.query('project')) ?? null })));
 app.get('/api/huddles/:id', async (c) => {
-  const r = await q.huddle(Number(c.req.param('id')));
+  // #6851: ?before=<line id>&limit=<n> page the thread; the newest 20 by default, at most 200
+  const whole = (k: string) => { const v = c.req.query(k); return v === undefined ? null : /^[1-9]\d{0,15}$/.test(v) ? Number(v) : NaN; };
+  const before = whole('before'), limit = whole('limit');
+  if (Number.isNaN(before) || Number.isNaN(limit))
+    return c.json({ ok: false, error: 'before and limit must each be a positive whole number, e.g. ?before=120&limit=20' }, 400);
+  const r = await q.huddle(Number(c.req.param('id')), before, Math.min(limit ?? 20, 200));
   return r ? c.json(r) : c.json({ ok: false, error: 'not found' }, 404);
 });
 

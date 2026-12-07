@@ -14,7 +14,7 @@ const refusal = (re: RegExp) => (e: any) => { assert.match(String(e.message), re
 const PATTERN = '^(?:direct-claims-reviewer|international-claims-reviewer|ri-claims-reviewer)$';
 const REVIEW = { project: 'demo', recipe: 'review', params: { agent: { min: 1, max: 1, pattern: PATTERN, paths: false } }, db: false };
 
-async function setup(caps: string[] = ['pr', 'review']) {
+async function setup(caps: string[] = ['pr', 'localmerge', 'review']) {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
   await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
@@ -43,14 +43,14 @@ test('a review job needs a pull request and a card of its project, and only an a
 });
 
 test('only a runner that says it runs reviews takes one; queued with none live, it is refused in words', async () => {
-  const { sql, vps, add } = await setup(['pr']);
+  const { sql, vps, add } = await setup(['pr', 'localmerge']);
   await assert.rejects(add(), refusal(/no live runner of demo runs review jobs yet/));
-  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'review'] as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'review'] as any)})`;
   const r = await add();
   // an older runner (no review cap) that still offers a recipe called review never claims it
-  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr'] as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge'] as any)})`;
   assert.equal((await vps`select cb.job_claim('vps', true) as j`)[0].j, null);
-  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'review'] as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'review'] as any)})`;
   assert.equal((await vps`select cb.job_claim('vps', true) as j`)[0].j.id, r.id, 'once it says so, it takes it');
 });
 
