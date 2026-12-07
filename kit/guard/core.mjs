@@ -1263,11 +1263,15 @@ function runnerArg(raw, w, name, piped) {
   const seen = []; // seen[k]: which runners are among the names of words 0 .. k-1
   let s = { shellC: false, cmd: false, herdr: false, rest: false, string: false, watch: false };
   let lead = true, launched = false; // where a command may stand, as isCommandWord reads it, in one pass
-  const textOnly = []; // #6927: word k is only an argument: not where a command stands, and no launcher or runner before it
+  // #6927: an allowlist: the segment's program is echo or printf (its first word; printf with no -v, which stores the text in a
+  // variable), and the word is one of its arguments. Nothing else is taken for text (trap, complete -C, mapfile -C, fc -e,
+  // eval and the launchers all run a word)
+  let head = 0; // past shell words (do echo ..., then printf ...)
+  while (head < name.length && SHELL_KEYWORD.has(name[head])) head++;
+  const printing = (name[head] === 'echo' || name[head] === 'printf') && !w.some((x) => /^-\w*v/.test(x));
   for (const [k, n] of name.entries()) {
     seen.push(s);
     const placed = lead || launched;
-    textOnly.push(!placed && !launched && !s.rest && !s.string && !s.shellC && !s.cmd);
     const bare = raw[k].includes('\\') ? cmdName(w[k]) : n; // bash drops the backslash of w\atch (a Windows path keeps n)
     const runner = STRING_RUNNERS.has(n) || STRING_RUNNERS.has(bare), watch = n === 'watch' || bare === 'watch';
     s = { shellC: s.shellC || SHELL_C.has(n), cmd: s.cmd || n === 'cmd', herdr: s.herdr || n === 'herdr', rest: s.rest || RUNS_REST.has(n),
@@ -1289,8 +1293,8 @@ function runnerArg(raw, w, name, piped) {
     if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && gluedLength(raw[i], w[i]) > 0) || seen[i].watch) return 'shell';
     // " $ " is a backtick substitution (scanCommands). #6927: of one whole double-quoted word, only its substitutions run
     // (echo "$p $h $(head -1 f)" runs head, never $p): scanCommands reads those alone, as a message's are read (#4932)
-    // (only for a word that is text to its command: eval "x $(true); gh pr merge 5", nohup "...", ssh h "..." run the whole word)
-    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return textOnly[i] && /^"(?:\\[\s\S]|[^"\\])*"$/.test(raw[i]) ? SUBSTITUTIONS : true;
+    // (only an echo or printf argument: eval "x $(true); gh pr merge 5", nohup "...", trap "..." EXIT run the whole word)
+    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return printing && i > head && /^"(?:\\[\s\S]|[^"\\])*"$/.test(raw[i]) ? SUBSTITUTIONS : true;
     if (/^["']!/.test(raw[i]) && seen[i].herdr) return true;
     return seen[i].rest;
   };
@@ -4944,6 +4948,14 @@ function fedPayloads(command) {
 }
 // flat: the second reading. It follows the same strings as the first, since after a lost quote count only it sees them.
 // A string it follows gets the second reading only, so the readings never multiply from one level to the next
+// #6927: one command with no ; & | newline or backtick outside quotes, no <, and each > to a plain data file name (.txt .md .log
+// .json .csv). Quoted strings are blanked first (bash quoting: '...' whole, "..." with its escapes). One pass each: linear
+const BLANK_QUOTED = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g;
+const DATA_TARGET = />>?[ \t]*[\w./-]+\.(?:txt|md|log|json|csv)(?=[ \t]|$)/g;
+function onlyWritesText(command) {
+  const bare = command.replace(BLANK_QUOTED, '""');
+  return !/[;&|\n\r<\x60\\]/.test(bare) && !bare.replace(DATA_TARGET, ' ').includes('>');
+}
 function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   if (depth > 8) return FRESH_ENV('commands nested deeper than the guard reads');
   const stripped = stripMessages(String(command ?? ''), depth > 0); // past 0 it is the inside of a followed string
@@ -5017,7 +5029,9 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       let runs = /["'\\]/.test(w[i]) && (/[\s;&|]/.test(u[i]) || u[i].includes('$(')) && runsQuote(i);
       // #6927: with bash known, a double-quoted word whose every $ and backtick is escaped (\$( ), \`at\`) substitutes nothing
       // (PowerShell has no such escape, so only where the hook says bash)
-      if (runs === SUBSTITUTIONS && depth === 0 && walked.bash === true && !/[$\x60]/.test(w[i].slice(1, -1).replace(/\\[\s\S]/g, ''))) runs = false;
+      // and only when the line is one echo/printf whose output goes nowhere or to a data file (> s.sh; bash s.sh would run it)
+      if (runs === SUBSTITUTIONS && depth === 0 && walked.bash === true && !/[$\x60]/.test(w[i].slice(1, -1).replace(/\\[\s\S]/g, ''))
+        && onlyWritesText(String(command ?? ''))) runs = false;
       if (runs) {
         const why = follow(u[i].slice(gluedLength(w[i], u[i])), runs);
         if (why) return why;

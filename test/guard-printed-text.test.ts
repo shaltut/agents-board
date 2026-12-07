@@ -67,6 +67,16 @@ test('a real ssh, at or filled command beside printed text is still refused', ()
     ['echo "x $(true); gh pr merge 5" > s.sh; bash s.sh'],
     ['echo "x $(true); gh pr merge 5" >> ~/.bashrc'],
     ['bash <<< "x $(true); gh pr merge 5"'],
+    // only echo and printf arguments are text: these store a word and run it
+    ['trap "x $(true); gh pr merge 5" EXIT'],
+    ['complete -C "gh pr merge 5 $(true)" x'],
+    ['mapfile -C "gh pr merge 5 $(true)" a'],
+    ['fc -e "gh pr merge 5 $(true)"'],
+    ['declare -x "BASH_ENV=x $(true); gh pr merge 5"'],
+    ['printf -v PROMPT_COMMAND "x $(true); gh pr merge 5"'],
+    // with bash, an escaped substitution is text only on a line that writes nowhere a shell may read it
+    ['echo "\\$(at now <<< y)" > s.sh; bash s.sh', 'bash'],
+    ['echo "\\$(ssh localhost x)" >> ~/.bashrc', 'bash'],
     // a heredoc inside a substitution is code (PR 325)
     ["bash -c \"$(cat <<'EOF'\n`read '$1'`\nEOF\n)\""],
     ["eval \"$(cat <<'EOF'\n`read '$1'`\nEOF\n)\""],
