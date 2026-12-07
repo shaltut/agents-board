@@ -302,11 +302,11 @@ test('cb job log reads from the runner, 403 and a dead runner say why', async ()
     await sql`update cb.jobs set runner = ${evil} where id = 1`;
     await runner`select cb.runner_hello(${evil}, 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
     const dead = (await cba(['job', 'log', '1'])).err;
-    assert.match(dead, /that runner is not answering/); named(dead);
+    assert.match(dead, /that runner is live.*log address.*unreachable/); named(dead);
     await sql`update cb.jobs set runner = 'pc' where id = 1`;
   } finally { srv.close(); }
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
-  assert.match(cb(['job', 'log', '1']).err, /runner on pc is not answering/);
+  assert.match(cb(['job', 'log', '1']).err, /runner on pc is live.*log address.*unreachable.*cb job 1/);
 });
 
 // #4732: cb jobs listed only queued and running jobs, so a seat that lost a job id scanned them one by one
