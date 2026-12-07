@@ -1812,6 +1812,8 @@ function programVariables(command) {
   return vars;
 }
 const RECURSIVE = /^(?:-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive)$/, RECURSIVE_PS = /^-recurse$/i;
+// a whole operand that looks a program up by name; $(git ls-files) or $(git rev-parse ...)/a names files, not the program
+const LOOKUP_SUB = /^(?:\$\(\s*(?:command\s+-v|which|type\s+-[pP]|whereis)\s[^()]*\)|`\s*(?:command\s+-v|which|type\s+-[pP]|whereis)\s[^`]*`)$/;
 function renamedProgram(w, i, vars = new Set()) {
   if (!isCommandWord(w, i)) return null; // apt-get install git gh names packages
   const maker = RENAME_LINKS.has(cmdName(w[i])), install = cmdName(w[i]) === 'install';
@@ -1829,13 +1831,19 @@ function renamedProgram(w, i, vars = new Set()) {
   const names = new Set(), rest = [];
   const copier = /^(?:cp|rsync|ditto|copy|copy-item|cpi)$/.test(cmdName(w[i]));
   if (copier && w.slice(i + 1).some((x) => (/^(?:cp|rsync|ditto)$/.test(cmdName(w[i])) ? RECURSIVE : RECURSIVE_PS).test(x))) return null; // a folder's copy: it keeps its name
+  // cp x src/*: the last operand of a POSIX copy, move or link is the new name, never the program copied
+  const dest = !folder && ops.length > 1 && /^(?:ln|cp|mv|install|rsync|ditto)$/.test(cmdName(w[i])) ? ops.at(-1) : -1;
   for (const k of maker ? ops.filter((o) => !RENAME_LINK_TYPE.test(w[o])) : ops) {
     for (const alt of expandBraces(w[k])) {
       const x = alt, base = cmdName(alt === w[k] ? w.raw?.[k] ?? x : x), bare = cmdName(x); // g\h is gh to bash, C:\t\gh.exe a path
-      if (RENAMABLE.test(base) || RENAMABLE.test(bare)) names.add(RENAMABLE.test(base) ? base : bare);
-      else if (/[$\x60]/.test(x) && (MENTIONS_RENAMABLE.test(x) || [...vars].some((v) => new RegExp(`\\$\\{?${v}\\b`).test(x)))) names.add(x);
+      if (k === dest) { if (!names.has(base)) rest.push(base); } // cp /usr/bin/git /tmp/git keeps the name
+      // the splitter writes $(git ls-files) as $ git ls-files: the word after an unquoted $ is run there, not copied
+      else if ((w.raw?.[k - 1] ?? w[k - 1]) === '$') continue;
+      else if (RENAMABLE.test(base) || RENAMABLE.test(bare)) names.add(RENAMABLE.test(base) ? base : bare);
+      else if (LOOKUP_SUB.test(x) && MENTIONS_RENAMABLE.test(x)) names.add(x); // $(which gh), `command -v gh`
+      else if ([...vars].some((v) => new RegExp(`^\\$\\{?${v}\\}?$`).test(x))) names.add(x); // P=$(which gh); ln -s $P g
       else if (globNamesProgram(bare)) names.add(`glob:${bare}`);
-      else if (!folder || maker) rest.push(base);
+      else if (dest < 0 && (!folder || maker)) rest.push(base);
     }
   }
   if (!names.size) return null;

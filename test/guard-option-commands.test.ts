@@ -91,6 +91,8 @@ test('ln, cp, mv, install, rsync, Copy-Item, New-Item and mklink: git, gh or az 
     'P=$(which gh); ln -s $P g',
     'P=/usr/bin/gh; cp "$P" g',
     'P=$(command -v gh) && ln -s ${P} /tmp/g',
+    'cp "$(command -v gh)" /tmp/g',
+    'cp `which gh` /tmp/g',
   ]) {
     for (const role of ['builder', 'reviewer', 'lead']) {
       const v = sh(c, role);
@@ -155,6 +157,13 @@ test('ordinary man, apt-get, ln, cp, mv and the like stay allowed', () => {
     'if true; then { echo x; }; fi; install -m 644 x /tmp/x || { echo no; }',
     'mv build/{old,new}.js',
     'cp src/{a,b}.ts dst/',
+    // PR 586 review (R1, R2 at 1d2e8607): the last operand is the new name, never the program; a substitution names the
+    // program only as a whole lookup (command -v, which), and git ls-files or rev-parse is no lookup
+    'cp x src/*',
+    'cp x "$(git rev-parse --show-toplevel)/src/a.ts"',
+    'cp x "$(cd sub && git rev-parse --show-toplevel)/src/a.ts"',
+    'cp $(git ls-files) /tmp/out/',
+    'cp $(git ls-files) out',
   ]) {
     assert.equal(sh(c).allow, true, `${c}: ${sh(c).reason}`);
   }
