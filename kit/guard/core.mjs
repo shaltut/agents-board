@@ -3853,7 +3853,9 @@ const SEAT_VAR = /^CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)$/i;
 const SEAT_VAR_NAMED = /(?<![\w$]|\$\{|\$env:|\$\{env:)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)/i;
 // an assignment: CB_ROLE=, CB_ROLE+=, export/set CB_ROLE=, $env:CB_ROLE =, process.env.CB_ROLE=, os.environ['CB_ROLE'] =
 // #4669 [6]: PowerShell's braced ${env:CB_ROLE} = ... too (a closing brace before the =)
-const SEAT_VAR_SET = /(?<![\w$]|\$\{)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)["'`]?[\]}]?[ \t]*\+?\\?=(?!=)/i;
+const SEAT_VAR_SET = /(?<![\w$]|\$\{)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)["'`]?[\]}]?(?:\[[^\n]{0,400}?\])?[ \t]*\+?\\?=(?!=)/i;
+// #6962: the (?:\[...\])? above is an array subscript, CB_ROLE[0]=lead: an assignment of an element, and bash exports no arrays, so a child of that
+// shell has no CB_ROLE at all. It is read to 400 characters, so a long run of CB_ROLE[ costs a bounded look each.
 // #4669: for CB_ROLE in ... (or select) assigns it on each pass
 const SEAT_VAR_FOR = /(?<![\w.$:\\/-])(?:for|select)[ \t]+CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)/i;
 // #4669 [5]: eval, declare and the like assigning through a name they are given ($x=, ${x}=): a name the guard cannot read
