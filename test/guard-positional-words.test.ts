@@ -79,7 +79,7 @@ test('#5132: out of room, more ways to carry a word, and any glued substitution'
   ];
   const allowed = [
     'echo foo$(date)bar', 'ls $(pwd)/dist', 'echo $' + '{HOME}/x', `bash -c 'a=$1; ls "$a"' x dist`, `bash -c 'select a in x y; do echo $a; break; done'`,
-    'export A$(date)B=1', `bash -c 'echo "$1"' x ok`,
+    `bash -c 'echo "$1"' x ok`,
   ];
   for (const role of ['builder', 'lead']) {
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 120)}`),

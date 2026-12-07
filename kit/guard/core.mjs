@@ -3860,6 +3860,9 @@ const NAME_ASSIGNER = /(?<![\w.$:\\/-])(?:eval|declare|typeset|export|local|read
 const ASSIGN_THROUGH = /\$\{?[A-Za-z_]\w*\}?\+?=(?!=)/;
 const EVAL_WORD = /(?<![\w.$:\\/-])eval(?![\w-])/i;
 const THROUGH_WORD = /^\$\{?[A-Za-z_]\w*\}?\+?=(?!=)/;
+// #6957: a word whose name part, before its first =, holds a $, a backtick or a brace: the shell builds the name
+// (export ${R}_ROLE=lead, CB_RO$X=, {CB_ROLE,X}=), so the guard cannot read it
+const builtName = (word) => { const eq = word.indexOf('='); return eq > 0 && /[$`{]/.test(word.slice(0, eq)); };
 const ASSIGN_WORD = /(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\])+/g;
 // PR 116 review I1: the $x= must belong to the assigner, in its own statement: eval runs its words as code, so a $x=
 // anywhere in them counts; declare, export and the rest assign only a word that starts with it. An export earlier in
@@ -3897,6 +3900,9 @@ function hiddenNameref(raw) {
   return false;
 }
 function assignsThrough(raw) {
+  // #6957: a setter inside single quotes is text unless the command runs code (echo 'export C`true`B_ROLE=lead'); the
+  // older $x= rule still reads it there
+  const single = SEAT_RUNS_CODE.test(raw) ? null : raw.replace(QUOTED_OR_ESCAPED, (q) => q[0] === "'" ? ' '.repeat(q.length) : q);
   let end = 0;
   for (const m of raw.matchAll(NAME_ASSIGNERS)) {
     if (m.index < end) continue;
@@ -3904,9 +3910,10 @@ function assignsThrough(raw) {
     STATEMENT.exec(raw);
     end = Math.max(STATEMENT.lastIndex, m.index + m[0].length);
     const span = raw.slice(m.index, end);
+    const live = !single || single[m.index] !== ' ';
     const e = EVAL_WORD.exec(span);
     if (e && ASSIGN_THROUGH.test(span.slice(e.index))) return true;
-    if ((span.slice(m[0].length).match(ASSIGN_WORD) ?? []).some((w) => THROUGH_WORD.test(unquote(w)))) return true;
+    if ((span.slice(m[0].length).match(ASSIGN_WORD) ?? []).some((w) => THROUGH_WORD.test(unquote(w)) || (live && builtName(unquote(w))))) return true;
   }
   return false;
 }
@@ -3927,7 +3934,8 @@ const SEAT_RUNS_CODE = new RegExp(String.raw`${INTERPRETER.source}|(?<![\w.\\/-]
 // #4669 [1]: words are read with their quotes off, as env receives them (env -S'-i' is env -S-i; env C'B'_ROLE= sets
 // CB_ROLE), and a -S/--split-string value's words are more options for env (at most 64 words are added)
 function envChangesSeat(seg) {
-  const w = (seg.match(WORD) ?? []).map(unquote);
+  // #6957: WORD splits at braces, so a ${...} becomes a plain $v first: env ${R}_ROLE=lead stays one word
+  const w = (seg.replace(/\$\{[^{}]*\}/g, () => '$v').match(WORD) ?? []).map(unquote);
   let added = 0;
   for (let i = 0; i < w.length; i++) {
     // #5116: a backtick glued before it opens a substitution (x=`env -i claude`)
@@ -3949,6 +3957,7 @@ function envChangesSeat(seg) {
       }
       if (x === '-' || ENV_LONG_IGNORE.test(x) || /^-[a-zA-Z0-9]*i/.test(x)) return true;
       if (/^[A-Za-z_]\w*\+?=/.test(x) && SEAT_VAR.test(x.slice(0, x.search(/\+?=/)))) return true;
+      if (builtName(x)) return true; // #6957: env ${R}_ROLE=lead sets the name the expansion builds
       let name = null;
       if (ENV_UNSET_EQ.test(x)) name = x.includes('=') ? x.slice(x.indexOf('=') + 1) : w[++j] ?? '';
       else if (/^-[a-zA-Z0-9]*u/.test(x)) name = x.slice(x.indexOf('u') + 1) || (w[++j] ?? '');
