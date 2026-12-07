@@ -3,7 +3,7 @@ import { freshDb, TEST_URL } from './helpers.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -32,6 +32,8 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
   const log = () => existsSync(logFile) ? readFileSync(logFile, 'utf8') : '';
   const calls = () => existsSync(callsFile) ? readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
   const faults = () => sql`select summary from cb.events where kind = 'message' and data->>'to' = 'Lead@testbox' order by id`;
+  // the fault log's own line (CB_FAULTS_HOME below): one per rejected candidate, as the board is told once
+  const faultLines = () => { const d = join(dir, 'faults'); return existsSync(d) ? readdirSync(d).flatMap((n) => readFileSync(join(d, n), 'utf8').split(/\r?\n/)).filter((l) => l.includes('RELAY_CODE_REJECTED')) : []; };
   let child: ReturnType<typeof spawn> | undefined;
   try {
     await sql`select cb.ensure_project('demo')`;
@@ -58,6 +60,7 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
     await wait(5000); // repeated watchdog ticks must not tell the board again for this candidate
     assert.equal((await faults()).length, 1);
     assert.equal(child.exitCode, null);
+    assert.equal(faultLines().length, 1, 'one fault line for the rejected candidate');
     assert.equal(existsSync(relaunched), false, 'the rejected candidate never replaces the running relay');
     assert.match(log(), /(?:preflight|code|reload).*(?:reject|fail|not restarting)/i);
     // The candidate sees only the smoke child's synthetic board. Require a bounded heap there; the running
