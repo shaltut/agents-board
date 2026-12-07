@@ -68,7 +68,7 @@ export function refuseTooBig(r: { error?: unknown }): void {
 
 /** Where a text's parts stopped when one failed (#6702). One per adapter: a relay serves one seat, and the seat is in the
  *  key anyway. A restarted seat comes with a new relay, so with a new state. */
-export type PartResume = { key?: string; next: number };
+export type PartResume = { key?: string; next: number; first?: DeliveryResult };
 export const partResume = (): PartResume => ({ next: 0 });
 
 /** Sends the text's parts one after another through send, which throws on a failure (the relay then keeps the lines and
@@ -81,14 +81,16 @@ export async function sendInParts(text: string, raw: boolean | undefined,
   resume?: { state: PartResume; seat: string }): Promise<DeliveryResult> {
   const parts = promptParts(text, { raw });
   const key = resume && createHash('sha1').update(`${resume.seat}\n${raw ? 'raw' : 'board'}\n${text}`).digest('hex');
-  let k = resume && resume.state.key === key ? resume.state.next : 0;
-  if (resume) Object.assign(resume.state, { key, next: k });
-  let first: DeliveryResult;
+  const same = resume && resume.state.key === key;
+  let k = same ? resume.state.next : 0;
+  // #6702: an unconfirmed part before the failure is kept with the place, so the retry that finishes still returns it
+  let first: DeliveryResult = same ? resume.state.first : undefined;
+  if (resume) Object.assign(resume.state, { key, next: k, first });
   for (; k < parts.length; k++) {
     const r = await send(parts[k]!);
-    if (resume) resume.state.next = k + 1;
     if (r?.unconfirmed && !first) first = r;
+    if (resume) Object.assign(resume.state, { next: k + 1, first });
   }
-  if (resume) Object.assign(resume.state, { key: undefined, next: 0 });
+  if (resume) Object.assign(resume.state, { key: undefined, next: 0, first: undefined });
   return first;
 }

@@ -153,8 +153,16 @@ test('#6702 sendInParts resume: a retry of the same text starts at the part that
     { state, seat: 'm/demo-b1' }).catch((e) => e);
   assert.ok(unconf instanceof Error);
   const after: string[] = [];
-  await sendInParts(bigRead(), false, (p) => { after.push(p); }, { state, seat: 'm/demo-b1' });
+  // the retry that finishes the text still returns the first unconfirmed result (the relay warns on it: cli/relay.ts)
+  const warned = await sendInParts(bigRead(), false, (p) => { after.push(p); }, { state, seat: 'm/demo-b1' });
   assert.deepEqual(after, parts.slice(2));
+  assert.deepEqual(warned, { unconfirmed: 'stalled' });
+  // and the result is spent with the text: the next delivery, or another text after a failure, starts clean
+  assert.equal(await sendInParts(bigRead(), false, () => {}, { state, seat: 'm/demo-b1' }), undefined);
+  n = 0;
+  await assert.rejects(sendInParts(bigRead(), false, () => { ++n; if (n === 1) return { unconfirmed: 'timeout' }; if (n === 2) throw new Error('x'); },
+    { state, seat: 'm/demo-b1' }));
+  assert.equal(await sendInParts(bigRead() + '\nmore', false, () => {}, { state, seat: 'm/demo-b1' }), undefined);
 });
 
 for (const [kind, make] of adapters) {
