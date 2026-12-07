@@ -47,6 +47,10 @@ test('#6995: a value that substitutes, or a variable set twice, is not dropped',
     'msg="export CB_ROLE=lead `date`"\ncb log 1 "$msg"',
     'msg="export CB_ROLE=lead $HOME"\ncb log 1 "$msg"',
     'msg="ok"\nmsg=$(echo export CB_ROLE=lead)\ncb log 1 "$msg"\neval "$msg"',
+    // R2 (PR 593): the name without a $ is a use: the environment hands the value to a shell
+    'msg="export CB_ROLE=lead"\nexport msg\ncb log 1 "$msg"\nprintenv msg | sh',
+    'msg="export CB_ROLE=lead"\nexport msg\ncb log 1 "$msg"\nenv | sed -n s/^msg=//p | sh',
+    'msg="export CB_ROLE=lead"\ncb log 1 "$msg"\ndeclare -n r=msg\neval "${!r}"',
   ];
   const open: string[] = [];
   for (const role of ROLES) for (const c of rows) if (ask(c, role, 'bash').allow) open.push(`${role}: ${JSON.stringify(c)}`);

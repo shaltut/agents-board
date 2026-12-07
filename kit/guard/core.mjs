@@ -9526,7 +9526,8 @@ function noteVarData(rest, name) {
     // what is left after the quoted words are blanked must hold no quote, $, backtick, backslash, pipe, chain, redirect or group
     if (/["'$\x60\\|&;<>()]/.test(line.replace(/"[^"$\x60\\]*"|'[^']*'/g, ''))) return false;
   }
-  return n > 0;
+  // R2 (PR 593): the name without a $ is a use too (export msg; printenv msg | sh, env | sed | sh, declare -n r=msg, ${!r}): any such word keeps the value read as code
+  return n > 0 && !new RegExp(String.raw`(?<![\w$])(?<!\$\{)${name}(?!\w)`).test(rest);
 }
 function dropNoteVars(cmd) {
   if (cmd.length > 200000 || !cmd.includes('="')) return cmd;
