@@ -3436,6 +3436,11 @@ begin
        and not (t.stage is not null and cb._pipeline(t.project))
        -- #6739: cb._reviewed_ids once, not cb._has_reviewer per card (a scan of the project's cards each: 4 of tick's 6 s)
        and not cb._is_review(t.labels, t.title) and t.id not in (select i.id from cb._reviewed_ids(p) i(id))
+       -- #6415: a reviewer seat's note "GO ... at <sha>" or "NO-GO ... at <sha>" since the card last moved into review covers it
+       -- (a squad that routes reviews by its review lead has no reviewer task). The word is upper case (GO, not "go on"), the sha 7-40 hex
+       and not exists (select 1 from cb.events v where v.task_id = t.id and v.kind = 'note'
+             and v.summary ~ '\mGO\M[^\n]{0,80}\mat [0-9a-f]{7,40}\M' and cb._can(v.actor, 'review')
+             and v.id > coalesce((select max(m.id) from cb.events m where m.task_id = t.id and m.kind = 'moved' and m.data ->> 'to' = 'review'), 0))
        -- held by Ahmed, a user or a lead, "review" means waiting on a person, not on a code review. Any lead (cb._role, as
        -- misheld below, #3746 C10): a lead holds cards of the projects it led before it was bound to another one. "is
        -- distinct from": cb._role is null for a worker with no role, and that row must stay
