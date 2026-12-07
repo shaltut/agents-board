@@ -9180,8 +9180,15 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     }
     return e;
   };
+  // a heredoc's body is the text it feeds, not the line's commands (python - <<'E' with ${a} in it): the rules for heredocs
+  // fed to a shell read it. 1 at each place in a body
+  const inBody = new Uint8Array(t.length + 1);
+  if (bash && t.includes('<<')) {
+    const marked = replaceHeredocs(t, (all, line) => line + all.slice(line.length).replace(/[^\n]/g, '\u0000'));
+    if (marked.length === t.length) for (let i = 0; i < t.length; i++) if (marked[i] === '\u0000') inBody[i] = 1;
+  }
   for (const m of unmasked.matchAll(SH_SHELL)) {
-    if (!atCommand(unmasked, m.index)) continue; // (sh as an argument runs nothing)
+    if (inBody[m.index] || !atCommand(unmasked, m.index)) continue; // (sh as an argument runs nothing)
     carriers.push([m.index, m.index + m[0].length]);
     let p = m.index - 1;
     while (p >= 0 && (unmasked[p] === ' ' || unmasked[p] === '\t')) p--;
@@ -9206,14 +9213,15 @@ function psCodeStrings(text, freshShell = false, bash = true) {
       if (/^-[A-Za-z]*c[A-Za-z]*$/.test(w)) { // -c, -lc, -ec: the next word is the code
         let c = e;
         while (c < end && (t[c] === ' ' || t[c] === '\t')) c++;
-        refsIn(c, wordAt(c));
+        // (a single-quoted code word is literal: its variables are the new shell's own, and the -c rules read its text)
+        if (t[c] !== "'" && !(t[c] === '$' && t[c + 1] === "'")) refsIn(c, wordAt(c));
         break;
       }
       k = e;
     }
   }
   for (const m of unmasked.matchAll(SH_SOURCE)) { // source <(echo "$s"), . <(printf ...)
-    if (!atCommand(unmasked, m.index)) continue;
+    if (inBody[m.index] || !atCommand(unmasked, m.index)) continue;
     const open = m.index + m[0].length;
     carriers.push([m.index, open]);
     const close = groupEnd(t, open + 2), inner = t.slice(open + 2, close < 0 ? stmtEnd(open) : close - 1);
@@ -9250,11 +9258,14 @@ function psCodeStrings(text, freshShell = false, bash = true) {
       if (v) ref = [i, i + v[0].length, psKey(v[1] ?? v[2])];
     }
     if (!ref) continue;
+    // ($env:X, $_ and a body's text are PowerShell's scope and pipeline item, and a heredoc's data)
+    if (inBody[i] || ref[2] === '_' || t[ref[1]] === ':') { i = ref[1] - 1; continue; }
     // (a name the line sets PowerShell's way ($s = .., & $s) is PowerShell's, read by the carriers above)
     if (carried.has(i) || assigns.get(ref[2])) { i = ref[1] - 1; continue; }
     if (atCommand(unmasked, i)) { carriers.push([i, ref[1]]); refs.push([...ref, 'cmd']); }
     // an unquoted argument splits into words too (--title $t with t='x --status completed' adds a flag): a text set in the line goes in
-    else if (end === undefined && !carried.has(i) && typeof vars.get(ref[2]) === 'string') { args++; refs.push([...ref, 'arg']); }
+    // (one word without blanks splits into itself: left as typed, as before)
+    else if (end === undefined && !carried.has(i) && /[ \t]/.test(vars.get(ref[2]) ?? '')) { args++; refs.push([...ref, 'arg']); }
     i = ref[1] - 1;
   }
   if (!carriers.length && !progs.length && !args) return null;
