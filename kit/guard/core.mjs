@@ -629,10 +629,10 @@ function readTo(bash, docs, cursor, at) {
   bash.read(at);
 }
 // #6994: a dump of the environment or of the variables holds a stored output without naming it ($x): env | sh, declare -p x cut at
-// its quotes and run. Where each one stands is read once; a dump after the assignment is a use (fail closed: env | grep PATH too)
-const DUMP_END = '(?=[ \\t]*(?:$|[;&|)<>\\n`]))';
-const VARIABLE_DUMP = new RegExp(
-  `(?:^|[;&|(\\n\x60]|\\$\\()[ \\t]*(?:[^\\s;&|()]*/)?(?:printenv\\b|(?:(?:env|export)(?:[ \\t]+-\\w+)*|set)${DUMP_END}|(?:declare|typeset|readonly|local)[ \\t]+-[a-zA-Z]*[px]|compgen[ \\t]+-[a-zA-Z]*[ve])|/environ\\b`, 'gm');
+// its quotes and run. Only the last dump word is read, once. Any such word after the assignment is a use, wherever it stands (after
+// a wrapper, an assignment, a -c; bare or with options): the guard fails closed wide here, as only a stored message output
+// followed by one of these words reaches it (PR 592 review: env --null, command env, ENV=1 env, bare declare, sh -c env)
+const VARIABLE_DUMP = /(?<![\w$.-])(?:env|printenv|export|set|declare|typeset|readonly|local|compgen)(?![\w.-])|\/environ\b/g;
 function lastDump(text) {
   let at = -1;
   for (const m of text.matchAll(VARIABLE_DUMP)) at = m.index;
