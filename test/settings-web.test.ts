@@ -6,7 +6,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ADDITION_CAP, SESSION_NAME, additionState, askFirstLabel, askFirstOf, askFirstOk, askFirstUnknown, askFirstValue, handEdited, seedChanges,
-  CLAUDE_MODELS, OWNER_ONLY_MESSAGE, ROLES, ROLE_TEXT_CAP, RX, STALE_PREFIX, agentLabel, checkSquad, diffSquads, historyLines,
+  CLAUDE_MODELS, OWNER_ONLY_MESSAGE, ROLE_TEXT_CAP, libraryRoles, RX, STALE_PREFIX, agentLabel, checkSquad, diffSquads, historyLines,
   joinedModels, modelLabel, modelProblem, pathOk, roleLabel, roleTextLabel, roleTextState, saveError, seatNote, setCount, setRoleOn, summarizeSquad, toDocument,
   actorLabel, charCount, restoredHerdr, seatName, setSupervise,
   type Seat, type Squad, type SquadPage,
@@ -189,6 +189,7 @@ test('the role text counter counts what role_text_set stores, against its 8000 c
 test('no stored codes on screen: role, agent and model names, the squad summary, history and seat notes', () => {
   // stored values that are not English words (lead, owner and the rest are, in lower case: "the lead", "Area owner")
   const codes = /\b(qa|claude|codex|opencode|opencode2|agy|opus|sonnet|haiku|fable|_common|null|undefined|true|false|NaN)\b|[{}"]|\b[a-z]+:\d/;
+  const ROLES = libraryRoles().map((x) => x.name); // no library set: the seven built-ins (#6922)
   for (const r of ROLES) { assert.doesNotMatch(roleLabel(r), codes, r); assert.match(roleLabel(r), /^[A-Z]/, r); assert.notEqual(roleLabel(r), r); }
   for (const r of ['_common', ...ROLES]) assert.doesNotMatch(roleTextLabel(r), codes, r);
   for (const a of opts.agents) assert.doesNotMatch(agentLabel(a.agent), codes, a.agent);

@@ -9,10 +9,11 @@ import { ProjectDot } from '@/components/Chips'
 import { ProjectsList } from '@/components/projects/ProjectsList'
 import { StatePill } from '@/components/projects/StatePill'
 import {
-  ROLES, checkSquad, diffSquads, isMulti, plural, saveError, seatCount, setSupervise, toDocument, type Squad, type SquadOptions, type SquadPage,
+  checkSquad, squadRoles, diffSquads, isMulti, plural, saveError, seatCount, setSupervise, toDocument, type Squad, type SquadPage,
 } from '@/lib/squad'
 import { NativeSelect, Notice, Section } from '@/components/settings/bits'
 import { SquadTable } from '@/components/settings/SquadTable'
+import { useSquadOptions } from '@/components/settings/RoleLibrary'
 import { Areas, Machines, Repos } from '@/components/settings/Machines'
 import { SquadHistory } from '@/components/settings/SquadHistory'
 import { ProjectRoleText } from '@/components/settings/ProjectRoleText'
@@ -29,7 +30,6 @@ export function Settings({ route }: { route: Route }) {
 
 const useSquadPage = (project: string) =>
   useQuery({ queryKey: ['squad-page', project], refetchInterval: 30_000, queryFn: () => rpc<SquadPage>('squad_page', { project }) })
-const useSquadOptions = () => useQuery({ queryKey: ['squad-options'], queryFn: () => rpc<SquadOptions>('squad_options', {}) })
 
 type Tab = 'squad' | 'switches' | 'supervisor' | 'role-text' | 'github' | 'history'
 const TABS: readonly [Tab, string][] = [['squad', 'Squad'], ['switches', 'Switches'], ['supervisor', 'Supervisor'], ['role-text', 'Role text'], ['github', 'GitHub'], ['history', 'History']]
@@ -99,11 +99,11 @@ function ProjectSettings({ project }: { project: string }) {
     } finally { setBusy(false) }
   }
 
-  const macSeats = squad ? ROLES.reduce((n, r) => n + (squad.machines[squad.roles[r]?.machine ?? '']?.herdr === 'macbook' ? seatCount(squad, r) : 0), 0) : 0
+  const macSeats = squad ? squadRoles(squad).reduce((n, r) => n + (squad.machines[squad.roles[r]?.machine ?? '']?.herdr === 'macbook' ? seatCount(squad, r) : 0), 0) : 0
   const staleText = saveState?.kind === 'stale' ? saveState.text
     : movedOn ? `Someone saved this squad while you were editing (it is now version ${data.version}, your copy is version ${draft!.base}).` : null
   const running = data.seats.filter((s) => s.role).length
-  const wanted = data.squad ? ROLES.reduce((n, r) => n + seatCount(data.squad!, r), 0) : 0
+  const wanted = data.squad ? squadRoles(data.squad).reduce((n, r) => n + seatCount(data.squad!, r), 0) : 0
   const badTabs = new Set<Tab>(problems.length ? ['squad'] : [])
 
   return (
