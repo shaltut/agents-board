@@ -108,13 +108,8 @@ const MERGES = [
   'sal m cb; m merge-green x --go',
   'nal m cb; m merge-green x --go',
   'Set-Alias -Value cb -Name m; m merge-green x --go',
-  'Set-Alias -Name m -Value (Get-Command cb).Source; m merge-green x --go',
-  'Set-Item alias:m cb; m merge-green x --go',
-  'New-Item -Path alias:m -Value cb; m merge-green x --go',
   // R2 round 4 at 619ab190: bash's command hash and its alias arrays; an alias file the guard cannot read
   'hash -p /usr/local/bin/cb m; m merge-green x --go',
-  'BASH_CMDS[m]=/usr/local/bin/cb; m merge-green x --go',
-  'BASH_ALIASES[m]=cb; m merge-green x --go',
   'Import-Alias a.csv; m merge-green x --go',
   'ipal a.csv; m @a',
   'cd x; (cb merge-green x --go)', // a subshell is still read, now that a ( starting a word is a grouping
@@ -144,6 +139,17 @@ test('a cb merge-green --go that changes CB_ROLE on its way is refused for all 7
 
 test('the lead may merge on green', () => {
   for (const c of MERGES) assert.equal(run('lead', c).allow, true, c);
+});
+
+test('a merge keeps the existing refusal for computed alias targets and alias-table writes, including for the lead', () => {
+  for (const setup of ['Set-Alias -Name m -Value (Get-Command cb).Source', 'Set-Item alias:m cb',
+    'New-Item -Path alias:m -Value cb', 'BASH_CMDS[m]=/usr/local/bin/cb', 'BASH_ALIASES[m]=cb']) {
+    for (const role of [...NOT_LEAD, 'lead']) {
+      const refusal = run(role, setup);
+      assert.equal(refusal.allow, false, setup);
+      assert.deepEqual(run(role, setup + '; m merge-green x --go'), refusal, role + ': ' + setup);
+    }
+  }
 });
 
 test('a dry run (no --go), and text that only names the command, stay allowed for every role', () => {
