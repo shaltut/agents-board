@@ -3419,7 +3419,8 @@ begin
         'stage', case when cb._pipeline(t.project) then t.stage end, 'finish', case when cb._pipeline(t.project) and t.stage is not null then cb._finish_line(t) end,
         'review', cb._is_review(t.labels, t.title),
         'reviewed', case when t.status = 'done' and not cb._is_review(t.labels, t.title) then rd.id is not null end,
-        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO', 'verdict', case when nw.newest then v.summary end, 'verdict_by', v.actor)
+        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO' and v.summary !~* 'withdr[ae]w', 'verdict', case when nw.newest then v.summary end,
+        'verdict_by', v.actor, 'verdict_at', v.at)
         order by t.id)
       from cb.tasks t
       -- the newest finished review of each PR link, by done_at to the millisecond (a tie keeps every tied one)
@@ -3429,7 +3430,7 @@ begin
                     and x.status = 'done' and cb._is_review(x.labels, x.title)
                     and x.updated_at > now() - interval '7 days') nw on nw.id = t.id
       left join (select i.id from cb._reviewed_ids(p) i(id)) rd on rd.id = t.id
-      left join lateral (select e.summary, e.actor from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
+      left join lateral (select e.summary, e.actor, e.at from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
                           order by e.id desc limit 1) v on true
      where (p is null or t.project = p) and not off and cb._live(t.project) and cb._pr_no(t.links) is not null
        and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')
@@ -3439,11 +3440,7 @@ begin
         'actor', v.actor, 'task_id', v.task_id, 'at', v.at, 'withdrawn_at', v.withdrawn_at) order by v.id)
       -- withdrawn rows too: a PR whose rows are all withdrawn stays on the rows path (STUCK), never back on review-card notes
       from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days'
-       and (done_prs is null or v.repo || '#' || v.pr <> all(done_prs))), '[]'),
-    -- #6671 (rv462): who built each of those PRs, so a review card held by one of them is not taken for a review
-    'pr_builders', coalesce((select jsonb_agg(jsonb_build_object('repo', d.repo, 'pr', d.pr, 'builders', cb._pr_builders(d.repo, d.pr, d.project, null)))
-      from (select distinct v.repo, v.pr, v.project from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days'
-              and (done_prs is null or v.repo || '#' || v.pr <> all(done_prs))) d), '[]'));
+       and (done_prs is null or v.repo || '#' || v.pr <> all(done_prs))), '[]'));
 end $$;
 
 -- ---------------------------------------------------------------- epics and blockers (#341)
@@ -10074,6 +10071,13 @@ create function cb._pr_builders(repo text, pr int, proj text, card bigint) retur
      where cb._is_pr_link(pb.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
         or (pb.pr = '' and exists (select 1 from cb.task_parts p where p.task_id = pb.task_id and p.repo = pb.repo
                                     and cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)))) x
+$$;
+
+-- #6671 (rv462, rv460): the builders of one PR, asked by cb tick only for a PR it is stuck on (cb.tick itself calls cb._pr_builders for none:
+-- at 10k cards it cost about 0.1 s a PR). project: the PR link's bare #N is read in it.
+drop function if exists cb.pr_builders cascade;
+create function cb.pr_builders(repo text, pr int, project text default null) returns text[] language sql stable as $$
+  select coalesce(cb._pr_builders(lower(trim($1)), $2, $3, null), '{}')
 $$;
 
 -- Record a verdict. The actor is a seat of the verdict's project

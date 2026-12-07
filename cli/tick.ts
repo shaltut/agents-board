@@ -160,8 +160,6 @@ export async function tick(project: string, actor: string) {
   const rowPrs = [...verdicts];
   const byRows = new Set(rowPrs.map(([k]) => k));
   const rowsDecide = (t: any) => !!t.ref && byRows.has(vKey(t.ref.repo, t.ref.n));
-  const builders = new Map<string, string[]>();
-  for (const x of b.pr_builders ?? []) builders.set(vKey(x.repo, x.pr), [...(builders.get(vKey(x.repo, x.pr)) ?? []), ...(x.builders ?? [])]);
 
   // Ready to merge (board side): per PR, the latest finished review decides; skipped while another review of it is open.
   const byPr = new Map<string, any[]>();
@@ -224,17 +222,21 @@ export async function tick(project: string, actor: string) {
     // (recorded or withdrawn) with its GO note at the head counts nothing here (rows decide), so its reviewer is asked for
     // the row. An older note never revives a withdrawn GO.
     // rv462: a review card held by one of the PR's builders stands for no review, and a GO note counts only when the
-    // card's holder wrote it (anyone can log any card; the holder may have changed since)
-    const built = new Set<string>(builders.get(k) ?? []);
-    const reviews = prs.filter((t: any) => t.review && t.ref && vKey(t.ref.repo, t.ref.n) === k && !(t.assignee && built.has(t.assignee)));
-    const byBuilder = prs.filter((t: any) => t.review && t.ref && vKey(t.ref.repo, t.ref.n) === k && !['done', 'cancelled'].includes(t.status)
+    // card's holder wrote it (anyone can log any card; the holder may have changed since). The note's own time must follow the last
+    // row, recorded or withdrawn (a card finished later does not date an older note); a seat that withdrew its GO at this head is not asked for it again
+    // The builders are asked for only when a review is suggested (cb.pr_builders): the few stuck PRs, not every PR with rows.
+    const reviews = (built: Set<string>) => prs.filter((t: any) => t.review && t.ref && vKey(t.ref.repo, t.ref.n) === k && !(t.assignee && built.has(t.assignee)));
+    const byBuilderOf = (built: Set<string>) => prs.filter((t: any) => t.review && t.ref && vKey(t.ref.repo, t.ref.n) === k && !['done', 'cancelled'].includes(t.status)
       && t.assignee && built.has(t.assignee)).pop();
-    const openRv = reviews.filter((t: any) => !['done', 'cancelled'].includes(t.status)).pop();
     const lastRow = Math.max(...vs.map((v) => Math.max(+new Date(v.at), v.withdrawn_at ? +new Date(v.withdrawn_at) : 0)));
-    const noted = reviews.filter((t: any) => t.status === 'done' && t.go && t.assignee && t.verdict_by === t.assignee && +new Date(t.done_at) > lastRow
+    const notedOf = (rs: any[]) => rs.filter((t: any) => t.status === 'done' && t.go && t.assignee && t.verdict_by === t.assignee && +new Date(t.verdict_at ?? t.done_at) > lastRow
+      && !vs.some((v) => v.kind === 'GO' && v.withdrawn_at && v.sha === pr.head && v.actor === t.assignee)
       && /^[0-9a-f]{7,40}$/.test(String(t.commit ?? '').toLowerCase()) && pr.head.startsWith(String(t.commit).toLowerCase()))
       .sort((x: any, y: any) => +new Date(x.done_at) - +new Date(y.done_at)).pop();
-    const review = (text: string, cmd: string) => {
+    const review = async (text: string, cmd: string) => {
+      // a board without cb.pr_builders (older) answers nothing: no builder is known, as before this check
+      const built = new Set<string>(await call('pr_builders', { repo, pr: Number(n), project }).catch(() => []) as string[]);
+      const rs = reviews(built), byBuilder = byBuilderOf(built), openRv = rs.filter((t: any) => !['done', 'cancelled'].includes(t.status)).pop(), noted = notedOf(rs);
       if (openRv) add('stuck', actor, `${text}; review #${openRv.id} is open (${openRv.assignee ?? 'unassigned'})`, null);
       else if (noted) add('stuck', noted.assignee, `#${n} review #${noted.id} GO@${noted.commit} by ${noted.assignee} = head is a note, not a verdict row`,
         `cb tell ${q(noted.assignee)} ${q(`#${n}: if you gave GO at ${short(pr.head)}, record it: cb verdict GO ${url} --sha ${pr.head} -t ${noted.id}`)}`);
@@ -255,17 +257,17 @@ export async function tick(project: string, actor: string) {
     if (!go) {
       const old = nogos[nogos.length - 1], gone = vs.filter((v) => v.kind === 'GO' && v.withdrawn_at).pop();
       if (!gos.length && old) {
-        review(`#${n} NO-GO@${short(old.sha)} by ${old.actor} at an old sha, HEAD MOVED to ${short(pr.head)}`,
+        await review(`#${n} NO-GO@${short(old.sha)} by ${old.actor} at an old sha, HEAD MOVED to ${short(pr.head)}`,
           `cb add ${P} ${q(`Delta review #${n} ${short(old.sha)}..${short(pr.head)}`)} -s next -l review ${prLink}`);
         continue;
       }
       if (!gos.length) {
-        review(gone ? `#${n} GO withdrawn (verdict #${gone.id} by ${gone.actor}), needs review` : `#${n} has verdict rows but no GO, needs review`,
+        await review(gone ? `#${n} GO withdrawn (verdict #${gone.id} by ${gone.actor}), needs review` : `#${n} has verdict rows but no GO, needs review`,
           `cb add ${P} ${q(`Review #${n}${gone ? ' (GO withdrawn)' : ''}`)} -s next -l review ${prLink}`);
         continue;
       }
       const last = gos[gos.length - 1];
-      review(`#${n} GO@${short(last.sha)} by ${last.actor}, HEAD MOVED to ${short(pr.head)}`,
+      await review(`#${n} GO@${short(last.sha)} by ${last.actor}, HEAD MOVED to ${short(pr.head)}`,
         `cb add ${P} ${q(`Delta review #${n} ${short(last.sha)}..${short(pr.head)}`)} -s next -l review ${prLink}`);
       continue;
     }

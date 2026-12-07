@@ -367,6 +367,34 @@ test('#6671: after a push, an open delta review is named instead of another cb a
   assert.match(tick().out, /READY TO MERGE\n\s+#12 GO@bbbbbbbbbb = head \(verdict by R2@m\)/);
 });
 
+// rv462 round 2: a GO note counts by the time of the note, and a withdrawn row is never asked for again
+test('#6671 rv462: an old GO note does not ask for a row the reviewer withdrew; a "GO withdrawn" finish is no GO', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  await add(sql, 'GO', 'R1@m', { task: card });
+  const tick = () => runCb(['tick', 'demo'], { CB_ACTOR: 'orch@test', ...fakeGh({ 12: open(B) }) });
+  const review = async (title: string) => {
+    const [{ id }] = await sql`select cb.task_add(project => 'demo', title => ${title}, status => 'in_progress', labels => '["review"]',
+      assignee => 'R2@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R2@m') as id`;
+    return Number(id);
+  };
+  // 1. a GO note, then the row, then the row withdrawn, then the card finished with words that are no GO: the old note must not revive it
+  const rv = await review('Delta review #12 aaaaaaaaaa..bbbbbbbbbb');
+  await sql`select cb.log('demo', 'GO at bbbbbbb', ${String(rv)}, '{}', 'R2@m')`;
+  const row = await add(sql, 'GO', 'R2@m', { task: rv, sha: B });
+  await sql`select cb.verdict_withdraw(${row.id}, 'R2@m')`;
+  await sql`select cb.task_done(${String(rv)}, 'found a problem, review again', ${sql.json({ pr: URL + '12', commit: 'bbbbbbb' })}, 'R2@m')`;
+  let t = tick();
+  assert.equal(t.code, 0, t.err);
+  assert.doesNotMatch(t.out, /is a note, not a verdict row/);
+  assert.match(t.out, /#12 GO@aaaaaaaaaa by R1@m, HEAD MOVED to bbbbbbbbbb → cb add demo 'Delta review #12/);
+  // 2. the finish itself says GO withdrawn: it is no GO either
+  const rv2 = await review('Review #12 (GO withdrawn)');
+  await sql`select cb.task_done(${String(rv2)}, 'GO withdrawn at bbbbbbb', ${sql.json({ pr: URL + '12', commit: 'bbbbbbb' })}, 'R2@m')`;
+  t = tick();
+  assert.doesNotMatch(t.out, /is a note, not a verdict row/);
+});
+
 test('#6671: WORDS is the words seat\'s exactly: area words, or a seat (any session row, however old) named WORDS@<machine>', async () => {
   const sql = await db();
   await seed(sql);
