@@ -141,3 +141,19 @@ test('role_drop keeps the dropped row and its role text in the event', async () 
   assert.equal(data.text, 'Test what was built.');
   assert.deepEqual([data.before.caps, data.before.letter], [['qa'], 'T']);
 });
+
+test('role_history: a role\'s sets and drop from the events, newest first, each with who, when and the row before', async () => {
+  const sql = await setup();
+  await roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T' });
+  await roleSet(sql, { name: 'tester', caps: ['qa', 'write'], letter: 'T' });
+  await roleSet(sql, { name: 'other', caps: [], letter: 'X' });
+  const [{ h }] = await sql`select cb.role_history('tester') as h`;
+  assert.deepEqual(h.map((e: any) => [e.summary, e.actor]), [['role tester set', 'ahmed'], ['role tester set', 'ahmed']]);
+  assert.deepEqual(h[0].before.caps, ['qa']);
+  assert.deepEqual(h[0].after.caps, ['qa', 'write']);
+  assert.equal(h[1].before, null);
+  assert.ok(h[0].at);
+  await sql`select cb.role_drop('tester', 'ahmed')`;
+  assert.equal((await sql`select cb.role_history('tester') as h`)[0].h[0].summary, 'role tester dropped');
+  assert.deepEqual((await sql`select cb.role_history('nope') as h`)[0].h, []);
+});
