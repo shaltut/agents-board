@@ -9940,6 +9940,33 @@ function psBraced(text) {
 // #6911: bash drops a backslash-newline (one not itself escaped) before it splits words, so gi<backslash-newline>t is git: under bash
 // and with no shell named, the text is judged joined too, never instead. PowerShell keeps a backslash as a plain character
 const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
+// #6947: PowerShell passes an expression's value as the argument: Get-Content ('.e'+'nv') reads .env. Its literal expressions are folded:
+// quoted pieces joined by +, a quoted literal in ( ) or $( ) unwrapped, a $('x') in a double-quoted string put in its place. A double-quoted
+// piece with a $ or backtick is no literal. Each pass is linear (every pattern steps over a quoted run once); three passes fold a nesting
+const PS_LITERAL = String.raw`'[^'\n]*'|"[^"$\x60\n]*"`;
+const PS_CONCAT = new RegExp(String.raw`(?:${PS_LITERAL})(?:[ \t]*\+[ \t]*(?:${PS_LITERAL}))+`, 'g');
+const PS_LITERAL_PIECE = new RegExp(PS_LITERAL, 'g');
+// not a call's parentheses (.Invoke('x')), nor the group iex runs: #6628 spells a [scriptblock]::Create as iex and knows where
+// each stood by the exact text, so iex ('x') unwrapped loses that a variable set to it holds a script block
+// (the iex is looked for at a match only: a lookbehind over blanks is tried at every position, quadratic on a long blank run)
+const PS_GROUP = new RegExp(String.raw`(?<![\w\])])\$?\([ \t]*(${PS_LITERAL})[ \t]*\)`, 'g');
+function unwrapGroup(all, literal, at, text) {
+  let k = at;
+  while (k > 0 && (text[k - 1] === ' ' || text[k - 1] === '\t')) k--;
+  return k >= 3 && /^iex$/i.test(text.slice(k - 3, k)) && !/[\w-]/.test(text[k - 4] ?? '') ? all : literal;
+}
+// a single-quoted string is stepped over whole (returned as it is), so a " inside one never starts a scan (PR 557 review: quadratic)
+const PS_SUB_IN_STRING = /'[^'\n]*'|"((?:[^"$\x60\n]|\$\([ \t]*'[^'\n]*'[ \t]*\))*)"/g;
+const PS_SUB = /\$\([ \t]*'([^'\n]*)'[ \t]*\)/g;
+function joinedLiteral(all) {
+  const value = all.match(PS_LITERAL_PIECE).map((p) => p.slice(1, -1)).join('');
+  return !value.includes("'") ? `'${value}'` : !value.includes('"') ? `"${value}"` : all;
+}
+function psFolded(text) {
+  let t = text;
+  for (let k = 0; k < 3; k++) t = t.replace(PS_SUB_IN_STRING, (all, body) => (body === undefined ? all : `"${body.replace(PS_SUB, '$1')}"`)).replace(PS_CONCAT, joinedLiteral).replace(PS_GROUP, unwrapGroup);
+  return t;
+}
 // #6951: a quoted run as bash pairs it; one left open runs to the end (the closing quote optional), so no quote restarts a scan
 const DQ_OR_SQ = /'[^']*'?|"(?:\\[\s\S]|[^"\\])*"?/g;
 // #7004: bash ends a backtick substitution at the next unescaped backtick, whatever quote is open inside it: in a `'` b the
@@ -9985,6 +10012,8 @@ function readings(text, shell, smart = shell === 'powershell') {
   }
   // #7004: where the line is bash or no shell is named, also with a backtick body that holds a quote blanked (bashBackticksBlanked)
   if (shell !== 'powershell' && text.includes('\x60')) read.push(...read.map(bashBackticksBlanked).filter((r, i) => r !== read[i]));
+  // #6947: where the line is not bash, also with PowerShell's literal expressions folded to their values (psFolded)
+  if (shell !== 'bash' && /[+(]/.test(text)) read.push(...read.map(psFolded).filter((r, i) => r !== read[i]));
   // #6675: and with PowerShell's braced variables read out, beside, never instead: once as PowerShell pairs quotes, and once with every
   // ${...} read out wherever it stands (R2: a quote psBraced reads otherwise, a curly one or one inside $( ), must not hide a pair).
   // Only where the line may be PowerShell (smart: evaluate() under powershell or no shell named; R2: under bash they refused must-pass
