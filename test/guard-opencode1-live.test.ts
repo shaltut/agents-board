@@ -57,9 +57,10 @@ async function session(t: { after: (f: () => Promise<void>) => void }, commands:
   // #6941: the first request to a folder makes the server `npm install @opencode-ai/plugin` into the seat's config folder, and
   // that is the whole of the ~170 s seen on the PC runner (the server itself answers /global/health in 2-6 s). npm audits and
   // asks for funding after an install, and with a fresh npm cache per run it fetched every package again: ~130 s here on a slow
-  // network. Audit and fund off and a cache that outlives the run (content-addressed, safe to share) bring the first request to
-  // 10-60 s (measured 8 Dec: 130 s -> 55 s with audit and fund off; 10-16 s with a warm cache too). The test still starts a real server
-  // and sends a real request: nothing the guard sees changes
+  // network. Audit and fund off cut the first request from ~130 s to ~55 s (measured 8 Dec on the PC); a cache that outlives the
+  // run (content-addressed, safe to share) brought it to 10-16 s there once, but a reviewer's warm run was not faster (105 s and
+  // 142 s for the whole file), so the wait depends on the network: the rows now end well inside their 240 s, not at a fixed time.
+  // The test still starts a real server and sends a real request: nothing the guard sees changes
   Object.assign(env, { npm_config_audit: 'false', npm_config_fund: 'false', npm_config_prefer_offline: 'true', npm_config_cache: join(tmpdir(), 'cb-oc1-npm-cache') });
 
   assert.ok(installGuard(SRC, target, { agents: ['opencode'] }).ok);
