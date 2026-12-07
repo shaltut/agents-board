@@ -26,6 +26,8 @@ export const RPC_FUNCTIONS = [
   'project_close_on_merge',
   // merge on green (#6646): Ahmed's switch (OWNER_ONLY in server/main.ts; the SQL checks it is him)
   'merge_green_set',
+  // the supervisor's rules and its live view (#6857): the rule change is Ahmed's (OWNER_ONLY); the two reads are the page's
+  'supervisor_rule_set', 'supervisor_rules_of', 'supervisor_view_of',
 ];
 const SETOF = new Set(['task_claim', 'mine', 'answers_pending', 'task_queue']);
 

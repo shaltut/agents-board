@@ -524,6 +524,7 @@ drop function if exists cb._broadcasts cascade;
 drop function if exists cb.tick cascade;
 drop function if exists cb._is_review cascade;
 drop function if exists cb._pr_no cascade;
+drop function if exists cb._pr_ref cascade;
 drop function if exists cb._has_reviewer cascade;
 drop function if exists cb._reviewed_ids cascade;
 drop function if exists cb._pr_key cascade;
@@ -903,6 +904,14 @@ begin
   -- #6670: the PR link it had, so a builder of a PR stays one after its card is unlinked (cb._pr_builders)
   if old.links ->> 'pr' is not null and new.links ->> 'pr' is distinct from old.links ->> 'pr' then
     extra := jsonb_build_object('pr_link', jsonb_build_object('from', old.links ->> 'pr', 'to', new.links ->> 'pr')) || extra;
+  end if;
+  -- #6714: a card becoming (or ceasing to be) a review card, and the crew it had, so a relabel or a cleared crew does not
+  -- hide who built its PR
+  if cb._is_review(old.labels, old.title) is distinct from cb._is_review(new.labels, new.title) then
+    extra := jsonb_build_object('review', jsonb_build_object('from', cb._is_review(old.labels, old.title), 'to', cb._is_review(new.labels, new.title))) || extra;
+  end if;
+  if old.crew is distinct from new.crew and old.crew is not null and old.crew <> '{}'::jsonb then
+    extra := jsonb_build_object('crew_from', old.crew) || extra;
   end if;
   if new.status is distinct from old.status then
     insert into cb.events (actor, project, task_id, kind, summary, data)
@@ -2789,14 +2798,20 @@ create function cb.huddle_open(topic text, members jsonb default '[]', task text
 returns bigint language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); tid bigint := case when task is null then null else cb.norm_id(task) end; p text; h cb.huddles; ev bigint;
+  sp text := (select s.project from cb.sessions s where s.actor = a order by s.last_seen desc limit 1);
 begin
   if coalesce(trim(topic), '') = '' then raise exception 'topic is required'; end if;
   if tid is not null then
     select t.project into p from cb.tasks t where t.id = tid;
     if not found then raise exception 'no task #%', tid; end if;
   end if;
-  p := coalesce(p, cb.read_project(project), (select s.project from cb.sessions s where s.actor = a order by s.last_seen desc limit 1));
+  p := coalesce(p, cb.read_project(project), sp);
   if p is null then raise exception 'which project? pass a task (-t) or bind this session (cb iam)'; end if;
+  -- #6406: a seat opens huddles only in its own project, as cb.tell talks only there; a lead of another project joins one as
+  -- a guest (#6367). Ahmed and a name with no session are not fenced (as in cb.tell)
+  if a <> 'ahmed' and sp is not null and sp <> p then
+    raise exception '% works in %: no huddle in % from here. Huddles open in your own project; for %, ask its lead (a lead of another project can join a huddle there as a guest)', a, sp, p, p;
+  end if;
   -- #4559: open huddles stay open; no new one starts in a project that gets no work
   if not cb._live(p) then raise exception '%: no new huddle starts there until Ahmed enables it', cb._state_words(p); end if;
   insert into cb.huddles (project, topic, task_id, opened_by) values (p, trim(topic), tid, a) returning * into h;
@@ -3232,12 +3247,27 @@ end $$;
 
 -- A reviewer's task: tagged review (what the orchestrator does), or titled "Review/Cross-review/Delta review/Re-check ...".
 create function cb._is_review(labels text[], title text) returns boolean language sql immutable as $$
-  select 'review' = any($1) or $2 ~* '^((cross-|delta )?review|re-check)'
+  -- #6714: \M, the end of a word: "Reviewer prompt" and "Reviews page" are not review cards
+  select 'review' = any($1) or $2 ~* '^((cross-|delta )?review|re-check)\M'
 $$;
 
--- PR number from links.pr: "https://github.com/o/r/pull/2800" or "#2800" → 2800.
+-- #6714: a PR link in any of its spellings, as "owner/repo#N" (lower case) or "#N" for a bare number; null for anything
+-- else. A GitHub URL (any case, /pull/ or /pulls/, anything after the number: /files, ?w=1, #issuecomment-1) or the short
+-- owner/repo#N, surrounding space ignored. cli/tick.ts prRef reads the same spellings.
+create function cb._pr_ref(link text) returns text language sql immutable as $$
+  select coalesce(
+    (select lower(m[1]) || '#' || m[2] from regexp_match(trim(link), '^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls?/([0-9]+)(?:[/?#].*)?$', 'i') m),
+    (select lower(m[1]) || '#' || m[2] from regexp_match(trim(link), '^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)$') m),
+    (select '#' || m[1] from regexp_match(trim(link), '^#?([0-9]+)/?$') m))
+$$;
+
+-- PR number from links.pr: "https://github.com/o/r/pull/2800" (any spelling cb._pr_ref reads), "o/r#2800" or "#2800" →
+-- 2800; another host's link (Azure DevOps): its trailing number, as before. cb.tick reads it for every open and review card:
+-- the first, one-regex branch answers the canonical spellings (/pull/N, #N, N) alone; cb._pr_ref's three regexes (rv460: tick
+-- took 10 times as long with them on every call) run only for the other spellings.
 create function cb._pr_no(links jsonb) returns text language sql immutable as $$
-  select substring($1 ->> 'pr' from '([0-9]+)/?$')
+  select coalesce(substring($1 ->> 'pr' from '(?:/pull/|#|^)([0-9]+)/?$'),
+                  substring(cb._pr_ref($1 ->> 'pr') from '#([0-9]+)$'), substring($1 ->> 'pr' from '([0-9]+)/?$'))
 $$;
 
 -- Some reviewer task (not cancelled) covers this task: same PR, or "#<task id>"/"#<pr>" in its title.
@@ -5044,7 +5074,8 @@ begin
                      (select max(x.id) from cb.questions x where x.approval_for = t.id and x.status <> 'withdrawn') wq) waiting) s
      where (p is null or g.project = p)
        and (st is null or s.state = st)
-       and (w is null or (w ~ '^#?\d+$' and g.task_id = ltrim(w, '#')::bigint)
+       -- at most 18 digits: always a bigint, so the cast never fails; a longer number is searched as words (#6898)
+       and (w is null or (w ~ '^#?\d{1,18}$' and g.task_id = ltrim(w, '#')::bigint)
             or position(w in lower(coalesce(t.title, '') || ' ' || coalesce(g.area, '') || ' ' || g.body)) > 0)) x), '[]');
 end $$;
 
@@ -5834,6 +5865,19 @@ $$;
 -- (demo-B2@m: 2), with repos <repo>:2 for builders and reviewers (no repo named: the home repo). The home repo is read
 -- from the squad here, not cb._home_repo, which is created further down. A session running another agent than its seat's
 -- (bound with --agent codex in a claude seat, say) runs that agent's model: null, not judged.
+-- #6854: a seat's key in its squad, by its role's scope (cb.roles): single 1, area its area, repo <repo>:<n> in a squad
+-- with repos (the home repo when none is named), else the number of its name (demo-B2@m: 2)
+drop function if exists cb._seat_key cascade;
+create function cb._seat_key(sq jsonb, actor text, role text, area text, repo text) returns text language sql stable as $$
+  select case coalesce((select lr.scope from cb.roles lr where lr.name = role), 'project')
+    when 'single' then '1'
+    when 'area' then area
+    else case when sq->'repos' is not null and (select lr.scope from cb.roles lr where lr.name = role) = 'repo'
+              then coalesce(nullif(repo, ''), (select h.key from jsonb_each(sq->'repos') h where h.value->>'home' = 'true' limit 1)) || ':'
+              else '' end || (regexp_match(actor, '([0-9]+)@'))[1]
+  end
+$$;
+
 create function cb._expected_model(project text, actor text, role text, area text, repo text, agent text) returns text language plpgsql stable as $$
 #variable_conflict use_variable
 declare sq jsonb := (select pr.squad from cb.projects pr where pr.slug = project); k text; bk record;
@@ -5841,14 +5885,7 @@ begin
   -- #4787: a seat moved to a backup is meant to run that
   select b.agent, b.model into bk from cb.seat_backups b where b.project = project and b.actor = actor;
   if found then return case when coalesce(agent, 'claude') = bk.agent then bk.model end; end if;
-  if role = 'lead' then k := '1';
-  elsif role = 'owner' then k := area;
-  else
-    k := (regexp_match(actor, '[ABRQI]([0-9]+)@'))[1];
-    if sq->'repos' is not null and role in ('builder', 'reviewer') then
-      k := coalesce(nullif(repo, ''), (select h.key from jsonb_each(sq->'repos') h where h.value->>'home' = 'true' limit 1)) || ':' || k;
-    end if;
-  end if;
+  k := cb._seat_key(sq, actor, role, area, repo);
   if coalesce(agent, 'claude') <> coalesce(sq->'roles'->role->'seats'->k->>'agent', sq->'roles'->role->>'agent', 'claude') then
     return null;
   end if;
@@ -6729,6 +6766,7 @@ declare
   -- #4002: rv a role's agent, model and fallback as saved; st its seats as saved, sk the seat keys it has; se, sv a seat
   rv jsonb; st jsonb; sk text[]; se record; sv jsonb;
   cur jsonb; ver int;  -- #4332: the squad and version saved now
+  lr cb.roles; leads text[] := '{}';  -- #6854: the role's library row; the roles that lead
 begin
   if not cb._is_dashboard() and not cb._can(a, 'lead') then raise exception 'only Ahmed or the lead sets the squad'; end if;
   if p is null then raise exception 'project is required'; end if;
@@ -6839,8 +6877,14 @@ begin
     seen := seen || nm;
   end loop;
   for r in select * from jsonb_each(squad->'roles') loop
-    if r.key not in ('lead','architect','owner','builder','reviewer','qa','investigator') then
-      raise exception 'unknown role %: one of lead, architect, owner, builder, reviewer, qa, investigator', r.key;
+    -- #6854: a role of the library; what it counts and how its seats are named come from its scope and letter
+    select * into lr from cb.roles lx where lx.name = r.key;
+    if not found then raise exception 'unknown role %: one of %', r.key, cb._role_names(); end if;
+    if 'lead' = any(lr.caps) then
+      if lr.scope <> 'single' then raise exception 'role % leads, so it is one seat: give it scope single in the role library', r.key; end if;
+      leads := leads || r.key;
+    elsif lr.letter is null then
+      raise exception 'role % has no seat letter: give it one in the role library (its seats are named <project>-<letter>1@<machine>)', r.key;
     end if;
     if jsonb_typeof(r.value) is distinct from 'object' then raise exception 'role % must be an object', r.key; end if;
     if exists (select 1 from jsonb_object_keys(r.value) k where k not in ('count','model','machine','agent','effort','fallback','seats')) then
@@ -6851,11 +6895,11 @@ begin
     if jsonb_typeof(r.value->'machine') is distinct from 'string' or not (squad->'machines' ? (r.value->>'machine')) then
       raise exception '% machine is not in machines', r.key;
     end if;
-    if r.key = 'owner' then
-      if r.value ? 'count' then raise exception 'owner takes no count: one owner per area'; end if;
+    if lr.scope = 'area' then
+      if r.value ? 'count' then raise exception '% takes no count: one % per area', r.key, r.key; end if;
       c := n_areas;
       need := area_repos;  -- an owner starts in its area's repo
-    elsif rp is not null and r.key in ('builder', 'reviewer') then
+    elsif rp is not null and lr.scope = 'repo' then
       -- repo-bound: a count per repo
       if jsonb_typeof(r.value->'count') is distinct from 'object' or r.value->'count' = '{}' then
         raise exception '% count must be a count per repo: {"<repo>": 1-8}', r.key;
@@ -6874,7 +6918,7 @@ begin
         raise exception '% count must be a whole number from 1 to 8', r.key;
       end if;
       c := (r.value->>'count')::int;
-      if r.key = 'lead' and c <> 1 then raise exception 'lead count must be 1'; end if;
+      if lr.scope = 'single' and c <> 1 then raise exception '% count must be 1', r.key; end if;
       need := array[hm];  -- project-wide: starts in the home repo
     end if;
     -- every session starts inside its repo: the role's machine needs a path in each repo it works in
@@ -6891,8 +6935,8 @@ begin
       if jsonb_typeof(r.value->'seats') is distinct from 'object' then
         raise exception '% seats must be an object of seats: {"<seat>": {"agent", "model", "effort", "fallback"}}, a seat named 1, 2 ... (with repos <repo>:1, for an owner its area)', r.key;
       end if;
-      if r.key = 'owner' then sk := seen;
-      elsif rp is not null and r.key in ('builder', 'reviewer') then
+      if lr.scope = 'area' then sk := seen;
+      elsif rp is not null and lr.scope = 'repo' then
         sk := array(select cn.key || ':' || g from jsonb_each(r.value->'count') cn cross join generate_series(1, (cn.value #>> '{}')::int) g order by cn.key, g);
       else sk := array(select g::text from generate_series(1, c) g); end if;
       for se in select * from jsonb_each(r.value->'seats') loop
@@ -6911,11 +6955,17 @@ begin
       jsonb_strip_nulls(jsonb_build_object('count', r.value->'count', 'model', coalesce(r.value->>'model', cb._role_model(r.key)), 'machine', r.value->>'machine'))
       || rv || case when st <> '{}' then jsonb_build_object('seats', st) else '{}'::jsonb end);
   end loop;
-  if (roles ? 'owner') and n_areas = 0 then raise exception 'owner needs areas: list the areas the owners hold'; end if;
-  if n_areas > 0 and not (roles ? 'owner') then raise exception 'areas need an owner role: one owner per area'; end if;
+  if cardinality(leads) > 1 then raise exception 'one lead: % both lead', array_to_string(leads, ' and '); end if;
+  select min(k) into nm from jsonb_object_keys(roles) k join cb.roles lx on lx.name = k where lx.scope = 'area';
+  if nm is not null and n_areas = 0 then raise exception '% needs areas: list the areas the %s hold', nm, nm; end if;
+  if n_areas > 0 and nm is null then raise exception 'areas need an owner role: one owner per area'; end if;
   -- a part with nobody to review it would sit in review forever
   if rp is not null then
-    select min(k) into nm from jsonb_object_keys(coalesce(roles->'builder'->'count', '{}')) k where not coalesce(roles->'reviewer'->'count' ? k, false);
+    -- #6854: by capability: a repo some build role counts in needs a review role counting there
+    select min(k) into nm from jsonb_each(roles) b join cb.roles bx on bx.name = b.key and 'build' = any(bx.caps) and bx.scope = 'repo'
+      cross join lateral jsonb_object_keys(case when jsonb_typeof(b.value->'count') = 'object' then b.value->'count' else '{}' end) k
+     where not exists (select 1 from jsonb_each(roles) v join cb.roles vx on vx.name = v.key and 'review' = any(vx.caps) and vx.scope = 'repo'
+                        where jsonb_typeof(v.value->'count') = 'object' and v.value->'count' ? k);
     if nm is not null then raise exception 'repo % has builders but no reviewers: add a reviewer count for %', nm, nm; end if;
   end if;
   if mac > 12 then raise exception 'macbook would run % sessions; the cap is 12', mac; end if;
@@ -6925,19 +6975,19 @@ begin
   -- project (#3746).
   -- #3779: with each name, the keys that make it up, so the error names the fix for that name
   select sn, ks into nm, keys from (
-      select 'orch@' || (roles->'lead'->>'machine') as sn, 'machine' as ks where roles ? 'lead'
+      select 'orch@' || (roles->ld->>'machine') as sn, 'machine' as ks from unnest(leads) ld
       union all
-      select p || '-orch@' || (roles->'lead'->>'machine'), 'project or machine' where roles ? 'lead'
+      select p || '-orch@' || (roles->ld->>'machine'), 'project or machine' from unnest(leads) ld
       union all
-      select p || '-O-' || coalesce(ae ->> 'name', ae #>> '{}') || '@' || (roles->'owner'->>'machine'), 'project, area or machine'
-        from jsonb_array_elements(areas) ae where roles ? 'owner'
+      select p || '-' || ax.letter || '-' || coalesce(ae ->> 'name', ae #>> '{}') || '@' || (roles->ax.name->>'machine'), 'project, area or machine'
+        from cb.roles ax cross join jsonb_array_elements(areas) ae where roles ? ax.name and ax.scope = 'area'
       union all
-      select p || '-' || case when rp is null or cn.key = hm or rl.role not in ('builder', 'reviewer') then '' else cn.key || '-' end || rl.letter || cn.value || '@' || (roles->rl.role->>'machine'),
-             case when rp is null or cn.key = hm or rl.role not in ('builder', 'reviewer') then 'project or machine' else 'project, repo or machine' end
-        from (values ('architect', 'A'), ('builder', 'B'), ('reviewer', 'R'), ('qa', 'Q'), ('investigator', 'I')) rl(role, letter)
-        cross join lateral jsonb_each_text(case when jsonb_typeof(roles->rl.role->'count') = 'object' then roles->rl.role->'count'
-                                                else jsonb_build_object('main', roles->rl.role->'count') end) cn
-       where roles ? rl.role) z
+      select p || '-' || case when rp is null or cn.key = hm or rl.scope <> 'repo' then '' else cn.key || '-' end || rl.letter || cn.value || '@' || (roles->rl.name->>'machine'),
+             case when rp is null or cn.key = hm or rl.scope <> 'repo' then 'project or machine' else 'project, repo or machine' end
+        from cb.roles rl
+        cross join lateral jsonb_each_text(case when jsonb_typeof(roles->rl.name->'count') = 'object' then roles->rl.name->'count'
+                                                else jsonb_build_object('main', roles->rl.name->'count') end) cn
+       where roles ? rl.name and rl.scope <> 'area' and not ('lead' = any(rl.caps))) z
    where length(sn) > 32 limit 1;
   if nm is not null then raise exception 'session name % is over herdr''s 32 characters: use a shorter % key', nm, keys; end if;
   -- a repo open work names stays (dropped or renamed, its cards and parts could never be claimed); flat is the one repo
@@ -6996,14 +7046,7 @@ create function cb._seat_want(project text, actor text, role text, area text, re
 declare sq jsonb := (select pr.squad from cb.projects pr where pr.slug = project); k text; ag text; bk record;
 begin
   if role is null then return null; end if;
-  if role = 'lead' then k := '1';
-  elsif role = 'owner' then k := area;
-  else
-    k := (regexp_match(actor, '[ABRQI]([0-9]+)@'))[1];
-    if sq->'repos' is not null and role in ('builder', 'reviewer') then
-      k := coalesce(nullif(repo, ''), (select h.key from jsonb_each(sq->'repos') h where h.value->>'home' = 'true' limit 1)) || ':' || k;
-    end if;
-  end if;
+  k := cb._seat_key(sq, actor, role, area, repo);
   select b.agent, b.model, b.effort into bk from cb.seat_backups b where b.project = project and b.actor = actor; -- #4787
   if found then
     -- the effort it is started with (#4766): the backup's, else its role's where it keeps the role's agent (seatSpec)
@@ -7022,6 +7065,15 @@ end $$;
 -- any may be a backup), Claude's models, each role's default model, the limits, the patterns machine keys, repo names and
 -- paths must match, the model names already used in any squad (per agent, for suggestions) and the machines already
 -- used in any squad (to add one to another project).
+-- #6854: the role library, built-ins first in their usual order: what squads pick from and how the CLI names and starts
+-- each role's seats (its scope, letter, capabilities for CB_CAPS, default model)
+drop function if exists cb.role_library cascade;
+create function cb.role_library() returns jsonb language sql stable as $$
+  select coalesce(jsonb_agg(jsonb_build_object('name', r.name, 'caps', to_jsonb(r.caps), 'scope', r.scope, 'letter', r.letter, 'model', r.model, 'builtin', r.builtin)
+                            order by array_position(array['lead','architect','owner','builder','reviewer','qa','investigator'], r.name), r.name), '[]')
+    from cb.roles r
+$$;
+
 create function cb.squad_options() returns jsonb language sql stable as $$
   with sq as (select pr.squad from cb.projects pr where pr.squad is not null)
   select jsonb_build_object(
@@ -7045,6 +7097,7 @@ create function cb.squad_options() returns jsonb language sql stable as $$
                                    'agy_model', '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$',
                                    'pi_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'),
     'models_used', cb._models_used(),
+    'library', cb.role_library(),  -- #6854
     'machines_used', coalesce((select jsonb_agg(distinct jsonb_build_object('key', m.key) || m.value)
                                  from sq cross join lateral jsonb_each(case when jsonb_typeof(sq.squad->'machines') = 'object' then sq.squad->'machines' else '{}' end) m), '[]'))
 $$;
@@ -7368,8 +7421,12 @@ end $$;
 alter table cb.jobs add column if not exists pos bigint;
 -- #6388: the one runner that may take this job (cb run --runner); null = any runner that offers the recipe
 alter table cb.jobs add column if not exists pin text;
+-- #6411: when its requester was told the pinned job is stuck (its runner gone or without the recipe); once per job
+alter table cb.jobs add column if not exists pin_told_at timestamptz;
 -- #6368: how many times a runner handed the job back to the queue (a DB lane's host port was taken)
 alter table cb.jobs add column if not exists requeues int not null default 0;
+-- #6673: when the requester was told its DB job waits on a runner short of free memory (once a job; cb.runner_beat)
+alter table cb.jobs add column if not exists memory_told_at timestamptz;
 -- #6388: a pull request number: the runner runs it merged (#6652: refs/pull/<n>/head merged on the current origin main, built by the
 -- runner; GitHub's merge ref is no longer read). sha then holds the head the requester saw, or all zeros when it gave none
 alter table cb.jobs add column if not exists pr int;
@@ -7420,6 +7477,12 @@ alter table cb.runners add column if not exists stack_gap_set int;
 -- start). The runner claims no DB job meanwhile and says so here once (cb.runner_docker); the Runners page shows it
 alter table cb.runners add column if not exists docker_down_at timestamptz;
 select cb._ensure_check('cb.runners', 'runners_stack_gap_set_check', $c$stack_gap_set between 0 and 300$c$);
+-- #6673: the runner starts no DB-lane job while its machine's free memory is under its minimum (runner.json minFreeMb); it says
+-- so here (cb.runner_memory) with both numbers in MB, so the page and cb jobs give the reason. Null: it is not holding DB jobs.
+alter table cb.runners add column if not exists db_held_free_mb int;
+alter table cb.runners add column if not exists db_held_min_mb int;
+-- when this stretch of holding DB jobs began (a new number within it keeps it): after 30 minutes the requesters are told
+alter table cb.runners add column if not exists db_held_since timestamptz;
 -- A project's lead (or Ahmed) holds that project's waiting jobs; the shared runner keeps serving every other project.
 create table if not exists cb.job_holds (
   project text primary key references cb.projects(slug) on update cascade on delete cascade,
@@ -7444,10 +7507,14 @@ drop function if exists cb.job_supersede cascade;
 drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
+drop function if exists cb.job_pins_due cascade;
+drop function if exists cb.runner_memory cascade;
 drop function if exists cb.runner_docker cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
 drop function if exists cb.job_requeue cascade;
+drop function if exists cb.job_note cascade;
+drop function if exists cb._review_check cascade;
 drop function if exists cb.job_set_merge cascade;
 drop function if exists cb._job_check cascade;
 drop function if exists cb._recipe_miss cascade;
@@ -7628,6 +7695,10 @@ begin
     if pr is not null and not ('localmerge' = any(coalesce(rn.caps, '{}'))) then
       raise exception '% does not run PR jobs yet (it is on an older runner version): restart it on the new code, or pin a runner that does (cb jobs)', pin;
     end if;
+    -- #6654: an older runner would run a recipe called review as plain steps, not the reviewer agent
+    if recipe = 'review' and not ('review' = any(coalesce(rn.caps, '{}'))) then
+      raise exception '% does not run review jobs yet (it is on an older runner version): pin a runner that does (cb jobs)', pin;
+    end if;
     -- #6438: a runner from before --fresh runs the job and reports a pass on a stale merge ref
     if coalesce(fresh, false) and not ('fresh' = any(coalesce(rn.caps, '{}'))) then
       raise exception '% does not run --fresh yet (it is on an older runner version): restart it on the new code, or pin a runner that does (cb jobs)', pin;
@@ -7651,6 +7722,11 @@ begin
   if pr is not null and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'localmerge' = any(coalesce(r.caps, '{}'))) then
     raise exception 'no live runner of % runs PR jobs yet (the runners are being updated): queue it with --sha of the PR head, or try again once they are restarted', p;
+  end if;
+  -- #6654: only a runner that says it runs review jobs (the review cap) runs the reviewer agent
+  if recipe = 'review' and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
+                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'review' = any(coalesce(r.caps, '{}'))) then
+    raise exception 'no live runner of % runs review jobs yet (the runners are being updated): try again once they are restarted', p;
   end if;
   -- #6438: --fresh fails a stale merge ref: a runner from before it would run the job and pass it
   if coalesce(fresh, false) and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
@@ -7686,6 +7762,29 @@ create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
                  and (j.pin is null or x.pin is null or x.pin = j.pin)),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
+
+-- #6654: a review job (the built-in recipe review: a read-only reviewer agent on a pull request, its findings posted on the card)
+-- needs a PR and a card, and a project runs at most 30 in 24 hours (Ahmed's Q4045: each one is a paid model run). Every review
+-- queued in that time counts, retries too, except one cancelled before a runner started it. job_add and job_retry.
+create function cb._review_check(p text, recipe text, pr int, task_id bigint, count boolean default true) returns void language plpgsql as $$
+#variable_conflict use_variable
+declare n int; cap constant int := 30;
+begin
+  if recipe <> 'review' then return; end if;
+  if pr is null then raise exception 'a review runs on a pull request: cb run review --pr <number> --agent <name> --card <id>'; end if;
+  if task_id is null then raise exception 'a review posts its findings on a card: give --card <id>'; end if;
+  if not exists (select 1 from cb.tasks t where t.id = task_id and t.project = p) then
+    raise exception 'card #% is not a card of %: a review posts on a card of its own project', task_id, p;
+  end if;
+  if not count then return; end if; -- job_add checks the PR and card first, the cap only when it adds a run
+  perform pg_advisory_xact_lock(hashtext('cb-review-cap:' || p));  -- two at once cannot both take the last place
+  select count(*)::int into n from cb.jobs x
+   where x.project = p and x.recipe = 'review' and x.created_at > now() - interval '24 hours'
+     and not (x.state = 'cancelled' and x.started_at is null);
+  if n >= cap then
+    raise exception '% has had % review jobs in the last 24 hours (the cap is %): try again later, or ask the lead', p, n, cap;
+  end if;
+end $$;
 
 -- #6647: a train is 2 to 10 distinct pull request numbers, and files ({"<pr>": ["path", ...]}, the files each PR changes as the
 -- caller listed them) holds a list for each. Two PRs that change the same file are refused, naming the pair and the file (the first
@@ -7725,6 +7824,7 @@ begin
   -- #4559: refused with words, so cb run --wait never sits silent on a job no runner will take
   if not cb._live(p) then raise exception '%: its runner jobs wait, and no new one is queued until Ahmed enables it', cb._state_words(p); end if;
   if not cb._is_dashboard() then perform cb._need_seat(a, p); end if;
+  perform cb._review_check(p, recipe, pr, task_id, count => false);
   sha := lower(trim(coalesce(sha, '')));
   if pr is not null and pr < 1 then raise exception 'pr must be a pull request number (1 or more)'; end if;
   -- #6388: a PR job runs a merge (#6652: its head on the current main, built by the runner), so its sha is always the zeros: a sha
@@ -7762,6 +7862,8 @@ begin
        where x.state in ('queued', 'running') and (x.state = 'queued' or (pr is null and t is null))
          and x.project = p and x.repo = r and x.recipe = recipe and x.sha = sha and x.params = params
          and x.pr is not distinct from pr and x.train is not distinct from t and not x.fresh
+         -- #6654: a review's findings go on its own card: another card's review is never the same check
+         and (recipe <> 'review' or x.task_id is not distinct from task_id)
          and (pin is null or (x.state = 'queued' and x.pin = pin) or (x.state = 'running' and x.runner = pin))
        -- an unpinned caller: a running job first (its answer is coming), then an unpinned queued one, then the newest pinned
        -- one (a pin to a paused runner may wait hours). A pinned caller matches only its own pin or runner: unchanged
@@ -7783,6 +7885,8 @@ begin
       return cb._job_reply(j) || jsonb_build_object('same', true, 'state', j.state);
     end loop;
   end if;
+  -- #6654: checked here, not first: following a queued review adds no run, so the daily cap does not refuse it
+  perform cb._review_check(p, recipe, pr, task_id);
   insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train) values (p, r, recipe, params, sha, a, task_id, pin, pr, fresh and pr is not null, t)
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);
@@ -7802,7 +7906,8 @@ begin
     'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527)
                       where j.state in ('queued','running') and (p is null or j.project = p)), '[]'::jsonb),
     -- live, by the board's clock (#4943): cb jobs says it first
-    'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'mode', r.mode, 'live', cb._runner_live(r), 'caps', r.caps, 'recipes',
+    'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'mode', r.mode, 'live', cb._runner_live(r), 'caps', r.caps,
+                  'db_held', case when r.db_held_free_mb is not null then jsonb_build_object('free_mb', r.db_held_free_mb, 'min_mb', r.db_held_min_mb) end, 'recipes',
                   coalesce((select jsonb_agg(jsonb_build_object('project', rr.project, 'repo', rr.repo, 'recipe', rr.recipe, 'params', rr.params, 'db', rr.db)
                             order by rr.project, rr.repo, rr.recipe) from cb.runner_recipes rr where rr.runner = r.name), '[]'::jsonb))
                   order by r.name) from cb.runners r), '[]'::jsonb));
@@ -7938,6 +8043,7 @@ begin
   values (runner, log_url, now(), now(), slots, db_lanes, left(setting_refused, 300), coalesce(case when jsonb_typeof(runner_hello.caps) = 'array' then array(select jsonb_array_elements_text(runner_hello.caps)) end, '{}'))
   on conflict (name) do update set log_url = excluded.log_url, started_at = now(), last_seen = now(),
     slots = excluded.slots, db_lanes = excluded.db_lanes, setting_refused = excluded.setting_refused, caps = excluded.caps,
+    db_held_free_mb = null, db_held_min_mb = null, db_held_since = null, -- #6673: a new start reads its memory afresh
     docker_down_at = null, -- #6745: a fresh start asks Docker again before its first DB claim
     mode = case when cb.runners.mode = 'draining' then 'on' else cb.runners.mode end,
     mode_by = case when cb.runners.mode = 'draining' then null else cb.runners.mode_by end,
@@ -7972,9 +8078,69 @@ begin
 end $$;
 
 create function cb.runner_beat(runner text) returns void language plpgsql as $$
+declare j cb.jobs; rn cb.runners;
 begin
   perform cb._runner_only();
-  update cb.runners r set last_seen = now() where r.name = runner_beat.runner;
+  update cb.runners r set last_seen = now() where r.name = runner_beat.runner returning r.* into rn;
+  -- #6673: this runner has held DB jobs for want of free memory for 30 minutes: a DB job it offers that has waited as long, and that
+  -- no other live runner not holding them offers, may never start here. Its requester is told once, so a waiting session decides.
+  if rn.db_held_since is null or rn.db_held_since > now() - interval '30 minutes' then return; end if;
+  for j in update cb.jobs x set memory_told_at = now()
+           where x.state = 'queued' and x.memory_told_at is null and x.created_at <= now() - interval '30 minutes'
+             and exists (select 1 from cb.runner_recipes rr where rr.runner = rn.name and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe and rr.db)
+             and not exists (select 1 from cb.runner_recipes rr join cb.runners o on o.name = rr.runner
+                              where rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe and o.name <> rn.name
+                                and cb._runner_live(o) and o.db_held_free_mb is null)
+           returning x.* loop
+    begin
+      perform cb.tell(j.requester, format('job #%s %s%s is still waiting: %s has had too little free memory to start a DB job for over 30 min (%s GB free, it keeps %s GB free), and no other live runner offers it. It starts when memory frees; or cb job cancel %s and run it yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)',
+        j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end, rn.name,
+        regexp_replace(to_char(rn.db_held_free_mb / 1024.0, 'FM9999990.0'), '\.0$', ''), regexp_replace(to_char(rn.db_held_min_mb / 1024.0, 'FM9999990.0'), '\.0$', ''), j.id), 'runner');
+    exception when others then null; -- a tell that fails never takes the beat with it
+    end;
+  end loop;
+end $$;
+
+-- #6673: the runner holds its DB jobs back for want of free memory (free_mb under min_mb), or no longer does (both null). Written
+-- only when it changes: the page's channel fires on any update of these columns, even one that changes no row.
+create function cb.runner_memory(runner text, free_mb int, min_mb int) returns void language plpgsql as $$
+begin
+  perform cb._runner_only();
+  if (free_mb is null) <> (min_mb is null) or free_mb < 0 or min_mb < 0 then raise exception 'free_mb and min_mb are whole MB, 0 or more, or both null'; end if;
+  if exists (select 1 from cb.runners r where r.name = runner_memory.runner
+               and (r.db_held_free_mb, r.db_held_min_mb) is distinct from (free_mb, min_mb)) then
+    update cb.runners r set db_held_free_mb = free_mb, db_held_min_mb = min_mb,
+      db_held_since = case when free_mb is null then null when r.db_held_free_mb is null then now() else r.db_held_since end
+     where r.name = runner_memory.runner;
+  end if;
+end $$;
+
+-- #6411: a pinned job still queued 90 s after it was queued, whose runner is gone (not live: no beat in 90 s, paused or
+-- draining; or no such runner) or no longer offers its recipe for its project and repo: its requester is told once, with
+-- the way out, so a seat that queued without --wait and never looks hears it. The board's minute tick calls it (server/main.ts,
+-- like cb.pings_due): a gone runner beats no more, so its own beat cannot. Returns how many were told.
+create function cb.job_pins_due() returns int language plpgsql as $$
+declare j cb.jobs; rn cb.runners; why text; n int := 0; new_id bigint;
+begin
+  for j in select * from cb.jobs x where x.state = 'queued' and x.pin is not null and x.pin_told_at is null
+                                     and x.created_at < now() - interval '90 seconds' order by x.id for update skip locked loop
+    select * into rn from cb.runners r where r.name = j.pin;
+    why := case when not found or not cb._runner_live(rn) then format('%s is not live (no beat in 90 s, paused or draining)', j.pin)
+                when not exists (select 1 from cb.runner_recipes rr where rr.runner = j.pin and rr.project = j.project and rr.repo = j.repo
+                                    and rr.recipe = j.recipe) then format('%s does not offer %s for %s', j.pin, j.recipe, j.project) end;
+    continue when why is null;
+    update cb.jobs x set pin_told_at = now() where x.id = j.id;
+    n := n + 1;
+    begin  -- best effort, as cb._job_tell_one: an unknown requester must not stop the others
+      new_id := cb.tell(j.requester, format('job #%s %s%s at %s pinned to %s, still queued: %s, so no runner takes it. Cancel it and queue it again without --runner or on a live runner (cb jobs lists them): cb job cancel %s',
+        j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
+        case when j.train is not null then 'train ' || array_to_string(j.train, ',') when j.pr is not null then format('PR #%s', j.pr) else left(j.sha, 7) end,
+        j.pin, why, j.id), 'runner');
+      if j.task_id is not null then update cb.events e set data = e.data || jsonb_build_object('task', j.task_id) where e.id = new_id; end if;
+    exception when others then null;
+    end;
+  end loop;
+  return n;
 end $$;
 
 -- #6745: the runner's Docker engine stopped answering (up false: its DB jobs wait, plain jobs run on) or answers again (true). Said
@@ -8016,6 +8182,8 @@ begin
     and (not x.fresh or 'fresh' = any(coalesce(rn.caps, '{}')))
     -- #6647: the same for a train: an older runner would run the zeros sha, or fail it, never the merged PRs
     and (x.train is null or 'train' = any(coalesce(rn.caps, '{}')))
+    -- #6654: an older runner would run a recipe called review as plain steps: only one with the review cap takes a review
+    and (x.recipe <> 'review' or 'review' = any(coalesce(rn.caps, '{}')))
     -- #6179: a job another runner's recipe can run, and this one's cannot, is left to that runner while it still beats (the
     -- name alone says nothing). Paused and draining runners beat and keep their queue: only one that STOPPED beating (or was
     -- retired) loses it, as does a job no runner takes (a row written around job_add): that is claimed here, so the runner's
@@ -8061,12 +8229,34 @@ begin
   return true;
 end $$;
 
+-- #6654: a running review job's findings, as one note on its card. Only the runner that holds the job, before it ends it. The
+-- text is the reviewer agent's output (a model reading a PR's code): labelled untrusted, marked so in data, masked by the runner,
+-- capped at 4000 characters and checked as job summaries are. False: not this runner's running review with a card.
+create function cb.job_note(id bigint, runner text, note text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare j cb.jobs; hit text;
+begin
+  perform cb._runner_only();
+  if length(coalesce(note, '')) > 4000 then raise exception 'note is over 4000 characters'; end if;
+  if left(coalesce(note, ''), 27) <> '[review output · untrusted]' then raise exception 'a review note must start with [review output · untrusted]'; end if;
+  hit := cb._sensitive(note);
+  if hit is not null then raise exception 'the note looks like %; the board keeps no such text', hit; end if;
+  select * into j from cb.jobs x where x.id = job_note.id and x.state = 'running' and x.runner = job_note.runner and x.recipe = 'review';
+  if not found or j.task_id is null then return false; end if;
+  -- the card may have gone or moved since the job was queued: never a note nobody sees, or on another project's card
+  if not exists (select 1 from cb.tasks t where t.id = j.task_id and t.project = j.project) then return false; end if;
+  insert into cb.events (actor, project, task_id, kind, summary, data)
+  values ('runner', j.project, j.task_id, 'note', note, jsonb_build_object('job', j.id, 'untrusted', true));
+  return true;
+end $$;
+
 -- #6368: the runner that claimed a DB job found its lane's host port taken (docker could not bind it) and hands the job back:
 -- queued again with no runner and no start, at its old place (pos and id are untouched), so another lane or runner takes it. Only
 -- from running, by the runner that holds it: 'queued'; else 'gone' (it ended or moved meanwhile). The 4th hand-back answers 'cap'
 -- and leaves the job running: the runner then ends it as an error, so a job that no lane can start does not circle for ever.
--- reason is kept as the summary until the job ends, for cb job show.
-create function cb.job_requeue(id bigint, runner text, reason text) returns text language plpgsql as $$
+-- reason is kept as the summary until the job ends, for cb job show. counted false (#6673): handed back for too little free memory,
+-- the machine's state and no fault of the job: it neither counts toward the cap nor answers 'cap', so it never ends a job as an error.
+create function cb.job_requeue(id bigint, runner text, reason text, counted boolean default true) returns text language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; hit text;
 begin
@@ -8076,10 +8266,10 @@ begin
   if hit is not null then raise exception 'the reason looks like %; the board keeps no such text', hit; end if;
   select * into j from cb.jobs x where x.id = job_requeue.id and x.state = 'running' and x.runner = job_requeue.runner for update;
   if not found then return 'gone'; end if;
-  if j.requeues >= 3 then return 'cap'; end if;
+  if coalesce(counted, true) and j.requeues >= 3 then return 'cap'; end if;
   -- #6652: the next run builds its own merge (main may have moved): the one this run recorded is no longer the job's
-  update cb.jobs x set state = 'queued', runner = null, started_at = null, requeues = x.requeues + 1, summary = job_requeue.reason,
-    merge_base = null, merge_head = null where x.id = j.id;
+  update cb.jobs x set state = 'queued', runner = null, started_at = null, requeues = x.requeues + case when coalesce(counted, true) then 1 else 0 end,
+    summary = job_requeue.reason, merge_base = null, merge_head = null where x.id = j.id;
   perform pg_notify('cb_jobs', j.id::text);
   return 'queued';
 end $$;
@@ -8169,8 +8359,8 @@ create function cb.board_now() returns timestamptz language sql stable as $$ sel
 -- whole queue and every place number stay the machine's, so a wait still makes sense. why: the first reason that stops
 -- the job: its project gets no work (#4559: no hold release or runner state would start it), else, over the runners
 -- that offer it, the least stopped one counted: held, no runner, not answering (3 minutes
--- without a beat, the supervisor's threshold), paused or draining, Docker down on it (#6745) or no DB lane free, no slot free;
--- else it starts next.
+-- without a beat, the supervisor's threshold), paused or draining, Docker down on it (#6745), no DB lane free or too little free
+-- memory for a DB job (#6673), no slot free; else it starts next.
 -- A slot or lane count is the lower of what the runner reported and Ahmed's setting (either may be unknown).
 create function cb.runner_queue(project text default null, hours int default 24) returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
@@ -8183,6 +8373,7 @@ begin
       where x.state = 'running' group by x.runner
     ), rs as (
       select r.name, r.last_seen, r.started_at, r.mode, r.mode_by, r.mode_at, r.slots, r.db_lanes, r.slots_set, r.lanes_set, r.stack_gap_set, r.set_by, r.set_at, r.docker_down_at,
+        r.db_held_free_mb, r.db_held_min_mb,
         coalesce(r.setting_refused is not null and r.started_at >= r.set_at, false) as setting_refused,
         r.last_seen > now() - interval '3 minutes' as alive, coalesce(run.busy, 0) as busy, coalesce(run.busy_db, 0) as busy_db,
         least(r.slots, r.slots_set) as cap, least(r.db_lanes, r.lanes_set) as lanes
@@ -8197,12 +8388,14 @@ begin
            from cb.projects pr where pr.slug = q.project and pr.state <> 'enabled'),
         (select jsonb_build_object('reason', 'held', 'by', hd.held_by, 'at', hd.held_at) from cb.job_holds hd where hd.project = q.project),
         (select why from (
-           select case when not rs.alive then 5 when rs.mode <> 'on' then 4 when q.db and (rs.docker_down_at is not null or rs.busy_db >= rs.lanes) then 3
+           select case when not rs.alive then 5 when rs.mode <> 'on' then 4
+                       when q.db and (rs.docker_down_at is not null or rs.busy_db >= rs.lanes or rs.db_held_free_mb is not null) then 3
                        when rs.busy >= rs.cap then 2 else 1 end as rank,
                   case when not rs.alive then jsonb_build_object('reason', 'down', 'runner', rs.name, 'since', rs.last_seen)
                        when rs.mode <> 'on' then jsonb_build_object('reason', rs.mode, 'runner', rs.name, 'by', rs.mode_by, 'at', rs.mode_at)
                        when q.db and rs.docker_down_at is not null then jsonb_build_object('reason', 'docker', 'runner', rs.name, 'since', rs.docker_down_at)
                        when q.db and rs.busy_db >= rs.lanes then jsonb_build_object('reason', 'lane', 'busy', rs.busy_db, 'of', rs.lanes)
+                       when q.db and rs.db_held_free_mb is not null then jsonb_build_object('reason', 'memory', 'runner', rs.name, 'free_mb', rs.db_held_free_mb, 'min_mb', rs.db_held_min_mb)
                        when rs.busy >= rs.cap then jsonb_build_object('reason', 'slot', 'busy', rs.busy, 'of', rs.cap)
                        else jsonb_build_object('reason', 'next') end as why
            from rs join cb.runner_recipes rr on rr.runner = rs.name and rr.project = q.project and rr.repo = q.repo and rr.recipe = q.recipe
@@ -8250,6 +8443,7 @@ begin
     and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params and x.pin is not distinct from j.pin and x.pr is not distinct from j.pr and x.train is not distinct from j.train order by x.id limit 1;
   if found then raise exception 'the same check is already waiting or running as job #%', dup; end if;
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
+  perform cb._review_check(j.project, j.recipe, j.pr, j.task_id);  -- #6654: a retried review counts against the daily cap
   -- #4943: a new job, so it needs a live runner as job_add's does. #6388: a retry has no --runner, so a pin that cannot take it says what to do
   begin
     perform cb._need_runner(j.project, j.repo, j.recipe, j.params, j.pin, j.pr, fresh => j.fresh, train => j.train is not null); -- named: both are booleans after pr
@@ -8364,7 +8558,7 @@ begin
 end $$;
 create or replace trigger jobs_queue_notify after insert or update or delete on cb.jobs
   for each statement execute function cb.queue_notify();
-create or replace trigger runners_queue_notify after insert or delete or update of mode, slots, db_lanes, slots_set, lanes_set, stack_gap_set, setting_refused, docker_down_at on cb.runners
+create or replace trigger runners_queue_notify after insert or delete or update of mode, slots, db_lanes, slots_set, lanes_set, stack_gap_set, setting_refused, docker_down_at, db_held_free_mb, db_held_min_mb on cb.runners
   for each statement execute function cb.queue_notify();
 create or replace trigger job_holds_queue_notify after insert or update or delete on cb.job_holds
   for each statement execute function cb.queue_notify();
@@ -8416,6 +8610,9 @@ begin
   if d is null then
     raise exception 'no supervisor rule %; the rules: %', rule, (select string_agg(k, ', ' order by k) from jsonb_object_keys(cb._supervisor_rule_defs()) k);
   end if;
+  -- the web sends a value as text (server/rpc.ts passes a bare boolean as bool, which no jsonb parameter takes): a
+  -- jsonb string holding true, false or a number is read as that value
+  if jsonb_typeof(value) = 'string' and value #>> '{}' ~ '^(true|false|-?[0-9]+(\.[0-9]+)?)$' then value := (value #>> '{}')::jsonb; end if;
   if value is not null and value <> 'null'::jsonb then
     if jsonb_typeof(d -> 'default') = 'boolean' then
       if jsonb_typeof(value) <> 'boolean' then raise exception '% is on or off (true or false)', rule; end if;
@@ -8479,13 +8676,20 @@ create function cb.supervise_state(project text) returns jsonb language plpgsql 
 declare p text := cb.read_project(project); rs text[] := cb._repos_of(p); sq jsonb; owners boolean; areas text[]; res jsonb;
 begin
   select pr.squad into sq from cb.projects pr where pr.slug = p;
-  owners := coalesce(sq -> 'roles' ? 'owner', false);
+  -- #6854: areas are covered by any role of the squad that holds areas and designs (the owner, or one Ahmed defines)
+  owners := exists (select 1 from cb.roles lr where coalesce(sq -> 'roles' ? lr.name, false) and lr.scope = 'area' and 'design' = any(lr.caps));
   -- an area is a name, or {name, repo} in a squad with repos
   areas := coalesce(array(select coalesce(e ->> 'name', e #>> '{}') from jsonb_array_elements(sq -> 'areas') e), '{}');
   with free as (
     select t.* from cb.tasks t
      where t.project = p and t.status = 'next' and nullif(trim(t.assignee), '') is null
-       and cb._pipeline(p) -- #4806: waiting work is counted by stage; with no stages no seat is started for a card
+       and cb._pipeline(p) -- waiting work is counted by stage; with no stages, unstaged below
+  ), unstaged as (
+    -- #6857 (Q4113): with no stages a builder takes any Next card (cb._claimable_role), so each free one that is not
+    -- gated waits for a builder of its repo; reviewer, qa and investigator seats take only cards assigned to them
+    select t.* from cb.tasks t
+     where t.project = p and t.status = 'next' and nullif(trim(t.assignee), '') is null
+       and not cb._pipeline(p) and not cb._gated(t)
   ), design as (
     select f.*, owners and f.labels && areas as covered from free f where f.stage = 'design'
   ), repo_work as (
@@ -8496,6 +8700,28 @@ begin
     union all
     select case when cardinality(rs) > 1 then f.repos[1] else rs[1] end, f.stage, f.labels from free f
      where f.stage in ('build', 'review') and not exists (select 1 from cb.task_parts pt where pt.task_id = f.id)
+    union all
+    select case when cardinality(rs) > 1 then u.repos[1] else rs[1] end, 'build', u.labels from unstaged u
+  ), cw as (
+        select x.name, x.scope, w.repo as k, w.labels from cb.roles x join repo_work w
+            on (w.stage = 'build' and 'build' = any(x.caps)) or (w.stage = 'review' and 'review' = any(x.caps))
+         where sq -> 'roles' ? x.name and not x.builtin and x.scope = 'repo'
+        union all
+        select x.name, x.scope, ar, d.labels from cb.roles x cross join unnest(areas) ar join design d on ar = any(d.labels)
+            and coalesce(d.stage_since, d.updated_at) >= now() - make_interval(mins => cb._rule_min(p, 'architect_after_min'))
+         where sq -> 'roles' ? x.name and not x.builtin and x.scope = 'area' and 'design' = any(x.caps)
+        union all
+        select x.name, x.scope, null, f.labels from cb.roles x join free f
+            on (f.stage = 'qa' and 'qa' = any(x.caps)) or (f.type = 'research' and 'research' = any(x.caps))
+         where sq -> 'roles' ? x.name and not x.builtin and x.scope in ('single', 'project')
+        union all
+        select x.name, x.scope, null, w.labels from cb.roles x join repo_work w
+            on (w.stage = 'build' and 'build' = any(x.caps)) or (w.stage = 'review' and 'review' = any(x.caps))
+         where sq -> 'roles' ? x.name and not x.builtin and x.scope in ('single', 'project')
+        union all
+        select x.name, x.scope, null, d.labels from cb.roles x join design d
+            on not d.covered or coalesce(d.stage_since, d.updated_at) < now() - make_interval(mins => cb._rule_min(p, 'architect_after_min'))
+         where sq -> 'roles' ? x.name and not x.builtin and x.scope in ('single', 'project') and 'design' = any(x.caps)
   )
   select jsonb_build_object(
     -- #4559: a project that gets no work is not supervised: nothing is started or restored for it; state says why. A
@@ -8526,6 +8752,18 @@ begin
       'investigator', cb._kept((select jsonb_agg(to_jsonb(f.labels)) from free f where f.type = 'research')),
       'architect', cb._kept((select jsonb_agg(to_jsonb(d.labels)) from design d where not d.covered or coalesce(d.stage_since, d.updated_at) < now() - make_interval(mins => cb._rule_min(p, 'architect_after_min')))),
       'owner', coalesce((select jsonb_object_agg(ar, cb._kept((select jsonb_agg(to_jsonb(d.labels)) from design d where ar = any(d.labels) and coalesce(d.stage_since, d.updated_at) >= now() - make_interval(mins => cb._rule_min(p, 'architect_after_min'))))) from unnest(areas) ar), '{}')),
+    -- #6854: the library, and for each custom role of the squad the work its capabilities take (repo scope per repo, area
+    -- scope per area, else one number) and of that the cards kept for an agent: folded into waiting and kept below, beside
+    -- the built-in keys, which keep their shape for a supervisor not yet restarted
+    'library', cb.role_library(),
+    'custom', coalesce((select jsonb_object_agg(cr.name, jsonb_build_object(
+        'waiting', case when cr.scope = 'repo' then (select jsonb_object_agg(r, (select count(*) from cw where cw.name = cr.name and cw.k = r)) from unnest(rs) r)
+                        when cr.scope = 'area' then coalesce((select jsonb_object_agg(ar, (select count(*) from cw where cw.name = cr.name and cw.k = ar)) from unnest(areas) ar), '{}')
+                        else to_jsonb((select count(*) from cw where cw.name = cr.name)) end,
+        'kept', case when cr.scope = 'repo' then (select coalesce(jsonb_object_agg(r, cb._kept((select jsonb_agg(to_jsonb(cw.labels)) from cw where cw.name = cr.name and cw.k = r))), '{}') from unnest(rs) r)
+                     when cr.scope = 'area' then coalesce((select jsonb_object_agg(ar, cb._kept((select jsonb_agg(to_jsonb(cw.labels)) from cw where cw.name = cr.name and cw.k = ar))) from unnest(areas) ar), '{}')
+                     else cb._kept((select jsonb_agg(to_jsonb(cw.labels)) from cw where cw.name = cr.name)) end))
+      from cb.roles cr where sq -> 'roles' ? cr.name and not cr.builtin), '{}'),
     'sessions', coalesce((select jsonb_agg(jsonb_build_object(
         'actor', a.actor, 'role', cb._role(a.actor), 'area', s.area, 'repo', cb._repo(a.actor), 'machine', s.machine, 'pane', s.pane,
         -- the session's agent (#4002), the model it bound with (#4332) and the effort it said (#4766); null for a holder
@@ -8574,6 +8812,8 @@ begin
                           order by e.at desc, e.id desc limit 1) r on true
       where a.actor is not null and a.actor <> ''), '[]'))
   into res;
+  res := jsonb_set(jsonb_set(res - 'custom', '{waiting}', (res -> 'waiting') || coalesce((select jsonb_object_agg(k, v -> 'waiting') from jsonb_each(res -> 'custom') x(k, v)), '{}')),
+                   '{kept}', (res -> 'kept') || coalesce((select jsonb_object_agg(k, v -> 'kept') from jsonb_each(res -> 'custom') x(k, v)), '{}'));
   return res;
 end $$;
 
@@ -9630,23 +9870,54 @@ drop function if exists cb.verdict_add cascade;
 drop function if exists cb.verdict_list cascade;
 drop function if exists cb.verdict_withdraw cascade;
 
--- link is that PR: a GitHub URL of repo (any case), or a bare "#12"/"12" on a card of the verdict's project
+-- link is that PR: any spelling cb._pr_ref reads (#6714), or a bare "#12"/"12" on a card of the verdict's project
 create function cb._is_pr_link(link text, repo text, pr int, proj text, link_project text) returns boolean language sql immutable as $$
-  select coalesce(
-    (lower(substring(link from '^(?:https?://)?(?:www\.)?github\.com/([^/]+/[^/]+)/pull/[0-9]+/?$')) = repo
-     and substring(link from '/pull/([0-9]+)/?$') = pr::text)
-    or (substring(link from '^#?([0-9]+)/?$') = pr::text and link_project = proj), false)
+  -- the number is in the text of every spelling: the cheap test first (a CASE keeps the order) spares the regexes of cb._pr_ref on
+  -- the thousands of cards that link another PR (rv460: _pr_builders took 8 times as long without it)
+  select case when strpos(coalesce(link, ''), pr::text) = 0 then false
+    else coalesce(cb._pr_ref(link) = lower(repo) || '#' || pr or (cb._pr_ref(link) = '#' || pr and link_project = proj), false) end
 $$;
 
 -- #6670: the cards that once linked a PR, found from the history (tasks_history writes pr_link when a link changes)
 create index if not exists events_pr_link on cb.events (task_id) where data ? 'pr_link';
 
+-- #6714: whoever held a part at build or was its crew builder, kept after the part moves on or its crew changes
+-- with the PR link the part had then (pr, '' when none yet): a part relinked to another PR, or deleted, does not free its builder
+create table if not exists cb.part_builders (
+  task_id bigint not null references cb.tasks(id) on delete cascade,
+  repo    text not null,
+  actor   text not null,
+  pr      text not null default '',
+  at      timestamptz not null default now(),
+  primary key (task_id, repo, actor, pr)
+);
+drop function if exists cb.part_builders_log cascade;
+create function cb.part_builders_log() returns trigger language plpgsql as $$
+begin
+  insert into cb.part_builders (task_id, repo, actor, pr)
+  select new.task_id, new.repo, b, coalesce(new.pr, '') from unnest(array[case when new.stage = 'build' then new.assignee end, new.crew ->> 'build']) b
+   where b is not null
+  on conflict do nothing;
+  return null;
+end $$;
+create or replace trigger task_parts_builders after insert or update on cb.task_parts for each row execute function cb.part_builders_log();
+-- the parts as they stand when this first runs (idempotent)
+insert into cb.part_builders (task_id, repo, actor, pr)
+select p.task_id, p.repo, b, coalesce(p.pr, '') from cb.task_parts p, unnest(array[case when p.stage = 'build' then p.assignee end, p.crew ->> 'build']) b
+ where b is not null
+on conflict do nothing;
+
 -- Who built a PR: whoever held a card linked to it, now or before (from the history), and the card's crew build and
--- design; not a review card's holders (they review it). A card counts if it links the PR now, linked it before (#6670),
--- or is the card the verdict names. Also a part's builder (crew build, or its holder at build).
+-- design, now or before; not a review card's holders (they review it). A card counts if it links the PR now (any
+-- spelling cb._pr_ref reads), linked it before (#6670), or is the card the verdict names. A review card is one now that
+-- never was anything else (#6714: a build card relabelled or retitled as a review keeps its builders). Also a part's
+-- builders, now or before (cb.part_builders).
 create function cb._pr_builders(repo text, pr int, proj text, card bigint) returns text[] language sql stable as $$
   with c as (
-    select t.id, t.assignee, t.crew, cb._is_review(t.labels, t.title) as review from cb.tasks t
+    select t.id, t.assignee, t.crew,
+           cb._is_review(t.labels, t.title)
+             and not exists (select 1 from cb.events r where r.task_id = t.id and r.data -> 'review' ->> 'from' = 'false') as review
+      from cb.tasks t
      where t.id = _pr_builders.card or cb._is_pr_link(t.links ->> 'pr', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
         or t.id in (select e.task_id from cb.events e join cb.tasks x on x.id = e.task_id
                      where e.data ? 'pr_link'
@@ -9656,10 +9927,19 @@ create function cb._pr_builders(repo text, pr int, proj text, card bigint) retur
     union all
     select e.data -> 'assignee' ->> 'from' from cb.events e join c on c.id = e.task_id where not c.review and e.data ? 'assignee'
     union all
+    select unnest(array[e.data -> 'crew_from' ->> 'build', e.data -> 'crew_from' ->> 'design']) from cb.events e join c on c.id = e.task_id
+     where e.data ? 'crew_from'
+    union all
     -- qualified: a part's own repo and pr columns would win over the arguments of the same names
     select unnest(array[p.crew ->> 'build', case when p.stage = 'build' then p.assignee end])
       from cb.task_parts p join cb.tasks t on t.id = p.task_id
-     where cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)) x
+     where cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
+    union all
+    -- the PR the part linked when its builder held it; none then: the part's link now
+    select pb.actor from cb.part_builders pb join cb.tasks t on t.id = pb.task_id
+     where cb._is_pr_link(pb.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
+        or (pb.pr = '' and exists (select 1 from cb.task_parts p where p.task_id = pb.task_id and p.repo = pb.repo
+                                    and cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)))) x
 $$;
 
 -- Record a verdict. The owner (his dashboard) records any kind; every other actor is a seat of the verdict's project
@@ -9683,7 +9963,7 @@ begin
     select * into t from cb.tasks x where x.id = task_id;
     if not found then raise exception 'no card #%: cb search finds it', task_id; end if;
   end if;
-  if r = '' then r := coalesce(lower(substring(t.links ->> 'pr' from 'github\.com/([^/]+/[^/]+)/pull/[0-9]+')), ''); end if;
+  if r = '' then r := coalesce(substring(cb._pr_ref(t.links ->> 'pr') from '^([^#]+)#'), ''); end if;
   if r = '' then raise exception 'which repo is PR #% in? give --repo <owner/name>, or -t <card> whose PR link names it', pr; end if;
   if r !~ '^[a-z0-9_.-]+/[a-z0-9_.-]+$' then raise exception 'repo is owner/name (acme/app), not "%"', repo; end if;
   -- #6670: the card named links this PR, or no PR at all (a review card not linked yet)

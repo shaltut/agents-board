@@ -4,6 +4,7 @@ import { FileText } from 'lucide-react'
 import { toast } from 'sonner'
 import { rpc, usePageAt, usePageList, type DesignPage, type PageRef, type PageRow, type PageState } from '@/lib/api'
 import { lineDiff } from '@/lib/diff'
+import { questionNumber } from '@/lib/pages'
 import { ago } from '@/lib/format'
 import { go, isOwner, type Route } from '@/lib/route'
 import { cn } from '@/lib/utils'
@@ -193,9 +194,10 @@ function Approve({ target, version, done }: { target: Record<string, string>; ve
   const [q, setQ] = useState('')
   const [err, setErr] = useState('')
   async function approve() {
+    const question = questionNumber(q)
+    if (question === undefined) { setErr('Write the question number, e.g. Q4125, or leave the box empty.'); return }
     try {
-      const question = q.trim().replace(/^q/i, '')
-      await rpc('page_approve', { ...target, version, question: question || undefined })
+      await rpc('page_approve', { ...target, version, question: question ?? undefined })
       toast(`v${version} approved`); done()
     } catch (e: any) { setErr(e.message) }
   }
