@@ -6364,8 +6364,8 @@ const sshOnly = (raw) => {
   return !/[\\;&|<>\x60\n\r()"']/.test(v) && !/^["']|["']$/.test(raw.slice(1, -1)) && SSH_ONLY.test(v);
 };
 function dropGitSshCommand(text) {
-  if (!/(?:GIT_SSH_COMMAND|core\.sshCommand)=/.test(text)) return text;
-  let out = '', i = 0, command = true, git = false, prev = '';
+  if (!/(?:GIT_SSH_COMMAND|core\.sshCommand)=|\b(?:scp|sftp|rsync)\b/.test(text)) return text;
+  let out = '', i = 0, command = true, git = false, prev = '', prog = '';
   const n = text.length;
   while (i < n) {
     const c = text[i];
@@ -6381,8 +6381,11 @@ function dropGitSshCommand(text) {
     let kept = word;
     const assign = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(word);
     if (command && assign) { if (assign[1] === 'GIT_SSH_COMMAND' && sshOnly(assign[2])) kept = 'GIT_SSH_COMMAND=x'; }
-    else if (command) { command = false; git = cmdName(word) === 'git'; }
+    else if (command) { command = false; prog = cmdName(word); git = prog === 'git'; }
     else if (git && prev === '-c' && word.startsWith('core.sshCommand=') && sshOnly(word.slice(16))) kept = 'core.sshCommand=x';
+    // scp and sftp -i/-F name the key or config they read (R2, MEDIUM); rsync -e names the ssh it runs, as GIT_SSH_COMMAND does
+    else if ((prog === 'scp' || prog === 'sftp') && (prev === '-i' || prev === '-F') && /\.ssh/.test(word)) kept = 'x';
+    else if (prog === 'rsync' && prev === '-e' && sshOnly(word)) kept = 'x';
     prev = word;
     out += kept; i = j;
   }
