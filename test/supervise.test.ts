@@ -171,13 +171,13 @@ test('close sequence: an idle 21-minute squad session is sent /exit and its pane
   assert.notEqual((await sql`select closing_at from cb.sessions where actor = 'sv-B1@macbook'`)[0].closing_at, null); // fenced until it lapses or the name binds again
 });
 
-test('#4806: with no stages the supervisor restores a down holder and closes a dropped seat, and starts nothing for a card', async () => {
+test('#4806: with no stages the supervisor restores a down holder and closes a dropped seat; an idle seat takes the waiting card', async () => {
   const { sql, sup } = await setup();
   await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 4, model: 'sonnet', machine: 'macbook' } } })}, 'ahmed')`;
   await sql`select cb.squad_set('sv', ${sql.json(SQUAD)}, 'ahmed')`;
   await sql`select cb.project_pipeline('sv', false, 'ahmed')`;
   await card(sql); // nobody holds it
-  await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 21 }); // a seat the squad names: stays open
+  await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 21 }); // a seat the squad names: idle, and the card waits for it
   await session(sql, 'sv-B2@macbook', 'builder', { live: false });
   await card(sql, { assignee: 'sv-B2@macbook', status: 'in_progress' });
   await session(sql, 'sv-B3@macbook', 'builder', { startedMin: 21 }); // dropped from the squad: closed
@@ -1648,4 +1648,40 @@ test('#6857: a dry run writes no view', async () => {
   await card(sql);
   await tick(deps(sup, fakeHerdr().run, { dryRun: true }));
   assert.equal((await viewOf(sql)).view, null);
+});
+
+test('#6857 (Q4113): with no stages a free Next card starts a builder, and an idle one closes once nothing waits', async () => {
+  const { sql, sup } = await setup();
+  await sql`select cb.project_pipeline('sv', false, 'ahmed')`;
+  const id = await card(sql, { stage: null as any });
+  const h = fakeHerdr();
+  const out = await tick(deps(sup, h.run));
+  assert.ok(h.calls.some((c) => c.args[0] === 'agent' && c.args[1] === 'start' && c.args[2] === 'sv-b1-macbook'), out.join('\n'));
+  await sql`update cb.tasks set status = 'done' where id = ${id}`;
+  await session(sql, 'sv-B2@macbook', 'builder', { startedMin: 21 });
+  const h2 = fakeHerdr();
+  h2.live.set('sv-b2-macbook', 'w1:p9');
+  const again = await tick(deps(sup, h2.run));
+  assert.ok(again.includes('closed sv-B2@macbook'), again.join('\n'));
+});
+
+// R1 LOW on 492: a paused project's quota switch is not carried out, so it must not use up another project's starts
+test('#6857: a switch a paused project plans leaves this tick\'s starts to the next project', async () => {
+  const { sql, sup } = await setup(['sv', 'sw']);
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder');
+  await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' });
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, fallback: [HAIKU] } } })}, 'ahmed')`;
+  await sql`select cb.project_auto_backup('sv', true, 'ahmed')`;
+  await sql`select cb.supervisor_rule_set('sv', 'paused', 'true'::jsonb, 'ahmed')`;
+  await sql`select cb.squad_set('sw', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, count: 3 } } })}, 'ahmed')`;
+  const h = fakeHerdr({ read: (pane) => ({ status: 0, stdout: pane === 'w1:p1' ? '> ' : BANNER, stderr: '' }) });
+  running(h);
+  const d = deps(sup, h.run);
+  await tick(d); // first sighting of the stop: no switch yet
+  for (let i = 0; i < 3; i++) await card(sql, { project: 'sw' });
+  const out = await tick(d);
+  assert.ok(out.includes('sv: paused: would switch sv-B1@macbook to its backup 1'), out.join('\n'));
+  assert.deepEqual(exits(h.calls), [], out.join('\n'));
+  assert.deepEqual(starts(h.calls).map((c) => c.args[2]).sort(), ['sw-b1-macbook', 'sw-b2-macbook', 'sw-b3-macbook'], out.join('\n'));
 });

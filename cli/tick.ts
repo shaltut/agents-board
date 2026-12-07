@@ -48,11 +48,12 @@ const SHA = /^[0-9a-f]{40}$/;
 export function prRef(link: string, project: string) {
   const v = link.trim();
   // GitHub's from the start: another site's path may spell github.com/ too
-  const u = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?=$|[/?#])/.exec(v);
+  // #6714: the spellings cb._pr_ref reads: any case, /pull/ or /pulls/, anything after the number, or owner/repo#N
+  const u = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/\s]+\/[^/\s]+)\/pulls?\/(\d+)(?=$|[/?#])/i.exec(v) ?? /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/.exec(v);
   const bare = u ? undefined : /^#?(\d+)\/?$/.exec(v)?.[1];
   if (!u && !bare) return null;
   const key = `GITHUB_REPO_${project.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-  const repo = u ? u[1] : process.env[key] || dotenv(key), n = u ? u[2] : bare;
+  const repo = u ? u[1].toLowerCase() : process.env[key] || dotenv(key), n = u ? u[2] : bare;
   return n && repo && REPO.test(repo) ? { repo, n } : null;  // a repo that isn't owner/name never reaches gh
 }
 
@@ -220,6 +221,13 @@ export async function tick(project: string, actor: string) {
     if (nogo) {
       add('stuck', author ?? actor, `#${n} NO-GO@${short(nogo.sha)} = head by ${nogo.actor}`,
         author ? `cb tell ${q(author)} ${q(`#${n} has a NO-GO at its head (verdict #${nogo.id}): fix it, then ask for a new review`)}` : null);
+      continue;
+    }
+    // #6738: QA's FAIL at the head cancels the PASS: the PR waits for a fix and a new PASS, whatever the GO says
+    const fail = live.filter((v) => v.kind === 'FAIL' && v.sha === pr.head).pop();
+    if (fail) {
+      add('stuck', author ?? actor, `#${n} FAIL@${short(fail.sha)} = head by ${fail.actor}`,
+        author ? `cb tell ${q(author)} ${q(`#${n} has a QA FAIL at its head (verdict #${fail.id}): fix it, then ask QA to pass it`)}` : null);
       continue;
     }
     if (!go) {

@@ -26,6 +26,7 @@ delete process.env.CLAUDE_PID;
 // #6817: nor the seat's guard role. cb iam refuses a --role other than CB_ROLE and binds CB_ROLE when none is given, so a test
 // that spreads process.env into its cb or relay child would run it as the developer's seat (a builder's run bound reviewers as builder).
 delete process.env.CB_ROLE;
+delete process.env.CB_CAPS; // #6854: nor its capabilities, which cb verdict reads the same way
 delete process.env.CLAUDE_CODE_SESSION_ID;
 
 /** #4946: how every test builds its own database client. This checkout's test cluster takes a password: it is asked for
@@ -80,6 +81,8 @@ export async function freshDb() {
   // role texts as the files say (#4332): setup only seeds a missing role, so a test database kept from an older checkout
   // would otherwise hold old texts forever, and a test that edits one would leak it into the next
   await loadRoleTexts(sql, join(import.meta.dirname, '..', 'prompts', 'roles'));
+  // #6854: the role library's built-ins, which the wipe took with every other table
+  await sql`select cb._seed_roles()`;
   return sql;
 }
 

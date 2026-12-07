@@ -7,6 +7,7 @@ import type { AgentAdapter, LaunchSpec } from './agents/types.ts';
 import { homeTrust, type TrustCheck } from './squad-trust.ts';
 import { EFFORTS } from './agents/effort.ts';
 import { MAC_CAP } from './squad-limits.ts';
+import { capsEnv, leads, libraryRoles, roleDef, setLibrary, settingsRole, type LibRole } from './roles.ts';
 
 // machine.repo: the one repo's folder of a squad without repos; with repos each repo lists its own paths (#3703)
 // machine.workspace: the herdr workspace (its label) new sessions open in; none: herdr's focused one (#3719)
@@ -30,8 +31,6 @@ export type Want = { name: string; role: string; area?: string; repo: string; se
 export type Launch = { name: string; role: string; area?: string; repo: string; seatKey: string; agent: AgentKind; model: string; effort?: string; fallback?: Fallback;
   machine: string; herdr: string | null; board: string; cwd: string; settings: string; prompt: string; workspace?: string; env: Record<string, string> };
 
-const LETTER: Record<string, string> = { architect: 'A', builder: 'B', reviewer: 'R', qa: 'Q', investigator: 'I' };
-const ORDER = ['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator'];
 const MAC = 'macbook';
 
 type Live = { actor: string; machine: string; project?: string | null; role?: string | null };
@@ -52,12 +51,12 @@ const DAY_MS = 24 * 3600_000; // cb.triagers' window: a lead seen within it stil
 function wantNow(project: string, squad: Squad, live: Live[], quiet: Seen[] = [], now = Date.now()): { want: Want[]; quietLead: QuietLead | null } {
   let quietLead: QuietLead | null = null;
   const want = wantList(project, squad).flatMap((w): Want[] => {
-    if (w.role !== 'lead') return [w];
+    if (!leads(w.role)) return [w];
     const here = live.filter((x) => x.project === project), alt = { ...w, name: `${project}-${w.name}` };
     for (const c of [w, alt]) if (here.some((x) => x.actor === c.name)) return [c];
-    if (here.some((x) => roleOf(x) === 'lead')) return [];
+    if (here.some((x) => leads(roleOf(x)))) return [];
     const q = quiet.map((x) => ({ actor: x.actor, project: x.project, role: x.role, at: Date.parse(x.last_seen ?? '') }))
-      .filter((x) => x.project === project && roleOf(x) === 'lead' && now - x.at < DAY_MS) // no last_seen: NaN, never in
+      .filter((x) => x.project === project && leads(roleOf(x)) && now - x.at < DAY_MS) // no last_seen: NaN, never in
       .sort((a, b) => b.at - a.at)[0];
     if (q) {
       for (const c of [w, alt]) if (q.actor === c.name) return [c];
@@ -80,21 +79,24 @@ export function reposOf(squad: Squad): Record<string, Repo> {
 export const homeRepo = (squad: Squad) => Object.entries(reposOf(squad)).find(([, r]) => r.home)?.[0] ?? 'main';
 
 // Names: the home repo keeps today's (demo-B1@m); another repo's builders and reviewers carry it (demo-dashboard-B1@m)
+// #6854: by the role library: a lead-capable single role is orch@<m>; an area role one seat per area; a repo role a count
+// per repo; the rest numbered, all with the role's own letter. In the library's order (the built-ins first, as before)
 export function wantList(project: string, squad: Squad): Want[] {
   const want: Want[] = [], home = homeRepo(squad);
-  for (const role of ORDER.filter((r) => squad.roles[r])) {
+  for (const r of Object.keys(squad.roles)) roleDef(r); // a role not in the library is refused by name
+  for (const { name: role, scope, letter, caps } of libraryRoles().filter((r) => squad.roles[r.name])) {
     const m = squad.roles[role].machine, count = squad.roles[role].count;
-    if (role === 'lead') want.push({ name: `orch@${m}`, role, repo: home, seatKey: '1' });
-    else if (role === 'owner') for (const a of squad.areas) {
+    if (caps.includes('lead')) want.push({ name: `orch@${m}`, role, repo: home, seatKey: '1' });
+    else if (scope === 'area') for (const a of squad.areas) {
       const area = typeof a === 'string' ? a : a.name;
-      want.push({ name: `${project}-O-${area}@${m}`, role, area, repo: typeof a === 'string' ? home : a.repo, seatKey: area });
+      want.push({ name: `${project}-${letter}-${area}@${m}`, role, area, repo: typeof a === 'string' ? home : a.repo, seatKey: area });
     }
-    else if (role === 'builder' || role === 'reviewer') {
+    else if (scope === 'repo') {
       const per = typeof count === 'object' ? count : { [home]: count ?? 1 };
       for (const repo of Object.keys(reposOf(squad))) for (let i = 1; i <= (per[repo] ?? 0); i++)
-        want.push({ name: `${project}-${repo === home ? '' : `${repo}-`}${LETTER[role]}${i}@${m}`, role, repo, seatKey: squad.repos ? `${repo}:${i}` : String(i) });
+        want.push({ name: `${project}-${repo === home ? '' : `${repo}-`}${letter}${i}@${m}`, role, repo, seatKey: squad.repos ? `${repo}:${i}` : String(i) });
     }
-    else for (let i = 1; i <= (typeof count === 'number' ? count : 1); i++) want.push({ name: `${project}-${LETTER[role]}${i}@${m}`, role, repo: home, seatKey: String(i) });
+    else for (let i = 1; i <= (typeof count === 'number' ? count : 1); i++) want.push({ name: `${project}-${letter}${i}@${m}`, role, repo: home, seatKey: String(i) });
   }
   return want;
 }
@@ -142,9 +144,10 @@ export function launchFor(project: string, squad: Squad, w: Want, first: 'next' 
     ...w, agent, model, ...(effort ? { effort } : {}), ...(fallback ? { fallback } : {}), machine, herdr: mc.herdr, board: mc.board, cwd: repos[w.repo]?.paths[machine] ?? '',
     ...(mc.workspace ? { workspace: mc.workspace } : {}),
     // CB_PROTECTED_BRANCHES last: the pane-making call ends with it, as before #4002
-    env: { CB_ROLE: w.role, CB_AGENT: agent, ...gateEnv(agent, env), ...(agent === 'opencode' || agent === 'opencode2' ? { CB_OPENCODE_PORT: String(opencodePort(w.name)) } : {}),
+    // CB_CAPS (#6854): the library's capabilities, which the guard reads before its own built-in table
+    env: { CB_ROLE: w.role, CB_CAPS: capsEnv(w.role), CB_AGENT: agent, ...gateEnv(agent, env), ...(agent === 'opencode' || agent === 'opencode2' ? { CB_OPENCODE_PORT: String(opencodePort(w.name)) } : {}),
       ...(squad.protected?.length ? { CB_PROTECTED_BRANCHES: squad.protected.join(',') } : {}) },
-    settings: `${mc.board.replace(/[\/]+$/, '')}/kit/permissions/${w.role}.json`,
+    settings: `${mc.board.replace(/[\/]+$/, '')}/kit/permissions/${settingsRole(w.role)}.json`,
     // --agent only for another agent than claude: a Claude seat's cb iam stays the 8-argument call (cli/iam-args.ts).
     // --effort (#4766) always for an agent that takes one, 'default' included: a seat that says nothing is never judged
     prompt: `cb iam ${w.name} ${project} --role ${w.role}${w.area ? ` --area ${w.area}` : ''} --model ${model}${EFFORTS[agent]?.length ? ` --effort ${effort ?? 'default'}` : ''}${squad.repos ? ` --repo ${w.repo}` : ''}${agent !== 'claude' ? ` --agent ${agent}` : ''}, then cb role ${w.role}, then cb ${first}${across}`,
@@ -453,6 +456,9 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
   const herdr = (m: string | null, args: string[], timeout?: number) => herdrJson(run, m, args, timeout);
   const squad = await callFn('squad_get', { project }) as Squad | null;
   if (!squad) throw new Error(`${project} has no squad yet: write one with cb squad set ${project} -f <file>`);
+  // #6854: the role library names and fences the seats; a board from before it gives none, and the built-ins stand. An
+  // error is not caught: a seat started with the built-in capabilities would get rights Ahmed may have taken away
+  setLibrary(((await callFn('squad_options', {})) as { library?: LibRole[] } | null)?.library);
   // #4559: a disabled or archived project starts no seats (its squad can still be edited on Project settings)
   const st = await callFn('project_state_preview', { project }) as { state?: unknown; words?: string } | null;
   if (typeof st?.state === 'string' && st.state !== 'enabled') throw new Error(`${st.words}; Ahmed enables it on Projects first, then cb squad up ${project}`);
@@ -489,10 +495,11 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
   // role (the guard reads CB_ROLE), the agent (the lead role's, claude by default), a non-claude lead's CB_MCP_GATE_OK and the
   // protected list, in launchFor's order.
   // Single-quoted: no shell expands the * (zsh would refuse an unmatched glob); list entries never hold a quote
-  const leadAgent = squad.roles.lead?.agent ?? 'claude';
-  const envFlags = [`CB_ROLE=lead`, `CB_AGENT=${leadAgent}`, ...Object.entries(gateEnv(leadAgent)).map(([k, v]) => `${k}=${v}`), ...(squad.protected?.length ? [`CB_PROTECTED_BRANCHES=${squad.protected.join(',')}`] : [])];
+  // #6854: the squad's lead-capable role (lead unless the library gives another), with its capabilities
+  const leadRole = Object.keys(squad.roles).find(leads) ?? 'lead', leadAgent = squad.roles[leadRole]?.agent ?? 'claude';
+  const envFlags = [`CB_ROLE=${leadRole}`, `CB_CAPS=${capsEnv(leadRole)}`, `CB_AGENT=${leadAgent}`, ...Object.entries(gateEnv(leadAgent)).map(([k, v]) => `${k}=${v}`), ...(squad.protected?.length ? [`CB_PROTECTED_BRANCHES=${squad.protected.join(',')}`] : [])];
   const how = `in a tab made with herdr tab create ${envFlags.map((e) => `--env '${e}'`).join(' ')}`;
-  if (q) lines.push(`skip lead: ${q.actor} leads ${project} but is not live (last seen ${minsAgo(q.mins)}): restart it by hand ${how}, or cb iam <name> ${project} --role lead`);
+  if (q) lines.push(`skip lead: ${q.actor} leads ${project} but is not live (last seen ${minsAgo(q.mins)}): restart it by hand ${how}, or cb iam <name> ${project} --role ${leadRole}`);
   const herdrOnly = new Set(plan.herdrOnly.map((l) => l.name));
   for (const n of plan.skip) {
     if (plan.heldBy[n]) lines.push(`skip ${n}: lead name held by project ${plan.heldBy[n]}`);
