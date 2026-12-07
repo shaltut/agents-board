@@ -31,6 +31,10 @@ const call = (toolName: string, toolInput: unknown, extra: Record<string, unknow
 const shell = (command: string) => call('run_terminal_command', { command });
 const reason = (o: any) => (o?.decision === 'deny' ? String(o.reason) : null);
 
+test('#6946: Cursor cannot assume each command starts in a fresh shell', () => {
+  assert.match(reason(runCursorShim(shell('$E'), SEAT, 'linux')) ?? '', /^Blocked/);
+});
+
 test('allow prints exactly {}; deny is {"decision":"deny","reason":...} and nothing else', () => {
   assert.equal(run(shell('ls -la')).stdout, '{}');
   assert.equal(run(shell('git push origin feat/x'), SEAT).stdout, '{}');
