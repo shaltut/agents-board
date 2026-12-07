@@ -5573,8 +5573,8 @@ const freshEnvOutsideScript = (raw, hosts, role, deployHost) => {
 const FRESH_ENV = (what) => `starting a process with a fresh environment (${what}): another user (sudo, su), a login to this machine, a scheduler (at, cron, systemd-run, schtasks, launchctl), WSL, WMI, or a pane that tmux, screen or herdr starts or types into gives it an environment without CB_ROLE and CB_AGENT, so it runs outside the seat with the dangerous-command rules only. Run the command in this pane itself; for a change to how your seat runs: cb ask`;
 
 // #4669: a shell script the seat runs (bash x.sh, ./x.sh, source x.sh, pwsh -File x.ps1, cmd /c x.cmd, x.cmd) is read
-// through the shim's readScript and its text judged for the seat-variable and fresh-environment rules. Interpreter files
-// (node x.js, python x.py) are not read: tests spawn children with their own env on purpose.
+// through the shim's readScript and its text judged for the seat-variable and fresh-environment rules.
+// Interpreter entry files use their own environment-write check instead of the shell grammar.
 const SCRIPT_EXT = /\.(?:sh|bash|zsh|ksh|fish|ps1|psm1|cmd|bat)$/i;
 const SCRIPT_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish']);
 const SCRIPT_LEAD = new Set(['nohup', 'time', 'exec', 'command', 'nice', 'builtin']);
@@ -5597,10 +5597,10 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
     let vps = vars.get('VPS'); // this command's: a VPS= prefix sets it for this one alone
     const raw = seg.match(WORD) ?? [], w = raw.map(pathWord);
     const prefix = (word) => { const set = /^VPS=([\s\S]*)$/.exec(word ?? ''); if (set) vps = sshValue('VPS', set[1], vps); };
-    const add = (p) => {
+    const add = (p, interpreter = false) => {
       if (!p || /[$`*?]/.test(p)) return;
       if (out.length >= 32) throw new Error(TOO_MANY_SCRIPTS);
-      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps });
+      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, interpreter });
     };
     let i = 0;
     for (;;) {
@@ -5654,11 +5654,26 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
     } else if (n === 'cmd') {
       const c = a.findIndex((x) => /^\/[ck]$/i.test(x));
       if (c >= 0 && a[c + 1] && SCRIPT_EXT.test(a[c + 1])) add(a[c + 1]);
+    } else if (n === 'node' || n === 'nodejs' || PYTHON.test(n) || n === 'perl') {
+      const args = w.slice(i + 1);
+      const file = interpMode(SESSION_INTERP[INTERP_OF(n)], args);
+      if (typeof file === 'number') add(args[file], true);
     } else if (SCRIPT_EXT.test(w[i]) || /^\.{1,2}[\\/]/.test(w[i])) add(w[i]);
   }
   return out;
 }
 export const scriptRuns = (command) => scriptCalls(command).map((call) => call.path);
+function interpreterChangesSeat(text) {
+  if (!SEAT_VARS.test(text) || !/\b(?:process\.env|os\.environ)\b|\$ENV\b/.test(text)) return false;
+  if (SEAT_VAR_SET.test(text) || /\bCB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)\b["']?\s*:/i.test(text)) return true;
+  // A copied environment can be indexed by a loop variable; its protected names occur in the list, not the delete.
+  const environments = new Set(['process.env', 'os.environ', '$ENV']);
+  for (const m of text.matchAll(/\b(\w+)\s*=\s*(?:\{\s*\.\.\.\s*process\.env\b|process\.env\b|os\.environ\b)/g)) environments.add(m[1]);
+  for (const m of text.matchAll(/\b(?:delete|del)\s+([\w$.]+)\s*[[{]\s*(?:["'](\w+)["']|(\w+))|\bdelete\s+process\.env\.(\w+)/g)) {
+    if (m[4] ? SEAT_VAR.test(m[4]) : environments.has(m[1]) && (!m[2] || SEAT_VAR.test(m[2]))) return true;
+  }
+  return /\b(?:os\.environ\.pop|os\.unsetenv)\s*\(/.test(text);
+}
 // as bash tells a binary from a script: a NUL byte before the first newline, and no #! line. A reader that cannot look
 // says text, so the limit still holds
 function binaryFile(f, fs) {
@@ -7781,13 +7796,17 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     let bytes = 0;
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
-      const { path: p, cwd, deployHost: vps } = pending[i], key = `${cwd}\n${p}\n${vps}`;
+      const { path: p, cwd, deployHost: vps, interpreter } = pending[i], key = `${cwd}\n${p}\n${vps}\n${!!interpreter}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const text = readScript(p);
       if (typeof text !== 'string') continue;
       bytes += text.length;
       if (bytes > 1024 * 1024) return 'shell scripts exceed the guard read limit (1 MB): split the command';
+      if (interpreter) {
+        if (interpreterChangesSeat(text)) return `running ${p.slice(0, 120)}, whose text is ${SEAT_VARS_CHANGE}`;
+        continue;
+      }
       const read = readings(text); // #4776: bash drops a script's carriage returns too
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       for (const r of read.flatMap((x) => unredirected(x))) {
@@ -8814,7 +8833,7 @@ function interpMode(spec, args) {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '-') return 'session';
-    if (a === '--') return i + 1 < args.length && !inter ? 'oneshot' : 'session';
+    if (a === '--') return i + 1 < args.length && !inter ? i + 1 : 'session';
     if (a.startsWith('--')) {
       const name = a.split('=')[0];
       if (spec.l.inter?.includes(name)) inter = true;
@@ -8831,7 +8850,7 @@ function interpMode(spec, args) {
       }
       continue;
     }
-    return inter ? 'session' : 'oneshot'; // the script
+    return inter ? 'session' : i;
   }
   return 'session';
 }
@@ -9254,7 +9273,7 @@ const outputOnly = (redirect) => (/^(?:\d+|\*|&|\{\w+\})?>/.test(redirect) ? ' '
 function calledIn(text, cwd, deployHost) {
   const calls = scriptCalls(text, cwd, deployHost), [, ...bare] = unredirected(text);
   if (bare.length === 0) return calls;
-  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}`, listed = new Set(calls.map(key));
+  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}\n${!!c.interpreter}`, listed = new Set(calls.map(key));
   for (const call of bare.flatMap((b) => scriptCalls(b, cwd, deployHost))) {
     if (listed.has(key(call))) continue;
     listed.add(key(call));

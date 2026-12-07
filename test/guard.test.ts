@@ -819,6 +819,20 @@ test('#4669: running a shell script that changes the seat variables or starts a 
   assert.deepEqual(evaluate({ tool: 'shell', command: 'bash x.sh', role: 'builder' }), { allow: true });
 });
 
+test('#7026: interpreter script files protect seat variables, including a copied environment', () => {
+  const ev = (command: string, source: string) => evaluate({ tool: 'shell', command, role: 'builder',
+    readScript: (path: string) => path === 'sample' ? source : null });
+  // Only the guard reads these fragments. No fixture starts a child.
+  for (const [command, source] of [
+    ['node sample', "const keys = ['CB_ROLE']; const env = { ...process.env }; for (const k of keys) delete env[k]"],
+    ['node -- sample', 'process.env.CB_AGENT = role'],
+    ['python3 -u sample', "del os.environ['CB_ROLE']"],
+    ['perl sample', 'delete $ENV{CB_CAPS}'],
+  ]) assert.equal(ev(command, source).kind, 'role', command);
+  assert.deepEqual(ev('node sample', 'console.log(process.env.CB_ROLE)'), { allow: true });
+  assert.deepEqual(ev('node --test sample', 'process.env.CB_ROLE = role'), { allow: true });
+});
+
 // #4669: every shim hands core a reader for the hook's cwd, so a real script file the seat wrote is judged by all four
 test('#4669: each shim reads a script the command runs (relative to the hook cwd, or absolute) and blocks one that clears a seat variable', () => {
   const dir = mkdtempSync(join(tmpdir(), 'guard-script-'));
