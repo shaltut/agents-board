@@ -42,7 +42,7 @@ import { readReceipt, writeReceipt, RECEIPT_RETRY_MS, type DeliveryReceipt, type
 import { isNetworkError } from './survive.ts';
 import { relayLoadGate } from './relay-reload.ts';
 import { startDetached } from './detach.ts';
-import { cooperativeRestart, restartRequested, clearRestart, RESTART_GRACE_MS } from './relay-restart.ts';
+import { cooperativeRestart, restartRequested, clearRestart, declineRestart, RESTART_GRACE_MS } from './relay-restart.ts';
 
 // the path this relay was started with: a release flip (cb update) changes what it points at (started-as.ts)
 const SELF = startedAs(process.argv[1], import.meta.filename);
@@ -225,7 +225,12 @@ if (!process.argv.includes('--child')) {
   }
   if (process.argv.includes('--restart')) {
     const old = seatLockHolder(LOCK); // only a fresh lock's pid is a relay: a stale one's may be any process by now
-    if (old && old !== process.pid) process.exit(await cooperativeRestart({ lock: LOCK, file: RESTART, pid: old, relaunch: launch, log }) ? 0 : 1);
+    if (old && old !== process.pid) {
+      const done = await cooperativeRestart({ lock: LOCK, file: RESTART, pid: old, relaunch: launch, log });
+      // #5266: 6, declined: the running relay keeps its own code because the changed code failed its load check
+      if (done === 'declined') { process.stderr.write('the running relay declined the restart: the changed relay code failed its load check'); process.exit(6); }
+      process.exit(done ? 0 : 1);
+    }
     writeFileSync(LOCK, '');
   }
   launch();
@@ -971,6 +976,10 @@ setInterval(() => {
 // board refuses is said once (log, fault line) and the relay keeps serving here: herdr still reaches the agent by name.
 const FOLLOW_MS = 10_000;
 let followAt = 0, goneAt = 0;
+// #5266: a restart or a pane follow launches the relay file on disk: ready when that is this relay's own code, or an edit that
+// has settled (3 s) and whose exact version passed its load check (asked here, so the check starts)
+const candidateReady = (v = version()) => v.join() === born || (Date.now() - Math.max(...v) > 3000 && loadReady(v.join()));
+let notFollowing = '';
 async function followPane(): Promise<boolean> {
   if (!HERDR_NAMED.has(adapter.kind) || !seat.herdrName || Date.now() < followAt) return false;
   followAt = Date.now() + FOLLOW_MS;
@@ -978,6 +987,10 @@ async function followPane(): Promise<boolean> {
   let to: string | null = null;
   try { const r = realRun(null, ['agent', 'list'], 10_000); if (r.status === 0) to = locateSeat(JSON.parse(String(r.stdout ?? '')), { kind: adapter.kind, name: seat.herdrName }); } catch {}
   if (!to || to === PANE || readWhere(M, PANE).stuck === to) return false;
+  if (!candidateReady()) { // R4: no state changes: the seat stays here, served by name, until the code on disk loads
+    if (notFollowing !== to) log(`herdr moved this seat's pane ${PANE} to ${notFollowing = to}; not following until the changed relay code passes its load check`);
+    return false;
+  }
   let next: string = to;
   log(`herdr moved this seat's pane ${PANE} to ${to}; following it there`);
   await stopWork(); // no read runs past here: a read of the old pane would make it a row again
@@ -1073,10 +1086,10 @@ async function watchdog() {
     if (next && 'restart' in next) {
       // #5266 review: whatever asks for it (new code, a restart request, another transport), a restart launches the file on disk:
       // while that is not this relay's own code, it waits until the edit has settled and that exact version loads
-      if (differs && (!settled || !loadReady(v.join()))) {
+      if (!candidateReady(v)) {
         restarting = false; restartDeferred = false;
         // declined, not left to expire: cb relay --restart would force the failed file in after its grace
-        if (requested && rejectedCode === v.join()) { clearRestart(RESTART, process.pid); log('relay restart request declined: the changed relay code failed its load check; keeping old relay'); }
+        if (requested && rejectedCode === v.join()) { declineRestart(RESTART, process.pid); log('relay restart request declined: the changed relay code failed its load check; keeping old relay'); }
         return;
       }
       if (!restarting) { log(`${requested ? 'relay restart requested' : next.restart}; restarting`); restartStarted = Date.now(); restarting = true; }

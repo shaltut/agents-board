@@ -2,7 +2,7 @@
 import { freshDb, TEST_URL } from './helpers.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -39,12 +39,12 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
     await sql`select cb.ensure_project('demo')`;
     await sql`select cb.iam('testbox', ${`lead-${process.pid}`}, 'Lead@testbox', 'demo', 'lead')`;
     await sql`select cb.iam('testbox', ${pane}, 'W1@testbox', 'demo', 'builder', null, null, null, 'pi')`;
-    child = spawn(process.execPath, [entry, '--child', '--agent', 'pi'], { cwd: dir, stdio: 'ignore', windowsHide: true,
-      env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', HERDR_PANE_ID: pane,
-        CB_AGENT: 'pi', CB_ACTOR: '', CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '',
-        CB_RELAY_SETTLE_MS: '0', CB_FAULTS_HOME: join(dir, 'faults'), CB_TEST_PI_MODE: mode, CB_TEST_PI_CALLS: callsFile,
-        CB_TEST_RELAY_SOURCE: entry, CB_TEST_RELAY_RELAUNCH: relaunched,
-        NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/pi-preflight.mjs')).href}` } });
+    const childEnv = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', HERDR_PANE_ID: pane,
+      CB_AGENT: 'pi', CB_ACTOR: '', CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '',
+      CB_RELAY_SETTLE_MS: '0', CB_FAULTS_HOME: join(dir, 'faults'), CB_TEST_PI_MODE: mode, CB_TEST_PI_CALLS: callsFile,
+      CB_TEST_RELAY_SOURCE: entry, CB_TEST_RELAY_RELAUNCH: relaunched,
+      NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/pi-preflight.mjs')).href}` };
+    child = spawn(process.execPath, [entry, '--child', '--agent', 'pi'], { cwd: dir, stdio: 'ignore', windowsHide: true, env: childEnv });
     assert.ok(await until(() => seatLockHolder(lock) === child!.pid && existsSync(bridgeFiles(key).info)), log());
     // A unique undeclared name keeps the incident reproducible after PR 338 declares checkPushing.
     const broken = original.replace(/^    do \{/m, '    do { missingRelayLocal5266 = false;');
@@ -61,10 +61,12 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
     assert.ok(await until(() => calls().some((args) => String(args[3]).includes('Synthetic survivor message'))), log());
     // a restart request against code that failed its check is declined (the request is taken back, so cb relay --restart does
     // not force the unchecked file in after its grace) and the old relay stays
-    const restartFile = join(tmpdir(), `cb-relay-${key}.restart`);
-    writeFileSync(restartFile, JSON.stringify({ pid: child.pid, at: Date.now() }));
-    assert.ok(await until(() => !existsSync(restartFile)), `the request is declined: ${log()}`);
+    // (R4 round 2: the command that asked hears it was declined, by its exit code 6, and starts nothing)
+    const asked = spawnSync(process.execPath, [entry, '--restart', '--pane', pane, '--agent', 'pi'], { cwd: dir, encoding: 'utf8', timeout: 30_000,
+      env: childEnv });
+    assert.equal(asked.status, 6, `the restart is refused as declined: ${asked.status} ${asked.stderr} ${log()}`);
     assert.match(log(), /restart request declined/);
+    assert.equal(existsSync(join(tmpdir(), `cb-relay-${key}.restart`)), false, 'the request is gone');
     await wait(5000); // repeated watchdog ticks must not tell the board again for this candidate
     assert.equal((await faults()).length, 1);
     assert.equal(child.exitCode, null);
@@ -84,6 +86,57 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
     await sql.end();
     for (const ext of ['pid', 'log', 'held', 'receipt', 'refused', 'restart']) rmSync(join(tmpdir(), `cb-relay-${key}.${ext}`), { force: true });
     rmSync(bridgeFiles(key).info, { force: true });
+    assert.ok(resolve(dir).startsWith(resolve(process.cwd()) + '\\') || resolve(dir).startsWith(resolve(process.cwd()) + '/'));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// R4 round 2: following a moved pane also hands the seat to the file on disk. With rejected code there the relay does not
+// follow (it keeps the seat and serves by name); once the code is corrected and passes, it follows as before
+test('#5266: a pane move while changed code is rejected is not followed into that code; after the fix it is', { timeout: 120_000 }, async () => {
+  const sql = await freshDb();
+  const dir = mkdtempSync(join(process.cwd(), '.relay-preflight-'));
+  for (const folder of ['cli', 'server', 'db', 'kit']) cpSync(resolve(folder), join(dir, folder), { recursive: true });
+  cpSync(resolve('package.json'), join(dir, 'package.json'));
+  const entry = join(dir, 'cli', 'relay.ts'), original = readFileSync(entry, 'utf8');
+  const from = `pfm-a-${process.pid}`, to = `pfm-b-${process.pid}`;
+  const keyOf = (p: string) => seatKey('testbox', p);
+  const lockOf = (p: string) => join(tmpdir(), `cb-relay-${keyOf(p)}.pid`), logFile = join(tmpdir(), `cb-relay-${keyOf(from)}.log`);
+  const paneFile = join(dir, 'pane'), calls = join(dir, 'calls');
+  writeFileSync(paneFile, from);
+  const log = () => existsSync(logFile) ? readFileSync(logFile, 'utf8') : '';
+  const rowAt = async (p: string) => (await sql`select actor from cb.sessions where machine = 'testbox' and pane = ${p}`)[0]?.actor;
+  let child: ReturnType<typeof spawn> | undefined;
+  try {
+    await sql`select cb.ensure_project('demo')`;
+    await sql`select cb.iam('testbox', ${from}, 'W9@testbox', 'demo', 'builder', null, null, null, 'pi')`;
+    child = spawn(process.execPath, [entry, '--child', '--pane', from, '--agent', 'pi'], { cwd: dir, stdio: 'ignore', windowsHide: true,
+      env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', CB_AGENT: 'pi', CB_ACTOR: '',
+        CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CB_FAULTS_HOME: join(dir, 'faults'),
+        CB_RELAY_START_GRACE_MS: '4000', CB_RELAY_SETTLE_MS: '0', CB_TEST_PANE_FILE: paneFile, CB_TEST_CALLS: calls,
+        CB_TEST_FORMER_FILE: join(dir, 'former'), CB_TEST_RESTARTED_FILE: join(dir, 'restarted'),
+        NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/move-herdr.mjs')).href}` } });
+    assert.ok(await until(() => existsSync(bridgeFiles(keyOf(from)).info)), log());
+    assert.ok(await until(() => /herdr agent in this pane/.test(log()) || seatLockHolder(lockOf(from)) === child!.pid), log());
+    writeFileSync(entry, original.replace(/^    do \{/m, '    do { missingRelayLocal5266 = false;'));
+    assert.ok(await until(() => /load check failed/.test(log()), 30_000), `the changed code is rejected first: ${log()}`);
+    writeFileSync(paneFile, to); writeFileSync(join(dir, 'former'), from); // herdr pane move
+    await wait(15_000); // past the relay's 10 s follow interval
+    assert.equal(child.exitCode, null, `the relay stays rather than hand over to rejected code: ${log()}`);
+    assert.equal(await rowAt(from), 'W9@testbox', 'the row stays where this relay serves it');
+    assert.match(log(), /not following/);
+    writeFileSync(entry, original); // the fix: a new version, checked, and then the move is followed
+    assert.ok(await until(async () => await rowAt(to) === 'W9@testbox', 60_000), `followed after the fix: ${log()}`);
+    assert.ok(await until(() => seatLockHolder(lockOf(to)) > 0, 30_000), 'a relay holds the new pane');
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) { child.kill(); await new Promise((done) => child!.once('exit', done)); }
+    const moved = seatLockHolder(lockOf(to)); if (moved) try { process.kill(moved); } catch {}
+    await wait(500);
+    await sql.end();
+    for (const p of [from, to]) {
+      for (const ext of ['pid', 'log', 'held', 'receipt', 'refused', 'restart', 'where']) rmSync(join(tmpdir(), `cb-relay-${keyOf(p)}.${ext}`), { force: true });
+      rmSync(bridgeFiles(keyOf(p)).info, { force: true });
+    }
     assert.ok(resolve(dir).startsWith(resolve(process.cwd()) + '\\') || resolve(dir).startsWith(resolve(process.cwd()) + '/'));
     rmSync(dir, { recursive: true, force: true });
   }
