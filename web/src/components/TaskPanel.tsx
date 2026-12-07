@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Textarea } from '@/components/ui/textarea'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
-import { ActorChip, EpicChip, Priority, PRIORITIES, ProjectChip, StageChip, StatusDot, TagChip, TaskId } from './Chips'
+import { ActorChip, EpicChip, ParentChip, Priority, PRIORITIES, ProjectChip, StageChip, StatusDot, TagChip, TaskId } from './Chips'
 import { EventRow } from './Timeline'
 import { Md } from './Md'
 import { DesignPage } from './DesignPage'
@@ -58,6 +58,7 @@ function PanelBody({ data }: { data: NonNullable<ReturnType<typeof useTask>['dat
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
           <TaskId id={t.id} className="text-[14px] text-foreground" /><ProjectChip slug={t.project} /><StageChip stage={pipeline ? t.stage : null} />
           {t.epic_id != null && <EpicChip id={t.epic_id} />}
+          {t.parent_id != null && <ParentChip id={t.parent_id} />}
           <span>created by <ActorChip actor={t.created_by} /> {ago(t.created_at)}</span>
         </div>
         <SheetTitle className="sr-only">{t.title}</SheetTitle>
@@ -147,6 +148,8 @@ function PanelBody({ data }: { data: NonNullable<ReturnType<typeof useTask>['dat
 
       <DesignPage t={t} />
 
+      <Subtasks t={t} parent={data.parent} children={data.children} />
+
       <Blockers t={t} blockers={data.blockers} blocks={data.blocks} />
 
       {data.questions.length > 0 && (
@@ -176,6 +179,47 @@ function PanelBody({ data }: { data: NonNullable<ReturnType<typeof useTask>['dat
 }
 
 const finished = (s: Status) => s === 'done' || s === 'cancelled'
+
+/** #6848: the card this one is a subtask of, and its own subtasks (cards of their own: own holder, stage, column). */
+function Subtasks({ t, parent, children }: { t: Task; parent: TaskRef | null; children: TaskRef[] }) {
+  const qc = useQueryClient()
+  const [title, setTitle] = useState('')
+  async function run(fn: string, args: Record<string, unknown>, ok: string) {
+    try { await rpc(fn, args); toast(ok); await qc.invalidateQueries() }
+    catch (e: any) { toast.error(e.message) }
+  }
+  async function add(e: React.FormEvent) {
+    e.preventDefault()
+    if (!title.trim()) return
+    await run('task_add', { project: t.project, title: title.trim(), parent: String(t.id) }, `Subtask of #${t.id} added`)
+    setTitle('')
+  }
+  const done = children.filter((c) => finished(c.status)).length
+  return (
+    <section className="border-b p-5" aria-labelledby="subtasks">
+      {parent && (
+        <ul className="mb-3 overflow-hidden rounded-md border">
+          <RefRow r={parent} action={
+            <button onClick={() => run('task_update', { id: t.id, fields: { parent: 'none' } }, `#${t.id} is no longer a subtask of #${parent.id}`)}
+              className="grid size-7 shrink-0 place-items-center rounded text-muted-foreground hover:bg-raised hover:text-foreground" aria-label={`Take #${t.id} out of #${parent.id}`} title="Take it out of this card">
+              <X className="size-3.5" />
+            </button>} />
+        </ul>
+      )}
+      <div className="mb-2 flex items-baseline justify-between gap-3">
+        <h3 id="subtasks" className="text-sm font-semibold">Subtasks</h3>
+        <span className="text-xs text-muted-foreground">{children.length ? `${done} of ${children.length} finished` : parent ? `A subtask of #${parent.id}` : 'None yet'}</span>
+      </div>
+      {children.length > 0 && <ul className="mb-2 overflow-hidden rounded-md border">{children.map((c) => <RefRow key={c.id} r={c} />)}</ul>}
+      {!parent && !finished(t.status) && (
+        <form onSubmit={add} className="flex gap-2">
+          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Add a subtask: its title…" aria-label="Add a subtask by its title" className="h-8" />
+          <Button type="submit" size="sm" variant="outline" disabled={!title.trim()}>Add</Button>
+        </form>
+      )}
+    </section>
+  )
+}
 
 /** "Blocked by": the tasks this one waits on (add with the picker, remove with x), and what it holds up in turn. */
 function Blockers({ t, blockers, blocks }: { t: Task; blockers: TaskRef[]; blocks: TaskRef[] }) {

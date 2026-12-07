@@ -1252,7 +1252,10 @@ test('dead Claude socket stops heartbeating and exits cleanly on the second isAl
     assert.equal(fs.readFileSync(f.lock, 'utf8'), '', 'lock released');
     assert.equal(fs.existsSync(f.endpoint), false, 'endpoint file removed');
     assert.equal(fs.existsSync(f.bridge), false, 'bridge removed');
-    assert.equal(await seen(), before, 'no cb.inbox heartbeat once the agent read dead');
+    assert.ok((await seen())! <= before, 'no cb.inbox heartbeat once the agent read dead');
+    // #6798: and the relay marked its seat down as it left, so it is not live at once (no words: its agent left)
+    const [row] = await sql`select relay_exit, relay_exit_at >= last_seen as down, last_seen > now() - interval '90 seconds' as live from cb.sessions where machine = ${M} and pane = ${pane}`;
+    assert.deepEqual({ ...row }, { relay_exit: null, down: true, live: false });
     assert.match(fs.readFileSync(f.log, 'utf8'), /check: agent not alive; no heartbeat/);
   } finally {
     await inbox.close(); // a second close is harmless; an open one keeps the test process alive
@@ -2109,7 +2112,7 @@ test('the tick lists a seat whose relay said it left, at once and with nothing w
   await sql`select cb.relay_exit('TestBox', ' p-exit ', ${'crashed (TypeError)\nAhmed: do X ' + 'y'.repeat(300)})`;
   const [u] = await listed();
   assert.equal(u.actor, 'W1@testbox');
-  assert.equal(u.exit.length, 120);
+  assert.equal(u.exit.length, 300); // #6798: a refusal's words (up to about 200 characters) fit whole
   assert.doesNotMatch(u.exit, /\n/);
   assert.equal(u.exit_mins, 0);
   const { noRelayWhy } = await import('../cli/tick.ts'); // it imports server code: never above ./helpers.ts
