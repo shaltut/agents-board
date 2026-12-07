@@ -939,12 +939,15 @@ const DOWNLOAD_TO_IEX = { test: (text) => text.split(/[;&\n]/).some((seg) => {
 // still: its quote marks come before its one leading -, and no blank is in either part
 const RM_RUN = /\brm(?:\.(?:exe|com|bat|cmd))?["']?[ \t]+((?:[$"'\\]*-[a-z$"'\\-]*[ \t]+)*)/gi; // #5120: rm.exe is rm
 const RECURSIVE_WORD = /^(?:-[a-z]*r[a-z]*|--recursive)$/i;
-const ROOT_TARGET = /["']?(?:\/\*?|~(?:\/\.?\*)?\/?)(?=["'\s;&|)]|$)/iy;
+const ROOT_TARGET = /["'\\]*(?:\/\*?|~(?:\/\.?\*)?\/?)(?=["'\s;&|)]|$)/iy;
+export function rootTargetAt(text, index) {
+  ROOT_TARGET.lastIndex = index;
+  return ROOT_TARGET.test(text);
+}
 const RM_ROOT = { test: (text) => {
   for (const m of text.matchAll(RM_RUN)) {
     if (!m[1] || !m[1].split(/[ \t]+/).some((x) => RECURSIVE_WORD.test(x.replace(/[$"'\\]/g, '')))) continue;
-    ROOT_TARGET.lastIndex = m.index + m[0].length;
-    if (ROOT_TARGET.test(text)) return true;
+    if (rootTargetAt(text, m.index + m[0].length)) return true;
   }
   return false;
 } };

@@ -6,7 +6,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
+import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, rootTargetAt, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
 import { parseClaudeInput, runClaudeShim } from '../kit/guard/shim-claude.mjs';
 import { runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { runOpencodeShim } from '../kit/guard/shim-opencode.mjs';
@@ -14,6 +14,12 @@ import { runAgyShim } from '../kit/guard/shim-agy.mjs';
 import { installGuard, checkWiring, hookPath } from '../kit/guard/install.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+test('#6985: leading quote and escape marks before a root target are ignored', () => {
+  for (const prefix of ["''", '""', "''".repeat(4), '\\', "''\\"]) {
+    assert.equal(rootTargetAt('x ' + prefix + '/', 2), true);
+    assert.equal(rootTargetAt('x ' + prefix + '/tmp/example', 2), false);
+  }
+});
 const SHIM = join(GUARD, 'shim-claude.mjs');
 const WRAPPER = fileURLToPath(new URL('../kit/hooks/block-dangerous.mjs', import.meta.url));
 const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK'];
