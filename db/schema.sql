@@ -2169,10 +2169,17 @@ $$;
 -- What the relay pushes into a session: answers addressed to its pane, and changes other people
 -- made to its actor's tasks (moves, edits, done, notes) after event `after_event`.
 -- session: the agent session the relay serves (#4379; Claude: its session id), or null when its agent names none.
-create function cb.inbox(machine text, pane text, after_event bigint default 0, session text default null) returns jsonb language plpgsql as $$
+-- max_lines (#6687): at most this many of the lines read from broadcast_seen (messages, broadcasts, huddle lines, bugs),
+-- the oldest; more: true when some were left for the next read. Null (an older relay): all of them.
+-- pasted: the relay's own receipt, {upto, actor, project}, of lines it pasted whose broadcast_seen mark the board has not
+-- taken yet (a rejected mark is retried later): read after upto, so the next batch is new lines, not the pasted ones again.
+-- Only for the same binding: another name or project reads from the row's cursor.
+create function cb.inbox(machine text, pane text, after_event bigint default 0, session text default null, max_lines int default null,
+                         pasted jsonb default null)
+returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare m text := lower(trim(machine)); sid text := nullif(trim(session), ''); me text; proj text; seen bigint; myrepo text; ag text;
-        hf bigint; ha timestamptz;
+        hf bigint; ha timestamptz; r jsonb; cap bigint; more boolean := false;
 begin
   -- a new session (relay before cb iam) starts from now; until it joins a project it hears no broadcasts.
   -- #4379: so does another session in a reused pane id. A session id other than the row's is not the row's session:
@@ -2206,7 +2213,10 @@ begin
   returning cb.sessions.actor, cb.sessions.project, cb.sessions.broadcast_seen, cb.sessions.agent, cb.sessions.hold_from, cb.sessions.hold_at
        into me, proj, seen, ag, hf, ha;
   myrepo := cb._repo(me);  -- once, not per event row (next_work)
-  return jsonb_build_object(
+  if pasted ->> 'actor' = me and (pasted ->> 'project') is not distinct from proj and pasted ->> 'upto' ~ '^[0-9]{1,18}$' then
+    seen := greatest(seen, (pasted ->> 'upto')::bigint);
+  end if;
+  r := jsonb_build_object(
     'actor', me,
     'project', proj, -- with actor: the binding the relay hands to cb (#3256)
     'agent', ag, -- the session's agent (#4002)
@@ -2338,6 +2348,24 @@ begin
                        where me is not null and a.status = 'open' and a.to_actor = me
                          and (not i.delivered or (i.late and a.repushed_at is null))), '[]'),
     'last_event', (select coalesce(max(e.id), 0) from cb.events e));
+  -- #6687: one cap for the four lists, since the relay moves their one cursor to the highest id it pushed: a later
+  -- broadcast must not carry it past an earlier message left out
+  if max_lines > 0 then
+    select x.id into cap from (select (l ->> 'id')::bigint as id from jsonb_array_elements((r -> 'messages') || (r -> 'broadcasts') || (r -> 'huddles')) l
+                               union all select (l ->> 'event_id')::bigint from jsonb_array_elements(r -> 'bugs') l) x
+     order by x.id offset max_lines - 1 limit 1;
+    more := cap is not null and exists (
+      select 1 from jsonb_array_elements((r -> 'messages') || (r -> 'broadcasts') || (r -> 'huddles')) l where (l ->> 'id')::bigint > cap
+      union all select 1 from jsonb_array_elements(r -> 'bugs') l where (l ->> 'event_id')::bigint > cap);
+    if more then
+      r := r || jsonb_build_object(
+        'messages', (select coalesce(jsonb_agg(l order by o), '[]') from jsonb_array_elements(r -> 'messages') with ordinality t(l, o) where (l ->> 'id')::bigint <= cap),
+        'broadcasts', (select coalesce(jsonb_agg(l order by o), '[]') from jsonb_array_elements(r -> 'broadcasts') with ordinality t(l, o) where (l ->> 'id')::bigint <= cap),
+        'huddles', (select coalesce(jsonb_agg(l order by o), '[]') from jsonb_array_elements(r -> 'huddles') with ordinality t(l, o) where (l ->> 'id')::bigint <= cap),
+        'bugs', (select coalesce(jsonb_agg(l order by o), '[]') from jsonb_array_elements(r -> 'bugs') with ordinality t(l, o) where (l ->> 'event_id')::bigint <= cap));
+    end if;
+  end if;
+  return r || jsonb_build_object('more', more);
 end $$;
 
 -- A message to one project's sessions, or (everyone, project null) to every session. Relays push it; cb brief lists
@@ -7774,6 +7802,8 @@ alter table cb.jobs add column if not exists train int[];
 -- #6683: the GitHub owner/name a named-repo train's files were listed from. A qualified link matches that repo, not
 -- another owner of the same name, and a retry keeps it (R3 NO-GO #980).
 alter table cb.jobs add column if not exists github text;
+-- #6841: cb run --low. Claimed only when no normal job of the same project is queued (cb._job_deferred). A retry keeps it.
+alter table cb.jobs add column if not exists low boolean not null default false;
 -- #6802: the sessions that asked for this same check while it waited or ran (cb.job_add returned this job instead of a duplicate):
 -- each is told its end, as the requester is. Never the requester itself
 alter table cb.jobs add column if not exists followers text[] not null default '{}';
@@ -7853,6 +7883,8 @@ drop function if exists cb.job_set_merge cascade;
 drop function if exists cb._job_check cascade;
 drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
+drop function if exists cb._job_deferred cascade;
+drop function if exists cb._job_place cascade;
 drop function if exists cb._job_reply cascade;
 drop function if exists cb._lead_by_role cascade;
 drop function if exists cb._is_owner cascade;
@@ -8100,13 +8132,29 @@ begin
   end if;
 end $$;
 
+-- #6841: a queued low job waits while a normal job of the same project is still queued (cb.job_claim). A running job is not waiting.
+create function cb._job_deferred(j cb.jobs) returns boolean language sql stable as $$
+  select j.state = 'queued' and j.low and exists (
+    select 1 from cb.jobs n where n.state = 'queued' and n.project = j.project and not n.low)
+$$;
+-- #6841: where a job comes in claim order: its key, but a low job not before its project's last queued normal job. Claiming
+-- that normal one frees the low job at its own older key, so it goes right after it. Order by (_job_place, low, key, id):
+-- the queue page, cb jobs and "N ahead" then list jobs as one runner claims them (R4 NO-GO #996).
+create function cb._job_place(j cb.jobs) returns bigint language sql stable as $$
+  select case when j.state = 'queued' and j.low then greatest(coalesce(j.pos, j.id), (
+    select max(coalesce(n.pos, n.id)) from cb.jobs n where n.state = 'queued' and n.project = j.project and not n.low))
+  else coalesce(j.pos, j.id) end
+$$;
+
 -- What a new job is told about the queue (#4527): how many wait ahead of it in claim order (cb.job_claim: the lowest
--- coalesce(pos, id), then id), and whether its project's jobs are held.
+-- coalesce(pos, id), then id; #6841 a low job after its project's normal jobs, cb._job_place), and whether its project's jobs are held.
 create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
   select jsonb_build_object('id', j.id, 'pin', j.pin, 'pr', j.pr, 'train', j.train,
-    -- #6388: a job pinned to another runner goes before a pinned job on its own runner, not on this one
-    'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued' and (coalesce(x.pos, x.id), x.id) < (coalesce(j.pos, j.id), j.id)
-                 and (j.pin is null or x.pin is null or x.pin = j.pin)),
+    -- #6388: a job pinned to another runner goes before a pinned job on its own runner, not on this one.
+    -- #6841: except a normal job of a low job's project, wherever it is pinned: it is what the low job waits for
+    'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued'
+                 and (cb._job_place(x), x.low, coalesce(x.pos, x.id), x.id) < (cb._job_place(j), j.low, coalesce(j.pos, j.id), j.id)
+                 and (j.pin is null or x.pin is null or x.pin = j.pin or (j.low and not x.low and x.project = j.project))),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
 
@@ -8167,7 +8215,7 @@ $$;
 -- (the board does not know the heads). Never a failed, errored or cancelled job. --fresh always queues a new run (on a commit it means
 -- only that; the runner's fresh flag stays a PR job's). Decided under the queue lock, so two calls at once make one job.
 create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
-                           repo text default null, pin text default null, pr int default null, fresh boolean default false, train jsonb default null, train_files jsonb default null, github text default null)
+                           repo text default null, pin text default null, pr int default null, fresh boolean default false, train jsonb default null, train_files jsonb default null, github text default null, low boolean default false)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); p text := cb.read_project(project); r text; j cb.jobs; t int[]; ghname text;
@@ -8204,6 +8252,7 @@ begin
   pin := nullif(trim(coalesce(pin, '')), '');
   -- #6438: --fresh on a PR job: a stale merge ref ends it failed (the runner's flag). #6802: on a commit it only forces a new run
   fresh := coalesce(fresh, false);
+  low := coalesce(low, false); -- #6841: omitted means a normal job, including a board that has the argument and a caller that does not send it
   perform cb._need_runner(p, r, recipe, params, pin, pr, fresh => fresh and pr is not null, train => train is not null); -- named: both are booleans after pr
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
   if not fresh then
@@ -8241,7 +8290,7 @@ begin
   end if;
   -- #6654: checked here, not first: following a queued review adds no run, so the daily cap does not refuse it
   perform cb._review_check(p, recipe, pr, task_id);
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train, github) values (p, r, recipe, params, sha, a, task_id, pin, pr, fresh and pr is not null, t, ghname)
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train, github, low) values (p, r, recipe, params, sha, a, task_id, pin, pr, fresh and pr is not null, t, ghname, low)
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);
   return cb._job_reply(j);
@@ -8257,7 +8306,7 @@ declare p text := cb.read_project(project);
 begin
   return jsonb_build_object(
     'project', p, -- the name as the board resolved it (an alias, another case): cb matches recipes and runners by it (#4943)
-    'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527)
+    'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by cb._job_place(j), j.low, coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527, #6841)
                       where j.state in ('queued','running') and (p is null or j.project = p)), '[]'::jsonb),
     -- live, by the board's clock (#4943): cb jobs says it first
     'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'mode', r.mode, 'live', cb._runner_live(r), 'caps', r.caps,
@@ -8549,6 +8598,8 @@ begin
                            and cb._recipe_takes(o.params, x.params)))
     -- #4559: a project that gets no work keeps its jobs waiting. Its own condition, not a job_holds row a lead could release
     and not exists (select 1 from cb.projects pr where pr.slug = x.project and pr.state <> 'enabled')
+    -- #6841: a low job waits while any normal job of its project is queued, even one only another runner can take
+    and not cb._job_deferred(x)
   order by coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;
   if not found then return null; end if;
   update cb.jobs x set state = 'running', runner = job_claim.runner, started_at = now() where x.id = jid returning x.* into j;
@@ -8797,7 +8848,7 @@ begin
         least(r.slots, r.slots_set) as cap, least(r.db_lanes, r.lanes_set) as lanes
       from cb.runners r left join run on run.runner = r.name
     ), q as (
-      select x.*, row_number() over (order by coalesce(x.pos, x.id), x.id)::int as place,
+      select x.*, row_number() over (order by cb._job_place(x), x.low, coalesce(x.pos, x.id), x.id)::int as place,
         exists (select 1 from cb.runner_recipes rr where rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe and rr.db) as db
       from cb.jobs x where x.state = 'queued'
     ), w as (
@@ -8869,8 +8920,8 @@ begin
     if j.pin is null then raise; end if;
     raise exception 'job #% was pinned to %, which cannot take it now (%): cb run it again without --runner, or on a live runner', j.id, j.pin, sqlerrm;
   end;
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr, fresh, train, github)
-  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr, j.fresh, j.train, j.github) returning * into n;
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr, fresh, train, github, low)
+  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr, j.fresh, j.train, j.github, j.low) returning * into n;
   perform pg_notify('cb_jobs', n.id::text);
   return cb._job_reply(n);
 end $$;
@@ -8892,8 +8943,9 @@ begin
     raise exception 'only Ahmed, the lead or an architect of % can move its jobs in the queue', j.project;
   end if;
   if j.state <> 'queued' then raise exception 'job #% is not waiting any more: it started or ended', id; end if;
+  -- #6841: a low job moves among low jobs and a normal one among normal ones: swapping keys across them moves nothing a runner sees
   select array_agg(x.id order by coalesce(x.pos, x.id), x.id), array_agg(coalesce(x.pos, x.id) order by coalesce(x.pos, x.id), x.id)
-    into ids, ks from cb.jobs x where x.state = 'queued' and (own or x.project = j.project);
+    into ids, ks from cb.jobs x where x.state = 'queued' and (own or x.project = j.project) and x.low = j.low;
   n := cardinality(ids); i := array_position(ids, j.id);
   k := case place when 'next' then 1 when 'back' then n when 'up' then greatest(i - 1, 1) else least(i + 1, n) end;
   if k <> i then
@@ -10049,10 +10101,11 @@ drop function if exists cb.schema_check cascade;
 -- The relay's read: the inbox and, in the same transaction, its ping on cb_bind, built here from the pane it reads. The
 -- notice goes out after any cb_bind notice the read itself sent, and arrives after every change committed before the
 -- read: the relay keeps the binding it read once it hears its ping (cli/relay.ts bindNotice).
-create function cb.inbox_ping(machine text, pane text, after_event bigint default 0, session text default null, n bigint default 0)
+create function cb.inbox_ping(machine text, pane text, after_event bigint default 0, session text default null, n bigint default 0,
+                               max_lines int default null, pasted jsonb default null)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare i jsonb := cb.inbox(machine, pane, after_event, session);
+declare i jsonb := cb.inbox(machine, pane, after_event, session, max_lines, pasted);
 begin
   perform pg_notify('cb_bind', 'ping:' || trim(machine) || ':' || trim(pane) || '#' || n);
   return i;
