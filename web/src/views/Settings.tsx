@@ -168,7 +168,7 @@ function ProjectSettings({ project }: { project: string }) {
             intro="What each role is told when its seat starts: this project's own rules and who its seats ask first. Seats already running read a change the next time they read their role.">
             <ProjectRoleText project={project} name={name} />
             <p className="mt-4 text-sm text-muted-foreground">
-              The texts every project shares are on <a href={href({ view: 'settings' })} className="underline underline-offset-4">Projects</a>, under Board-wide.
+              The texts every project shares are on the <a href={href({ view: 'roles' })} className="underline underline-offset-4">Roles</a> page.
             </p>
           </Section>
         )}

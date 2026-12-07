@@ -14,7 +14,7 @@ import { chooseTransport, type Transport } from './transport.ts';
 import { loadConfig } from './recipes.ts';
 import { portHeld } from './runner-drain.ts';
 import { classifyAgentGet, find, herdrJson, herdrName, launchSpec, promptCommand, realRun, runsOn, seatSpec, startOne, wantList, START_MAX_MS, type Launch, type Runner } from './squad-up.ts';
-import { herdrLabel, mayBeLeaving, nextBackup, onBackups, pastSeatNames, planTick, quotaChecks, quotaWatched, seatMachine, windDownQuiet, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
+import { RETRY_AFTER, herdrLabel, mayBeLeaving, nextBackup, onBackups, pastSeatNames, planTick, quotaChecks, quotaWatched, seatMachine, windDownQuiet, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
 import { getAdapter } from './agents/index.ts';
 import { DeadlineError, withDeadline } from './deadline.ts';
 import { fenced, keepAliveApart, stopOnSignals, supervisorBoard, supervisorLease } from './lease.ts';
@@ -42,7 +42,13 @@ const BOARD = join(import.meta.dirname, '..'); // the board checkout on this PC:
 export type Memory = { failedAt: Map<string, number>; blockedTold: Set<string>; launched: Set<string>; runnerToldAt: number; runnerStartedAt: number;
   closeSkipAt: Map<string, number>; elsewhereToldAt: Map<string, number>; leavingTold: Map<string, string>; restartTried: Map<string, string>;
   unreadTold: Set<string>; sighted: Map<string, string>; capacityTold?: Map<string, string>; actsOnTold?: string; runnerPane?: { pane: string; terminal?: string };
-  pausedTold?: Map<string, string> }; // #6857: per paused project, the would-do lines last printed
+  pausedTold?: Map<string, string>; // #6857: per paused project, the would-do lines last printed
+  restored?: boolean }; // #6902: failedAt and restartTried were taken back from the board at the first tick
+// #6902: what a restart must not forget, as each project's view carries it (the whole supervisor's: small, and a seat's
+// project needs no lookup); a failure older than the retry wait no longer matters
+const remembered = (m: Memory, now: number) => ({
+  failedAt: Object.fromEntries([...m.failedAt].filter(([, at]) => now - at < RETRY_AFTER)),
+  restartTried: Object.fromEntries(m.restartTried) });
 export type Deps = {
   sql: any; run: Runner; dryRun: boolean; now: number; memory: Memory; runnerConfig: string | null;
   probe: (host: string, port: number) => Promise<boolean>; sleep?: (ms: number) => Promise<void>; clock?: () => number;
@@ -136,6 +142,15 @@ export async function tick(d: Deps): Promise<string[]> {
     }
   }
 
+  // #6902: a supervisor that was restarted takes back the retry memory its last run left in the projects' views
+  if (!memory.restored) {
+    memory.restored = true;
+    for (const s of states) {
+      for (const [n, at] of Object.entries(s.memory?.failedAt ?? {})) if (!memory.failedAt.has(n)) memory.failedAt.set(n, Number(at));
+      for (const [n, to] of Object.entries(s.memory?.restartTried ?? {})) if (!memory.restartTried.has(n)) memory.restartTried.set(n, String(to));
+    }
+  }
+
   for (const state of states) {
     d.signal?.throwIfAborted();
     try {
@@ -165,24 +180,27 @@ export async function tick(d: Deps): Promise<string[]> {
         ...plan.close.map((n) => `close ${n}`), ...plan.restart.map((x) => `restart ${x.launch.name} (${x.from} to ${x.to})`),
         ...switches.map((x) => `switch ${x.launch.name} to its backup ${x.n}`)];
       const paused = state.rules?.paused === true;
-      if (!dryRun) {
-        const view = { paused, planned, groups: plan.groups, why: plan.why, leaving: plan.leaving, capacity: plan.capacity ?? null };
+      // written after acting, so it carries what this tick's starts and restarts left in memory (#6902)
+      const writeView = async () => {
+        if (dryRun) return;
+        const view = { paused, planned, groups: plan.groups, why: plan.why, leaving: plan.leaving, capacity: plan.capacity ?? null, memory: remembered(memory, now) };
         try { await call('supervise_view_set', { project: state.project, view }, sql); }
         catch (e) { if (keyRefused(e)) throw e; out.push(`${state.project}: could not write its view: ${msg(e)}`); }
-      }
+      };
       // #6857: paused: planned and shown, acted on not at all (a dry run of a rule change); the lines when they change
       if (paused) {
         const lines = planned.map((p) => `${state.project}: paused: would ${p}`), told = memory.pausedTold ??= new Map<string, string>();
         if (dryRun || told.get(state.project) !== lines.join('\n')) out.push(...lines);
         if (!dryRun) told.set(state.project, lines.join('\n'));
         startsLeft += switches.length; // its switches are not carried out: their starts go to the next project
+        await writeView();
         continue;
       }
       memory.pausedTold?.delete(state.project);
       const launches = [...plan.restore, ...plan.start];
       startsLeft -= launches.length + plan.restart.length; // a restart's close frees its own Mac slot: macLive stays
       macLive += launches.filter((l) => l.herdr === MAC || l.machine === MAC).length;
-      await act(d, asRun, plan, switches, out, log);
+      try { await act(d, asRun, plan, switches, out, log); } finally { await writeView(); }
     } catch (e) {
       if (keyRefused(e)) throw e;
       out.push(`${state.project}: tick failed: ${msg(e)}`);
