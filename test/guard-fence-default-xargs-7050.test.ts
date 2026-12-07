@@ -43,6 +43,9 @@ test('#7050: a default on a positional or special parameter, or an array element
     `echo x > "\${a[@]:-${F}}"`,
     `echo x | tee \${1+${F}}`,
     `echo x > "\${a:-\${1:-${F}}}"`,
+    // deeper than the passes read (9 or more): the leftover is stripped by the same name, so a digit or special name keeps no fence path hidden
+    ...['1', '@', '*', '#', '10', 'a[0]', '?'].flatMap((n) => [9, 12].map((d) => `echo x > ${`\${${n}:-`.repeat(d)}${F}${'}'.repeat(d)}`)),
+    `echo x > ${'${1:-${a:-'.repeat(6)}${F}${'}}'.repeat(6)}`,
   ]), []);
 });
 

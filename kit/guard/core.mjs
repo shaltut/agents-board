@@ -7692,6 +7692,8 @@ function seatVarChange(command, shell) {
 const PARAM_DEFAULT_NAME = String.raw`(?:[A-Za-z_]\w*(?:\[[^\]{}]*\])?|\d+|[@*#?$!-])`;
 const PARAM_DEFAULT = new RegExp(String.raw`\$\{${PARAM_DEFAULT_NAME}:?[-=+?]([^{}]*)\}`, 'g');
 const PARAM_LEFT = new RegExp(String.raw`\$\{${PARAM_DEFAULT_NAME}:?[-=+?][^{}]*\}`);
+// what is left after the passes (a nesting deeper than PARAM_PASSES): the openers and braces are blanked so the word between them is judged
+const PARAM_OPEN = new RegExp(String.raw`\$\{${PARAM_DEFAULT_NAME}:?[-=+?]|[{}]`, 'g');
 const PARAM_PASSES = 8;
 function paramDefaults(text) {
   let out = text;
@@ -7799,7 +7801,7 @@ function fenceWriteOne(command, statements = false, cwd = null, filledOnce = fal
     const plain = paramDefaults(command);
     if (plain !== command) {
       if (PARAM_LEFT.test(plain)) {
-        if (fencePath(plain.replace(/\$\{[A-Za-z_]\w*:?[-=+?]|[{}]/g, ' '))) return FENCE;
+        if (fencePath(plain.replace(PARAM_OPEN, ' '))) return FENCE;
       } else if (fenceWriteOne(plain, false, cwd)) return FENCE;
     }
   }
