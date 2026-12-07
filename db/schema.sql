@@ -7823,6 +7823,7 @@ drop function if exists cb._runner_only cascade;
 drop function if exists cb._job_tell cascade;
 drop function if exists cb._job_tell_one cascade;
 drop function if exists cb.job_add cascade;
+drop function if exists cb.actor_repo cascade;
 drop function if exists cb._runner_live cascade;
 drop function if exists cb._need_runner cascade;
 drop function if exists cb._need_seat cascade;
@@ -8149,6 +8150,11 @@ begin
    order by a.i, b.i, fa.f limit 1;
   if found then raise exception 'PR #% and PR #% both change %: a train takes PRs that change different files', hit.a, hit.b, left(hit.f, 200); end if;
 end $$;
+
+-- The repo job_add stores when repo is omitted, so a train can list that repo's files before it queues (#6683).
+create function cb.actor_repo(actor text, project text) returns text language sql stable as $$
+  select cb._repo(actor, cb.read_project(project))
+$$;
 
 -- repo null: cb._repo of the actor in this project (its latest session there, else the project's home repo).
 -- #6802: the same check already queued or running (project, repo, recipe, sha, params and train; a pin to another runner is still the
@@ -8548,19 +8554,22 @@ end $$;
 -- spelling cb._pr_ref reads: that project's single GitHub repo is not named main. A job in a named repo matches a link
 -- that names it (owner/<repo>#N or .../<repo>/pull/N). The same number in another repo is a different PR. A bare #N
 -- names no repo. On a card it is the project's default repo, so only a one-repo job matches it; on a part it matches
--- when that part's repo is the job's (R3 NO-GO #976). A part's pr is read the same way. At most 9 digits, as the old
--- predicate: a longer number is not a PR id, and casting it aborted every note of the train.
-create function cb._train_link(link text, part_repo text, job_repo text, train int[]) returns boolean language sql immutable as $$
+-- when that part's repo is the job's (R3 NO-GO #976). A part's pr is read the same way. github, when the project
+-- watches exactly one repo of that name, is that owner/name: a qualified link must be that repo, not another owner's
+-- repo of the same name (R3 NO-GO #978). At most 9 digits, as the old predicate: a longer number is not a PR id, and
+-- casting it aborted every note of the train.
+create function cb._train_link(link text, part_repo text, job_repo text, train int[], github text) returns boolean language sql immutable as $$
   select ref.n = any(train)
      and (job_repo = 'main'
-          or split_part(ref.ref, '/', 2) = job_repo || '#' || ref.n
+          or (ref.ref ~ '/' and ((github is not null and split_part(ref.ref, '#', 1) = github)
+                                 or (github is null and split_part(ref.ref, '/', 2) = job_repo || '#' || ref.n)))
           or (ref.ref !~ '/' and part_repo = job_repo))
     from (select cb._pr_ref(link) as ref, substring(cb._pr_ref(link) from '#([0-9]{1,9})$')::int as n) ref
 $$;
 
 create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text) returns boolean language plpgsql as $$
 #variable_conflict use_variable
-declare j cb.jobs; hit text;
+declare j cb.jobs; hit text; gh text;
 begin
   perform cb._runner_only();
   if state not in ('passed','failed','error') then raise exception 'state must be passed, failed or error'; end if;
@@ -8577,12 +8586,17 @@ begin
   -- Best effort, like the message: a card that cannot take the note must not take the result back
   if j.train is not null then
     begin
+      if j.repo <> 'main' then
+        select case when count(*) = 1 then lower(min(substr(s.key, 8))) end into gh from cb.settings s
+         where s.key like 'github:%' and s.key not like 'github:outbox:%' and s.value ->> 'project' = j.project
+           and lower(split_part(substr(s.key, 8), '/', 2)) = j.repo;
+      end if;
       perform cb.log(j.project, format('train job #%s (train %s) %s: cb job show %s', j.id, array_to_string(j.train, ','), j.state, j.id),
                      t.id::text, jsonb_build_object('job', j.id), 'runner')
          from cb.tasks t
         where t.project = j.project
-          and (cb._train_link(t.links ->> 'pr', null, j.repo, j.train)
-               or exists (select 1 from cb.task_parts p where p.task_id = t.id and cb._train_link(p.pr, p.repo, j.repo, j.train)));
+          and (cb._train_link(t.links ->> 'pr', null, j.repo, j.train, gh)
+               or exists (select 1 from cb.task_parts p where p.task_id = t.id and cb._train_link(p.pr, p.repo, j.repo, j.train, gh)));
     exception when others then null;
     end;
   end if;

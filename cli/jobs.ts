@@ -138,13 +138,16 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');
   // the board refuses two PRs that change the same file: it is given each PR's files (not kept)
   let trainArgs = {};
+  // #6683: the repo the job will be stored under, once, so the file list and the queue cannot pick different ones.
+  let jobRepo = o.repo;
+  if (train && !jobRepo) jobRepo = await call('actor_repo', { actor: o.actor, project: o.project }, sql);
   if (train) {
     const files: Record<string, string[]> = {};
-    // #6683: the project's GitHub repo when this train is that repo. A named squad repo is not the default of a different name.
+    // A named squad repo is not the default of a different name.
     let repo = prRef('#1', o.project)?.repo;
-    if (o.repo && o.repo !== 'main') {
+    if (jobRepo && jobRepo !== 'main') {
       const watches = await call('github_watches', { project: o.project }, sql);
-      repo = trainGithubRepo(o.repo, repo, (watches.watches ?? []).map((w: { repo: string }) => w.repo));
+      repo = trainGithubRepo(jobRepo, repo, (watches.watches ?? []).map((w: { repo: string }) => w.repo));
     }
     for (const n of train) {
       try { files[n] = await (o.prFiles ?? ghPrFiles)(Number(n), repo); } catch (e: any) {
@@ -155,7 +158,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   }
   let added: any;
   try {
-    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}), ...trainArgs }, sql); // fresh and train only when asked: a board from before them takes no such names
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: (train ? jobRepo : o.repo) ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}), ...trainArgs }, sql); // fresh and train only when asked: a board from before them takes no such names
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
