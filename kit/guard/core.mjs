@@ -2405,7 +2405,13 @@ const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail
   'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'awk', 'gawk', 'sed', 'cut', 'sort', 'uniq', 'paste', 'strings',
   'xxd', 'od', 'hexdump', 'base64', 'diff', 'cp', 'copy', 'copy-item', 'cpi', 'scp', 'rsync', 'curl', 'wget', 'nc', 'tar', 'zip',
   '7z', 'jq', 'yq', 'source', 'readallbytes', 'readalltext', 'readalllines', 'show', 'xargs', 'openssl', 'ssh-add', 'import-csv',
-  'ipcsv', 'tee', 'compress-archive'];
+  'ipcsv', 'tee', 'compress-archive',
+  // #6917: the compressed-file readers read a plain file as it is too (zgrep and kin fall back to it; zcat -f, zless, zdiff)
+  'zgrep', 'zegrep', 'zfgrep', 'bzgrep', 'bzegrep', 'bzfgrep', 'xzgrep', 'xzegrep', 'xzfgrep', 'lzgrep', 'lzegrep', 'lzfgrep',
+  'zstdgrep', 'zipgrep', 'zcat', 'gzcat', 'bzcat', 'xzcat', 'lzcat', 'zstdcat', 'zless', 'zmore', 'bzless', 'bzmore', 'xzless',
+  'xzmore', 'zstdless', 'zdiff', 'zcmp', 'bzdiff', 'bzcmp', 'xzdiff', 'xzcmp',
+  // and the tools they wrap: -d -c -f (or -c) puts a plain file on stdout
+  'gzip', 'gunzip', 'pigz', 'unpigz', 'xz', 'unxz', 'zstd', 'unzstd', 'bzip2', 'bunzip2', 'lz4', 'unlz4', 'lz4cat', 'lzma', 'unlzma'];
 // a reader word (not $type, not part of a path), a dot-source (. ./.env), or an input redirect (< .env, $(<.env))
 // #5120: .exe is part of the name, and a program path (/usr/bin/cat, C:\Git\usr\bin\cat.exe) may stand before it; the path
 // is taken only from the start of a word, in one pass, so a long word of slashes stays linear
@@ -8954,8 +8960,53 @@ function revealedByLine(text, shell) {
   return text.split('\n').map((line) => (/["'`\\]|\$[({]/.test(line) ? revealed(line, shell) : line)).join('\n');
 }
 
+// #6932: bash 5.3 runs ${ cmd; } and ${|cmd;} (an open brace and a space, tab, newline or |) in the current shell, in double quotes too. The rules
+// read $( ) for every command and ${ } for some, so a second reading writes each such group as $( ): judged beside the first, it only adds
+// refusals. One pass over the text with a stack of what is open (a double quote, a group, a brace, a parenthesis, a $( )): a quote that does
+// not close, or a brace that does not match, leaves the rest of that group's openers changed and its closers as they are, which is still read
+const FUNSUB = /\$\{[ \t\n|]/;
+const FUNSUB_OPEN = /\$\{(?=[ \t\n|])/g;
+function funsubRead(text) {
+  if (!FUNSUB.test(text)) return text;
+  let out = '', from = 0, lost = false;
+  const stack = []; // 'q' double quote, 'f' ${ cmd; } group, 'g' a brace, 'p' a parenthesis or $( )
+  const put = (a, b, value) => { out += text.slice(from, a) + value; from = b; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], top = stack[stack.length - 1];
+    if (c === '\\') i++;
+    else if (top === 'q' && c === '"') stack.pop();
+    else if (c === '"') stack.push('q');
+    else if (top !== 'q' && ((c === '$' && text[i + 1] === "'") || (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') || (c === '#' && (i === 0 || ' \t\n;&|('.includes(text[i - 1]))))) {
+      lost = true; // an ANSI-C string, a here-document or a comment: the quotes after it may pair otherwise than this walk reads them
+      break;
+    } else if (top !== 'q' && c === "'") {
+      const e = text.indexOf("'", i + 1);
+      if (e < 0) { lost = true; break; }
+      i = e;
+    } else if (c === '$' && text[i + 1] === '{') {
+      if (' \t\n|'.includes(text[i + 2] ?? 'x')) { put(i, i + 2, '$('); stack.push('f'); } else stack.push('g');
+      i++;
+    } else if (c === '$' && text[i + 1] === '(') { stack.push('p'); i++; }
+    else if (top === 'q') continue;
+    else if (c === '{') stack.push('g');
+    else if (c === '(') stack.push('p');
+    else if (c === '}' && top === 'f') { put(i, i + 1, ')'); stack.pop(); }
+    else if (c === '}' && top === 'g') stack.pop();
+    else if (c === ')' && top === 'p') stack.pop();
+  }
+  // where the walk lost step, every later opener is a $( (R2, PR 542): fail closed, as the backtick walk does
+  return out + (lost ? text.slice(from).replace(FUNSUB_OPEN, '$(') : text.slice(from));
+}
 export function evaluate(req) { // F5: the verdict lasts one evaluate
-  try { return evaluateOne(req); } finally { fedWhole = false; stripLast = null; stripShell = null; seatCaps = null; }
+  try {
+    const first = evaluateOne(req);
+    const command = req?.command;
+    if (!first.allow || typeof command !== 'string' || !FUNSUB.test(command)) return first;
+    const read = funsubRead(command);
+    if (read === command) return first;
+    const second = evaluateOne({ ...req, command: read });
+    return second.allow ? first : second;
+  } finally { fedWhole = false; stripLast = null; stripShell = null; seatCaps = null; }
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
