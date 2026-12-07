@@ -19,11 +19,16 @@ export function childEnv(env: NodeJS.ProcessEnv = process.env): Record<string, s
   return Object.fromEntries(KEEP.filter((k) => typeof env[k] === 'string').map((k) => [k, env[k]!]));
 }
 
+/** #6654 (R1): a headless read-only run stays in its folder. -p alone denies a read outside it only in manual mode; an auto-mode
+ *  run would read it unasked (a prompt in the input could then quote ~/.claude or the runner's config). So: reads outside the
+ *  working directories blocked by setting, and dontAsk (whatever is not allowed is denied, never asked). Needs claude 2.1.302+. */
+export const READ_FENCE = ['--permission-mode', 'dontAsk', '--settings', JSON.stringify({ permissions: { blockReadsOutsideWorkingDirectories: true } })];
+
 export function claudeArgs(o: { model: string; budget: number; schema: object; board: string }) {
   return ['-p', '--model', o.model, '--tools', 'Read,Grep,Glob', '--json-schema', JSON.stringify(o.schema),
     '--output-format', 'json', '--max-budget-usd', o.budget.toFixed(2), '--no-session-persistence',
     '--strict-mcp-config', '--mcp-config', `${o.board.replace(/[\\/]+$/, '')}/kit/mcp/none.json`,
-    '--setting-sources', '', '--disable-slash-commands'];
+    '--setting-sources', '', '--disable-slash-commands', ...READ_FENCE];
 }
 
 // What the judge may read: the code and its docs, never deploy/ (env templates) or anything outside these.

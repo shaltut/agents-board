@@ -47,7 +47,8 @@ export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unk
 // superseded (#6430): the board already ended the job (cb.job_supersede answered 'superseded': a newer job covers its sha) and it was
 // not run; there is nothing to finish
 // note (#6654): a review job's findings, for the card (cb.job_note) before the job is finished
-export type Requeue = { lane: number; port: string | null } | { docker: true };
+// memory (#6673): handed back because free memory was under runner.json's minFreeMb at its stack turn; its lane is not at fault
+export type Requeue = { lane: number; port: string | null; memory?: true } | { docker: true };
 export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: Requeue; superseded?: true; note?: string };
 // #6745: what a Docker hand-back says. The summary is the end an older board, or the 4th hand-back, gives the job; the reason is what
 // the queued job shows meanwhile
@@ -355,9 +356,11 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 // dockerInfo: the Docker-is-running probe, for a test with no Docker
 // supersede (#6430): asks the board to end a job whose branch moved on: 'superseded' when it did (a newer job covers the sha), else
 // the job runs. Absent (a test, a runner without a board call): the job runs.
+// memHeld (#6673): why no DB stack may start now (free memory under the minimum), or null; absent: no memory check
 // recordMerge (#6652): tells the board the default branch's tip and the PR head a PR job's merge was built from, before the recipe runs. It never
 // throws (the caller logs a failure): the job runs on, and a job with none recorded is no proof for merge-on-green
 type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[];
+  memHeld?: () => string | null;
   supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'>; recordMerge?: (base: string, head: string) => Promise<void> };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
@@ -687,6 +690,14 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if (stop.aborted) return null;
     if (waited) writeSync(io.fd, `runner: waited ${Math.ceil(waited / 1000)} s so this runner's test stacks do not start together\n`);
   }
+  // #6673: jobs claimed together all saw the same free memory at claim time, and a stack takes its memory only once it is up:
+  // read it again in the job's turn, and hand the job back (its lane is not at fault) when another stack would go under the minimum
+  const held = recipe.db && o.lane !== undefined ? o.memHeld?.() : null;
+  if (held && o.lane !== undefined) {
+    const text = `DB lane ${o.lane} did not start its test stack: ${held}`;
+    writeSync(io.fd, `runner: ${text}; handed back for a runner with free memory\n`);
+    return { state: 'error', exit_code: null, text, requeue: { lane: o.lane, port: null, memory: true } };
+  }
   const down = async () => {
     for (const argv of recipe.finally) {
       try { await run(expand(argv, params), { cwd, env, io, ms: FINALLY_MS }); } catch {}
@@ -887,15 +898,19 @@ export async function originBranches(git: (args: string[], capture?: boolean) =>
   return { tips, dflt };
 }
 
-/** #6368: hands a job whose lane's port is taken (#6745: or that found Docker down) back to the queue. True when the board queued it again; false when the caller
+/** #6368: hands a job whose lane's port is taken (#6745: or that found Docker down; #6673: or that met too little free memory, not counted) back to the queue. True when the board queued it again; false when the caller
  *  ends it as an error (the 4th hand-back, a job that ended meanwhile, a refusal, a board from before job_requeue). */
 export async function handBack(board: Board, runner: string, id: number, r: Result, say: (m: string) => void): Promise<boolean> {
   const q = r.requeue;
   const docker = !!q && 'docker' in q;
+  const memory = !!q && 'lane' in q && !!q.memory;
   try {
-    const answer = await board('job_requeue', { id, runner, reason: docker ? DOCKER_REQUEUED : r.summary });
+    // #6673: a memory hand-back is not counted toward the cap (rv455); a port or Docker hand-back sends the 3 arguments an older board takes
+    const answer = await board('job_requeue', { id, runner, reason: docker ? DOCKER_REQUEUED : r.summary, ...(memory ? { counted: false } : {}) });
     if (answer === 'queued') {
-      say(`job #${id}: ${docker ? 'Docker is not running; back in the queue until it answers' :`${r.summary}; back in the queue, DB lane ${q && 'lane' in q ? q.lane : '?'} set aside for a while`}`);
+      say(`job #${id}: ${docker ? 'Docker is not running; back in the queue until it answers'
+        : memory ? `${r.summary}; back in the queue, for a runner with free memory`
+        : `${r.summary}; back in the queue, DB lane ${q && 'lane' in q ? q.lane : '?'} set aside for a while`}`);
       return true;
     }
     if (answer === 'cap') say(`job #${id}: handed back 3 times already (cap): ending it as an error`);

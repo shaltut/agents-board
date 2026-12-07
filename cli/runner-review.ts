@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { cut, mask } from './summary.ts';
-import { SECRET } from './triage-agent.ts';
+import { READ_FENCE, SECRET } from './triage-agent.ts';
 
 export const REVIEW_LABEL = '[review output · untrusted]';
 export const REVIEW_NOTE_MAX = 4000; // cb.job_note refuses more
@@ -57,7 +57,7 @@ export function reviewAsk(m: Pick<ReviewMeta, 'pr' | 'head' | 'base' | 'main' | 
 export function claudeReviewArgs(o: { ask: string; model: string; budgetUsd: number; agents: string; agent: string; mcp: string }): string[] {
   return ['-p', o.ask, '--model', o.model, '--agents', o.agents, '--agent', o.agent, '--tools', TOOLS.join(','),
     '--output-format', 'json', '--max-budget-usd', o.budgetUsd.toFixed(2), '--no-session-persistence',
-    '--strict-mcp-config', '--mcp-config', o.mcp, '--setting-sources', '', '--disable-slash-commands']; // the triage judge's form
+    '--strict-mcp-config', '--mcp-config', o.mcp, '--setting-sources', '', '--disable-slash-commands', ...READ_FENCE]; // the triage judge's form
 }
 
 /** The program and leading arguments: CB_REVIEW_CLAUDE (tests) names a node script to run instead; else claude on the child's

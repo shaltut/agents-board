@@ -221,3 +221,18 @@ test('refused before any model call: an agent off the allow-list, an agent with 
   const gone = await review('ok', { pr: 404 });
   assert.match(gone.result.summary, /PR #404 has no head on origin/);
 });
+
+test('#6654 R1: the reviewer and the triage judge are fenced to their folder: reads outside it are blocked, and nothing asks (dontAsk)', async () => {
+  const { claudeReviewArgs } = await import('../cli/runner-review.ts');
+  const { claudeArgs } = await import('../cli/triage-agent.ts');
+  const runs = {
+    review: claudeReviewArgs({ ask: 'review', model: 'm', budgetUsd: 1, agents: '{}', agent: 'a', mcp: 'none.json' }),
+    triage: claudeArgs({ model: 'm', budget: 1, schema: {}, board: '/b' }),
+  };
+  for (const [name, args] of Object.entries(runs)) {
+    const at = (flag: string) => { const i = args.indexOf(flag); assert.ok(i >= 0, `${name}: ${flag}`); return args[i + 1]; };
+    assert.equal(at('--permission-mode'), 'dontAsk', name);
+    assert.equal(JSON.parse(at('--settings')!).permissions?.blockReadsOutsideWorkingDirectories, true, name);
+    assert.equal(at('--tools'), 'Read,Grep,Glob', `${name}: read tools only`);
+  }
+});
