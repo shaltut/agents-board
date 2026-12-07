@@ -9293,14 +9293,18 @@ end $$;
 -- #6857: the supervisor writes its view of a project once a tick
 create function cb.supervise_view_set(project text, view jsonb) returns void language plpgsql as $$
 #variable_conflict use_variable
-declare p text := cb.read_project(project);
+declare p text := cb.read_project(project); before jsonb;
 begin
   perform cb._supervisor_only();
   if p is null then raise exception 'name the project'; end if;
   if jsonb_typeof(view) is distinct from 'object' then raise exception 'the view is an object'; end if;
   if octet_length(view::text) > 65536 then raise exception 'the view is at most 64 KB'; end if;
+  select v.view into before from cb.supervisor_view v where v.project = p;
   insert into cb.supervisor_view as v (project, at, view) values (p, now(), view)
   on conflict on constraint supervisor_view_pkey do update set at = now(), view = excluded.view;
+  -- #6903: open Supervisor sections re-read when what they show changes (memory is never shown), not on every tick's
+  -- write. Its own channel: no relay listens to it, so a tick never wakes the seats
+  if before is null or before - 'memory' <> view - 'memory' then perform pg_notify('cb_view', p); end if;
 end $$;
 
 -- #6857: the settings page's read: the last view, when it was written, whether it is old (no tick for 3 minutes), and
