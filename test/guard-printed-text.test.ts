@@ -14,10 +14,10 @@ const PRINTS: [string, string?][] = [
   [`printf '%s\\n' 'ssh "\${VPS}" uptime' 'A=1 VPS=vps2; ssh "\${VPS}" uptime' > c55.txt`, 'bash'],
   // 2. inside bash double quotes, \` is a literal backtick, so at never runs
   [`printf '%s\\n' "echo \\"\\$(case x in a) echo \\"it's\\";; esac)\\"; echo \\"\\\`at now <<< y\\\`\\"; echo 'x'" > c71.txt`, 'bash'], // (PowerShell ends a string at the \" there: bash only)
-  // 3. a quoted echo argument, or a PowerShell string expression, that starts with a variable
+  // 3. a quoted echo argument that starts with a variable. (R2's PowerShell string expression in command position,
+  // { "$f errors=$($e.Count) " + $f }, is a filled command to bash: allowing it needs the hook's shell in the scan, #6940)
   ['for p in 509 437; do h=$(gh pr view $p --json headRefOid --jq .headRefOid); echo "$p $h | $(head -1 pr$p-findings.md)"; done'],
   ['for d in m501b m501c; do echo "$d: allow=$(node judge.mjs c20.txt builder $d | grep -c allow)"; done'],
-  [`foreach ($f in 'a.txt','b.txt') { "$f errors=$($e.Count) " + $f }`, 'powershell'],
   // B6's row: a quoted heredoc written to a script file; bash expands nothing in its body, backticks included
   ["cat > r.mjs <<'EOF'\n`\nread '$1'\n`\nEOF"],
   ["cat > r.mjs <<'EOF'\nconst x = `${a}`; read.map((r) => r.replace(J, '$1'));\nEOF", 'bash'],
@@ -58,6 +58,15 @@ test('a real ssh, at or filled command beside printed text is still refused', ()
     ['echo "\\$(git push origin main)"', 'powershell'],
     ['echo "x \\$(gh pr merge 5) y"', 'powershell'],
     ['echo "x \\$(gh pr merge 5) y"'],
+    // a word that a runner or launcher runs, or text that reaches a shell through a redirect, is read whole
+    ['eval "x $(true); gh pr merge 5"'],
+    ['nohup "gh pr merge 5 $(true)"'],
+    ['timeout 5 "x $(true); gh pr merge 5"'],
+    ['env "x $(true); gh pr merge 5"'],
+    ['. <(echo "x $(true); gh pr merge 5")'],
+    ['echo "x $(true); gh pr merge 5" > s.sh; bash s.sh'],
+    ['echo "x $(true); gh pr merge 5" >> ~/.bashrc'],
+    ['bash <<< "x $(true); gh pr merge 5"'],
     // a heredoc inside a substitution is code (PR 325)
     ["bash -c \"$(cat <<'EOF'\n`read '$1'`\nEOF\n)\""],
     ["eval \"$(cat <<'EOF'\n`read '$1'`\nEOF\n)\""],

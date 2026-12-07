@@ -1263,9 +1263,11 @@ function runnerArg(raw, w, name, piped) {
   const seen = []; // seen[k]: which runners are among the names of words 0 .. k-1
   let s = { shellC: false, cmd: false, herdr: false, rest: false, string: false, watch: false };
   let lead = true, launched = false; // where a command may stand, as isCommandWord reads it, in one pass
+  const textOnly = []; // #6927: word k is only an argument: not where a command stands, and no launcher or runner before it
   for (const [k, n] of name.entries()) {
     seen.push(s);
     const placed = lead || launched;
+    textOnly.push(!placed && !launched && !s.rest && !s.string && !s.shellC && !s.cmd);
     const bare = raw[k].includes('\\') ? cmdName(w[k]) : n; // bash drops the backslash of w\atch (a Windows path keeps n)
     const runner = STRING_RUNNERS.has(n) || STRING_RUNNERS.has(bare), watch = n === 'watch' || bare === 'watch';
     s = { shellC: s.shellC || SHELL_C.has(n), cmd: s.cmd || n === 'cmd', herdr: s.herdr || n === 'herdr', rest: s.rest || RUNS_REST.has(n),
@@ -1287,7 +1289,8 @@ function runnerArg(raw, w, name, piped) {
     if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && gluedLength(raw[i], w[i]) > 0) || seen[i].watch) return 'shell';
     // " $ " is a backtick substitution (scanCommands). #6927: of one whole double-quoted word, only its substitutions run
     // (echo "$p $h $(head -1 f)" runs head, never $p): scanCommands reads those alone, as a message's are read (#4932)
-    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return /^"(?:\\[\s\S]|[^"\\])*"$/.test(raw[i]) ? SUBSTITUTIONS : true;
+    // (only for a word that is text to its command: eval "x $(true); gh pr merge 5", nohup "...", ssh h "..." run the whole word)
+    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return textOnly[i] && /^"(?:\\[\s\S]|[^"\\])*"$/.test(raw[i]) ? SUBSTITUTIONS : true;
     if (/^["']!/.test(raw[i]) && seen[i].herdr) return true;
     return seen[i].rest;
   };
@@ -1370,7 +1373,10 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         // (substitutionsOf: null when they cannot be told apart from the words; then the whole word is read, as before. A word
         // with a backslash is read whole too: PowerShell does not escape with it, so its "\$(gh pr merge 5)" runs; and one with a
         // backtick (" $ " here), which may be PowerShell's escape or bash's substitution)
-        const parts = isCommand(i) === SUBSTITUTIONS && !/[\\\x60]/.test(raw[i]) && !w[i].includes(' $ ') ? substitutionsOf(raw[i]) : null;
+        // (and none in a command with any redirect, where the text may reach a shell another way than a pipe: . <(echo "..."),
+        // sh <<< "...", echo "..." > s.sh; bash s.sh, >> ~/.bashrc)
+        const parts = isCommand(i) === SUBSTITUTIONS && !/[\\\x60]/.test(raw[i]) && !w[i].includes(' $ ') && !/[<>]/.test(cmd)
+          ? substitutionsOf(raw[i]) : null;
         // each read as a ( ) group, so its $ is no filled word beside its command ($($e.Count) runs $e.Count alone)
         const groups = parts?.slice(1, -1).replace(/\$\(/g, '(').replace(/\x60([^\x60]*)\x60/g, '($1)');
         const inner = scanCommands(parts !== null ? groups : w[i].slice(gluedLength(raw[i], w[i])), names, fn, quoted, isHit, true, piped[k] || fed || feeds(k));
