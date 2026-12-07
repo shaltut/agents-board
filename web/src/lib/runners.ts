@@ -16,7 +16,7 @@ export interface Job {
   id: number; project: string; repo: string; recipe: string; params: Record<string, string[]>; sha: string; requester: string
   task_id: number | null; state: JobState; summary: string | null; runner: string | null; retry_of: number | null
   created_at: string; started_at: string | null; finished_at: string | null
-  db?: boolean; place?: number; why?: Why
+  db?: boolean; place?: number; why?: Why; nothing_ran?: boolean
 }
 export interface Runner {
   name: string; last_seen: string | null; started_at: string | null; alive: boolean
@@ -77,10 +77,10 @@ const KNOWN: [JobState, RegExp, (m: RegExpExecArray) => string, number?][] = [
 ]
 
 /** One ended or running job's result: the board's own words (said), and the job's output to show apart (output). */
-export function result(j: Pick<Job, 'state' | 'summary'>): { said: string; output: string | null } {
+export function result(j: Pick<Job, 'state' | 'summary' | 'nothing_ran'>): { said: string; output: string | null } {
   const s = (j.summary ?? '').trim()
   for (const [state, re, words, rest] of KNOWN) {
-    if (state !== j.state) continue
+    if (state !== j.state || (state === 'failed' && !j.nothing_ran)) continue
     const m = re.exec(s)
     if (m) return { said: words(m), output: (rest !== undefined && m[rest]?.trim()) || null }
   }

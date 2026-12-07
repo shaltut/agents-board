@@ -70,37 +70,64 @@ const byWords = (line: string): Partial<Counts> => ({ passed: word(line, 'passed
 // jest's warning headers use the same bullet as a failing test
 const JEST_WARNING = /^(?:Validation|Deprecation) Warning:/;
 
+/** Counts survive diagnostic tail truncation. Scan each completed step once, using its corrected output after a retry. */
+export class TestCounts {
+  total = zero();
+  found = false;
+  noFiles = false;
+  vitest = false;
+  jest = false;
+
+  readStep(lines: Iterable<string>) {
+    let counted = false, noFiles = false;
+    for (const raw of lines) {
+      const line = reporterLine(raw.replace(ANSI, '').replaceAll('\0', '').slice(0, 2000));
+      const vt = /^\s*Tests\s+(\d+ (?:failed|passed|skipped|todo)\b.*|no tests)\s*$/.exec(line);
+      const jt = /^\s*Tests:\s+(.*\d+ total)\s*$/.exec(line);
+      const words = vt ?? jt;
+      if (words) {
+        this.vitest ||= !!vt;
+        this.jest ||= !!jt;
+        add(this.total, byWords(words[1]!));
+        counted = true;
+      } else {
+        const m = COUNT.exec(line);
+        if (m) {
+          const key = m[1] === 'pass' ? 'passed' : m[1] === 'fail' ? 'failed' : m[1] as keyof Counts;
+          this.total[key] += Number(m[2]);
+          counted ||= key === 'passed' || key === 'failed' || key === 'skipped';
+        } else if (NO_FILES.test(line)) noFiles = true;
+      }
+    }
+    this.found ||= counted;
+    this.noFiles ||= noFiles;
+    return noFiles && !counted;
+  }
+}
+
 /** The board summary for a log: counts and failing names for node:test / TAP / vitest / jest, else the last 5 lines that are not
  *  code frames or pnpm trailer lines. none: the tool said it found no test file (ran is then 0).
  *  #6730: every count block adds up (each vitest or jest run's line, each node:test block, across tools), so output where one run
  *  passed and another skipped everything never reads as nothing ran. The EBUSY retry leaves only its totals block. */
-export function summarize(output: string): Summary {
+export function summarize(output: string, counts?: TestCounts): Summary {
   const raw = split(output);
-  const lines = raw.map(reporterLine);
-  const total = zero(), names: string[] = [];
-  let found = false;
-  const node: Record<string, number> = {};
-  const vitestRan = lines.some((l) => /^\s*Tests\s+(?:\d+ (?:failed|passed|skipped|todo)\b|no tests\s*$)/.test(l));
-  const jestRan = lines.some((l) => /^\s*Tests:\s+.*\d+ total\s*$/.test(l));
-  for (const l of lines) {
-    const vt = /^\s*Tests\s+(\d+ (?:failed|passed|skipped|todo)\b.*|no tests)\s*$/.exec(l)?.[1];
-    if (vt !== undefined) { add(total, byWords(vt)); found = true; }
-    const jt = /^\s*Tests:\s+(.*\d+ total)\s*$/.exec(l)?.[1];
-    if (jt !== undefined) { add(total, byWords(jt)); found = true; }
-    const m = COUNT.exec(l);
-    if (m) node[m[1]!] = (node[m[1]!] ?? 0) + Number(m[2]);
+  if (!counts) {
+    counts = new TestCounts();
+    counts.readStep(raw);
+  }
+  const names: string[] = [];
+  for (const l of raw.map(reporterLine)) {
     const name = /^\s*✖ (.+?) \(\d+(?:\.\d+)?ms\)\s*$/.exec(l)?.[1] ?? /^\s*not ok \d+ - (.+?)(?:\s+#.*)?\s*$/.exec(l)?.[1]
-      ?? (vitestRan ? /^\s*FAIL\s+(.+?)\s*$/.exec(l)?.[1] : undefined)
-      ?? (jestRan ? /^\s*●\s+(.+?)\s*$/.exec(l)?.[1] : undefined);
-    if (name && !JEST_WARNING.test(name)) names.push(name);
+      ?? (counts.vitest ? /^\s*FAIL\s+(.+?)\s*$/.exec(l)?.[1] : undefined);
+    if (name) names.push(name);
+    else if (counts.jest) {
+      const header = /^\s*●\s+(.+?)\s*$/.exec(l)?.[1];
+      if (header && !JEST_WARNING.test(header)) names.push(header);
+    }
   }
-  if (node.pass !== undefined || node.fail !== undefined || node.skipped !== undefined) {
-    add(total, { passed: node.pass, failed: node.fail, skipped: node.skipped, cancelled: node.cancelled, todo: node.todo });
-    found = true;
-  }
-  if (found) return shape({ ...total, cancelled: total.cancelled || undefined, todo: total.todo || undefined }, names);
+  if (counts.found) return shape(counts.total, names);
   const text = cut(lastLines(raw) || '(no output)'); // keep the package on diagnostic lines
-  if (lines.some((l) => NO_FILES.test(l))) return { text, ran: 0, failed: 0, named: 0, skipped: 0, none: true };
+  if (counts.noFiles) return { text, ran: 0, failed: 0, named: 0, skipped: 0, none: true };
   return { text, ran: null, failed: null, named: null, skipped: 0, none: false };
 }
 

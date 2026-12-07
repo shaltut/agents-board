@@ -13,7 +13,7 @@ import { checkParams, expand, jobCwd, jobEnv, missingPaths, recipeFolder, relPat
 import { agentPrompt, agentsJson, AGENT_MAX, dropSecretFiles, claudeCommand, claudeReviewArgs, DIFF_FILE, DIFF_MAX, FILE_MAX, readAnswer, reviewAsk, reviewNote } from './runner-review.ts';
 import { childEnv, SECRET } from './triage-agent.ts';
 import { dropLinks } from './slot-links.ts';
-import { afterCounts, cut, logTail, mask, nothingRan, summarize } from './summary.ts';
+import { afterCounts, cut, logTail, mask, nothingRan, summarize, TestCounts } from './summary.ts';
 import { retryEbusy } from './test-retry.ts';
 import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
 import { reapWindows, stopOwnedWindows, type ReapRoot } from './runner-reap.ts';
@@ -49,7 +49,7 @@ export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unk
 // note (#6654): a review job's findings, for the card (cb.job_note) before the job is finished
 // memory (#6673): handed back because free memory was under runner.json's minFreeMb at its stack turn; its lane is not at fault
 export type Requeue = { lane: number; port: string | null; memory?: true } | { docker: true };
-export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: Requeue; superseded?: true; note?: string };
+export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; nothing_ran?: true; requeue?: Requeue; superseded?: true; note?: string };
 // #6745: what a Docker hand-back says. The summary is the end an older board, or the 4th hand-back, gives the job; the reason is what
 // the queued job shows meanwhile
 export const DOCKER_DOWN = 'error: Docker is not running on the runner machine. Start Docker there, then run the job again';
@@ -284,7 +284,7 @@ const linkedGit = (gitDir: string) => { try { return dropLinks(gitDir, new Set()
 const isLists = (v: unknown): v is Record<string, string[]> =>
   typeof v === 'object' && v !== null && !Array.isArray(v) && Object.values(v).every((a) => Array.isArray(a) && a.every((x) => typeof x === 'string'));
 
-type Draft = { state: Result['state']; exit_code: number | null; text: string; requeue?: Result['requeue']; superseded?: true; note?: string } | null; // null: cancelled
+type Draft = (Omit<Result, 'summary'> & { text: string }) | null; // null: cancelled
 const err = (text: string): Draft => ({ state: 'error', exit_code: null, text });
 
 /** #4710: a DB recipe's first step brings its test stack up (claims-integration.mjs up: compose up --wait, then
@@ -372,7 +372,9 @@ export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
     const note = { text: '' }; // #6388: a PR job's merge and parents, first in whatever the job says
     const d = await steps(j, o, io, log, note);
     // mask can lengthen the text and the board refuses over 1000: cut last
-    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask((note.text + d.text).replaceAll('\0', ''))), ...(d.requeue ? { requeue: d.requeue } : {}), ...(d.superseded ? { superseded: true as const } : {}), ...(d.note ? { note: d.note } : {}) }; // Postgres text refuses NUL
+    if (!d) return null;
+    const { text, ...result } = d;
+    return { ...result, summary: cut(mask((note.text + text).replaceAll('\0', ''))) }; // Postgres text refuses NUL
   } catch (e: any) {
     if (io.fd >= 0) try { writeSync(io.fd, `runner: ${e?.message ?? e}\n`); } catch {}
     return { state: 'error', exit_code: null, summary: `error: runner fault: see cb job log ${j.id}` };
@@ -724,6 +726,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     }
   };
   const from = fstatSync(io.fd).size;
+  const counts = new TestCounts();
   const deadline = Date.now() + recipe.timeout * 1000;
   let out: Draft | undefined, retried = false, view: string | undefined, testRetries = 0;
   // #6913: each step's time, to compare recipes step by step (its place and program only, as in the failure text); written
@@ -769,18 +772,19 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       if (r.stopped) { out = null; break; }
       if (r.startFailed) { out = err(`error: could not start ${a[0]}`); break; }
       if (r.timedOut) { out = err(`error: timed out after ${Math.ceil(recipe.timeout / 60)} min`); break; }
+      const stepNoFiles = counts.readStep(tests.retried.length ? tests.out.split('\n') : logLines(io.fd, at));
       if (r.code !== 0) {
         // counts that show nothing failing would hide why the step failed (#4417: 542 passed, 0 failed, exit 1): name the
         // step (its place and program's base name only: the command line stays on the PC) and its own last lines, ahead
         // of the counts, so the board's 1000-char cut takes the counts first. Also check for named failures without counts.
-        const s = summarize(view ?? tail(from));
+        const s = summarize(view ?? tail(from), counts);
         // #6697: vitest without passWithNoTests exits 1 when no file matched: say that, not "no test failed". #6730: only when THIS
         // step found no file and the job ran no test at all; an earlier step's "no test files found" never hides this step's failure
-        const none = !s.ran && summarize(tests.out).none ? nothingRan({ ran: 0, skipped: 0, none: true }) : null;
+        const none = !s.ran && stepNoFiles ? nothingRan({ ran: 0, skipped: 0, none: true }) : null;
         const text = none ? `${none} ${s.text}` : s.failed === 0 && s.named === 0
           ? `step ${i + 1} of ${recipe.steps.length} (${basename(a[0]!)}) exited ${r.code}, but no test failed. Its last lines:\n${afterCounts(tail(at)) || '(no output)'}\n${s.text}`
           : s.text;
-        out = { state: 'failed', exit_code: r.code, text };
+        out = { state: 'failed', exit_code: r.code, text, ...(none && { nothing_ran: true as const }) };
         // #6745: a DB step that failed because Docker died under it is handed back, not failed. One probe, on a failed DB step only,
         // after the summary is read: its own lines must not become the step's "last lines"
         if (recipe.db && !(await dockerUp(true))) out = stop.aborted ? null : dockerDown();
@@ -788,13 +792,13 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       }
     }
     if (out === undefined) {
-      const s = summarize(view ?? tail(from));
+      const s = summarize(view ?? tail(from), counts);
       // #6697: every test skipped (a DB test without DATABASE_URL), no test file found, or no test at all is not a pass, unless the
       // recipe says such a run is fine (runner.json passIfNothingRan)
       const none = recipe.passIfNothingRan ? null : nothingRan(s);
       // #6588: skipped cases among the rest, as the recipe says (runner.json skips); first in the text, ahead of the board's 1000-char cut
       const skipped = !none && s.skipped > 0 ? recipe.skips : 'pass';
-      out = none ? { state: 'failed', exit_code: 0, text: `${none} ${s.text}` }
+      out = none ? { state: 'failed', exit_code: 0, text: `${none} ${s.text}`, nothing_ran: true }
         : skipped === 'fail' ? { state: 'failed', exit_code: 0, text: `${s.skipped} cases skipped: run them under a recipe that provides what they need (a database: itest). ${s.text}` }
         : { state: 'passed', exit_code: 0, text: skipped === 'warn' ? `PASSED WITH ${s.skipped} SKIPPED. ${s.text}` : s.text };
     }
@@ -992,7 +996,8 @@ export async function finish(board: Board, runner: string, id: number, r: Result
   }
   for (;;) {
     try {
-      return await board('job_finish', { id, runner, state: r.state, exit_code, summary }) === true ? 'done' : 'gone';
+      const diagnostic = r.nothing_ran && summary === r.summary ? { nothing_ran: true } : {};
+      return await board('job_finish', { id, runner, state: r.state, exit_code, summary, ...diagnostic }) === true ? 'done' : 'gone';
     } catch (e: any) {
       if (e?.name === 'PostgresError' && e.code !== 'P0001' && !/^(08|40|53|57|25)/.test(e.code ?? '')) {
         say(`job #${id}: the board cannot take its end (${e.message}); giving up, it stays running until the next runner start`);

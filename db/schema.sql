@@ -7779,6 +7779,8 @@ alter table cb.jobs add column if not exists low boolean not null default false;
 -- #6802: the sessions that asked for this same check while it waited or ran (cb.job_add returned this job instead of a duplicate):
 -- each is told its end, as the requester is. Never the requester itself
 alter table cb.jobs add column if not exists followers text[] not null default '{}';
+-- Set by the runner when it generates a nothing-ran diagnostic. Existing summaries have no such provenance.
+alter table cb.jobs add column if not exists nothing_ran boolean not null default false;
 create index if not exists jobs_finished_idx on cb.jobs (finished_at desc) where finished_at is not null;
 -- mode: on, paused (stays until resumed) or draining (a pause before a restart: runner_hello ends it). slots/db_lanes:
 -- what the runner reported at start (null: a runner from before #4527). slots_set/lanes_set: Ahmed's board setting, the
@@ -8595,7 +8597,7 @@ create function cb._train_link(link text, part_repo text, job_repo text, train i
     from (select cb._pr_ref(link) as ref, substring(cb._pr_ref(link) from '#([0-9]{1,9})$')::int as n) ref
 $$;
 
-create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text) returns boolean language plpgsql as $$
+create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text, nothing_ran boolean default false) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; hit text; gh text;
 begin
@@ -8604,7 +8606,8 @@ begin
   if length(coalesce(summary, '')) > 1000 then raise exception 'summary is over 1000 characters'; end if;
   hit := cb._sensitive(summary);
   if hit is not null then raise exception 'the summary looks like %; the board keeps no such text', hit; end if;
-  update cb.jobs x set state = job_finish.state, exit_code = job_finish.exit_code, summary = job_finish.summary, finished_at = now()
+  update cb.jobs x set state = job_finish.state, exit_code = job_finish.exit_code, summary = job_finish.summary,
+    nothing_ran = (job_finish.state = 'failed' and job_finish.nothing_ran is true), finished_at = now()
   where x.id = job_finish.id and x.state = 'running' and x.runner = job_finish.runner returning x.* into j;
   if not found then return false; end if;
   perform cb._job_tell(j, true);

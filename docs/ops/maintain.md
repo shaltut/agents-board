@@ -996,8 +996,8 @@ Set up, once, on the PC:
      recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
      that skips off its platform) sets `"passIfNothingRan": true`.
      Counts add up across every block in the output (each vitest or jest run, each node:test block; #6730), so a run where one
-     package passed and another skipped everything is not "nothing ran". The Runners page shows the phrase in its own words only
-     on a failed job; the rest of the summary stays job output.
+     package passed and another skipped everything is not "nothing ran". The Runners page labels a failed job's diagnostic
+     when the runner records its origin. Older summaries and a command's own text stay labeled as job output.
    - Skipped cases among ones that ran (#6588): a recipe's `"skips"` says what they do. `"pass"` (the default) passes as
      before; `"warn"` passes with the summary starting `PASSED WITH <n> SKIPPED.`; `"fail"` ends the job failed with exit 0,
      `<n> cases skipped: run them under a recipe that provides what they need (a database: itest).` A test recipe with no
