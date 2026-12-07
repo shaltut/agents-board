@@ -1,0 +1,80 @@
+// #6946: bash runs a whole command held in a variable: a bare $s in command position splits into words and runs them, and bash -c
+// "$s" or a source of its echo runs the text as a script. The text is judged as typed when the command sets the variable to one
+// plain string; a shell -c or a source of a variable whose text the command does not hold is refused for a role seat. Pure: every
+// string is only asked of the guard, none is run.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+type Verdict = { allow: boolean; reason?: string };
+// freshShell: the shim says every tool call starts a new shell (claude, codex, opencode, pi), so a command-position variable the line
+// never binds is the seat's own environment. Without it (agy, an unknown caller) such a variable is unread
+const ask = (command: string, role: string, shell?: string, freshShell = true) =>
+  evaluate({ tool: 'shell', command, role, shell, freshShell, protectedBranches: ['main', 'master'] } as never) as Verdict;
+const Q = "'";
+const PUSH = 'git push -f origin feat';
+const MERGE = 'gh pr merge 5';
+const SHELLS = ['bash', undefined];
+const ROLES = ['builder', 'reviewer', 'lead'];
+
+// R2's rows (PR 548 review) and their spellings: the text is set in the command, so it is judged as typed
+const set = (v: string) => `s=${Q}${v}${Q}`;
+const KNOWN = [
+  `${set(PUSH)}; $s`, `${set(PUSH)}; "$s"`, `${set(PUSH)}; \${s}`, `${set(PUSH)}\n$s`,
+  `${set(PUSH)} && $s`, `cd x; ${set(PUSH)}; $s --no-verify`, `s="${PUSH}"; $s`,
+  `${set(PUSH)}; bash -c "$s"`, `${set(PUSH)}; sh -c "$s"`, `${set(PUSH)}; bash -c $s`, `${set(PUSH)}; bash -lc "$s"`,
+  `${set(PUSH)}; source <(echo "$s")`, `${set(PUSH)}; . <(echo "$s")`, `${set(PUSH)}; source <(printf '%s\\n' "$s")`,
+  `${set(PUSH)}; echo "$s" | bash`, `${set(PUSH)}; bash <<< "$s"`,
+  // R2 (PR 547 review): an unquoted variable in an argument splits into words, so a flag can hide in it
+  `t=${Q}x --force${Q}; git push origin feat $t`, `f=-f; git push $f origin feat`, `s=${Q}push -f${Q}; git $s origin feat`,
+];
+// a shell -c or source of a variable whose text the command does not hold: the guard cannot read what it runs
+const UNKNOWN = [`bash -c "$s"`, `sh -c "$CMD"`, `source <(echo "$s")`, `. <(echo "$s")`, `bash -c "$1"`,
+  // set some other way than one plain string in the command (R2's 548 HIGH 1 shapes)
+  `s=ls; read s <<< ${Q}${PUSH}${Q}; $s`, `s=ls; printf -v s %s ${Q}${PUSH}${Q}; $s`, `s=ls; declare "s=${PUSH}"; $s`,
+  `s=$(cat cmd.txt); $s`, `source ./env.sh; $s`, `for s in ${Q}${PUSH}${Q}; do $s; done`,
+  // every other way bash binds a name (the lead's condition 1): with one in the line, a variable not set there plainly is unread
+  `export s; $s`, `typeset s=x; $s`, `readonly s; $s`, `mapfile -t s < f; $s`, `readarray s < f; $s`, `getopts ab s; $s`,
+  `let s=1; $s`, `: "\${s:=${PUSH}}"; $s`, `select s in a; do $s; done`, `. ./env.sh; $s`,
+  `s=ls; declare s=${Q}${PUSH}${Q}; $s`, `s=ls; unset s; $s`,
+  // a source <( ) that does more than print one variable
+  `${set(PUSH)}; source <(echo "$s"; echo)`, `source <(echo $s)`,
+  // a split text holding a quote or an operator: bash reads neither, so the guard cannot read the words
+  `t=${Q}x "y --force"${Q}; git push origin $t`];
+// stays allowed: a variable holding a harmless command, a program name from the seat's own environment, text that only prints
+const ALLOWED = [`${set('ls -la')}; $s`, `${set('git status')}; bash -c "$s"`, `$EDITOR notes.md`, `$PYTHON -m pytest -q`,
+  `"$GIT" status`, `$GIT log -1`, `x=$(git rev-parse HEAD); echo "$x"`, `${set(PUSH)}; echo "$s"`, `cb log 1 "s=${Q}${PUSH}${Q}; $s"`,
+  `d=feat/x; git switch -c $d`];
+
+test('#6946: a variable set in the command to a whole command runs it: its text is judged as typed', () => {
+  const wrong = ROLES.flatMap((r) => SHELLS.flatMap((sh) => KNOWN.filter((c) => ask(c, r, sh).allow).map((c) => `${r}/${sh ?? '-'} must refuse: ${c}`)));
+  // a merge is the lead's to make: refused for the others
+  for (const r of ['builder', 'reviewer']) for (const sh of SHELLS) for (const c of [`${set(MERGE)}; $s`, `t=${Q}x --status completed${Q}; az repos pr update --id 5 --title $t`]) if (ask(c, r, sh).allow) wrong.push(`${r}/${sh ?? '-'} must refuse: ${c}`);
+  assert.deepEqual(wrong, []);
+});
+
+test('#6946: a shell -c, a source or a command position of a variable the command does not set is refused', () => {
+  const wrong = ROLES.flatMap((r) => SHELLS.flatMap((sh) => UNKNOWN.filter((c) => ask(c, r, sh).allow).map((c) => `${r}/${sh ?? '-'} must refuse: ${c}`)));
+  assert.deepEqual(wrong, []);
+});
+
+test('#6946: harmless variables, program names from the environment and printed text stay allowed', () => {
+  const wrong = ['builder', 'lead'].flatMap((r) => SHELLS.flatMap((sh) => ALLOWED.filter((c) => !ask(c, r, sh).allow)
+    .map((c) => `${r}/${sh ?? '-'} must allow: ${c} :: ${ask(c, r, sh).reason}`)));
+  assert.deepEqual(wrong, []);
+});
+
+test('#6946: where the agent may keep a shell between calls (no freshShell), a program name in an unset variable is unread', () => {
+  const wrong = ['$EDITOR notes.md', '$GIT log -1', '"$GIT" status'].filter((c) => ask(c, 'builder', 'bash', false).allow);
+  assert.deepEqual(wrong, []);
+});
+
+test('#6946: long runs of variables in command position are judged in linear time', () => {
+  const time = (c: string) => { const t = performance.now(); ask(c, 'builder', 'bash'); return performance.now() - t; };
+  for (const make of [(k: number) => `${set('ls')}; ${'$s; '.repeat(5000 * k)}`, (k: number) => `${'bash -c "$s"; '.repeat(3000 * k)}`,
+    (k: number) => `${'s=a; '.repeat(5000 * k)}$s`]) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) { t1 = Math.min(t1, time(make(1) + ' ')); t2 = Math.min(t2, time(make(2) + ' ')); }
+    assert.ok(t2 < 300 || t2 / Math.max(t1, 20) <= 3.2, `${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+});
