@@ -628,6 +628,25 @@ function readTo(bash, docs, cursor, at) {
   }
   bash.read(at);
 }
+// A later use can run the stored output exactly when the last non-printing use follows the assignment.
+function lastUnprintedUses(text) {
+  const uses = new Map();
+  for (const m of text.matchAll(/\$\{?([A-Za-z_]\w{0,199})/g)) {
+    if (!onlyPrinted(text, m.index)) uses.set(m[1], m.index);
+  }
+  return uses;
+}
+// the use at p is an argument of an echo or printf that starts its statement and sends its output nowhere else (no pipe,
+// redirect or substitution in the statement): anything else, or a statement longer than 400 characters, may run it
+// (an echo inside a ( ) or $( ) is not one: its output goes to whatever reads the group)
+const PRINT_HEAD = /(?:^|[;&|\n])[ \t]*(?:echo|printf)(?:[ \t]+[^\s;&|<>()$`]+)*[ \t]+["']?$/;
+function onlyPrinted(text, p) {
+  const from = Math.max(0, p - 400);
+  const head = PRINT_HEAD.exec(text.slice(from, p));
+  if (!head || (from > 0 && head.index === 0 && !/[;&|\n]/.test(head[0][0]))) return false;
+  const rest = /^[^;&\n]{0,400}/.exec(text.slice(p, p + 401))[0];
+  return rest.length < 400 && !/[|<>`]|\$\(/.test(rest) && !/[|<>`]|\$\(/.test(head[0]);
+}
 function messageFed(text, docs) {
   const heads = new RegExp(MESSAGE_HEAD, 'g');
   if (!heads.test(text)) return false;
@@ -638,7 +657,7 @@ function messageFed(text, docs) {
   // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
   // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
-  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0;
+  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null;
   const cap = 8 * text.length + 4096;
   const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
   const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
@@ -736,6 +755,12 @@ function messageFed(text, docs) {
         lv--;
       }
       if (assigned) { // x=$( ) alone ends it; a command word after it runs with x in its environment
+        // #6393: x holds the output, so a later $x or ${x} (eval "$x", $x | sh) runs it wherever that stands: fed
+        // fed, unless every later use only prints it (echo "$x", printf '%s\n' "$x", not piped or redirected on)
+        const name = /([A-Za-z_]\w*)=["']?$/.exec(before)?.[1];
+        if (!name) return true;
+        lastUse ??= lastUnprintedUses(text);
+        if ((lastUse.get(name) ?? -1) > closeAt) return true;
         BLANKS.lastIndex = next;
         BLANKS.test(text);
         if (!/[;&|\n)]|^$/.test(text[BLANKS.lastIndex] ?? '')) return true;
