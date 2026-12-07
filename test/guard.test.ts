@@ -3120,7 +3120,7 @@ test('#4947: a long run of digits is read once by the stdin session rule, and no
 // #4776: Git Bash drops every carriage return, quoted ones too, in -c text, a script file and stdin, so a word split by
 // one runs. Each command here was allowed although what bash runs is refused
 const kindOf = (command: string, role: string | null = 'builder', readScript?: (p: string) => string | null) => {
-  const r = evaluate({ tool: 'shell', command, role, readScript });
+  const r = evaluate({ tool: 'shell', command, role, readScript, freshShell: true });
   return r.allow ? 'allow' : r.kind;
 };
 test('#4776: a carriage return inside a word hides nothing from the dangerous-command rules or a role', () => {
@@ -3751,8 +3751,9 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
   // a quoted command word beside parentheses is still read bare
   refused.push("ls; ('rm' -rf ~/.claude-board)", "('r'm -rf ~/.claude-board)", `("r"m -rf ~/.claude-board); echo done`);
   for (const role of ['builder', 'lead']) {
-    assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must refuse: ${c}`),
-      ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must allow: ${c}`)], [], role);
+    const ask = (command: string) => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'], freshShell: true });
+    assert.deepEqual([...refused.filter((c) => ask(c).allow).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !ask(c).allow).map((c) => `must allow: ${c}`)], [], role);
   }
 });
 
