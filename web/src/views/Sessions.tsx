@@ -183,7 +183,7 @@ function SessionCard({ s, showProject }: { s: SessionRow; showProject: boolean }
       ) : <p className="border-t pt-3 text-sm text-muted-foreground">Nothing in progress.</p>}
 
       <div className="mt-auto flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-        <span><b className="callsign text-[14px] text-foreground">{s.queued}</b> queued</span>
+        <span><b className="callsign text-[14px] text-foreground">{s.queued}</b> in next</span>
         <span><b className="callsign text-[14px] text-foreground">{s.done_24h}</b> done today</span>
         {s.last && <span className="ml-auto truncate tabular-nums" title={s.last.summary}>active {ago(s.last.at)}</span>}
       </div>
