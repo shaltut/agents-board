@@ -575,6 +575,11 @@ const COMPOUND_MIDDLE = new Set(['then', 'elif', 'else', 'do']); // inside a gro
 const BLANKS = /[ \t]*/y;
 // a function or alias that can stand in for an allowed stage, or any compound command
 const STAND_IN = /[\w.-][ \t]*\([ \t]*\)|\bfunction\b|\balias\b/;
+// A replacement for a message program controls how its arguments are used.
+const MESSAGE_NAME = String.raw`(?:cb(?:\.ts)?|git|gh|herdr)`;
+const MESSAGE_FUNCTION = new RegExp(String.raw`(?:^|[\s;&|({])(?:function\s+${MESSAGE_NAME}(?=[\s({]|$)|${MESSAGE_NAME}[ \t]*\([ \t]*\))`, 'i');
+const MESSAGE_ALIAS = new RegExp(`^${MESSAGE_NAME}=`, 'i');
+const MESSAGE_SHADOW = 'a function or alias replaces a message command: use the original program to send message text';
 // A file a message command's output was redirected into, named again in the same command: it may be read by a shell, sourced, or
 // made a fifo a shell reads in the background (C > f; sh f; mkfifo p; sh p & C > p). Every other word of the command with the
 // same file name must be a plain reader of it: the statement is tail head wc cat grep cut with plain words, alone or piped on
@@ -634,6 +639,25 @@ function readTo(bash, docs, cursor, at) {
   }
   bash.read(at);
 }
+// A later use can run the stored output exactly when the last non-printing use follows the assignment.
+function lastUnprintedUses(text) {
+  const uses = new Map();
+  for (const m of text.matchAll(/\$\{?([A-Za-z_]\w{0,199})/g)) {
+    if (!onlyPrinted(text, m.index)) uses.set(m[1], m.index);
+  }
+  return uses;
+}
+// the use at p is an argument of an echo or printf that starts its statement and sends its output nowhere else (no pipe,
+// redirect or substitution in the statement): anything else, or a statement longer than 400 characters, may run it
+// (an echo inside a ( ) or $( ) is not one: its output goes to whatever reads the group)
+const PRINT_HEAD = /(?:^|[;&|\n])[ \t]*(?:echo|printf)(?:[ \t]+[^\s;&|<>()$`]+)*[ \t]+["']?$/;
+function onlyPrinted(text, p) {
+  const from = Math.max(0, p - 400);
+  const head = PRINT_HEAD.exec(text.slice(from, p));
+  if (!head || (from > 0 && head.index === 0 && !/[;&|\n]/.test(head[0][0]))) return false;
+  const rest = /^[^;&\n]{0,400}/.exec(text.slice(p, p + 401))[0];
+  return rest.length < 400 && !/[|<>`]|\$\(/.test(rest) && !/[|<>`]|\$\(/.test(head[0]);
+}
 function messageFed(text, docs) {
   const heads = new RegExp(MESSAGE_HEAD, 'g');
   if (!heads.test(text)) return false;
@@ -644,7 +668,7 @@ function messageFed(text, docs) {
   // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
   // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
-  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, open = 0; // open: compound words opened and not yet closed before the head (#7008)
+  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null, open = 0; // open: compound words opened and not yet closed before the head (#7008)
   const cap = 8 * text.length + 4096;
   const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
   const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
@@ -754,6 +778,12 @@ function messageFed(text, docs) {
         lv--;
       }
       if (assigned) { // x=$( ) alone ends it; a command word after it runs with x in its environment
+        // #6393: x holds the output, so a later $x or ${x} (eval "$x", $x | sh) runs it wherever that stands: fed
+        // fed, unless every later use only prints it (echo "$x", printf '%s\n' "$x", not piped or redirected on)
+        const name = /([A-Za-z_]\w*)=["']?$/.exec(before)?.[1];
+        if (!name) return true;
+        lastUse ??= lastUnprintedUses(text);
+        if ((lastUse.get(name) ?? -1) > closeAt) return true;
         BLANKS.lastIndex = next;
         BLANKS.test(text);
         if (!/[;&|\n)]|^$/.test(text[BLANKS.lastIndex] ?? '')) return true;
@@ -2533,6 +2563,31 @@ function ghRuns(w, i, j) {
     return `gh ${sub} is not a gh command (an extension or an alias runs its own code, past the merge rule): use gh's own commands; a new one is Ahmed's (cb ask)`;
   }
   return null;
+}
+
+// #6638 (Ahmed, Q4040): a read-only role changes nothing on GitHub through gh, as with git. Its gh is an allowlist of reads, fail
+// closed: gh pr comment and gh pr review stay (that is how a verdict is posted), gh api is judged by ghApiWrites (GET and graphql
+// queries read) and gh event by the rule above (listen only)
+const GH_READ_VERBS = new Map(Object.entries({ pr: /^(?:view|list|ls|diff|checks|status|checkout|comment|review)$/, issue: /^(?:view|list|ls|status)$/,
+  run: /^(?:view|list|ls|watch|download)$/, workflow: /^(?:view|list|ls)$/, release: /^(?:view|list|ls|download)$/, repo: /^(?:view|clone|list|ls)$/,
+  label: /^(?:list|ls)$/, auth: /^status$/, event: /^listen$/, alias: /^(?:list|ls)$/, extension: /^(?:list|ls|search)$/,
+  extensions: /^(?:list|ls|search)$/, ext: /^(?:list|ls|search)$/ })); // alias and extension lists read this machine's own setup
+const GH_READ_COMMANDS = /^(?:search|api|co|status|help|version|completion|accessibility|actions|environment)$/; // co: gh pr checkout, which changes nothing on GitHub
+// gh's commands that have verbs: where gh is not plainly a command (an assignment, a wrapper the guard does not know, a case arm) one of
+// these followed by a verb is judged too; any other word after gh there is a name or a search (which gh, grep gh docs/)
+const GH_WITH_VERBS = /^(?:pr|co|issue|run|workflow|release|repo|label|auth|secret|variable|gist|cache|ruleset|rs|project|codespace|cs|config|extension|extensions|ext|alias|ssh-key|gpg-key|org|attestation|at|agent-task|copilot|preview)$/;
+// gh's words w, gh at i, its command at j: why a read-only role may not run it, or null
+function ghChanges(w, i, j, role) {
+  const sub = w[j];
+  if (sub === undefined || GH_READ_COMMANDS.test(sub)) return null;
+  const args = stopArgs(w.slice(j + 1));
+  const refused = (what) => `${what}: ${/^[aeiou]/.test(role) ? 'an' : 'a'} ${role} session reads GitHub and posts its verdict with gh pr comment or gh pr review; it changes nothing else there (ask the lead for a change)`;
+  // browse changes nothing, but opens a browser on the machine: judged where gh is a command
+  if (sub === 'browse') return !isCommandWord(w, i) || args.some((x) => x === '--no-browser' || x === '-n') ? null : refused('gh browse opens a browser (gh browse --no-browser prints the address)');
+  const at = pastOpts(args, 0, GH_OPT_ARG), verb = args[at];
+  if (verb === undefined || args[at + 1] === '--help' || GH_READ_VERBS.get(sub)?.test(verb)) return null; // no verb: gh prints help
+  if (!isCommandWord(w, i) && !(GH_WITH_VERBS.test(sub) && /^[a-z][a-z-]*$/.test(verb))) return null;
+  return refused(`gh ${sub} ${verb} is not a gh read`);
 }
 
 // #6635: an alias made in the command for a program the role rules read by name (Set-Alias g gh; g pr merge 5, then g runs gh
@@ -7990,6 +8045,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (branch) return pushReason(branch);
   // #6635: an alias for git (every role: the branch rules hold the lead too), gh or az (every role but the lead)
   const aliased = scanCommands(unbrace(command), ALIAS_MAKERS, (w, i) => {
+    if (w.names[i] === 'alias' && w.slice(i + 1).some((arg) => MESSAGE_ALIAS.test(arg))) return MESSAGE_SHADOW;
     const target = aliasedProgram(w, w.names, i);
     if (!target || (target !== 'git' && target !== ALIAS_FILLED && target !== DRIVE_WRITE && can(role, 'merge'))) return null;
     if (target === DRIVE_WRITE) return `${w[i].slice(0, 30)} writes ${target}, which makes a name run git or gh past the role rules: run the program by its own name`;
@@ -7997,6 +8053,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     return `${w[i].slice(0, 20)} makes an alias for ${target}, which runs ${target} under another name past the role rules (they read ${target} by its name): run ${target} by its own name`;
   }, runnerArg, aliasMaker);
   if (aliased) return aliased;
+  if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
   if (can(role, 'merge')) return null;
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
@@ -8013,9 +8070,14 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     const filledMerge = `gh ${w[j]} ...: a word the shell fills in stands where pr or merge goes, so this can be gh pr merge: write the words out, or ${LEAD_MERGES}`;
     if (filledAt(j)) {
       const k = pastOpts(w, j + 1, GH_OPT_ARG);
-      return w[k] === 'merge' || filledAt(k) ? filledMerge : null;
+      if (w[k] === 'merge' || filledAt(k)) return filledMerge;
+    } else if (w[j] === 'pr') {
+      const k = pastOpts(w, j + 1, GH_OPT_ARG);
+      if (filledAt(k)) return filledMerge;
+      if (w[k] === 'merge') return `gh pr merge: ${LEAD_MERGES}`;
     }
-    if (w[j] !== 'pr') return null;
+    if (w[j] !== 'pr') return readOnly ? ghChanges(w, i, j, role) : null; // #6638
+    const gh0 = j; // ghChanges reads the command word, not the pr verb the lines below move j to
     j = pastOpts(w, j + 1, GH_OPT_ARG);
     if (w[j] === 'merge') return `gh pr merge: ${LEAD_MERGES}`;
     if (filledAt(j)) return filledMerge; // #6928
@@ -8023,7 +8085,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     if (w[j] !== undefined && !GH_PR_COMMANDS.has(w[j]) && ghMayRun(w, i)) {
       return `gh pr ${w[j]}: ${filledPart(w[j]) || w[j].startsWith('@') ? 'a subcommand the shell fills in' : 'not a gh pr subcommand'}, which can be merge when it runs: name the subcommand, and ${LEAD_MERGES}`;
     }
-    return null;
+    return readOnly ? ghChanges(w, i, gh0, role) : null; // #6638
   };
   const unticked = psUnticked(String(command ?? ''), shell); // #6655: a second reading, which only adds refusals
   const gh = scanCommands(unbrace(command), GH, ghRule, runnerArg) ?? (unticked === null ? null : scanCommands(unbrace(unticked), GH, ghRule, runnerArg));

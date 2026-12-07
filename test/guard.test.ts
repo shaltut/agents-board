@@ -24,6 +24,19 @@ const SHIM = join(GUARD, 'shim-claude.mjs');
 const WRAPPER = fileURLToPath(new URL('../kit/hooks/block-dangerous.mjs', import.meta.url));
 const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK'];
 
+test('#7002: shell definitions cannot replace a message program', () => {
+  const allowed = (command: string) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command }).allow;
+  for (const command of [
+    'cb() { :; }; cb log 1 "hello"',
+    'function gh { :; }\ngh pr comment 1 --body "hello"',
+    'git () { :; }',
+    'function herdr() { :; }',
+    'shopt -s expand_aliases\nalias cb=printf\ncb log 1 "hello"',
+  ]) assert.equal(allowed(command), false, command);
+  for (const command of ['helper() { :; }; cb log 1 "hello"', 'cb log 1 "example: cb() { :; }"'])
+    assert.equal(allowed(command), true, command);
+});
+
 // A squad pane running this file would pass its own CB_* down to every hook: strip them, then add the test's own.
 function cleanEnv(extra: Record<string, string> = {}) {
   const env: Record<string, string | undefined> = { ...process.env };
@@ -1695,9 +1708,14 @@ test('role rules: hidden pushes, command-running git settings and gh extensions 
   for (const role of ROLES.filter((r) => r !== 'lead')) blocksByRole(role, ghRuns);
   passes('lead', ['gh extension install o/x', 'gh workflow run merge.yml', 'gh repo sync o/fork', 'gh merge 5']);
   for (const role of ROLES) {
-    passes(role, ['gh extension list', 'gh co 5', 'gh pr checkout 5', 'gh run rerun 5', 'gh run view 5', 'gh workflow list',
-      'gh workflow view merge.yml', 'gh repo sync', 'gh repo view o/r', 'gh copilot suggest x', 'gh status', 'gh issue list',
+    passes(role, ['gh extension list', 'gh co 5', 'gh pr checkout 5', 'gh run view 5', 'gh workflow list',
+      'gh workflow view merge.yml', 'gh repo view o/r', 'gh status', 'gh issue list',
       'gh search prs x', 'echo gh merge 5', 'which gh', 'gh --version', 'gh help', 'gh auth status', 'rg "gh merge" docs']);
+  }
+  // #6638 (Ahmed, Q4040): these change something, or run another agent: a read-only role no longer has them, the others do
+  for (const role of ROLES) {
+    const rows = ['gh run rerun 5', 'gh repo sync', 'gh copilot suggest x'];
+    if (READ_ONLY_ROLES.includes(role)) blocksByRole(role, rows); else passes(role, rows);
   }
 
   // review before the PR: a launcher with an argument, a filled subcommand with no literal branch, command-running keys
