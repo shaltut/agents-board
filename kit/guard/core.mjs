@@ -8826,6 +8826,26 @@ for (const name of GLUE_NAME_WORDS) {
 }
 const GLUE_UNMODELLED_PAREN = /[\\#]|<<|\$\{|(?<![\w-])case(?![\w-])/;
 const GLUE_NAME_BUILT = 'a command or variable name built with a substitution the guard cannot read exactly: write the name out';
+const PARAM_DEFAULT = /\$\{(?:[A-Za-z_]\w*|\d+):?[-=]/g;
+const DEFAULT_MARK = '\x07';
+const DEFAULT_NAMES = new Set(['parameter-built']);
+function defaultBuildsCommand(text, read, closeBrace) {
+  let marked = '', from = 0;
+  for (const m of read.matchAll(PARAM_DEFAULT)) {
+    const end = closeBrace.get(m.index);
+    if (end === undefined || m.index < from) continue;
+    marked += text.slice(from, m.index) + DEFAULT_MARK;
+    from = end;
+  }
+  if (!from) return false;
+  // Keep the expansion in its shell word while the shared scanner locates the program.
+  return scanCommands(marked + text.slice(from), DEFAULT_NAMES, () => true, runnerArg, (w, _names, i) => {
+    const word = w[i];
+    if (!word.includes(DEFAULT_MARK) || ASSIGNMENT.test(word)) return false;
+    const name = word.slice(word.lastIndexOf('/') + 1);
+    return name.includes(DEFAULT_MARK) && /[\w.-]/.test(name) && isProgram(w, i);
+  });
+}
 // the word before the opener at `at`: word characters, with quotes and backslashes taken out, across what was removed just before
 // (ranges maps the end of a removed substitution to its start)
 function glueWordBefore(text, at, ranges) {
@@ -8847,6 +8867,7 @@ function dropGlued(text, ps = false) {
   // at its own length so the offsets still match text: a JS template's ${T} there is no name the shell builds.
   // A cat or tee with no file is not data (ruling B): that body stays read
   const read = maskLiteral(ps ? text : dataBodyBlanked(text), ps), { closeParen, closeBrace } = substitutionEnds(read);
+  if (!ps && closeBrace.size && defaultBuildsCommand(text, read, closeBrace)) throw new Refusal(GLUE_NAME_BUILT);
   let out = '', last = 0, removedTo = -1;
   const ranges = new Map();
   for (let i = 0; i < read.length;) {
