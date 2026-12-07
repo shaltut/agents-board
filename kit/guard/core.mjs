@@ -8682,9 +8682,11 @@ function psBracedPlain(text) {
 // judged as written, as on main: a lone carriage return (a line end to PowerShell), a curly quote (‘ ’ ‚ ‛ “ ” „ are quotes to
 // PowerShell, and ’@ closes a here-string), a # that may start a comment where the scan cannot tell (after = or , or inside a
 // word), a @' that does not start a token, a $( inside "..." (whose own quotes nest), or a braced variable ${...} anywhere (its
-// name runs to the first }, so a @' or ' inside one opens nothing: review B2)
+// name runs to the first }, so a @' or ' inside one opens nothing: review B2), the stop-parsing token --% (the rest of its line
+// is plain arguments, a @' too: B3), a <# that does not start a token (no comment there: B4), or any character outside
+// printable ASCII, tab, CR and LF (U+FEFF, U+00A0 are blanks to JS \s but may be word characters to PowerShell: B5)
 const HERE_HEAD = /[ \t]*\r?\n/y;
-const PS_UNSURE = /\r(?!\n)|[‘-„]|\$\{/;
+const PS_UNSURE = /\r(?!\n)|\$\{|--%|[^\x20-\x7e\t\r\n]/;
 function psHereStrings(text) {
   if (!text.includes("@'") || PS_UNSURE.test(text)) return text;
   let out = '', from = 0;
@@ -8700,7 +8702,13 @@ function psHereStrings(text) {
       if (k === 0 || /[\s;|&(){}]/.test(text[k - 1])) { k = lineEnd(k); continue; }
       return text;
     }
-    if (c === '<' && text[k + 1] === '#') { const e = text.indexOf('#>', k + 2); if (e < 0) break; k = e + 1; continue; }
+    if (c === '<' && text[k + 1] === '#') {
+      if (k > 0 && !/[\s;|&(){}]/.test(text[k - 1])) return text;
+      const e = text.indexOf('#>', k + 2);
+      if (e < 0) break;
+      k = e + 1;
+      continue;
+    }
     if (c === '@' && (text[k + 1] === "'" || text[k + 1] === '"')) {
       const q = text[k + 1];
       if (k > 0 && !/[\s(=,;|&{]/.test(text[k - 1])) return text;

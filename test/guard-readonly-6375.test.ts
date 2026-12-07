@@ -464,6 +464,28 @@ test('#6375 (19c): a nested quote inside ${ } and a here-string opener inside a 
   assert.deepEqual(wrong, []);
 });
 
+// The fourth review of part 2 (rv437b at 56231144). Where PowerShell opens no here-string but the scan did, the next lines run:
+// B3 after the stop-parsing token --% the rest of the line is plain arguments, so @' is one; B4 a <# inside a word starts no
+// comment, so the scan's idea of what follows it is a guess; B5 U+FEFF (and any character outside printable ASCII) may be blank
+// to JS \s but a word character to PowerShell, so the @' is glued to a word. Each row is refused on main; the scan leaves such
+// text as written
+test('#6375 (19d): --%, a mid-word <# and a character outside printable ASCII leave the text as written', () => {
+  const push = 'git push -f origin feat';
+  const rows = [
+    `Write-Output --% @'\n'; ${push}; echo '\n'@`, `Write-Output --% @'\n<#'#> ${push}\n'@'`, `Write-Output --% @'\n$x = "it's"\n${push}\n'@'`,
+    `Write-Output a<#x#> @'\nit's\n${push}\n'@`, `Write-Output a<#x#> @'\n'; ${push}; echo '\n'@`,
+    `Write-Output a﻿@'\n'; ${push}; echo '\n'@`, `Write-Output a﻿@'\n<#'#> ${push}\n'@'`, `Write-Output a @'\n'; ${push}; echo '\n'@`,
+    `Write-Output a　@'\n'; ${push}; echo '\n'@`, `Write-Output @'\nit’s\n'; ${push}; echo '\n'@`,
+  ];
+  const roles = ['architect', 'builder', 'investigator', 'lead', 'owner', 'qa', 'reviewer'];
+  const wrong = rows.flatMap((c) => roles.filter((role) =>
+    evaluate({ tool: 'shell', command: c, role, shell: 'powershell', psTool: true, protectedBranches: ['main'] }).allow).map((role) => `${role} must refuse: ${JSON.stringify(c)}`));
+  // the plain here-string stays one literal string
+  const R = 're' + 'boot';
+  if (!evaluate({ tool: 'shell', command: `cb huddle say 7 @'\nit's a ${R} -- 50% done\n'@`, role: 'lead', shell: 'powershell', psTool: true }).allow) wrong.push('must allow the plain here-string');
+  assert.deepEqual(wrong, []);
+});
+
 test('#6375 (20b): a review comment a quoted heredoc writes after a head check is text, lines that start with at too', () => {
   const head = '[ "$(gh pr view 7 --json headRefOid -q .headRefOid 2>/dev/null|tail -1)" = abc123 ] && echo head-ok || { echo HEAD-MOVED; exit 1; }; ';
   const tail = '\ngh pr comment 7 --body-file $S/go.md 2>&1 | grep -o "https://[^ ]*" | head -1';
