@@ -326,7 +326,7 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   none. Not yet seen on a running seat: herdr's status for a Grok pane, delivery into the TUI, and Grok's usage-limit
   wording (no automatic backup switch for it yet). Residual: a user or project hook's `updatedInput` is applied after
   every handler ran, so it could rewrite a call the guard allowed; the fence keeps seats out of every `.grok` folder, and
-  `allow_managed_hooks_only = true` closes it fully, and the installer sets it in both `managed_config.toml` and
+  `allow_managed_hooks_only = true` closes it fully once one Grok start shows it works (see the caveat above), and the installer sets it in both `managed_config.toml` and
   `requirements.toml` (#6899). The cost is machine-wide: the user and project hooks of every Grok on that machine stop,
   the owner's own included; the installer prints that after every install.
   **A hand-run Grok on a machine with the Claude guard**: Grok also reads `~/.claude/settings.json` hooks, and the
