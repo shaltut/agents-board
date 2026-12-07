@@ -17,6 +17,11 @@ const MERGE = 'gh pr merge 5';
 const SHELLS = ['bash', undefined];
 const ROLES = ['builder', 'reviewer', 'lead'];
 
+test('#5317: a partial delimiter match does not establish a literal note', () => {
+  const command = 'cat > note.txt <<"E"OF\nDocumentation: unset CB_ROLE\nE';
+  assert.equal(ask(command, 'builder', 'bash').allow, false);
+});
+
 test('#5317: a command word assigned from a quoted cat heredoc is unread', () => {
   const command = "x=$(cat <<'EOF'\nprintf\nEOF\n)\n$x";
   assert.equal(ask(command, 'builder', 'bash').allow, false);
