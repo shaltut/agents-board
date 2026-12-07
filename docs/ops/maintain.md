@@ -27,7 +27,7 @@ Never `dc down -v`: `-v` deletes the database volume (and gh's login).
 ## Upgrade
 
 The agent-neutral core (#4002: the per-seat relay, Stage A+B, and the unified command guard, Stage C) ships as ONE
-release. Order: vps2 (the board and its schema) first, then the PC, then the Mac, then restart `cb supervise`.
+release. Order: vps2 (the board and its schema) first, then the PC, then the Mac, then restart `cb supervise start`.
 
 A release is: the change merged to `main` (reviewed, the suite green on the PC or Mac), then:
 
@@ -126,9 +126,9 @@ Then the workers, right away, because their `cb` must match the schema:
   [Installing the guard](#installing-the-guard-on-a-machine).
   **Never copy `kit/hooks/block-dangerous.mjs` into `~/.claude/hooks/`.** It is now a thin wrapper that imports
   `../guard/core.mjs`; copied alone it cannot find it, and it blocks EVERY shell command on that machine.
-- **Restart the supervisor** (`cb supervise`, see [Supervisor](#supervisor)) after the PC has the new code.
+- **Restart the supervisor** (`cb supervise start`, see [Supervisor](#supervisor)) after the PC has the new code.
   After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` (drain it first: `cb runner --drain`, wait for its
-  exit; rule 3 under [PC job runner](#pc-job-runner)) and `cb supervise`.
+  exit; rule 3 under [PC job runner](#pc-job-runner)) and `cb supervise start`.
   Relays restart themselves once when their code changes.
 - **Claude seats need no `~/.claude` change for the relay.** The live SessionStart hook already runs
   `node <checkout>/cli/relay.ts` (the launcher). It now hands Claude's messaging socket and token to the seat relay
@@ -144,7 +144,7 @@ new columns stay (older code ignores them), and functions revert, because `db/se
 On vps2 the checkout is now detached from `vps`: the next release must first run `git checkout vps`, before its merge.
 
 For the agent-neutral release the order runs the other way: the PC and the Mac FIRST (check out the previous sha, tar
-step on the Mac, restart `cb supervise`), vps2 LAST. A new `cb` against old functions fails; an old `cb` against the
+step on the Mac, restart `cb supervise start`), vps2 LAST. A new `cb` against old functions fails; an old `cb` against the
 new columns works. The guard's own way back is one line, see below.
 
 ## Installing the guard on a machine
@@ -932,7 +932,7 @@ Set up, once, on the PC:
      `nothing ran: no test ran.`, then the counts. The runner reads counts from node:test, vitest and jest output; a
      recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
      that skips off its platform) sets `"passIfNothingRan": true`.
-3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise`: the supervisor
+3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise start`: the supervisor
    validates runner.json with the code it loaded at start.
    Restart the runner by draining it, not by stopping it: `cb runner --drain` (the lead or the owner; it refuses any other seat, and says
    `no runner runs here` when nothing answers on the log port) stops it taking jobs, lets the running ones finish and report, then it exits;
@@ -1047,8 +1047,8 @@ It reaches the board as every worker does: with `CB_BOARD_URL` set, through the 
 another kind of key in its place, it says so and exits. The board serves a supervisor key from the release that carries
 this paragraph (#4958): **upgrade the board before you start the supervisor on a key.**
 
-Start it by hand on the PC, in a herdr tab named `supervisor`, and leave it: `cb supervise`. After any change to
-`cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` (`cb runner --drain` first, so no job is cut) and `cb supervise` (it validates runner.json with the code
+Start it by hand on the PC, in a herdr tab named `supervisor`, and leave it: `cb supervise start`. After any change to
+`cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` (`cb runner --drain` first, so no job is cut) and `cb supervise start` (it validates runner.json with the code
 it loaded at start). Only one runs at a time,
 on any machine: it holds the supervisor lease on the board (`cb.leases`, #3222 S5), taken for 180 s and renewed every
 30 s. A second says `another supervisor is running`, who holds the lease and for how long, and exits. Stopping it
