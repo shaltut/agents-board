@@ -16,7 +16,7 @@
 // second run changes nothing. Seats never write these files (the fence keeps them out); a person runs this.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -456,7 +456,7 @@ const isRootNow = () => typeof process.getuid === 'function' && process.getuid()
 
 /** As root: the guard copy (probed before the swap, as installGuard does), node beside it, then managed_config.toml.
  *  Not root: { needsRoot, command } and nothing written. Returns { ok, changed, problems }. */
-export function installGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, node = process.execPath, isRoot = isRootNow(), platform = process.platform } = {}) {
+export function installGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, node = process.execPath, isRoot = isRootNow(), platform = process.platform, chown = process.getuid?.() === 0 ? chownSync : () => {} } = {}) {
   if (platform === 'win32') return { ok: false, changed: [], problems: ['Windows has no root-owned Grok hook layer (/etc/grok): Grok seats run on Linux and macOS; a hand-run Grok here can use --user'] };
   if (!isRoot) return { ok: false, needsRoot: true, command: grokSudoCommand(node, join(resolve(srcDir), 'install.mjs')), changed: [], problems: [] };
   const p = grokSystemPaths(etc), changed = [], problems = [];
@@ -478,6 +478,11 @@ export function installGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, node = proces
   chmodSync(p.config, 0o644);
   writeIfChanged(p.requirements, grokRequirementsToml(), changed);
   chmodSync(p.requirements, 0o644);
+  // #6965: copyFileSync (libuv) gives a copy its source's owner: run as root from a checkout a user owns, the guard copies, the
+  // node copy and the shims came out that user's and --check refused them. Hand every path to root, whoever owned the source,
+  // on every run (a file a user chowned back is repaired). The files are the user's for the moment between the swap and this
+  // line, inside one sudo run
+  for (const f of [etc, p.dir, p.node, p.config, p.requirements, ...[...GUARD_FILES, AGENT_SHIMS.cursor].map((n) => join(p.dir, n))]) chown(f, 0, 0);
   return { ok: true, changed, problems, note: GROK_HOOKS_NOTE };
 }
 

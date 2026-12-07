@@ -1590,7 +1590,8 @@ test('a message or note that quotes such a redirect, allowed before, still passe
   // an escaped blank in the quoted text, the whole message inside bash -c
   const escaped = 'echo x > a\\ b/../.claude/settings.json and \'a b/../.claude/settings.json\' are refused';
   rows.push(...['cb log 1', 'cb done 1', 'gh pr comment 1 --body'].map((head) => `bash -c ${WRAPS.mixed(`${head} ${WRAPS.double(escaped)}`)}`));
-  assert.deepEqual(rows.filter((c) => !shell(c, 'builder')), []);
+  // #6951: WRAPS.double escapes quotes with a backslash, which only bash reads as an escape (PowerShell ends the string there)
+  assert.deepEqual(rows.filter((c) => !evaluate({ tool: 'shell', command: c, role: 'builder', shell: 'bash' }).allow), []);
 });
 
 test('a read with an arrow in quoted text, and a redirect to an ordinary quoted file, pass', () => {
