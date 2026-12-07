@@ -6538,11 +6538,16 @@ function squadTrustRun(command) {
 // investigator) never runs it. cb itself refuses it too; this is the fail-closed half. Same reading as squadTrustRun:
 // where a shell runs cb, both words anywhere (options may sit between them), any case, a PowerShell backtick dropped.
 function ckptRestoreRun(command, role) {
-  if (!READ_ONLY_ROLES.includes(role)) return null;
+  if (!readOnlySeat(role)) return null; // R2 on PR 498: the seat's capabilities (CB_CAPS, #6854), not the role's name
   // the inner loop is bounded: scanCommands reads at most 16 cb words a segment and refuses more (fails closed)
   return scanCommands(String(command ?? '').replace(/`(?=\w)/g, ''), CB_NAMES, (w, i) => {
-    let ckpt = false, restore = false;
-    for (let j = i + 1; j < w.length; j++) { const x = w[j].toLowerCase(); ckpt ||= x === 'ckpt'; restore ||= x === 'restore'; }
+    let ckpt = false, restore = false, sub = false;
+    for (let j = i + 1; j < w.length; j++) {
+      const x = w[j].toLowerCase();
+      // the first word past ckpt's options is its subcommand: one the shell fills in ($R, %R%) may be restore (PR 453's reading)
+      if (ckpt && !sub && !x.startsWith('-')) { sub = true; restore ||= filledPart(x); }
+      ckpt ||= x === 'ckpt'; restore ||= x === 'restore';
+    }
     return ckpt && restore ? `cb ckpt restore rewrites a worktree's files: ${readsOnly(role)}` : null;
   }, runnerArg);
 }

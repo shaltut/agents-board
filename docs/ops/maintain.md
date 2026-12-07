@@ -388,9 +388,12 @@ board's schema must already have `cb.session_usage` (the board applies it on sta
 `node cli/ckpt.ts take`, which stores the seat's worktree as a hidden git ref, `refs/cb/ckpt/<seat>/<n>`. `cb ckpt`
 lists, diffs and restores them (`cb help ckpt`).
 
-- **What a checkpoint holds:** tracked and untracked files. It never holds ignored files, secret names (`.env`,
-  `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.pgpass`, `.netrc`, even when a repo forgets to ignore them) or
-  a nested checkout. Taking one never changes HEAD, the branch, the index or the files.
+- **What a checkpoint holds:** tracked and untracked files. It never holds ignored files, secret names in any letter case (`.env*`,
+  `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`, `.pgpass`,
+  `.netrc`, `.npmrc`, and any name holding `credential`, `secret`, `token`, `passw`, `apikey`, `api-key` or `api_key`,
+  the triage judge's family, even when a repo forgets to ignore them) or a nested checkout. The name match also leaves
+  out ordinary source such as `token-service.ts` or `password-reset.ts`: `cb ckpt take` says how many, and a restore
+  leaves those files as they are. Taking one never changes HEAD, the branch, the index or the files.
 - **Where it lives:** in the repo's own object store, on refs under `refs/cb/ckpt/` that a plain push never sends.
   Commits use a fixed identity (`cb-ckpt`) and are never signed (Ahmed, Q4143). The last 30 per seat are kept.
   Pre-restore ones are kept 7 days.

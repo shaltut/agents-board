@@ -272,3 +272,12 @@ test('R1: a path under a linked folder is never deleted by a restore (the link c
   assert.equal(underLink(root, 'sub/b.txt'), false);
   assert.equal(underLink(root, 'a.txt'), false);
 });
+
+test('R1: a file left out only by its name (token-service.ts) is counted, so take can say so', () => {
+  const root = repo();
+  put(root, 'src/token-service.ts', 'export {}\n');
+  put(root, 'src/Password-Reset.ts', 'export {}\n');
+  const t = take(root, SEAT);
+  assert.equal(t.left, 2);
+  assert.deepEqual(treeFiles(root, t.ref!), ['.gitignore', 'a.txt', 'sub/b.txt']);
+});

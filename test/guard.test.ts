@@ -4125,3 +4125,15 @@ test('#6866: reviewer, qa and investigator never run cb ckpt restore; a builder 
   }
   for (const role of ['builder', 'lead']) assert.deepEqual(evaluate({ tool: 'shell', command: 'cb ckpt restore 3 --yes', role }), { allow: true });
 });
+
+// R2 on PR 498: judged by the seat's capabilities (CB_CAPS, #6854), and a filled word where restore stands counts as it
+test('#6866: cb ckpt restore follows CB_CAPS write; a filled subcommand after ckpt is restore', () => {
+  const sh = (command: string, role: string, caps?: string) => evaluate({ tool: 'shell', command, role, caps });
+  for (const caps of ['review', 'none', 'qa,research']) assert.equal(sh('cb ckpt restore 3 --yes', 'auditor', caps).allow, false, `auditor ${caps}`);
+  assert.deepEqual(sh('cb ckpt restore 3 --yes', 'auditor', 'build,write'), { allow: true });
+  assert.deepEqual(sh('cb ckpt restore 3 --yes', 'reviewer', 'review,write'), { allow: true }, 'write decides, not the name');
+  for (const cmd of ['cb ckpt $r 3', 'x=restore; cb ckpt $x 3', 'cb ckpt --yes "$R" 3', 'cb ckpt %R% 3', 'cb ckpt ${R:-restore} 3'])
+    assert.equal(sh(cmd, 'reviewer').allow, false, cmd);
+  for (const cmd of ['cb ckpt diff $n', 'cb ckpt list --all', 'cb --as $ME ckpt list'])
+    assert.deepEqual(sh(cmd, 'reviewer'), { allow: true }, cmd);
+});

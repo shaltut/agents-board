@@ -105,19 +105,26 @@ function prune(root: string, seat: string, keep: number) {
 }
 
 /** Takes a checkpoint of the worktree holding cwd, unless nothing changed since this seat's last one. */
-export function take(cwd: string, seat: string, keep = KEEP): { ref: string | null; n: number | null; skipped: boolean } {
+/** How many files in the worktree (not ignored) are left out of a checkpoint by their name alone: the secret family also
+ *  matches ordinary source (token-service.ts, password-reset.ts), which a restore then leaves as it is. */
+function leftOut(root: string): number {
+  return git(root, ['ls-files', '-z', '-co', '--exclude-standard', '--', ...SECRETS.map((s) => `:(glob,icase)**/${s}`)]).split('\0').filter(Boolean).length;
+}
+
+export function take(cwd: string, seat: string, keep = KEEP): { ref: string | null; n: number | null; skipped: boolean; left: number } {
   const root = top(cwd);
   seatOk(seat);
   return withLock(root, () => {
     const tree = snapshotTree(root);
+    const left = leftOut(root);
     const mine = entries(root, seat);
     const last = mine.find((e) => e.worktree === root);
-    if (last && last.tree === tree) return { ref: null, n: null, skipped: true };
+    if (last && last.tree === tree) return { ref: null, n: null, skipped: true, left };
     const n = (mine[0]?.n ?? 0) + 1;
     const ref = `${NS}/${seat}/${pad(n)}`;
     git(root, ['update-ref', ref, commit(root, tree, `cb ckpt ${n}`), '']);
     prune(root, seat, keep);
-    return { ref, n, skipped: false };
+    return { ref, n, skipped: false, left };
   });
 }
 
@@ -250,7 +257,8 @@ export async function ckptCmd(args: string[], o: { all: boolean; yes: boolean; m
   if (sub === 'diff') return { out: diffText(cwd, seat, num(a, 'cb ckpt diff <n> [<m>]'), b === undefined ? undefined : num(b, 'cb ckpt diff <n> [<m>]')) };
   if (sub === 'take') {
     const t = take(cwd, seat);
-    return { out: t.skipped ? 'nothing changed since your last checkpoint: none taken' : `checkpoint ${t.n} (${t.ref})`, json: t };
+    const left = t.left ? `\n${t.left} file${t.left === 1 ? '' : 's'} left out by name (secret-like words: token, secret, passw, credential, apikey ...; a restore leaves them as they are): cb help ckpt` : '';
+    return { out: (t.skipped ? 'nothing changed since your last checkpoint: none taken' : `checkpoint ${t.n} (${t.ref})`) + left, json: t };
   }
   if (sub === 'restore') {
     const r = await restore(cwd, seat, num(a, 'cb ckpt restore <n> [--yes]'), { yes: o.yes, machine: o.machine, pane: o.pane, role: o.role, caps: o.caps, readSessions: o.readSessions });
