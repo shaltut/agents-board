@@ -8748,6 +8748,8 @@ begin
     'auto_backup', coalesce((select pr.auto_backup from cb.projects pr where pr.slug = p), false), -- #4787
     -- #6857: the rules as values, Ahmed's or the defaults
     'rules', (select jsonb_object_agg(k, v -> 'value') from jsonb_each(cb.supervisor_rules_of(p)) x(k, v)),
+    -- #6902: the retry memory the supervisor left in its view, so a restarted one does not retry at once
+    'memory', (select sv.view -> 'memory' from cb.supervisor_view sv where sv.project = p),
     'waiting', jsonb_build_object(
       'builder', (select jsonb_object_agg(r, (select count(*) from repo_work w where w.stage = 'build' and w.repo = r)) from unnest(rs) r),
       'reviewer', (select jsonb_object_agg(r, (select count(*) from repo_work w where w.stage = 'review' and w.repo = r)) from unnest(rs) r),
@@ -8845,7 +8847,8 @@ end $$;
 -- #6857: the settings page's read: the last view, when it was written, whether it is old (no tick for 3 minutes), and
 -- whether a supervisor holds its lease now
 create function cb.supervisor_view_of(project text) returns jsonb language sql stable as $$
-  select jsonb_build_object('view', v.view, 'at', v.at, 'stale', coalesce(v.at < now() - interval '3 minutes', true),
+  -- #6902: the supervisor's memory names seats of every project it runs: it stays out of what the web reads
+  select jsonb_build_object('view', v.view - 'memory', 'at', v.at, 'stale', coalesce(v.at < now() - interval '3 minutes', true),
                             'supervisor', cb._supervisor_up())
     from (select 1) one left join cb.supervisor_view v on v.project = cb.read_project($1)
 $$;
