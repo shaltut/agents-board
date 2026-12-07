@@ -2324,7 +2324,9 @@ const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail
   // #6917: the compressed-file readers read a plain file as it is too (zgrep and kin fall back to it; zcat -f, zless, zdiff)
   'zgrep', 'zegrep', 'zfgrep', 'bzgrep', 'bzegrep', 'bzfgrep', 'xzgrep', 'xzegrep', 'xzfgrep', 'lzgrep', 'lzegrep', 'lzfgrep',
   'zstdgrep', 'zipgrep', 'zcat', 'gzcat', 'bzcat', 'xzcat', 'lzcat', 'zstdcat', 'zless', 'zmore', 'bzless', 'bzmore', 'xzless',
-  'xzmore', 'zstdless', 'zdiff', 'zcmp', 'bzdiff', 'bzcmp', 'xzdiff', 'xzcmp'];
+  'xzmore', 'zstdless', 'zdiff', 'zcmp', 'bzdiff', 'bzcmp', 'xzdiff', 'xzcmp',
+  // and the tools they wrap: -d -c -f (or -c) puts a plain file on stdout
+  'gzip', 'gunzip', 'pigz', 'unpigz', 'xz', 'unxz', 'zstd', 'unzstd', 'bzip2', 'bunzip2', 'lz4', 'unlz4', 'lz4cat', 'lzma', 'unlzma'];
 // a reader word (not $type, not part of a path), a dot-source (. ./.env), or an input redirect (< .env, $(<.env))
 // #5120: .exe is part of the name, and a program path (/usr/bin/cat, C:\Git\usr\bin\cat.exe) may stand before it; the path
 // is taken only from the start of a word, in one pass, so a long word of slashes stays linear

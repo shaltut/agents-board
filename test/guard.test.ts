@@ -4119,6 +4119,9 @@ test('#6917: zgrep, zcat, zless and their kin are secret readers', () => {
   for (const shell of ['bash', 'powershell']) {
     mustBlock(names.map((n) => `${n} KEY .env`), 'builder', { shell });
     mustBlock([`/usr/bin/zgrep KEY .env`, `zcat -f deploy/.env`, `zgrep.exe KEY .env`, `ls | zgrep x .env`], 'builder', { shell });
+    // R2: the tools they wrap pass a plain file through too (-d -c -f, or -c)
+    const packers = ['gzip', 'gunzip', 'pigz', 'unpigz', 'xz', 'unxz', 'zstd', 'unzstd', 'bzip2', 'bunzip2', 'lz4', 'unlz4', 'lz4cat', 'lzma', 'unlzma'];
+    mustBlock(packers.flatMap((n) => [`${n} -dcf .env`, `${n} -c .env`]), 'builder', { shell });
   }
-  mustAllow([`zgrep KEY notes.txt`, `zcat logs.gz`, `zless build.log.gz`, `zdiff a.gz b.gz`], 'builder', { shell: 'bash' });
+  mustAllow([`zgrep KEY notes.txt`, `zcat logs.gz`, `zless build.log.gz`, `zdiff a.gz b.gz`, `gzip -dc logs.gz`, `xz -d build.tar.xz`], 'builder', { shell: 'bash' });
 });
