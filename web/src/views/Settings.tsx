@@ -160,7 +160,8 @@ function ProjectSettings({ project }: { project: string }) {
             )}
           </Section>
         )}
-        {tab === 'switches' && <Switches project={project} page={data} />}
+        {/* #6875: kept mounted and hidden, so a typed tags list or WIP limit survives a switch to another tab */}
+        <div hidden={tab !== 'switches'}><Switches project={project} page={data} /></div>
         {tab === 'supervisor' && <SupervisorRules project={project} on={!!data.supervise} />}
         {tab === 'role-text' && (
           <Section id="role-text" title="Role text" who="owner"
