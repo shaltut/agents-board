@@ -25,6 +25,9 @@ const KNOWN = [
   `${set(PUSH)}; bash -c "$s"`, `${set(PUSH)}; sh -c "$s"`, `${set(PUSH)}; bash -c $s`, `${set(PUSH)}; bash -lc "$s"`,
   `${set(PUSH)}; source <(echo "$s")`, `${set(PUSH)}; . <(echo "$s")`, `${set(PUSH)}; source <(printf '%s\\n' "$s")`,
   `${set(PUSH)}; echo "$s" | bash`, `${set(PUSH)}; bash <<< "$s"`,
+  // #5317: a seat-variable change held in a variable, or printed into a sourced process substitution
+  `x="unset CB_ROLE"; $x`, `x=${Q}unset CB_ROLE${Q}; \${x}`, `x=${Q}unset CB_ROLE${Q}; exec $x`, `. <(echo ${Q}unset CB_ROLE${Q})`,
+  `source <(echo ${Q}unset CB_ROLE${Q})`, `x=${Q}unset CB_ROLE${Q}; . <(echo "$x")`,
   // R2 (PR 547 review): an unquoted variable in an argument splits into words, so a flag can hide in it
   `t=${Q}x --force${Q}; git push origin feat $t`, `f=-f; git push $f origin feat`, `s=${Q}push -f${Q}; git $s origin feat`,
 ];
