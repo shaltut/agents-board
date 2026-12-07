@@ -11,7 +11,7 @@ import { backupOn, mixWarnings } from './squad-mix.ts';
 import { capsEnv, leads, libraryRoles, roleDef, setLibrary, settingsRole, type LibRole } from './roles.ts';
 
 // machine.repo: the one repo's folder of a squad without repos; with repos each repo lists its own paths (#3703)
-// machine.workspace: the herdr workspace (its label) new sessions open in; none: herdr's focused one (#3719)
+// Older squad files can still name a machine workspace. Automatic seat placement is derived at launch.
 type Machine = { herdr: string | null; repo?: string; board: string; workspace?: string };
 // #4002: a role's agent (absent: claude, never stored), its ranked fallback, and per-seat overrides of either; #4763: an
 // effort on each (absent: the agent's own default). A seat's
@@ -30,7 +30,7 @@ export type Want = { name: string; role: string; area?: string; repo: string; se
 // CB_MCP_GATE_OK for another agent than claude when it is set where the launch is planned (gateEnv), and
 // CB_PROTECTED_BRANCHES when the squad has a list. board: the board checkout on the machine (the adapter's kit path)
 export type Launch = { name: string; role: string; area?: string; repo: string; seatKey: string; agent: AgentKind; model: string; effort?: string; fallback?: Fallback;
-  machine: string; herdr: string | null; board: string; cwd: string; settings: string; prompt: string; workspace?: string; env: Record<string, string> };
+  machine: string; herdr: string | null; board: string; cwd: string; settings: string; prompt: string; workspace?: string; tabLabel?: string; env: Record<string, string> };
 
 const MAC = 'macbook';
 
@@ -143,7 +143,8 @@ export function launchFor(project: string, squad: Squad, w: Want, first: 'next' 
     ? `. Repos: ${Object.entries(repos).filter(([, r]) => r.paths[machine]).map(([k, r]) => `${k} ${r.paths[machine]}`).join(', ')}` : '';
   return {
     ...w, agent, model, ...(effort ? { effort } : {}), ...(fallback ? { fallback } : {}), machine, herdr: mc.herdr, board: mc.board, cwd: repos[w.repo]?.paths[machine] ?? '',
-    ...(mc.workspace ? { workspace: mc.workspace } : {}),
+    workspace: `${project}-${agent}-${w.role}-${effort === 'medium' ? 'med' : effort ?? 'default'}`,
+    tabLabel: (w.name.startsWith(project + '-') ? w.name.slice(project.length + 1) : w.name).split('@')[0]!.toLowerCase(),
     // CB_PROTECTED_BRANCHES last: the pane-making call ends with it, as before #4002
     // CB_CAPS (#6854): the library's capabilities, which the guard reads before its own built-in table
     env: { CB_ROLE: w.role, CB_CAPS: capsEnv(w.role), CB_AGENT: agent, ...gateEnv(agent, env), ...(agent === 'opencode' || agent === 'opencode2' ? { CB_OPENCODE_PORT: String(opencodePort(w.name)) } : {}),
@@ -305,10 +306,10 @@ function promptOnScreen(screen: string, text: string): boolean {
   return shown.includes(want.slice(0, 24)) || shown.includes(want.slice(-24));
 }
 // #4895: the longest one seat's start takes by the timeouts in this file and its caller's, every herdr call at its own:
-// the supervisor's check that the seat is not running (30 s); workspace list, create, prestart's process-info and run
+// the supervisor's check that the seat is not running (30 s); workspace list, the first tab rename (30 s), create, prestart's process-info and run
 // (180 s each, realRun's) and its wait (40 s); the agent start (180 s) after busy refusals' pauses (2 x 5 x 2 s); then
 // the longer end, a failed start's pane read and close (10 + 180 s), over a stalled first prompt (93 s). A test pins it
-export const START_MAX_MS = (30 + 4 * 180 + 40 + 180 + 20 + 190) * 1000;
+export const START_MAX_MS = (30 + 30 + 4 * 180 + 40 + 180 + 20 + 190) * 1000;
 /** 'ok' once the agent took the prompt; 'unconfirmed' when that is not known (a person checks the pane). Other herdr
  *  errors throw (the prompt was not sent). */
 function sendFirstPrompt(l: Launch, text: string, pane: string, run: Runner, pause: (ms: number) => void): 'ok' | 'unconfirmed' {
@@ -390,11 +391,11 @@ function prestartPane(l: Launch, pane: string, args: string[], run: Runner, paus
   if (line !== `cb-seat-ready:${nonce}`) throw new Error(`prestart: ${line.replace(`:${nonce}`, '') || 'no answer'}`);
 }
 
-/** Start one session: a pane (a new tab, or a split of a tab in `tabs`, two panes per tab), the agent its adapter
+/** Start one session: a new tab, the agent its adapter
  *  launches, its first prompt. ok: the agent is up (blocked: up but waiting on a startup dialog; the pane is kept). A
  *  launch that did not come up has its own pane closed, never any other. "started, prompt not sent" is ok: false with
  *  its pane. An agent with no adapter fails before any pane. */
-export function startOne(l: Launch, run: Runner, tabs: Record<string, { pane: string; panes: number }>, pause: (ms: number) => void = sleep, gate: AdapterGate = {}): { line: string; pane?: string; blocked?: boolean; unconfirmed?: boolean; ok: boolean } {
+export function startOne(l: Launch, run: Runner, pause: (ms: number) => void = sleep, gate: AdapterGate = {}): { line: string; pane?: string; blocked?: boolean; unconfirmed?: boolean; ok: boolean } {
   const herdr = (m: string | null, args: string[], timeout?: number) => herdrJson(run, m, args, timeout);
   if (!validHerdrName(herdrName(l.name))) return { ok: false, line: `failed ${l.name}: herdr name ${herdrName(l.name)} is invalid` };
   // the seat's agent adapter, before any pane (#4002): an agent without one fails here, never started as Claude instead
@@ -404,17 +405,20 @@ export function startOne(l: Launch, run: Runner, tabs: Record<string, { pane: st
   // the launch's env goes on every call that makes its pane: herdr starts the agent there, and the agent inherits it
   const env = Object.entries(spec.env).flatMap(([k, v]) => ['--env', `${k}=${v}`]);
   try {
-    const t = tabs[l.machine];
-    if (t && t.panes < 2) pane = find(herdr(l.herdr, ['pane', 'split', '--pane', t.pane, '--direction', 'right', '--cwd', l.cwd, '--no-focus', ...env]), 'pane_id');
-    else if (l.workspace) {
-      // the squad's workspace by label; missing: made here, and its first pane takes this session
+    const label = l.tabLabel ?? l.name;
+    if (l.workspace) {
       const list = find(herdr(l.herdr, ['workspace', 'list']), 'workspaces');
       if (!Array.isArray(list)) throw new Error('herdr workspace list gave no workspaces'); // never a second workspace by mistake
       const ws = list.find((w: any) => w.label === l.workspace)?.workspace_id;
-      pane = ws ? find(herdr(l.herdr, ['tab', 'create', '--workspace', ws, '--cwd', l.cwd, '--label', l.name, '--no-focus', ...env]), 'pane_id')
-        : find(find(herdr(l.herdr, ['workspace', 'create', '--cwd', l.cwd, '--label', l.workspace, '--no-focus', ...env]), 'root_pane'), 'pane_id');
-    }
-    else pane = find(herdr(l.herdr, ['tab', 'create', '--cwd', l.cwd, '--label', l.name, '--no-focus', ...env]), 'pane_id');
+      if (ws) pane = find(herdr(l.herdr, ['tab', 'create', '--workspace', ws, '--cwd', l.cwd, '--label', label, '--no-focus', ...env]), 'pane_id');
+      else {
+        const created = herdr(l.herdr, ['workspace', 'create', '--cwd', l.cwd, '--label', l.workspace, '--no-focus', ...env]);
+        pane = find(find(created, 'root_pane'), 'pane_id');
+        const tab = find(created, 'tab_id');
+        if (!pane || !tab) throw new Error('herdr returned no first tab or pane id');
+        herdr(l.herdr, ['tab', 'rename', tab, label], 30_000);
+      }
+    } else pane = find(herdr(l.herdr, ['tab', 'create', '--cwd', l.cwd, '--label', label, '--no-focus', ...env]), 'pane_id');
     if (!pane) throw new Error('herdr returned no pane id');
     if (spec.prestart) prestartPane(l, pane, spec.prestart.args, run, pause);
     let blocked = false;
@@ -436,7 +440,6 @@ export function startOne(l: Launch, run: Runner, tabs: Record<string, { pane: st
       blocked = true;
     }
     started = true;
-    if (t && t.panes < 2) t.panes++; else tabs[l.machine] = { pane, panes: 1 }; // tab state only once the agent is up
     // the hint names the agent's own dialog; the platform is this machine's (a dialog's name does not depend on it for claude)
     if (blocked) return { ok: true, blocked, pane, line: `blocked ${l.name}: a startup dialog is waiting (${adapter.trustSpec([l.cwd], process.platform).dialogHint}). Answer it in herdr pane ${pane}${l.herdr ? ` on ${l.herdr}` : ''}, then run: ${promptCommand(l)}` };
     if (sendFirstPrompt(l, adapter.promptText?.(l.prompt) ?? l.prompt, pane, run, pause) === 'unconfirmed')
@@ -517,8 +520,6 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
     if (dryRun) try { launchSpec(l); } catch (e) { lines.push(`  would fail: ${(e as Error).message}`); }
   }
   if (dryRun) return lines.join('\n');
-  // Only tabs made in this run are reused: two panes per tab, never an existing pane.
-  const tabs: Record<string, { pane: string; panes: number }> = {};
-  for (const l of toStart) if (!untrusted.get(l.name)) lines.push(startOne(l, run, tabs).line);
+  for (const l of toStart) if (!untrusted.get(l.name)) lines.push(startOne(l, run).line);
   return lines.join('\n');
 }
