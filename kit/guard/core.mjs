@@ -8808,8 +8808,8 @@ function funsubRead(text) {
     odd[stack.length] = kind !== 'q' && !(kind === 'p' && !ar[stack.length]);
     if (odd[stack.length]) oddN++;
     if (kind !== 'q') groupN++;
-    marks[stack.length] = here && kind !== 'g' && kind !== 'b' ? { at: i, dq, sq } : null;
-    inQ[stack.length] = kind === 'q' || ((kind === 'g' || kind === 'b') && here);
+    marks[stack.length] = here && kind !== 'g' && kind !== 'b' && kind !== 'k' ? { at: i, dq, sq } : null;
+    inQ[stack.length] = kind === 'q' || ((kind === 'g' || kind === 'b' || kind === 'k') && here);
     stack.push(kind);
     if (kind === 'f') edits.push({ at: i, del: len, ins: '$(' });
   };
@@ -8839,7 +8839,7 @@ function funsubRead(text) {
     const c = text[i];
     let top = stack[stack.length - 1];
     // a [ with no ] is a plain word to the shell: the ) or } that closes an outer group ends it
-    if (top === 'b' && (c === ')' || c === '}')) { while (stack[stack.length - 1] === 'b') close(i, i, null); top = stack[stack.length - 1]; }
+    if ((top === 'b' || top === 'k') && (c === ')' || c === '}')) { while (stack[stack.length - 1] === 'b' || stack[stack.length - 1] === 'k') close(i, i, null); top = stack[stack.length - 1]; }
     if (c === '\\') { i++; esc = i; }
     else if (top === 'q' && c === '"') { dq++; stack.pop(); }
     else if (c === '"') { dq++; open('q', i, 1); }
@@ -8858,6 +8858,8 @@ function funsubRead(text) {
       if (oddN || (groupN && i > 0 && !' \t\n'.includes(text[i - 1]))) { lost = true; at = i; break; }
       FUNSUB_HEREDOC.lastIndex = i;
       const h = FUNSUB_HEREDOC.exec(text);
+      // the delimiter is the whole word after quote removal: one that goes on past the part read (<<"E"X is EX) or is no plain word is not read
+      if (!h || !' \t\r\n;&|()<>'.includes(text[FUNSUB_HEREDOC.lastIndex] ?? ' ')) { lost = true; at = i; break; }
       if (h) { docs.push({ tabs: h[1] === '-', word: h[3] ?? h[4], quoted: Boolean(h[2]) || text[i + 2 + (h[1] ? 1 : 0)] === '\\' }); i = FUNSUB_HEREDOC.lastIndex - 1; } else i++;
     } else if (c === '\n' && docs.length && top !== 'q') {
       let from = i + 1, end = i;
@@ -8881,6 +8883,7 @@ function funsubRead(text) {
     else if (top === 'q') { if (c === "'") sq++; }
     else if (c === '{') open('g', i, 1);
     else if (c === '[') open('b', i, 1);
+    else if (c === '\x60') { if (top === 'k') close(i, i + 1, null); else open('k', i, 1); } // a backtick pair: a # in it ends at the closing backtick
     else if (c === '(') open('p', i, 1);
     else if (c === '}' && top === 'f') close(i, i + 1, ')');
     else if (c === '}' && top === 'g') close(i, i + 1, null);

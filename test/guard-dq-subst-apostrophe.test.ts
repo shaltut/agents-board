@@ -46,7 +46,9 @@ test('#6938 (PR 545 review 2): # inside ${ } and << inside (( )) do not hide the
       `E=2; echo $(( 1 << 'E' ))\necho ${g}\nE`, `echo $(( 1 << "E" ))\necho ${g}\nE`, `(( x = 1 << "E" ))\necho ${g}\nE`, `echo a ${g} # it's "x"`,
       `E=2; echo $[ 1 << "E" ]\necho ${g}\nE`, `a[1<<"E"]=1\necho ${g}\nE`, `declare -a a; a[1<<'E']=1\necho ${g}\nE`, `x=$[ 1 << "E" ]\necho ${g}\nE`, `echo [ # ]\necho ${g}`,
       `echo "$(echo [; echo "it's"; ${x})"`, `echo "$(echo a[1; echo "it's"; ${x})"`, `echo "$(ls [; echo "it's"; ${x})"`, `echo "\${ echo [; echo "it's"; ${x}; }"`, `echo "$(echo [[; echo "it's"; ${x})" [`,
-      `echo "$(cat<<E\nx\nE\n; echo "it's"; ${x})"`, `{ echo a # x\n}; echo ${g}`, `echo "\${y:-a} " ${g}`]) {
+      `echo "$(cat<<E\nx\nE\n; echo "it's"; ${x})"`, `{ echo a # x\n}; echo ${g}`,
+      `echo ${T}echo # x${T} ${g}\necho hi`, `cat <<"E"X\nx\nEX\necho ${g}\nE`, `cat <<"E"'X'\nx\nEX\necho ${g}\nE`, `cat <<-"E"X\nx\nEX\necho ${g}\nE`, `cat <<E"X"\nx\nEX\necho ${g}\nE`,
+      `echo "$(cat <<"E"X\nx\nEX\necho "it's"; ${x}\nE\n)"`, `echo "$(cat <<$z\nx\n$z\necho "it's"; ${x}\n)"`, `echo "\${y:-a} " ${g}`]) {
       if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 100)}`);
     }
   }
