@@ -106,3 +106,15 @@ test('#6857: pause is a rule, off by default; supervise_state carries it', async
   await set(sql, 'paused', true);
   assert.equal((await sup`select cb.supervise_state('sv') as r`)[0].r.rules.paused, true);
 });
+
+test('#6857 slice 3: the page sets switches and minutes through the server, and resets with null', async () => {
+  const { sql } = await setup();
+  const { callFn } = await import('../server/rpc.ts');
+  await callFn('supervisor_rule_set', { project: 'sv', rule: 'close', value: 'false', actor: 'ahmed' }, sql);
+  await callFn('supervisor_rule_set', { project: 'sv', rule: 'close_after_min', value: '45', actor: 'ahmed' }, sql);
+  const r = await callFn('supervisor_rules_of', { project: 'sv' }, sql);
+  assert.deepEqual([r.close.value, r.close_after_min.value], [false, 45]);
+  await callFn('supervisor_rule_set', { project: 'sv', rule: 'close', value: null, actor: 'ahmed' }, sql);
+  assert.equal((await callFn('supervisor_rules_of', { project: 'sv' }, sql)).close.value, true);
+  assert.deepEqual(await callFn('supervisor_view_of', { project: 'sv' }, sql), { view: null, at: null, stale: true, supervisor: false });
+});

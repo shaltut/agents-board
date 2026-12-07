@@ -19,6 +19,7 @@ import { getAdapter } from './agents/index.ts';
 import { DeadlineError, withDeadline } from './deadline.ts';
 import { fenced, keepAliveApart, stopOnSignals, supervisorBoard, supervisorLease } from './lease.ts';
 import type { AgentAdapter, QuotaSignal, SeatHandle } from './agents/types.ts';
+import { leads, setLibrary } from './roles.ts';
 
 export const TICK_MS = 20 * 60_000;
 // #4895: the lease is renewed only while the main thread speaks (each tick, each herdr call, so each step of a seat
@@ -73,6 +74,7 @@ export async function tick(d: Deps): Promise<string[]> {
     try {
       const s = await call('supervise_state', { project: slug }, sql) as State;
       if (s.supervised_unstaged) s.supervised = true; // #4806
+      setLibrary(s.library); // #6854: board-wide, the same in every project's state; an older board sends none
       // #4787: every project that gets work is checked for quota stops; only a supervised or winding-down one is acted on
       if (!s.supervised && !s.winding_down && !quotaWatched(s)) continue;
       // herdr null = the machine the supervisor runs on: a squad that puts it elsewhere is not this supervisor's
@@ -173,6 +175,7 @@ export async function tick(d: Deps): Promise<string[]> {
         const lines = planned.map((p) => `${state.project}: paused: would ${p}`), told = memory.pausedTold ??= new Map<string, string>();
         if (dryRun || told.get(state.project) !== lines.join('\n')) out.push(...lines);
         if (!dryRun) told.set(state.project, lines.join('\n'));
+        startsLeft += switches.length; // its switches are not carried out: their starts go to the next project
         continue;
       }
       memory.pausedTold?.delete(state.project);
@@ -247,7 +250,7 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
       const status = await a.readStatus(seatHandle, herdrAgent, tail);
       const stop: QuotaSignal | null = a.detectQuotaStop(seatHandle, herdrAgent, tail);
       d.memory.unreadTold.delete(s.actor);
-      const lead = leadOf(state), isLead = s.role === 'lead' || s.actor === lead, toTell = isLead ? undefined : lead;
+      const lead = leadOf(state), isLead = leads(s.role) || s.actor === lead, toTell = isLead ? undefined : lead;
       if (status.state === 'refused') {
         if (s.refused_told) continue;
         if (d.dryRun) { out.push(`would say ${s.actor} is stuck on a provider refusal`); continue; }
@@ -329,7 +332,7 @@ const startProblem = (l: Launch) => { try { launchSpec(l); return null; } catch 
 // the board keeps a short reason: the adapter's first clause (agent "codex" is not installed yet); the rest goes to the PC log
 const shortWhy = (why: string) => why.split(/[:(]/)[0]!.trim().slice(0, 100);
 // the live session bound to the project in the lead role, whatever its name
-const leadOf = (s: State) => s.sessions.find((x) => x.role === 'lead' && x.live)?.actor;
+const leadOf = (s: State) => s.sessions.find((x) => leads(x.role) && x.live)?.actor;
 
 async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], out: string[], log: Log) {
   const { run, dryRun, now, memory } = d, project = state.project;

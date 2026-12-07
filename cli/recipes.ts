@@ -6,10 +6,14 @@ export type Param = { pattern: string; min: number; max: number; paths: boolean 
 // passIfNothingRan (#6697): a run whose tests all skip, or that finds no test file, passes (a smoke that skips off its platform);
 // otherwise the runner ends it failed, "nothing ran"
 export type Recipe = { steps: string[][]; finally: string[][]; cwd: string; env: Record<string, string>; timeout: number; db: boolean; params: Record<string, Param>; passIfNothingRan: boolean };
-export type Repo = { git: string; lockfile: string; install: string[]; installTimeout: number; recipes: Record<string, Recipe> };
+// #6654: a repo's review block: the read-only reviewer agents a review job may run (an allow-list), their model, the cap on one
+// run's spend and its time limit. It becomes the built-in recipe review.
+export type Review = { agents: string[]; model: string; budgetUsd: number; timeout: number };
+export type Repo = { git: string; lockfile: string; install: string[]; installTimeout: number; recipes: Record<string, Recipe>; review?: Review };
 // a flat project in runner.json (git, lockfile, ... at its top) is one repo, main (#3703)
 export type Project = { base: string; repos: Record<string, Repo> };
-export type RunnerConfig = { name?: string; slots: number; dbLanes: number; laneEnv: string[]; log: { host: string; port: number; peers: string[] }; passEnv: string[]; projects: Record<string, Project> };
+// minFreeMb (#6673): no DB-lane job starts while free memory is under it (cli/free-memory.ts); absent: the runner's default
+export type RunnerConfig = { name?: string; slots: number; dbLanes: number; minFreeMb?: number; laneEnv: string[]; log: { host: string; port: number; peers: string[] }; passEnv: string[]; projects: Record<string, Project> };
 
 const NAME = /^[a-z][a-z0-9-]*$/;
 // {name} is a parameter placeholder; {{ and }} are literal braces (#3773).
@@ -128,17 +132,45 @@ function loadRecipe(raw: unknown, path: string, dbLanes: number, laneEnv: string
   };
 }
 
+export const REVIEW = 'review';
+const AGENT = /^[a-z][a-z0-9-]{0,63}$/;
+const MODEL = /^[a-z0-9][a-z0-9.-]{0,63}$/;
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function loadReview(raw: unknown, path: string): Review {
+  if (!isObj(raw)) fail(path, 'must be an object');
+  only(raw, path, ['agents', 'model', 'budgetUsd', 'timeout']);
+  const agents = strList(raw.agents, `${path}.agents`);
+  if (!agents.length) fail(`${path}.agents`, 'must name at least one agent');
+  for (const a of agents) if (!AGENT.test(a)) fail(`${path}.agents`, `"${a}" is not an agent name (${AGENT})`);
+  const model = raw.model === undefined ? 'opus' : str(raw.model, `${path}.model`);
+  if (!MODEL.test(model)) fail(`${path}.model`, 'must be a model name (letters, digits, . and -)');
+  const b = raw.budgetUsd === undefined ? 3 : raw.budgetUsd;
+  if (typeof b !== 'number' || !Number.isFinite(b) || b < 0.1 || b > 50) fail(`${path}.budgetUsd`, 'must be a number 0.1-50');
+  return { agents: [...new Set(agents)], model, budgetUsd: b, timeout: int(raw.timeout, `${path}.timeout`, 60, 3600, 900) };
+}
+
+/** The built-in review recipe: no steps of its own (the runner runs the agent), one agent parameter that only the allow-list matches. */
+function reviewRecipe(r: Review): Recipe {
+  return { steps: [], finally: [], cwd: '.', env: {}, timeout: r.timeout, db: false,
+    params: { agent: { pattern: `^(?:${r.agents.map(escapeRe).join('|')})$`, min: 1, max: 1, paths: false } } };
+}
+
 function loadRepo(p: Record<string, unknown>, pp: string, dbLanes: number, laneEnv: string[]): Repo {
   if (!isObj(p.recipes)) fail(pp, 'needs a recipes object');
   if (!Array.isArray(p.install) || !p.install.length || p.install.some((x) => typeof x !== 'string' || !x)) fail(`${pp}.install`, 'must be a non-empty list of strings');
   const recipes: Record<string, Recipe> = {};
   for (const [rn, r] of Object.entries(p.recipes)) {
     if (!NAME.test(rn)) fail(`${pp}.recipes`, `name "${rn}" must match ${NAME}`);
+    if (rn === REVIEW) fail(`${pp}.recipes.${rn}`, 'review is the built-in review job: give a review block ({ agents, model, budgetUsd, timeout }) instead');
     recipes[rn] = loadRecipe(r, `${pp}.recipes.${rn}`, dbLanes, laneEnv);
   }
+  const review = p.review === undefined ? undefined : loadReview(p.review, `${pp}.review`);
+  if (review) recipes[REVIEW] = reviewRecipe(review);
   return {
     git: str(p.git, `${pp}.git`), lockfile: str(p.lockfile, `${pp}.lockfile`),
     install: p.install as string[], installTimeout: int(p.installTimeout, `${pp}.installTimeout`, 1, 7200), recipes,
+    ...(review ? { review } : {}),
   };
 }
 
@@ -164,7 +196,7 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (e) { throw new Error(`runner.json: not valid JSON (${(e as Error).message})`); }
   if (!isObj(raw)) fail('runner.json', 'must be an object');
-  only(raw, 'runner.json', ['name', 'slots', 'dbLanes', 'laneEnv', 'log', 'passEnv', 'projects']);
+  only(raw, 'runner.json', ['name', 'slots', 'dbLanes', 'minFreeMb', 'laneEnv', 'log', 'passEnv', 'projects']);
   if (!isObj(raw.log)) fail('log', 'is required: { host, port, peers }');
   only(raw.log, 'log', ['host', 'port', 'peers']);
   const log = { host: str(raw.log.host, 'log.host'), port: int(raw.log.port, 'log.port', 1, 65535), peers: strList(raw.log.peers, 'log.peers') };
@@ -185,7 +217,7 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
     if (!isObj(p)) fail(pp, 'must be an object');
     const repos: Record<string, Repo> = {};
     if (p.repos === undefined) {
-      only(p, pp, ['git', 'base', 'lockfile', 'install', 'installTimeout', 'recipes']);
+      only(p, pp, ['git', 'base', 'lockfile', 'install', 'installTimeout', 'recipes', 'review']);
       repos.main = loadRepo(p, pp, dbLanes, laneEnv);
     } else {
       only(p, pp, ['base', 'repos']);
@@ -193,7 +225,7 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
       for (const [rn, r] of Object.entries(p.repos)) {
         if (!NAME.test(rn)) fail(`${pp}.repos`, `name "${rn}" must match ${NAME}`);
         if (!isObj(r)) fail(`${pp}.repos.${rn}`, 'must be an object');
-        only(r, `${pp}.repos.${rn}`, ['git', 'lockfile', 'install', 'installTimeout', 'recipes']);
+        only(r, `${pp}.repos.${rn}`, ['git', 'lockfile', 'install', 'installTimeout', 'recipes', 'review']);
         repos[rn] = loadRepo(r, `${pp}.repos.${rn}`, dbLanes, laneEnv);
       }
     }
@@ -208,6 +240,7 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
   if (dbLanes > 1) checkLanePorts(projects, laneEnv, dbLanes, platform);
   return {
     ...(raw.name === undefined ? {} : { name: str(raw.name, 'name') }),
+    ...(raw.minFreeMb === undefined ? {} : { minFreeMb: int(raw.minFreeMb, 'minFreeMb', 0, 1048576) }),
     slots, dbLanes, laneEnv, log, passEnv: strList(raw.passEnv, 'passEnv', []), projects,
   };
 }
