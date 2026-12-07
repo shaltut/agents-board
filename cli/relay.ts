@@ -19,7 +19,7 @@ import { machine } from '../server/db.ts';
 import { seatKey, seatLockHolder, serveBridge } from './bridge.ts';
 import { call } from './board.ts';
 import { reportHost } from './host.ts';
-import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, refusedWords, restartFor } from './relay-board.ts';
+import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, receiptPause, refusedWords, restartFor } from './relay-board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
@@ -437,6 +437,7 @@ const sqlPending = new WeakSet<ReceiptMark>();
 async function flushReceipt(): Promise<boolean> {
   if (!receipt) return true;
   const r = receipt, started = Date.now();
+  let busy = false;
   // Each raw attempt is also bounded by RELAY_QUERY_TIMEOUT_MS. No attempt is started past this budget, so even a
   // lost final reply returns within budget + one query deadline. Never restart the paste to retry its marks.
   while (Date.now() - started < RECEIPT_RETRY_MS) {
@@ -486,10 +487,14 @@ async function flushReceipt(): Promise<boolean> {
       return true;
     } catch (e: any) {
       if (e === STOPPED || leaving || lockPid() !== process.pid) throw STOPPED;
-      if (!isNetworkError(e) && e?.code !== '57014') break;
-      await new Promise((resolve) => setTimeout(resolve, Math.min(500, Math.max(0, RECEIPT_RETRY_MS - (Date.now() - started)))));
+      if (!isNetworkError(e) && e?.code !== '57014') { busy = false; break; }
+      // #6713: a 429 that said when (Retry-After) is waited out, and is the board being busy, not marks gone unconfirmed
+      const pause = receiptPause(e, RECEIPT_RETRY_MS - (Date.now() - started));
+      busy = pause.busy;
+      await new Promise((resolve) => setTimeout(resolve, pause.ms));
     }
   }
+  if (busy) return false; // the receipt is kept; check runs again and the marks are retried before the inbox is read
   receiptFault(r);
   return false;
 }

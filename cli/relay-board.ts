@@ -51,6 +51,13 @@ export function nextRead(e: any, failed: number, random: () => number = Math.ran
   return e?.code === 'CB_NOT_RUN' && e.retryAfter > 0 ? afterRefusal(e.retryAfter, random) : 1000 * 2 ** failed;
 }
 
+/** #6713: how long a delivery receipt's mark retry waits after a failure, and whether the board only said it is busy.
+ *  A 429 that said when (Retry-After): then, plus the spread of afterRefusal; anything else 500 ms. Never past leftMs. */
+export function receiptPause(e: any, leftMs: number, random: () => number = Math.random): { ms: number; busy: boolean } {
+  const busy = e?.code === 'CB_NOT_RUN' && e.retryAfter > 0;
+  return { ms: Math.max(0, Math.min(busy ? afterRefusal(e.retryAfter, random) : 500, leftMs)), busy };
+}
+
 /** #6669: the log line for a check the worker API refused for load (a 429): the board is busy, which is not a failure of the
  *  relay. null for any other error (logged as a failed check). */
 export function refusedWords(e: any, waitMs: number): string | null {
