@@ -32,7 +32,10 @@ test('#6962 (PR 566 review): long and multi-line subscripts, ${x[1]:=b}, increme
       // round 2 (R2): every arithmetic assignment operator, in let and (( )), and an element assigned by an expansion inside double quotes
       `((${n}[1]-=1))`, `((${n}[1]*=2))`, `((${n}[1]<<=1))`, `((${n}[1]>>=1))`, `((${n}[1]|=1))`, `((${n}[1]%=3))`, `((${n}[1]/=3))`, `((${n}[1]&=3))`, `((${n}[1]^=3))`,
       `((${n}-=1))`, `((${n}*=2))`, `((${n}<<=1))`, `let ${n}[1]*=2`, `let ${n}*=2`, `let "${n}[1]*=2"`, `let "${n}*=2"`, `let '${n}-=1'`, `let "${n}=2"`, `let "x=1" "${n}=2"`,
-      'echo "${' + n + '[1]:=b}"', ': "${' + n + '[1]=b}"']) {
+      'echo "${' + n + '[1]:=b}"', ': "${' + n + '[1]=b}"',
+      // round 3 (R2): a message argument in double quotes is expanded by bash too, so the assignment runs there
+      'cb log 1 "${' + n + '[1]:=b}"', 'cb tell x "a ${' + n + '[1]:=b} b"', 'git commit -m "${' + n + '[1]:=b}"', 'gh pr create --title t --body "${' + n + '[1]:=b}"',
+      'cb done 5 "${' + n + '[0]=x}"', 'cb log 1 "uses ${' + n + '[1]:=b} in a note"', 'bash -c \'cb log 1 "${' + n + '[1]:=b}"\'']) {
       if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 80)}`);
     }
   }
@@ -40,7 +43,7 @@ test('#6962 (PR 566 review): long and multi-line subscripts, ${x[1]:=b}, increme
 });
 
 test('#6962: reads and plain words with a subscript that assign nothing stay allowed', () => {
-  const ok = ['echo "${CB_ROLE:=x}"', '[ "$CB_ROLE" != x ]', '[[ CB_ROLE >= 1 ]]', 'i=3; ((i-=1)); let j*=2', 'x[1]-=2', 'let "i=1"', 'cb log 1 "uses ${CB_ROLE[1]:=b} in a note"', 'echo "${CB_ROLE:-x}"', 'declare -x FOO', 'declare -a arr; echo $CB_ROLE', 'i=0; ((i++))', 'echo $((i++)) CB_ROLE', 'local -a items', 'echo ${#CB_ROLE[@]}',
+  const ok = ['echo "${CB_ROLE:=x}"', '[ "$CB_ROLE" != x ]', '[[ CB_ROLE >= 1 ]]', 'i=3; ((i-=1)); let j*=2', 'x[1]-=2', 'let "i=1"', 'cb log 1 "uses ${CB_ROLE[1]} in a note"', "cb log 1 'uses ${CB_ROLE[1]:=b} in a note'", 'cb log 1 "uses CB_ROLE[0]=x in a note"', 'cb tell x "${CB_ROLE[0]}"', 'echo "${CB_ROLE:-x}"', 'declare -x FOO', 'declare -a arr; echo $CB_ROLE', 'i=0; ((i++))', 'echo $((i++)) CB_ROLE', 'local -a items', 'echo ${#CB_ROLE[@]}',
 'echo ${CB_ROLE[0]}', 'echo $CB_ROLE', 'echo "${CB_ROLE[@]}"', 'grep "CB_ROLE[0]=" notes.txt', 'echo CB_ROLE[0]', 'ls CB_ROLE[0]', '[[ CB_ROLE[0] == x ]]', 'echo x[0]=1',
     'MYVAR[0]=x', 'echo $CB_ROLE[0]'];
   const shut: string[] = [];

@@ -806,6 +806,8 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
         if (stripShell === 'powershell' && PS_QUOTE.test(q)) continue;
         // kept: a "$(...)" or backtick the shell runs, and a herdr prompt starting with ! (it runs as a shell command there)
         if ((/^herdr/.test(head) && /^["']!/.test(q)) || (inner && substitutes(q, inner))) continue;
+        // #6962 (R2): a ${CB_ROLE[1]:=b} in double quotes assigns when bash expands the note: kept whole, for the seat-variable rule to read
+        if (q.startsWith('"') && SEAT_EXPANSION.test(q)) continue;
         // #4932: a note with a substitution among its words keeps the substitution (it runs), not the words around it
         let shown = '""';
         if (q.startsWith('"') && substitutes(q, false)) {
