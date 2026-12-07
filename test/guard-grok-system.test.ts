@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkGrokSystem, grokSudoCommand, grokRequirementsToml, grokSystemPaths, grokSystemToml, installGrokSystem } from '../kit/guard/install.mjs';
+import { GUARD_FILES, checkGrokSystem, grokSudoCommand, grokRequirementsToml, grokSystemPaths, grokSystemToml, installGrokSystem } from '../kit/guard/install.mjs';
 
 const SRC = fileURLToPath(new URL('../kit/guard/', import.meta.url));
 const fwd = (p: string) => p.replace(/\\/g, '/');
@@ -142,4 +142,26 @@ test('the installer also writes requirements.toml with features.writeback = fals
   assert.equal(r.ok, false);
   assert.match(r.problems.join('\n'), /requirements\.toml.*not written by this installer/);
   assert.equal(readFileSync(p.requirements, 'utf8'), '[features]\nfoo = 1\n');
+});
+
+// #6965: copyFileSync (libuv) gives a copy its source's owner, so run as root from a checkout a user owns, the guard copies,
+// the node copy and the shims came out owned by that user and --check refused them. Every path the root install leaves
+// behind is handed to root (uid 0, gid 0) by the installer itself, whoever owned the source
+test('as root: every file and folder the install leaves is chowned to root, whoever owned the source (#6965)', (t) => {
+  const etc = etcDir(t);
+  const calls: Array<[string, number, number]> = [];
+  const chown = (f: string, uid: number, gid: number) => { calls.push([fwd(f), uid, gid]); };
+  assert.ok(installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux', chown }).ok);
+  const p = grokSystemPaths(etc);
+  const want = [etc, p.dir, p.node, p.config, p.requirements, ...[...GUARD_FILES, 'shim-cursor.mjs'].map((f) => join(p.dir, f))].map(fwd);
+  for (const f of want) assert.ok(calls.some(([c]) => c === f), `not chowned: ${f}`);
+  assert.deepEqual(calls.filter(([, u, g]) => u !== 0 || g !== 0), [], 'only to root:root');
+  // a second run, nothing changed, still hands everything to root (a file a user chowned back is repaired)
+  calls.length = 0;
+  assert.ok(installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux', chown }).ok);
+  for (const f of want) assert.ok(calls.some(([c]) => c === f), `not chowned on a repeat run: ${f}`);
+  // not root: nothing is chowned, nothing written
+  calls.length = 0;
+  assert.equal(installGrokSystem(SRC, { etc: join(etc, 'x'), isRoot: false, platform: 'linux', chown }).needsRoot, true);
+  assert.deepEqual(calls, []);
 });
