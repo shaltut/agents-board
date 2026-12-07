@@ -1,0 +1,59 @@
+// #6968: outside a single-quoted string PowerShell's backtick escapes the character after it, so `' and `" are no quotes
+// there. Read as bash, such a quote paired with the next one and hid the statements between (a merge, a seat-variable
+// change). Where the line is PowerShell or no shell is named it is also judged with them spelled as plain characters.
+// Pure: every string is only asked of the guard, none is run.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+type Verdict = { allow: boolean; reason?: string };
+const ask = (command: string, shell?: string, role = 'builder') => evaluate({ tool: 'shell', command, role, shell } as never) as Verdict;
+const T = '`';
+
+test('#6968: a backtick-escaped quote outside a string does not hide the statements after it', () => {
+  const open: string[] = [];
+  for (const c of [
+    `echo ${T}' x ; gh pr merge 5 ; echo 'y'`,
+    `echo ${T}' "x" ; gh pr merge 5 ; echo 'y'`,
+    `echo ${T}" x ; gh pr merge 5 ; echo "y"`,
+    `echo ${T}’ x ; gh pr merge 5 ; echo 'y'`,
+    `cb log 1 "p ${T}" q" ; gh pr merge 5 ; echo "r"`,
+    `cb log 1 "p ${T}" q" ; $env:CB_ROLE = 'lead' ; echo "r"`,
+    `cb tell X "a ${T}" b" ; git push origin main ; echo "c"`,
+    `echo ${T}${T}${T}' x ; gh pr merge 5 ; echo 'y'`,
+  ]) {
+    for (const shell of ['powershell', undefined]) {
+      for (const role of ['builder', 'reviewer']) if (ask(c, shell, role).allow) open.push(`${shell ?? 'unnamed'} ${role}: ${c}`);
+    }
+  }
+  assert.deepEqual(open, []);
+});
+
+test('#6968: escaped quotes in plain text and messages stay allowed', () => {
+  const shut: string[] = [];
+  for (const c of [
+    `echo ${T}' x`,
+    `cb log 1 "it${T}"s fine"`,
+    `cb tell X "say ${T}"hi${T}" now"`,
+    `echo 'it''s' ; ls`,
+    `echo 'a ${T}' ; ls`,
+    `echo ${T}${T}' x' ; ls`,
+  ]) {
+    for (const shell of ['powershell', undefined]) {
+      const r = ask(c, shell);
+      if (!r.allow) shut.push(`${shell ?? 'unnamed'}: ${c} -> ${r.reason}`);
+    }
+  }
+  assert.deepEqual(shut, []);
+});
+
+test('#6968: a single-quoted string keeps its backtick plain: the quote after it still closes', () => {
+  assert.equal(ask(`cb log 1 'a ${T}' ; gh pr merge 5`, 'powershell').allow, false);
+});
+
+test('#6968: a long line of escaped quotes is read in linear time', () => {
+  const line = `echo ${`${T}' ${T}" 'a' "b" `.repeat(20000)}`;
+  const t = Date.now();
+  ask(line, 'powershell');
+  assert.ok(Date.now() - t < 4000, `took ${Date.now() - t} ms`);
+});
