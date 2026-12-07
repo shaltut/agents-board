@@ -63,11 +63,11 @@ test('cb.role_text refuses an unknown role', async () => {
 
 test('every command a role file names exists', async () => {
   const help = readFileSync('cli/help.ts', 'utf8');
-  const known = new Set([...help.matchAll(/^    ([a-z-]+): \{/gm)].map((m) => m[1]));
+  const known = new Set([...help.matchAll(/^    '?([a-z-]+)'?: \{/gm)].map((m) => m[1])); // a hyphenated command's key is quoted ('merge-green')
   for (const f of readdirSync('prompts/roles')) {
     const text = readFileSync(join('prompts/roles', f), 'utf8');
     assert.ok(text.split('\n').length <= 60, `${f} is over 60 lines`);
-    for (const m of text.matchAll(/\bcb ([a-z]+)(?: ([a-z]+))?/g)) {
+    for (const m of text.matchAll(/\bcb ([a-z]+(?:-[a-z]+)*)(?: ([a-z]+))?/g)) {
       assert.ok(known.has(m[1]), `${f}: cb ${m[1]} is not a command`);
       // commands whose help lists subcommands: the second word must be one of them
       const subs = ({ page: ['show', 'set'], huddle: ['open', 'say', 'add', 'show', 'close'], lock: ['take', 'release', 'queue'] } as Record<string, string[]>)[m[1]];
@@ -300,7 +300,7 @@ test('squad_set saves complete: areas [] and models filled; show prints', async 
   assert.deepEqual((await sql`select data from cb.events where summary = 'squad updated'`)[0].data, { squad: saved, version: 1, via: 'page' });
   const show = cb(['squad', 'show', 'demo']);
   assert.equal(show.code, 0, show.err);
-  assert.equal(show.out, 'lead  1 × opus on shaltoot\nbuilder  2 × sonnet on macbook\nreviewer  1 × opus on macbook\nareas: none');
+  assert.equal(show.out, 'lead  1 × opus on shaltoot\nbuilder  2 × sonnet on macbook\nreviewer  1 × opus on macbook\nareas: none\n⚠ builder: 2 of 2 seats run on claude with no fallback off it, so one claude quota stops 2 builders at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.'); // #6701
 });
 
 test('cb squad set reads stdin', async () => {
@@ -343,7 +343,18 @@ test('cb squad show prints Claude roles unchanged and prints seats and fallback 
     '  seat 2: opus',
     'reviewer  1 × opus on macbook',
     '  seat 1: opus; fallback anthropic/claude-opus-5-5 (opencode)',
-    'areas: none'].join('\n'));
+    'areas: none',
+    // #6701 (rv463 S1): automatic backup is off by default, so the codex fallback is no way out yet
+    '⚠ builder: 2 of 2 seats run on claude with no fallback off it in use, so one claude quota stops 2 builders at once. Their fallback is used only with automatic backup on in a supervised squad (Project settings), and it is off here. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.'].join('\n'));
+  // the switch the supervisor reads: automatic backup on, in a supervised squad, and only then
+  const on = async () => (await sql`select cb.squad_backup_on('demo') as v`)[0].v;
+  assert.equal(await on(), false);
+  await sql`update cb.projects set auto_backup = true where slug = 'demo'`;
+  assert.equal(await on(), false, 'backup on, but the supervisor does not run this squad');
+  await sql`update cb.projects set squad = squad || '{"supervise": true}' where slug = 'demo'`;
+  assert.equal(await on(), true);
+  assert.doesNotMatch(cb(['squad', 'show', 'demo']).out, /⚠/, 'backup on: the fallback is a way out');
+  await assert.rejects(sql`select cb.squad_backup_on('nope')`, /unknown project/);
 });
 
 // ---- agent-neutral core (#4002): a session and a squad seat carry an agent; claude is the default and never written ----
