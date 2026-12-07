@@ -1328,14 +1328,17 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
   const matches = [...text.matchAll(SEGMENT)];
   const segs = matches.map((m) => {
-    const raw = [], grouped = new Set();
+    const raw = m[0].match(WORD) ?? [], grouped = new Set();
     // #6928: a word right after a ( is (the start of) a PowerShell expression, whose value the shell passes: the words drop the ( so it
-    // is marked here, in one pass (only the blanks between a word and the ( before it are read again)
-    for (const x of m[0].matchAll(WORD)) {
-      let b = x.index - 1;
-      while (b >= 0 && (m[0][b] === ' ' || m[0][b] === '\t')) b--;
-      if (m[0][b] === '(') grouped.add(raw.length);
-      raw.push(x[0]);
+    // is marked here, in one pass (only the blanks between a word and the ( before it are read again), when the segment has a (
+    if (m[0].includes('(')) {
+      let n = 0;
+      for (const x of m[0].matchAll(WORD)) {
+        let b = x.index - 1;
+        while (b >= 0 && (m[0][b] === ' ' || m[0][b] === '\t')) b--;
+        if (m[0][b] === '(') grouped.add(n);
+        n++;
+      }
     }
     return { start: m.index, end: m.index + m[0].length, raw, grouped, name: raw.map((x) => scannedName(x, names)) };
   });
@@ -1363,7 +1366,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   }
   for (const [k, { raw, name, grouped }] of segs.entries()) {
     const w = raw.map(unquote);
-    w.grouped = grouped; // #6928
+    if (grouped.size) w.grouped = grouped; // #6928 (only then: most segments have none)
     const found = w.map((_x, i) => isHit(w, name, i));
     const hits = found.filter(Boolean).length;
     if (hits > MAX_COMMANDS_PER_SEGMENT) {
