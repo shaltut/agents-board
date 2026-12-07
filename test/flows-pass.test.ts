@@ -91,3 +91,19 @@ test('successive approval steps each require their own owner answer', async () =
   }
   assert.equal((await sql`select id from cb.questions where approval_for = ${id} and status = 'delivered'`).length, 2);
 });
+
+test('a card starting at approval gets a question when it enters the queue', async () => {
+  const sql = await setup([step('signoff', 'approve', null), step('make', 'change', 'build')]);
+  for (const status of ['next', 'backlog']) {
+    const id = (await sql`select cb.task_add('demo', 'proposal', status => ${status}, type => 'feature', actor => 'orch@pc') as id`)[0].id;
+    if (status === 'backlog') {
+      assert.equal((await sql`select id from cb.questions where approval_for = ${id}`).length, 0);
+      await sql`select cb.task_move(${String(id)}, 'next', actor => 'orch@pc')`;
+    }
+    const open = await sql`select id from cb.questions where approval_for = ${id} and status = 'open'`;
+    assert.equal(open.length, 1);
+    assert.equal((await sql`select status from cb.tasks where id = ${id}`)[0].status, 'review');
+    await sql`select cb.answer(${String(open[0].id)}, 'Approve', 'ahmed')`;
+    assert.equal((await sql`select stage from cb.tasks where id = ${id}`)[0].stage, 'make');
+  }
+});
