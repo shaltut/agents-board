@@ -59,6 +59,7 @@ test('#7008: a message still inside a group, or going on to a shell, stays read 
     `sh < <(cb log 1 "${push}")`,
     `bash <<< "$(cb log 1 "${push}")"`,
     `cat < f; sh -c "$(cb log 1 "${push}")"`,
+    `cat < f; echo <# \ncb log 1 " #>\n${push}\n<# " #>`,
   ];
   const open: string[] = [];
   for (const role of ROLES) for (const shell of SHELLS) for (const c of rows) if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c)}`);
