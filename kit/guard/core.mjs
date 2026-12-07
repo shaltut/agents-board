@@ -1348,8 +1348,10 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     for (let i = 0; i < w.length; i++) {
       if (/["'\\]/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i)) {
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
-        // (substitutionsOf: null when they cannot be told apart from the words; then the whole word is read, as before)
-        const parts = isCommand(i) === SUBSTITUTIONS ? substitutionsOf(raw[i]) : null;
+        // (substitutionsOf: null when they cannot be told apart from the words; then the whole word is read, as before. A word
+        // with a backslash is read whole too: PowerShell does not escape with it, so its "\$(gh pr merge 5)" runs; and one with a
+        // backtick (" $ " here), which may be PowerShell's escape or bash's substitution)
+        const parts = isCommand(i) === SUBSTITUTIONS && !/[\\\x60]/.test(raw[i]) && !w[i].includes(' $ ') ? substitutionsOf(raw[i]) : null;
         // each read as a ( ) group, so its $ is no filled word beside its command ($($e.Count) runs $e.Count alone)
         const groups = parts?.slice(1, -1).replace(/\$\(/g, '(').replace(/\x60([^\x60]*)\x60/g, '($1)');
         const inner = scanCommands(parts !== null ? groups : w[i].slice(gluedLength(raw[i], w[i])), names, fn, quoted, isHit, true, piped[k] || fed || feeds(k));

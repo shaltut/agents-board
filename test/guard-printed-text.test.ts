@@ -54,6 +54,13 @@ test('a real ssh, at or filled command beside printed text is still refused', ()
     ['echo "$p $(git push origin main)"'],
     ['echo "$(git push origin main)"'],
     ['$x $y'],
+    // PowerShell does not escape with a backslash: these run (any shell not said to be bash is read so)
+    ['echo "\\$(git push origin main)"', 'powershell'],
+    ['echo "x \\$(gh pr merge 5) y"', 'powershell'],
+    ['echo "x \\$(gh pr merge 5) y"'],
+    // a heredoc inside a substitution is code (PR 325)
+    ["bash -c \"$(cat <<'EOF'\n`read '$1'`\nEOF\n)\""],
+    ["eval \"$(cat <<'EOF'\n`read '$1'`\nEOF\n)\""],
     // a heredoc body the shell runs or expands is read as before
     ["bash <<'EOF'\n`\nread '$1'\n`\nEOF"],
     ["cat <<'EOF' | bash\n`read '$1'`\nEOF"],
