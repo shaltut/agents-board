@@ -5840,6 +5840,19 @@ $$;
 -- (demo-B2@m: 2), with repos <repo>:2 for builders and reviewers (no repo named: the home repo). The home repo is read
 -- from the squad here, not cb._home_repo, which is created further down. A session running another agent than its seat's
 -- (bound with --agent codex in a claude seat, say) runs that agent's model: null, not judged.
+-- #6854: a seat's key in its squad, by its role's scope (cb.roles): single 1, area its area, repo <repo>:<n> in a squad
+-- with repos (the home repo when none is named), else the number of its name (demo-B2@m: 2)
+drop function if exists cb._seat_key cascade;
+create function cb._seat_key(sq jsonb, actor text, role text, area text, repo text) returns text language sql stable as $$
+  select case coalesce((select lr.scope from cb.roles lr where lr.name = role), 'project')
+    when 'single' then '1'
+    when 'area' then area
+    else case when sq->'repos' is not null and (select lr.scope from cb.roles lr where lr.name = role) = 'repo'
+              then coalesce(nullif(repo, ''), (select h.key from jsonb_each(sq->'repos') h where h.value->>'home' = 'true' limit 1)) || ':'
+              else '' end || (regexp_match(actor, '([0-9]+)@'))[1]
+  end
+$$;
+
 create function cb._expected_model(project text, actor text, role text, area text, repo text, agent text) returns text language plpgsql stable as $$
 #variable_conflict use_variable
 declare sq jsonb := (select pr.squad from cb.projects pr where pr.slug = project); k text; bk record;
@@ -5847,14 +5860,7 @@ begin
   -- #4787: a seat moved to a backup is meant to run that
   select b.agent, b.model into bk from cb.seat_backups b where b.project = project and b.actor = actor;
   if found then return case when coalesce(agent, 'claude') = bk.agent then bk.model end; end if;
-  if role = 'lead' then k := '1';
-  elsif role = 'owner' then k := area;
-  else
-    k := (regexp_match(actor, '[ABRQI]([0-9]+)@'))[1];
-    if sq->'repos' is not null and role in ('builder', 'reviewer') then
-      k := coalesce(nullif(repo, ''), (select h.key from jsonb_each(sq->'repos') h where h.value->>'home' = 'true' limit 1)) || ':' || k;
-    end if;
-  end if;
+  k := cb._seat_key(sq, actor, role, area, repo);
   if coalesce(agent, 'claude') <> coalesce(sq->'roles'->role->'seats'->k->>'agent', sq->'roles'->role->>'agent', 'claude') then
     return null;
   end if;
@@ -6735,6 +6741,7 @@ declare
   -- #4002: rv a role's agent, model and fallback as saved; st its seats as saved, sk the seat keys it has; se, sv a seat
   rv jsonb; st jsonb; sk text[]; se record; sv jsonb;
   cur jsonb; ver int;  -- #4332: the squad and version saved now
+  lr cb.roles; leads text[] := '{}';  -- #6854: the role's library row; the roles that lead
 begin
   if not cb._is_dashboard() and not cb._can(a, 'lead') then raise exception 'only Ahmed or the lead sets the squad'; end if;
   if p is null then raise exception 'project is required'; end if;
@@ -6845,8 +6852,14 @@ begin
     seen := seen || nm;
   end loop;
   for r in select * from jsonb_each(squad->'roles') loop
-    if r.key not in ('lead','architect','owner','builder','reviewer','qa','investigator') then
-      raise exception 'unknown role %: one of lead, architect, owner, builder, reviewer, qa, investigator', r.key;
+    -- #6854: a role of the library; what it counts and how its seats are named come from its scope and letter
+    select * into lr from cb.roles lx where lx.name = r.key;
+    if not found then raise exception 'unknown role %: one of %', r.key, cb._role_names(); end if;
+    if 'lead' = any(lr.caps) then
+      if lr.scope <> 'single' then raise exception 'role % leads, so it is one seat: give it scope single in the role library', r.key; end if;
+      leads := leads || r.key;
+    elsif lr.letter is null then
+      raise exception 'role % has no seat letter: give it one in the role library (its seats are named <project>-<letter>1@<machine>)', r.key;
     end if;
     if jsonb_typeof(r.value) is distinct from 'object' then raise exception 'role % must be an object', r.key; end if;
     if exists (select 1 from jsonb_object_keys(r.value) k where k not in ('count','model','machine','agent','effort','fallback','seats')) then
@@ -6857,11 +6870,11 @@ begin
     if jsonb_typeof(r.value->'machine') is distinct from 'string' or not (squad->'machines' ? (r.value->>'machine')) then
       raise exception '% machine is not in machines', r.key;
     end if;
-    if r.key = 'owner' then
-      if r.value ? 'count' then raise exception 'owner takes no count: one owner per area'; end if;
+    if lr.scope = 'area' then
+      if r.value ? 'count' then raise exception '% takes no count: one % per area', r.key, r.key; end if;
       c := n_areas;
       need := area_repos;  -- an owner starts in its area's repo
-    elsif rp is not null and r.key in ('builder', 'reviewer') then
+    elsif rp is not null and lr.scope = 'repo' then
       -- repo-bound: a count per repo
       if jsonb_typeof(r.value->'count') is distinct from 'object' or r.value->'count' = '{}' then
         raise exception '% count must be a count per repo: {"<repo>": 1-8}', r.key;
@@ -6880,7 +6893,7 @@ begin
         raise exception '% count must be a whole number from 1 to 8', r.key;
       end if;
       c := (r.value->>'count')::int;
-      if r.key = 'lead' and c <> 1 then raise exception 'lead count must be 1'; end if;
+      if lr.scope = 'single' and c <> 1 then raise exception '% count must be 1', r.key; end if;
       need := array[hm];  -- project-wide: starts in the home repo
     end if;
     -- every session starts inside its repo: the role's machine needs a path in each repo it works in
@@ -6897,8 +6910,8 @@ begin
       if jsonb_typeof(r.value->'seats') is distinct from 'object' then
         raise exception '% seats must be an object of seats: {"<seat>": {"agent", "model", "effort", "fallback"}}, a seat named 1, 2 ... (with repos <repo>:1, for an owner its area)', r.key;
       end if;
-      if r.key = 'owner' then sk := seen;
-      elsif rp is not null and r.key in ('builder', 'reviewer') then
+      if lr.scope = 'area' then sk := seen;
+      elsif rp is not null and lr.scope = 'repo' then
         sk := array(select cn.key || ':' || g from jsonb_each(r.value->'count') cn cross join generate_series(1, (cn.value #>> '{}')::int) g order by cn.key, g);
       else sk := array(select g::text from generate_series(1, c) g); end if;
       for se in select * from jsonb_each(r.value->'seats') loop
@@ -6917,11 +6930,17 @@ begin
       jsonb_strip_nulls(jsonb_build_object('count', r.value->'count', 'model', coalesce(r.value->>'model', cb._role_model(r.key)), 'machine', r.value->>'machine'))
       || rv || case when st <> '{}' then jsonb_build_object('seats', st) else '{}'::jsonb end);
   end loop;
-  if (roles ? 'owner') and n_areas = 0 then raise exception 'owner needs areas: list the areas the owners hold'; end if;
-  if n_areas > 0 and not (roles ? 'owner') then raise exception 'areas need an owner role: one owner per area'; end if;
+  if cardinality(leads) > 1 then raise exception 'one lead: % both lead', array_to_string(leads, ' and '); end if;
+  select min(k) into nm from jsonb_object_keys(roles) k join cb.roles lx on lx.name = k where lx.scope = 'area';
+  if nm is not null and n_areas = 0 then raise exception '% needs areas: list the areas the %s hold', nm, nm; end if;
+  if n_areas > 0 and nm is null then raise exception 'areas need an owner role: one owner per area'; end if;
   -- a part with nobody to review it would sit in review forever
   if rp is not null then
-    select min(k) into nm from jsonb_object_keys(coalesce(roles->'builder'->'count', '{}')) k where not coalesce(roles->'reviewer'->'count' ? k, false);
+    -- #6854: by capability: a repo some build role counts in needs a review role counting there
+    select min(k) into nm from jsonb_each(roles) b join cb.roles bx on bx.name = b.key and 'build' = any(bx.caps) and bx.scope = 'repo'
+      cross join lateral jsonb_object_keys(case when jsonb_typeof(b.value->'count') = 'object' then b.value->'count' else '{}' end) k
+     where not exists (select 1 from jsonb_each(roles) v join cb.roles vx on vx.name = v.key and 'review' = any(vx.caps) and vx.scope = 'repo'
+                        where jsonb_typeof(v.value->'count') = 'object' and v.value->'count' ? k);
     if nm is not null then raise exception 'repo % has builders but no reviewers: add a reviewer count for %', nm, nm; end if;
   end if;
   if mac > 12 then raise exception 'macbook would run % sessions; the cap is 12', mac; end if;
@@ -6931,19 +6950,19 @@ begin
   -- project (#3746).
   -- #3779: with each name, the keys that make it up, so the error names the fix for that name
   select sn, ks into nm, keys from (
-      select 'orch@' || (roles->'lead'->>'machine') as sn, 'machine' as ks where roles ? 'lead'
+      select 'orch@' || (roles->ld->>'machine') as sn, 'machine' as ks from unnest(leads) ld
       union all
-      select p || '-orch@' || (roles->'lead'->>'machine'), 'project or machine' where roles ? 'lead'
+      select p || '-orch@' || (roles->ld->>'machine'), 'project or machine' from unnest(leads) ld
       union all
-      select p || '-O-' || coalesce(ae ->> 'name', ae #>> '{}') || '@' || (roles->'owner'->>'machine'), 'project, area or machine'
-        from jsonb_array_elements(areas) ae where roles ? 'owner'
+      select p || '-' || ax.letter || '-' || coalesce(ae ->> 'name', ae #>> '{}') || '@' || (roles->ax.name->>'machine'), 'project, area or machine'
+        from cb.roles ax cross join jsonb_array_elements(areas) ae where roles ? ax.name and ax.scope = 'area'
       union all
-      select p || '-' || case when rp is null or cn.key = hm or rl.role not in ('builder', 'reviewer') then '' else cn.key || '-' end || rl.letter || cn.value || '@' || (roles->rl.role->>'machine'),
-             case when rp is null or cn.key = hm or rl.role not in ('builder', 'reviewer') then 'project or machine' else 'project, repo or machine' end
-        from (values ('architect', 'A'), ('builder', 'B'), ('reviewer', 'R'), ('qa', 'Q'), ('investigator', 'I')) rl(role, letter)
-        cross join lateral jsonb_each_text(case when jsonb_typeof(roles->rl.role->'count') = 'object' then roles->rl.role->'count'
-                                                else jsonb_build_object('main', roles->rl.role->'count') end) cn
-       where roles ? rl.role) z
+      select p || '-' || case when rp is null or cn.key = hm or rl.scope <> 'repo' then '' else cn.key || '-' end || rl.letter || cn.value || '@' || (roles->rl.name->>'machine'),
+             case when rp is null or cn.key = hm or rl.scope <> 'repo' then 'project or machine' else 'project, repo or machine' end
+        from cb.roles rl
+        cross join lateral jsonb_each_text(case when jsonb_typeof(roles->rl.name->'count') = 'object' then roles->rl.name->'count'
+                                                else jsonb_build_object('main', roles->rl.name->'count') end) cn
+       where roles ? rl.name and rl.scope <> 'area' and not ('lead' = any(rl.caps))) z
    where length(sn) > 32 limit 1;
   if nm is not null then raise exception 'session name % is over herdr''s 32 characters: use a shorter % key', nm, keys; end if;
   -- a repo open work names stays (dropped or renamed, its cards and parts could never be claimed); flat is the one repo
@@ -7002,14 +7021,7 @@ create function cb._seat_want(project text, actor text, role text, area text, re
 declare sq jsonb := (select pr.squad from cb.projects pr where pr.slug = project); k text; ag text; bk record;
 begin
   if role is null then return null; end if;
-  if role = 'lead' then k := '1';
-  elsif role = 'owner' then k := area;
-  else
-    k := (regexp_match(actor, '[ABRQI]([0-9]+)@'))[1];
-    if sq->'repos' is not null and role in ('builder', 'reviewer') then
-      k := coalesce(nullif(repo, ''), (select h.key from jsonb_each(sq->'repos') h where h.value->>'home' = 'true' limit 1)) || ':' || k;
-    end if;
-  end if;
+  k := cb._seat_key(sq, actor, role, area, repo);
   select b.agent, b.model, b.effort into bk from cb.seat_backups b where b.project = project and b.actor = actor; -- #4787
   if found then
     -- the effort it is started with (#4766): the backup's, else its role's where it keeps the role's agent (seatSpec)
@@ -7028,6 +7040,15 @@ end $$;
 -- any may be a backup), Claude's models, each role's default model, the limits, the patterns machine keys, repo names and
 -- paths must match, the model names already used in any squad (per agent, for suggestions) and the machines already
 -- used in any squad (to add one to another project).
+-- #6854: the role library, built-ins first in their usual order: what squads pick from and how the CLI names and starts
+-- each role's seats (its scope, letter, capabilities for CB_CAPS, default model)
+drop function if exists cb.role_library cascade;
+create function cb.role_library() returns jsonb language sql stable as $$
+  select coalesce(jsonb_agg(jsonb_build_object('name', r.name, 'caps', to_jsonb(r.caps), 'scope', r.scope, 'letter', r.letter, 'model', r.model, 'builtin', r.builtin)
+                            order by array_position(array['lead','architect','owner','builder','reviewer','qa','investigator'], r.name), r.name), '[]')
+    from cb.roles r
+$$;
+
 create function cb.squad_options() returns jsonb language sql stable as $$
   with sq as (select pr.squad from cb.projects pr where pr.squad is not null)
   select jsonb_build_object(
@@ -7051,6 +7072,7 @@ create function cb.squad_options() returns jsonb language sql stable as $$
                                    'agy_model', '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$',
                                    'pi_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'),
     'models_used', cb._models_used(),
+    'library', cb.role_library(),  -- #6854
     'machines_used', coalesce((select jsonb_agg(distinct jsonb_build_object('key', m.key) || m.value)
                                  from sq cross join lateral jsonb_each(case when jsonb_typeof(sq.squad->'machines') = 'object' then sq.squad->'machines' else '{}' end) m), '[]'))
 $$;
@@ -8532,7 +8554,8 @@ create function cb.supervise_state(project text) returns jsonb language plpgsql 
 declare p text := cb.read_project(project); rs text[] := cb._repos_of(p); sq jsonb; owners boolean; areas text[]; res jsonb;
 begin
   select pr.squad into sq from cb.projects pr where pr.slug = p;
-  owners := coalesce(sq -> 'roles' ? 'owner', false);
+  -- #6854: areas are covered by any role of the squad that holds areas and designs (the owner, or one Ahmed defines)
+  owners := exists (select 1 from cb.roles lr where coalesce(sq -> 'roles' ? lr.name, false) and lr.scope = 'area' and 'design' = any(lr.caps));
   -- an area is a name, or {name, repo} in a squad with repos
   areas := coalesce(array(select coalesce(e ->> 'name', e #>> '{}') from jsonb_array_elements(sq -> 'areas') e), '{}');
   with free as (
@@ -8549,6 +8572,26 @@ begin
     union all
     select case when cardinality(rs) > 1 then f.repos[1] else rs[1] end, f.stage, f.labels from free f
      where f.stage in ('build', 'review') and not exists (select 1 from cb.task_parts pt where pt.task_id = f.id)
+  ), cw as (
+        select x.name, x.scope, w.repo as k, w.labels from cb.roles x join repo_work w
+            on (w.stage = 'build' and 'build' = any(x.caps)) or (w.stage = 'review' and 'review' = any(x.caps))
+         where sq -> 'roles' ? x.name and not x.builtin and x.scope = 'repo'
+        union all
+        select x.name, x.scope, ar, d.labels from cb.roles x cross join unnest(areas) ar join design d on ar = any(d.labels)
+            and coalesce(d.stage_since, d.updated_at) >= now() - make_interval(mins => cb._rule_min(p, 'architect_after_min'))
+         where sq -> 'roles' ? x.name and not x.builtin and x.scope = 'area' and 'design' = any(x.caps)
+        union all
+        select x.name, x.scope, null, f.labels from cb.roles x join free f
+            on (f.stage = 'qa' and 'qa' = any(x.caps)) or (f.type = 'research' and 'research' = any(x.caps))
+         where sq -> 'roles' ? x.name and not x.builtin and x.scope in ('single', 'project')
+        union all
+        select x.name, x.scope, null, w.labels from cb.roles x join repo_work w
+            on (w.stage = 'build' and 'build' = any(x.caps)) or (w.stage = 'review' and 'review' = any(x.caps))
+         where sq -> 'roles' ? x.name and not x.builtin and x.scope in ('single', 'project')
+        union all
+        select x.name, x.scope, null, d.labels from cb.roles x join design d
+            on not d.covered or coalesce(d.stage_since, d.updated_at) < now() - make_interval(mins => cb._rule_min(p, 'architect_after_min'))
+         where sq -> 'roles' ? x.name and not x.builtin and x.scope in ('single', 'project') and 'design' = any(x.caps)
   )
   select jsonb_build_object(
     -- #4559: a project that gets no work is not supervised: nothing is started or restored for it; state says why. A
@@ -8579,6 +8622,18 @@ begin
       'investigator', cb._kept((select jsonb_agg(to_jsonb(f.labels)) from free f where f.type = 'research')),
       'architect', cb._kept((select jsonb_agg(to_jsonb(d.labels)) from design d where not d.covered or coalesce(d.stage_since, d.updated_at) < now() - make_interval(mins => cb._rule_min(p, 'architect_after_min')))),
       'owner', coalesce((select jsonb_object_agg(ar, cb._kept((select jsonb_agg(to_jsonb(d.labels)) from design d where ar = any(d.labels) and coalesce(d.stage_since, d.updated_at) >= now() - make_interval(mins => cb._rule_min(p, 'architect_after_min'))))) from unnest(areas) ar), '{}')),
+    -- #6854: the library, and for each custom role of the squad the work its capabilities take (repo scope per repo, area
+    -- scope per area, else one number) and of that the cards kept for an agent: folded into waiting and kept below, beside
+    -- the built-in keys, which keep their shape for a supervisor not yet restarted
+    'library', cb.role_library(),
+    'custom', coalesce((select jsonb_object_agg(cr.name, jsonb_build_object(
+        'waiting', case when cr.scope = 'repo' then (select jsonb_object_agg(r, (select count(*) from cw where cw.name = cr.name and cw.k = r)) from unnest(rs) r)
+                        when cr.scope = 'area' then coalesce((select jsonb_object_agg(ar, (select count(*) from cw where cw.name = cr.name and cw.k = ar)) from unnest(areas) ar), '{}')
+                        else to_jsonb((select count(*) from cw where cw.name = cr.name)) end,
+        'kept', case when cr.scope = 'repo' then (select coalesce(jsonb_object_agg(r, cb._kept((select jsonb_agg(to_jsonb(cw.labels)) from cw where cw.name = cr.name and cw.k = r))), '{}') from unnest(rs) r)
+                     when cr.scope = 'area' then coalesce((select jsonb_object_agg(ar, cb._kept((select jsonb_agg(to_jsonb(cw.labels)) from cw where cw.name = cr.name and cw.k = ar))) from unnest(areas) ar), '{}')
+                     else cb._kept((select jsonb_agg(to_jsonb(cw.labels)) from cw where cw.name = cr.name)) end))
+      from cb.roles cr where sq -> 'roles' ? cr.name and not cr.builtin), '{}'),
     'sessions', coalesce((select jsonb_agg(jsonb_build_object(
         'actor', a.actor, 'role', cb._role(a.actor), 'area', s.area, 'repo', cb._repo(a.actor), 'machine', s.machine, 'pane', s.pane,
         -- the session's agent (#4002), the model it bound with (#4332) and the effort it said (#4766); null for a holder
@@ -8627,6 +8682,8 @@ begin
                           order by e.at desc, e.id desc limit 1) r on true
       where a.actor is not null and a.actor <> ''), '[]'))
   into res;
+  res := jsonb_set(jsonb_set(res - 'custom', '{waiting}', (res -> 'waiting') || coalesce((select jsonb_object_agg(k, v -> 'waiting') from jsonb_each(res -> 'custom') x(k, v)), '{}')),
+                   '{kept}', (res -> 'kept') || coalesce((select jsonb_object_agg(k, v -> 'kept') from jsonb_each(res -> 'custom') x(k, v)), '{}'));
   return res;
 end $$;
 
