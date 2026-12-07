@@ -109,5 +109,10 @@ test('#7103: the key or config ssh is told to use (-i, -F) is read: git fetch wi
   }
   // the exemption is only for the ssh word's own -i/-F: tee -i and cp -i name a file to write, and a redirect still writes
   mustBlock(['tee -i ~/.ssh/authorized_keys < k.pub', 'cp -i k.pub ~/.ssh/authorized_keys', 'ssh -i ~/.ssh/id host > ~/.ssh/authorized_keys',
-    'ssh -i ~/.ssh/id host; echo k >> ~/.ssh/authorized_keys', 'ssh-keygen -f ~/.ssh/id_ed25519 -N ""']);
+    'ssh -i ~/.ssh/id host; echo k >> ~/.ssh/authorized_keys', 'ssh-keygen -f ~/.ssh/id_ed25519 -N ""',
+    // R2 at b6623da6: the ssh word must be a command word. tee -i ignores interrupts, and GNU sed permutes -i to edit in place
+    'echo k | tee -a ssh -i ~/.ssh/authorized_keys', 'echo k | tee ssh -i ~/.ssh/authorized_keys',
+    "sed 's/$/ k/' ssh -i ~/.ssh/authorized_keys", 'sed \'s/x/y/\' ssh -i "$HOME/.ssh/config"', 'git fetch; tee -a ssh -i ~/.ssh/authorized_keys']);
+  mustAllow(['GIT_SSH_COMMAND="ssh -p 22 -i $HOME/.ssh/id" git fetch', "GIT_SSH_COMMAND='ssh -i ~/.ssh/id' git push origin x",
+    'cd x && GIT_SSH_COMMAND="ssh -i ~/.ssh/id" git fetch']);
 });

@@ -6356,10 +6356,12 @@ const CHANGES_PATH = /(?:^|[\s;&|()\\/])(?:cd|chdir|pushd|popd|(?:set|push|pop)-
 const DIRECTORY_OPTION = new RegExp(String.raw`(?:^|\s)(?:-[0iv]*C|(?:${ENV_LONG_CHDIR}|--directory)(?=[=\s]|$))`);
 // #7103: the key or config an ssh, scp or sftp (or GIT_SSH_COMMAND / core.sshCommand's ssh) is told to use with -i or -F is read, not
 // written: git fetch with GIT_SSH_COMMAND="ssh -i ~/.ssh/id" stays open (#4661, #4729). Only after the ssh word, so tee -i ~/.ssh/x is not it
-const SSH_KEY_OPT = /(\b(?:ssh|scp|sftp)(?![\w-])[^;&|\n]*?[ \t])-[iF][ \t]+["']?[^\s"';&|)]*\.ssh[^\s"';&|)]*/g; // no i flag: ssh-keygen -f is not -F
+// The ssh word must be a command word: first in the text, or right after a quote, = ; & | or ( (GIT_SSH_COMMAND="ssh -i k", sshCommand=ssh), with only
+// option words and numbers between it and -i. tee -a ssh -i ~/.ssh/authorized_keys names a file to write (PR 660 review, R2). No i flag: ssh-keygen -f is not -F
+const SSH_KEY_OPT = /(^[ \t]*|["'=;&|(][ \t]*)((?:ssh|scp|sftp)(?![\w-])(?:[ \t]+(?:-[A-Za-z]\S*|\d+))*?[ \t]+)-[iF][ \t]+["']?[^\s"';&|)]*\.ssh[^\s"';&|)]*/g;
 function startupPath(text, relativeUnknown, cwd) {
   if (!STARTUP_HINT.test(text)) return false;
-  text = text.replace(SSH_KEY_OPT, '$1');
+  text = text.replace(SSH_KEY_OPT, '$1$2');
   if (STARTUP_LOCATION.test(text)) return true;
   for (const match of text.matchAll(STARTUP_FILE)) {
     // A literal directory distinguishes a fixture from a startup file. A bare name or an unresolved parent cannot.
