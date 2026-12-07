@@ -10456,23 +10456,23 @@ drop function if exists cb.project_close_on_merge cascade;
 -- dates name nothing), and each body line that is only "Fixes #<card>" or "Closes #<card>" (any case, a period allowed).
 -- A line inside a fence is a pasted example, not a close (#6682). The fence opens on a run of 3 or more backticks or
 -- tildes (a language tag allowed) and closes only on a run of the same character at least that long, then whitespace or
--- the end of the line: a shorter ``` inside ````, or ~~~ inside ```, stays inside (R4 NO-GO #967). A leading zero is
+-- the end of the line: a shorter ``` inside ````, or ~~~ inside ```, stays inside (R4 NO-GO #967). The tail is the
+-- text after that same-character run, so ```~ does not close a backtick fence (R4 NO-GO #971). A leading zero is
 -- not a card id: Fixes #06644 and fix/06644-x name nothing, so they cannot close 6644. More than 3: none, as a PR
 -- naming many cards names none (#4334).
 create function cb._pr_own_cards(head text, body text) returns bigint[] language plpgsql immutable as $$
 declare
-  line text; run text; tail text; ch text := ''; n int := 0; id text; ids bigint[] := '{}';
+  line text; m text[]; ch text := ''; n int := 0; id text; ids bigint[] := '{}';
 begin
   id := (regexp_match(coalesce(head, ''), '^(?:fix|feat|chore|docs|test|refactor|perf|hotfix|ci|build|style|revert)/([1-9][0-9]{0,8})(?:-(?![0-9])|$)', 'i'))[1];
   if id is not null then ids := array[id::bigint]; end if;
   -- CRLF and a lone CR are both line endings. Deleting the CR would join the next line on, so Fixes #1<CR>2 would close 12.
   foreach line in array regexp_split_to_array(replace(coalesce(body, ''), E'\r', E'\n'), E'\n') loop
-    run := (regexp_match(line, '^[ \t]{0,3}(`{3,}|~{3,})'))[1];
-    tail := (regexp_match(line, '^[ \t]{0,3}[`~]{3,}(.*)$'))[1];
+    m := regexp_match(line, '^[ \t]{0,3}(`{3,}|~{3,})(.*)$');
     if n > 0 then
-      if run is not null and left(run, 1) = ch and length(run) >= n and tail ~ '^[ \t]*$' then n := 0; end if;
-    elsif run is not null then
-      ch := left(run, 1); n := length(run);
+      if m is not null and left(m[1], 1) = ch and length(m[1]) >= n and m[2] ~ '^[ \t]*$' then n := 0; end if;
+    elsif m is not null then
+      ch := left(m[1], 1); n := length(m[1]);
     else
       id := (regexp_match(line, '^[ \t]*(?:fixes|closes)[ \t]+#([1-9][0-9]{0,8})[ \t]*\.?[ \t]*$', 'i'))[1];
       if id is not null then ids := ids || id::bigint; end if;
