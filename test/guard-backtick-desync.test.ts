@@ -63,3 +63,21 @@ test('#6622 round 2: escaped pairs in a heredoc no shell reads, and the same wor
   const ok = ['cat <<EOF\n\\|batch\\|\nEOF', 'cat <<EOF\n\\|at now\\|\nEOF', 'echo "|a\\\nb|"', 'echo "|b\\\\ar|"', 'bash <<EOF\n\\|date\\|\nEOF', 'cat <<EOF > notes.md\nrun \\|batch\\| later\nEOF'].map(row);
   for (const role of ROLES) for (const c of ok) assert.equal(ask(c, role, 'bash').allow, true, `${role}: ${c}: ${ask(c, role, 'bash').reason}`);
 });
+
+// #6925 (R2, PR 441 review): a case pattern's ) and a ) inside ${x/)/} close no $( ) in bash, but the walk counted them, so it read the next " as
+// the end of the outer word, met an apostrophe as code and stopped at an unclosed ': a pair after it was never read
+const CASE = 'echo "$(case x in a) echo "it\'s";; esac)"; echo "|PAIR|"';
+const BRACE = 'echo "$(echo ${x/)/} "it\'s")" "|PAIR|"';
+test('#6925: a case pattern ) or a ) inside ${ } in a $( ) does not put the walk out of step', () => {
+  refusedAll(['at now <<< y', 'batch <<< y', 'sudo -i id', 'tmux new -d x'].flatMap((p) => [CASE, BRACE].map((c) => row(c.replace('PAIR', p)))));
+});
+
+test('#6925: the same shapes with nothing that runs stay allowed, and an unclosed quote is judged in time', () => {
+  const ok = [CASE.replace('|PAIR|', 'done'), BRACE.replace('|PAIR|', 'fine'), row('echo "$(case x in a) echo ok;; esac)" "|echo hi|"')];
+  const shut: string[] = [];
+  for (const role of ROLES) for (const shell of ['bash', undefined]) for (const c of ok) if (!ask(c, role, shell).allow) shut.push(`${role}/${shell}: ${c}`);
+  assert.deepEqual(shut, [], 'these are refused');
+  const t = Date.now();
+  for (const c of ['echo "$(case x in a) echo "it\'s"' + ' `x` '.repeat(50000), "echo 'a " + '`x` '.repeat(60000)]) ask(c, 'builder', 'bash');
+  assert.ok(Date.now() - t < 10000, `took ${Date.now() - t} ms`);
+});
