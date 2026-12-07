@@ -22,8 +22,12 @@ test('#6957: a setter word whose name is built by an expansion is refused', () =
   // name with a subscript is judged by its base name
   refused.push('R=CB; export -n ${R}_ROLE', 'declare +x ${R}_ROLE', 'typeset +x CB_$R', 'readonly {CB_ROLE,X}', 'export -n "${R}_ROLE"', 'local CB_`a`ROLE',
     'declare CB_ROLE[$i]=lead', 'let CB_AGENT[$i]=1', '(export -n ${R}_ROLE)', 'export -n ${R}_ROLE>/dev/null', 'export -n ${R:-CB}_ROLE',
-    'export -n CB_$R', 'f() { local CB_${N}; }');
+    'export -n CB_$R', 'f() { local CB_${N}; }',
+    // R2 round 2: the expansions come out before the quotes do
+    'R=CB_; export -n "$R"ROLE', 'export -n "${R}"ROLE', "export -n \"$R\"'ROLE'", 'declare +x CB_"$R"', 'export -n "$R""$S"X');
   const allowed = [
+    // -f and -F name functions, not variables
+    'declare -f ${fn}_impl', 'typeset -F ${fn}_x', 'export -f ${fn}_impl',
     'let a[$i]=5', 'declare -a a[$i]=x', 'local -a arr[${#arr[@]}]=x', 'export A B', 'declare -x A', 'export A=1 >$f', 'export A=1 # $x',
     'export PATH=$PATH:/x', 'export A=$B', 'export A="${B}_x"', 'declare -x A=`date`', 'export A={x,y}', 'local a=${b:-c}', 'env A=$B ls', 'env A={x} ls',
     'git commit -m "export ${R}_ROLE=lead"', 'export A=1; echo ${R}_ROLE=lead',
