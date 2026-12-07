@@ -1212,6 +1212,9 @@ const unquote = (w) => (/["'\\]/.test(w)
 // answers for word i.
 const EVERY_QUOTED = () => () => true;
 const SUBSTITUTIONS = 'substitutions'; // runnerArg's answer for a whole double-quoted word whose substitutions alone run (#6927)
+// a line that may make echo or printf something else (a function, an alias, enable -n with hash -p, a sourced file, an exported
+// function) takes no text reading (R2 round 3): one bounded regex, fail closed
+const REDEFINES_PRINT = /\b(?:alias|enable|hash|function|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[\s;&|({])\.[ \t]|(?:echo|printf)[ \t]*\(/;
 const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
 const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
@@ -1379,7 +1382,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         // backtick (" $ " here), which may be PowerShell's escape or bash's substitution)
         // (and none in a command with any redirect, where the text may reach a shell another way than a pipe: . <(echo "..."),
         // sh <<< "...", echo "..." > s.sh; bash s.sh, >> ~/.bashrc)
-        const parts = isCommand(i) === SUBSTITUTIONS && !/[\\\x60]/.test(raw[i]) && !w[i].includes(' $ ') && !/[<>]/.test(cmd)
+        const parts = isCommand(i) === SUBSTITUTIONS && !/[\\\x60]/.test(raw[i]) && !w[i].includes(' $ ') && !/[<>]/.test(cmd) && !REDEFINES_PRINT.test(cmd)
           ? substitutionsOf(raw[i]) : null;
         // each read as a ( ) group, so its $ is no filled word beside its command ($($e.Count) runs $e.Count alone)
         const groups = parts?.slice(1, -1).replace(/\$\(/g, '(').replace(/\x60([^\x60]*)\x60/g, '($1)');
@@ -4954,7 +4957,7 @@ const BLANK_QUOTED = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g;
 const DATA_TARGET = />>?[ \t]*[\w./-]+\.(?:txt|md|log|json|csv)(?=[ \t]|$)/g;
 function onlyWritesText(command) {
   const bare = command.replace(BLANK_QUOTED, '""');
-  return !/[;&|\n\r<\x60\\]/.test(bare) && !bare.replace(DATA_TARGET, ' ').includes('>');
+  return !/[;&|\n\r<\x60\\]/.test(bare) && !bare.replace(DATA_TARGET, ' ').includes('>') && !REDEFINES_PRINT.test(command);
 }
 function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   if (depth > 8) return FRESH_ENV('commands nested deeper than the guard reads');
