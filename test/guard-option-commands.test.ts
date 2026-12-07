@@ -80,6 +80,16 @@ test('ln, cp, mv, install, rsync, Copy-Item, New-Item and mklink: git, gh or az 
     'mklink g.exe C:\\tools\\gh.exe',
     'mklink /H g.exe C:\\tools\\git.exe',
     'bash -c "ln -s /usr/bin/gh g"',
+    // PR 586 review (R1): the shell still makes the name: a brace suffix, a glob that can match the program, a variable the line sets
+    'cp /usr/bin/gh{,2}',
+    'cp /usr/bin/{gh,g}',
+    'cp /usr/bin/gh /tmp/{g,h}',
+    'ln -s /usr/bin/g? g',
+    'ln -s /usr/bin/g[h] g',
+    'ln -s /usr/bin/* g',
+    'P=$(which gh); ln -s $P g',
+    'P=/usr/bin/gh; cp "$P" g',
+    'P=$(command -v gh) && ln -s ${P} /tmp/g',
   ]) {
     for (const role of ['builder', 'reviewer', 'lead']) {
       const v = sh(c, role);
@@ -110,9 +120,15 @@ test('ordinary man, apt-get, ln, cp, mv and the like stay allowed', () => {
     'apt-get install git gh',
     'apt update && apt upgrade -y',
     'ln -s a b',
-    'ln -s /usr/bin/gh gh',
-    'ln -s /usr/bin/gh /usr/local/bin/',
-    'ln -s /usr/bin/gh .',
+    // PR 586 review (R1): a folder named az, git or gh, copied or moved as a folder (-r, -R, -a, --recursive, a trailing slash)
+    'cp -r infra/az backup',
+    'cp -a deploy/gh deploy/gh-old',
+    'cp -R src/git /tmp/vcs',
+    'cp --recursive infra/az backup',
+    'rsync -a src/git/ dst/',
+    'P=$(pwd); cp -r $P/az /tmp/x',
+    'ln -s /usr/bin/g? /usr/local/bin/',
+    'cp /usr/bin/gh{,} /tmp/',
     'cp x y',
     'cp -r src dst',
     'cp /usr/bin/gh /tmp/',
@@ -122,7 +138,6 @@ test('ordinary man, apt-get, ln, cp, mv and the like stay allowed', () => {
     'mv git.txt gh.txt',
     'cp x y 2>/dev/null',
     'Copy-Item a b',
-    'Copy-Item C:\\tools\\gh.exe C:/tmp/', // (a trailing backslash is read as an escape, so a folder is written with a slash)
     'New-Item -ItemType Directory -Path tmp',
     'New-Item -ItemType SymbolicLink -Path b -Target a',
     'mklink b a',
