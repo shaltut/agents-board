@@ -250,7 +250,8 @@ async function signInRule(admin: Who, fn: string, args: Record<string, unknown>)
 // call them. The pipeline switch and the reminders keep their guard (any admin, as on Board and Backlog).
 // #4559: a project's state (enabled, disabled, archived) is Ahmed's alone too
 const OWNER_ONLY = new Set(['squad_set', 'role_text_set', 'role_text_import', 'project_role_set', 'github_watch_add', 'github_watch_remove', 'github_mute',
-  'project_state', 'project_auto_backup', 'project_wip_set', 'project_close_on_merge', 'host_health_set']);
+  'project_state', 'project_auto_backup', 'project_wip_set', 'project_close_on_merge', 'merge_green_set', 'host_health_set', 'supervisor_rule_set',
+  'role_set', 'role_drop']); // #6854: the role library
 // The Runners page (#4527) is for every admin to read (Q2978); managing the queue is Ahmed's and each project's lead's
 // (Q2982), and a lead is a session (cb job ...), never a signed-in admin. The SQL checks the same (cb._is_owner: exactly
 // ahmed on the dashboard; cb._is_lead); this refuses another admin before the database is asked.
@@ -492,6 +493,8 @@ export async function start() {
     startGithub(); // #1207: polls the repos `cb github` lists (none: nothing is called)
     // "why is this card not moving": the cards Ahmed pinged (cb.pings_due); one board sends them, like the pollers
     setInterval(() => { void sql`select cb.pings_due()`.catch((e) => console.error(`pings: ${e?.message}`)) }, 60_000).unref()
+    // #6411: a pinned job whose runner went away or dropped the recipe: its requester is told once
+    setInterval(() => { void sql`select cb.job_pins_due()`.catch((e) => console.error(`pins: ${e?.message}`)) }, 60_000).unref()
     // the digest runs after the stalls resolve: a freed card committed on this tick is in the same tick's digest
     setInterval(() => { void sql`select cb.stage_stalls_due()`.catch((e) => console.error(`stalls: ${e?.message}`)).then(() => sql`select cb.digests_due()`).catch((e) => console.error(`digest: ${e?.message}`)) }, 60_000).unref()
   });
