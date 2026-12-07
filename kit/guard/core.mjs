@@ -9049,6 +9049,38 @@ function judge(name, args, fed, depth, vars = new Map()) {
 const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
 // #6951: a quoted run as bash pairs it; one left open runs to the end (the closing quote optional), so no quote restarts a scan
 const DQ_OR_SQ = /'[^']*'?|"(?:\\[\s\S]|[^"\\])*"?/g;
+// #7015: the command a bash reading actually runs. Words outside quotes, and the kind of break between them (pipe,
+// semicolon, ampersand, newline, redirect, parenthesis), a run of one kind counted once. Ending a double quote at \"
+// can add a block only when this changes: a command the quotes were hiding, or a break that puts two words in one
+// segment or in two. One pass, and the result is a few words long when the rest is quoted noise
+function commandSkeleton(text) {
+  let quote = '', word = '', gap = 0, out = '';
+  const flush = () => { if (!word) return; out += String.fromCharCode(gap) + word; word = ''; gap = 0; };
+  const sep = (bit) => { flush(); gap |= bit; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\n') { quote = ''; sep(16); continue; }
+    if (quote) {
+      if (c === quote) quote = '';
+      else if (c === '\\' && quote === '"') i++;
+      continue;
+    }
+    if (c === '"' || c === "'") { flush(); quote = c; continue; }
+    // a literal quote is not a command character (\" outside a string is a quote mark, and a run of them is not a word)
+    if (c === '\\' && text[i + 1] !== undefined && text[i + 1] !== '\n') { const n = text[++i]; if (n !== '"' && n !== "'") word += n; continue; }
+    if (c === '|') { sep(2); continue; }
+    if (c === ';') { sep(4); continue; }
+    if (c === '&') { sep(8); continue; }
+    if (c === '>') { sep(text[i + 1] === '>' ? 128 : 32); if (text[i + 1] === '>') i++; continue; }
+    if (c === '<') { sep(64); continue; }
+    if (c === '(' || c === ')') { sep(c === '(' ? 256 : 512); continue; }
+    if (c === ' ' || c === '\t' || c === '\r') { flush(); continue; }
+    word += c;
+  }
+  flush();
+  if (gap) out += String.fromCharCode(gap);
+  return out;
+}
 function readings(text, shell, smart = shell === 'powershell') {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
   // #6919: PowerShell takes a smart quote for a plain one of its kind, to open and to close, so its line is also judged with
@@ -9058,8 +9090,10 @@ function readings(text, shell, smart = shell === 'powershell') {
   // Where the line is PowerShell or no shell is named, it is also judged with each \" spelled ", so every rule sees where the quote ends
   // (the backslash dropped, not replaced: a character glued to a name changes what the name is)
   // Only inside a double-quoted run as bash pairs it: a single-quoted one is stepped over whole (one pass, linear; PR 556 review)
+  // #7015: and only when that changes the command outside the quotes. A 200 KB run of \"|' is the same command either
+  // way (empty pipes); judging the copy again took the row from about a second to past twice its budget
   if (shell !== 'bash' && text.includes('\\"')) {
-    const ended = read.map((r) => r.replace(DQ_OR_SQ, (q) => (q[0] === '"' ? q.replaceAll('\\"', '"') : q))).filter((r, i) => r !== read[i]);
+    const ended = read.map((r) => r.replace(DQ_OR_SQ, (q) => (q[0] === '"' ? q.replaceAll('\\"', '"') : q))).filter((r, i) => r !== read[i] && commandSkeleton(r) !== commandSkeleton(read[i]));
     read.push(...ended);
   }
   if (shell === 'powershell' || !/\\\r?\n/.test(text)) return read;

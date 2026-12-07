@@ -2250,6 +2250,7 @@ test('long commands stay fast', () => {
     ['secrets, 200 KB of one word then .key, as a builder', asBuilder('cat ' + 'a'.repeat(200000) + '.key')],
     // #4914: the quote-aware cuts read the text once each, whatever the quotes do
     ['secrets, 200 KB of quoted pipes naming .env', asBuilder('ls .env ' + kb200('"a|b" '))],
+    // #7015: \" here only slides empty pipes, so the PowerShell reading must not judge the row a second time
     ['secrets, 200 KB of open quotes and escapes naming .env', asBuilder('ls .env ' + kb200('"\\"|\' '))],
     ['secrets, 200 KB of backtick escapes and quotes naming .env', asBuilder('ls .env ' + kb200('"`"|`;\' '))],
     // the fence (#4345): a fence path everywhere, with and without a writer, reads each test once
