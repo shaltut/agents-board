@@ -6462,39 +6462,31 @@ function later(w) {
 // the program the shell fills in (filledName: not a path ending in a literal name, not $x, in a list), where a program
 // stands (after & or . in PowerShell too)
 const filledCb = (w, i) => filledName(w[i]) && (i < FILLED_REACH ? isProgram(w, i) || /^[&.]$/.test(w[i - 1] ?? '') : true)
-  && (later(w)[0][i + 1] === 1 || (i < FILLED_REACH && cbFilled(w[i + 1] ?? '')));
-// R2: an alias carries a whole command (alias m='cb merge-green x --go'; m): the rest of each line after the word alias is
-// read again with its quotes and the alias's name= taken out. Lines do not overlap, so this stays linear
-const ALIAS_LINE = /\balias\b([^\n]*)/g;
-const aliasBodies = (command) => [...command.matchAll(ALIAS_LINE)].map((m) => m[1].replace(/['"]/g, ' ').replace(/(^|\s)[^\s=]+=/g, '$1'));
-// R2 round 2: an alias of cb itself (alias m=cb, Set-Alias m cb, New-Alias -Name m -Value cb.cmd) makes its name cb for the
-// whole command. Each alias line's words, quotes out: name=value (bash), or the first two words that are no option (PowerShell)
-const PS_ALIAS_LINE = /\b(?:set|new)-alias\b([^\n;|]*)/gi;
-function cbAliases(text) {
-  const names = new Set(CB_NAMES);
-  for (const m of text.matchAll(ALIAS_LINE)) {
-    for (const x of m[1].replace(/['"]/g, '').split(/[\s;|&]+/)) {
-      const eq = x.indexOf('=');
-      if (eq > 0 && CB_NAMES.has(cmdName(x.slice(eq + 1)))) names.add(x.slice(0, eq).toLowerCase());
-    }
-  }
-  for (const m of text.matchAll(PS_ALIAS_LINE)) {
-    const [name, value] = m[1].replace(/['"]/g, ' ').split(/\s+/).filter((x) => x && !x.startsWith('-'));
-    if (name && value && CB_NAMES.has(cmdName(value))) names.add(name.toLowerCase());
-  }
-  return names;
-}
+  && (later(w)[0][i + 1] === 1 || (i < FILLED_REACH && cbFilled(w[i + 1] ?? '') && !/^@[BG]$/.test(w[i + 1]))); // (not a mark put in below)
+// R2 (rounds 1-3): an alias can carry cb, or a whole cb merge-green command, in more shapes than the guard reads (alias m='env cb',
+// c\b, sal, nal, Set-Item alias:m, Set-Alias -Value (Get-Command cb).Source). Fail closed instead of reading them: a command that
+// makes an alias in any form and names cb anywhere (backslashes and quotes out) is a merge when it also names merge-green and
+// --go, either of them beside a word the shell fills in, or only such words. One linear pass of each pattern over the text.
+const ALIAS_MAKE = /\b(?:alias|set-alias|new-alias|sal|nal)\b|\balias:/i;
+const CB_WORD = /(?:^|[^\w.-])cb(?:\.(?:cmd|ps1|ts|mjs|js|exe|bat))?(?![\w-])/i;
+const aliasMerge = (text) => {
+  if (!ALIAS_MAKE.test(text)) return false;
+  const t = text.replace(/[\\\x22\x27\x60]/g, '');
+  const filled = /[$@{(%]/.test(t);
+  return CB_WORD.test(t) && (/merge-green/i.test(t) || filled) && (/--go\b/i.test(t) || filled);
+};
 function mergeGreenRun(command) {
   const text = String(command ?? '');
-  const names = /alias/i.test(text) ? cbAliases(text) : CB_NAMES;
-  for (const body of text.includes('alias') ? aliasBodies(text) : []) { const r = mergeGreenWords(body, names); if (r) return r; }
-  return mergeGreenWords(text, names);
+  if (aliasMerge(text)) return MERGE_GREEN;
+  return mergeGreenWords(text, CB_NAMES);
 }
 function mergeGreenWords(command, names) {
   // (a PowerShell escape inside a word is the word without it; R2: a ( that starts a word is a PowerShell grouping
   // expression the words split off as its own command: a filled word @G is left in its place, which is no program; round 2:
-  // a {} or {1} that xargs -I, find -exec or parallel fills in would read as a brace group: a filled word @B takes its place)
-  return scanCommands(command.replace(/\x60(?=\w)/g, '').replace(/(?<=[ \t])\(/g, '@G (').replace(/\{\d*\}/g, '@B'), names, (w, i) => {
+  // round 3: every brace outside a ${name} may be a placeholder xargs -I, find -exec or parallel fills in ({}, {x}, {1}), a
+  // brace expansion ({a,b}, {1..2}) or a group: a filled word @B stands beside it, so after merge-green it may be --go)
+  return scanCommands(command.replace(/\x60(?=\w)/g, '').replace(/(?<=[ \t])\(/g, '@G (')
+    .replace(/\$\{[^{}]*\}|[{}]/g, (m) => (m.length > 1 ? m : ` @B ${m} `)), names, (w, i) => {
     const [green, goes, filled] = later(w);
     // after Start-Process the subcommand is not placed (past FILLED_REACH words, fail closed, the same)
     const before = i < FILLED_REACH ? w.slice(0, i).map(cmdName) : null;

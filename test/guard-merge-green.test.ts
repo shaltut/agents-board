@@ -94,6 +94,23 @@ const MERGES = [
   'Set-Alias m cb; m merge-green x --go',
   'Set-Alias -Name m -Value cb.cmd; m merge-green x --go',
   'New-Alias m cb; m @a',
+  // R2 round 3 at 5d85eb70: any brace word (cb ignores words after the project); any way of making an alias that names cb
+  'cb merge-green 12 } --go',
+  'cb merge-green 12 { --go',
+  'cb merge-green 12 {x} --go',
+  'cb merge-green {a,b} --go',
+  'cb merge-green {1..2} --go',
+  'echo 12 | xargs -I{x} cb merge-green {x} --go',
+  "alias m='env cb'; m merge-green x --go",
+  "alias m='timeout 9 cb'; m merge-green x --go",
+  "alias m='command cb '; m merge-green x --go",
+  'alias m=c\\b; m merge-green x --go',
+  'sal m cb; m merge-green x --go',
+  'nal m cb; m merge-green x --go',
+  'Set-Alias -Value cb -Name m; m merge-green x --go',
+  'Set-Alias -Name m -Value (Get-Command cb).Source; m merge-green x --go',
+  'Set-Item alias:m cb; m merge-green x --go',
+  'New-Item -Path alias:m -Value cb; m merge-green x --go',
   'cd x; (cb merge-green x --go)', // a subshell is still read, now that a ( starting a word is a grouping
   'echo ok && ( cb merge-green x --go )',
 ];
