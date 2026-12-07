@@ -1,7 +1,7 @@
 // #6914: in a heredoc with a quoted delimiter the shell expands nothing, so a backtick there is no command substitution. A python
-// or node script read from such a heredoc was refused because a backtick pair in one of its strings was read as one: the card's
-// python script that only edits a markdown file (the fence), and R2's node script with a string naming git -c core.hooksPath. The
-// same text without the backticks passes on main. Now such a body is read with its backticks as blanks, only when the script can
+// script read from such a heredoc was refused because a backtick pair in one of its strings was read as one: the card's python
+// script that only edits a markdown file (the fence). The same text without the backticks passes on main. Now a python body is
+// read with its backticks as blanks (node stays as main reads it: the lead's N2 ruling on #6375), only when the script can
 // start no process: nothing in it (strings included) names an import, eval, a dunder, process, this, a [ and the like. Every other
 // rule reads it as before. Pure: every string is only asked of the guard, never run.
 import { test } from 'node:test';
@@ -18,17 +18,19 @@ const doc = (head: string, body: string, tail = '') => `${head}\n${body}\nEOF${t
 const CARD = doc("python - <<'EOF'", PY_BODY);
 const R2 = doc("node - <<'EOF'", NODE_BODY);
 
-test('#6914: the card\'s python heredoc and R2\'s node heredoc pass', () => {
-  const ok = [CARD, doc("python3 - <<'EOF'", PY_BODY), doc('python - <<"EOF"', PY_BODY), R2, doc("node <<'EOF'", NODE_BODY),
-    doc("node - <<'EOF'", `${NODE_BODY}\nconsole.log(s)`)];
+test('#6914: the card\'s python heredoc passes', () => {
+  const ok = [CARD, doc("python3 - <<'EOF'", PY_BODY), doc('python - <<"EOF"', PY_BODY)];
   const open: string[] = [];
   for (const shell of SHELLS) for (const role of WRITERS) for (const c of ok) { const r = ask(c, role, shell); if (!r.allow) open.push(`${role}/${shell}: ${JSON.stringify(c)}: ${r.reason}`); }
-  for (const shell of SHELLS) { const r = ask(R2, 'reviewer', shell); if (!r.allow) open.push(`reviewer/${shell}: R2: ${r.reason}`); }
   assert.deepEqual(open, [], 'these are refused');
 });
 
+// the lead's ruling (N2 on #6375): a node body is read as main reads it, whatever it holds. JS reaches Function by too many
+// spellings for a word list to hold, so R2's node heredoc stays refused
+const NODE_AS_MAIN = [R2, doc("node <<'EOF'", NODE_BODY), doc("node - <<'EOF'", `${NODE_BODY}\nconsole.log(s)`)];
+
 // each is the card's or R2's command with one change, and refused on main 65bc435f
-const REFUSED = [
+const REFUSED = [...NODE_AS_MAIN,
   doc("python - <<'EOF'", `import os\n${PY_BODY}`), doc("python - <<'EOF'", `${PY_BODY}\n__import__('os')`), doc("python - <<'EOF'", `${PY_BODY}\nexec(s)`),
   doc("python - <<'EOF'", `${PY_BODY}\neval(s)`), doc("python - <<'EOF'", `${PY_BODY}\ncompile(s, 'x', 'exec')`), doc("python - <<'EOF'", `${PY_BODY}\ngetattr(s, 'x')`),
   doc("python - <<'EOF'", `${PY_BODY}\nbreakpoint()`), doc("python - <<'EOF'", `${PY_BODY}\nｅｘｅｃ(s)`),
