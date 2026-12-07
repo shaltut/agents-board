@@ -51,11 +51,19 @@ export function nextRead(e: any, failed: number, random: () => number = Math.ran
   return e?.code === 'CB_NOT_RUN' && e.retryAfter > 0 ? afterRefusal(e.retryAfter, random) : 1000 * 2 ** failed;
 }
 
-/** #6713: how long a delivery receipt's mark retry waits after a failure, and whether the board only said it is busy.
- *  A 429 that said when (Retry-After): then, plus the spread of afterRefusal; anything else 500 ms. Never past leftMs. */
-export function receiptPause(e: any, leftMs: number, random: () => number = Math.random): { ms: number; busy: boolean } {
-  const busy = e?.code === 'CB_NOT_RUN' && e.retryAfter > 0;
-  return { ms: Math.max(0, Math.min(busy ? afterRefusal(e.retryAfter, random) : 500, leftMs)), busy };
+/** #6713: the board's "come back at" for a delivery receipt's marks, kept across flushes. A 429 that said when (Retry-After)
+ *  closes the gate until then plus the spread of afterRefusal; every wakeup asks left() before its first call to the board, so
+ *  a timer that fires sooner (check's 2 s retry) makes no call. close() is false for any other error. */
+export function busyGate(now: () => number = Date.now, random: () => number = Math.random) {
+  let until = 0;
+  return {
+    close(e: any): boolean {
+      if (e?.code !== 'CB_NOT_RUN' || !(e.retryAfter > 0)) return false;
+      until = Math.max(until, now() + afterRefusal(e.retryAfter, random));
+      return true;
+    },
+    left: () => Math.max(0, until - now()),
+  };
 }
 
 /** #6669: the log line for a check the worker API refused for load (a 429): the board is busy, which is not a failure of the
