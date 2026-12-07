@@ -34,6 +34,40 @@ function cb(args: string[], env: Record<string, string> = {}) {
   return runCb(args, { CB_ACTOR: 'W1@test', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W1@test', 'test'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 
+test('#6643: verdict help names the kinds, who records each, the full sha and that a stale one never counts', () => {
+  const v = help('verdict')!;
+  assert.match(v, /cb verdict NO-GO\|PASS\|FAIL\|LEAD\|WORDS <pr> --sha <full sha> \[-t <card>\] \[--repo <owner\/name>\]/);
+  assert.match(v, /LEAD \(#6738\): the project's lead seat or an architect seat, never the PR's builder; it names its card/);
+  assert.match(v, /FAIL: the same seats; it cancels every PASS at the same sha/);
+  assert.match(v, /cb verdict withdraw <id>/);
+  assert.match(v, /NO-GO: a reviewer seat; it cancels every GO at the same sha/);
+  assert.match(v, /withdraw: the one who recorded it, or Ahmed/);
+  assert.match(v, /GO: a reviewer seat that did not build it/);
+  assert.match(v, /PASS: a qa seat/);
+  assert.match(v, /WORDS: the project's words seat/);
+  assert.match(v, /never counted/);
+  assert.match(help('verdicts')!, /counted/);
+  assert.match(help('json')!, /verdict +\{id, kind, repo, pr, sha/);
+});
+
+test('#6670: verdict help says only what the SQL enforces: GO names its card, the card links that PR, past holders count', () => {
+  const v = help('verdict')!;
+  assert.match(v, /cb verdict GO <pr> --sha <full sha> -t <card>/);
+  assert.match(v, /GO names its card \(-t\)/);
+  assert.match(v, /anyone who held a card linked to that PR, now or before/);
+  assert.match(v, /-t: a card of your seat's project that links that PR or no PR/);
+  assert.doesNotMatch(v, /A seat records only on its own project's cards/);
+});
+
+test('#6714: verdict help names the builder rule\'s exceptions; the cb verdict usage line names -t for GO', () => {
+  const v = help('verdict')!;
+  assert.match(v, /a card that was a review card from the start/);
+  assert.match(v, /a part's holder at build/);
+  assert.match(v, /any spelling of the PR link/);
+  const src = readFileSync('cli/verdict.ts', 'utf8');
+  assert.match(src, /usage: cb verdict GO\|LEAD <pr> --sha <full sha> -t <card>/);
+});
+
 test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve', () => {
   assert.match(help('squad'), /Mac[^.]*12[^.]*all projects/);
   assert.match(help('supervise'), /12 on the Mac[^.]*all projects/);
@@ -271,6 +305,17 @@ test('cb relay needs only a pane; another agent is refused by name; claude needs
   assert.match(cb(['relay', '--agent', 'codex'], { HERDR_PANE_ID: P, CB_MCP_GATE_OK: '' }).err, /agent "codex" cannot start a seat with MCP off/);
   assert.match(cb(['relay', '--agent', 'nope'], { HERDR_PANE_ID: P }).err, /unknown agent "nope"/);
   assert.match(cb(['relay'], { HERDR_PANE_ID: P }).err, /no session inbox here/);
+});
+
+test('#6212: cb relay with the env holding a seat name says the env is the cause and how to fix it', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('iris')`;
+  await sql`select cb.iam('test', ${P}, 'W1@test', 'iris')`;
+  const e = cb(['relay'], { HERDR_PANE_ID: P, CB_AGENT: 'BLEAD@dev-vps' }).err;
+  assert.match(e, /unknown agent "BLEAD@dev-vps": CB_AGENT holds a seat name \(it has an @\), not an agent kind \(claude, codex/);
+  assert.match(e, /unset CB_AGENT in that seat's shell, or run cb relay --agent <kind>/);
+  assert.match(cb(['relay', '--agent', 'BLEAD@dev-vps'], { HERDR_PANE_ID: P }).err, /unknown agent "BLEAD@dev-vps": --agent holds a seat name/);
+  assert.match(cb(['relay', '--agent', 'nope'], { HERDR_PANE_ID: P }).err, /unknown agent "nope": --agent names no agent kind the board knows/);
 });
 
 test('errors say what to run instead', async () => {
@@ -536,4 +581,12 @@ test('#660 batch 2: iam help tells a seat to refresh its recorded folder after c
   const page = cb(['help', 'iam']).out;
   assert.match(page, /records the current working folder/);
   assert.match(page, /After changing worktrees, run cb iam <name> again from inside the new worktree/);
+});
+
+test('#6848: help documents subtasks: --parent on add and edit, the show lines, and the Subtasks rules', () => {
+  assert.match(help('add'), /--parent <id>\|none/);
+  assert.match(help('add'), /filed under the one card you hold/);
+  assert.match(help('edit'), /--parent <id>\|none/);
+  assert.match(help('show'), /its subtasks \(n of m finished/);
+  assert.match(help('work'), /Subtasks  Work that comes out of a card is its subtask/);
 });

@@ -96,6 +96,12 @@ const recipes = {
   // through an intermediary that is not libuv (as the pnpm shim, git.exe, docker.exe are): its child outlives it
   wrapped: { steps: [WIN ? ['cmd.exe', '/c', 'node', 'slow.mjs'] : ['sh', '-c', 'node slow.mjs']], timeout: 60 },
   zero: { steps: [node('-e', "console.log('ℹ pass 0'); console.log('ℹ fail 0')")], timeout: 60 },
+  // #6697: vitest that skipped every test (no DATABASE_URL), vitest with passWithNoTests that found no file, and a recipe that may
+  allskip: { steps: [node('-e', "console.log(' Test Files  1 skipped (1)'); console.log('      Tests  3 skipped (3)')")], timeout: 60 },
+  nofile: { steps: [node('-e', "console.log('No test files found, exiting with code 0')")], timeout: 60 },
+  nofile1: { steps: [node('-e', "console.log('No test files found, exiting with code 1'); process.exit(1)")], timeout: 60 },
+  mayskip: { steps: [node('-e', "console.log('      Tests  3 skipped (3)')")], timeout: 60, passIfNothingRan: true },
+  mixed: { steps: [node('-e', "console.log('      Tests  5 passed (5)'); console.log('No test files found, exiting with code 0')")], timeout: 60 },
   // #4922: the teardown says the test database was lost; printing it is all a recipe has to do
   lost: { steps: [node('fail.mjs')], timeout: 60, finally: [node('-e', "console.log('database lost: the test Postgres crashed (made up)')")] },
   // #4417: counts with nothing failing, then a non-zero exit (lefthook's program-script-tests: 542 passed, 0 failed, exit 1)
@@ -107,6 +113,8 @@ const recipes = {
   junkref: { steps: [node('junk.mjs')], timeout: 60 },
   leavepg: { steps: [node('leavepg.mjs')], timeout: 180 },
   headless: { steps: [node('-e', "require('fs').writeFileSync('.git/HEAD', '')")], timeout: 60 },
+  // #6652: which PR, main-move and GitHub-merge-ref files the tree a PR job ran on holds
+  tree: { steps: [node('-e', "console.log('tree=' + require('fs').readdirSync('.').filter((f) => /^(pr|mainmove|ghmerge)\\d/.test(f)).sort().join(','))")], timeout: 60 },
 };
 const project = (gitUrl: string, rs: object) => ({ git: gitUrl, base: join(TMP, 'r'), lockfile: 'lock.txt', install: node('-e', "console.log('installed')"), installTimeout: 60, recipes: rs });
 const CFG = join(TMP, 'runner.json');
@@ -162,7 +170,8 @@ let runner = startRunner();
 await up(runner);
 
 const add = async (recipe: string, sha = MAIN, params: object = {}) =>
-  Number((await session`select cb.job_add('demo', ${recipe}, ${sha}, ${session.json(params as any)}, null, 'B1@mac') as r`)[0]!.r.id);
+  // #6802: fresh, so each add is a run of its own (the board would return a pass at the same sha from an earlier test)
+  Number((await session`select cb.job_add('demo', ${recipe}, ${sha}, ${session.json(params as any)}, null, 'B1@mac', fresh => true) as r`)[0]!.r.id);
 const get = async (id: number) => (await sql`select cb.job_get(${id}) as j`)[0]!.j;
 const ended = (id: number, ms = 60_000) => until(`job #${id} to end`, async () => {
   const j = await get(id);
@@ -229,6 +238,131 @@ test('a sha nobody pushed, or only on a pull-request ref, is refused', async () 
   const j = await ended(await add('ok', GONE));
   assert.equal(j.state, 'error');
   assert.equal(j.summary, 'error: not on a branch of origin');
+});
+
+// #6388 part 2, #6652: cb run --pr <N> runs the PR head merged on the current origin main, built by the runner (GitHub's
+// refs/pull/<n>/merge is never read: it may sit on a main long gone). The head must be on a branch of origin
+const addPr = async (pr: number, sha: string | null = null, recipe = 'ok') =>
+  Number((await session`select cb.job_add('demo', ${recipe}, ${sha}, '{}'::jsonb, null, 'B1@mac', null, null, ${pr}::int) as r`)[0]!.r.id);
+const originMain = () => { git('fetch', '-q', 'origin'); return git('rev-parse', 'origin/main'); };
+// a pull request as GitHub keeps it: the head at refs/pull/<n>/head (and on a branch of this repo unless it is a fork's), grown from
+// origin main; and a merge ref GitHub made of it then, which holds a file of its own so a run on it shows
+const prHead = (pr: number, headBranch: string | null, files: Record<string, string> = { [`pr${pr}.txt`]: 'x\n' }) => {
+  originMain();
+  git('checkout', '-q', '-B', `pr${pr}-head`, 'origin/main');
+  const head = commit(`pr ${pr} head`, files);
+  if (headBranch) git('push', '-q', '-f', 'origin', `HEAD:refs/heads/${headBranch}`); // a PR of this repo; a fork's head is on no branch here
+  git('push', '-q', '-f', 'origin', `HEAD:refs/pull/${pr}/head`);
+  git('checkout', '-q', '-B', `pr${pr}-merge`, 'origin/main');
+  git('merge', '-q', '--no-ff', '-m', `merge ${pr}`, `pr${pr}-head`);
+  commit(`github's merge ${pr}`, { [`ghmerge${pr}.txt`]: 'x\n' });
+  git('push', '-q', '-f', 'origin', `HEAD:refs/pull/${pr}/merge`);
+  git('checkout', '-q', 'main');
+  return head;
+};
+// origin main moves on (from a side branch: local main is left as it is)
+const advanceMain = (files: Record<string, string>) => {
+  originMain();
+  git('checkout', '-q', '-B', 'main-mover', 'origin/main');
+  const tip = commit('main moves', files);
+  git('push', '-q', 'origin', 'HEAD:refs/heads/main');
+  git('checkout', '-q', 'main');
+  return tip;
+};
+// the merge's parents, read in a slot clone that holds it
+const parentsOf = (sha: string) => {
+  for (const s of [1, 2, 3]) {
+    try { return execFileSync('git', ['-C', join(TMP, 'r', `demo-${s}`), 'rev-list', '--parents', '-n', '1', sha], { env: gitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim().split(' ').slice(1); } catch {}
+  }
+  return null;
+};
+const PR_LINE = /^PR #(\d+) merge ([0-9a-f]{40}) = base ([0-9a-f]{40}) \+ head ([0-9a-f]{40}) \(the head merged on origin\/main by the runner\)\. /;
+
+test('a PR job runs its head merged on the current origin main, never GitHub\'s merge ref; result, log and row name base, head and merge (#6652)', async () => {
+  const head = prHead(7, 'pr7');
+  const tip = advanceMain({ 'mainmove7.txt': 'x\n' }); // GitHub's merge ref is now on an old main
+  const id = await addPr(7, null, 'tree');
+  const j = await ended(id);
+  assert.equal(j.state, 'passed', j.summary);
+  const m = PR_LINE.exec(j.summary);
+  assert.ok(m, j.summary);
+  assert.deepEqual([m[1], m[3], m[4]], ['7', tip, head]);
+  const merge = m[2]!;
+  assert.deepEqual(parentsOf(merge), [tip, head], 'the merge is of the current main and the head');
+  const tree = /^tree=(.*)$/m.exec(logOf(id))?.[1] ?? '';
+  assert.match(tree, /\bmainmove7\.txt\b/, 'main\'s newest commit is in the tree');
+  assert.match(tree, /\bpr7\.txt\b/, 'the head is in the tree');
+  assert.doesNotMatch(tree, /ghmerge7/, 'GitHub\'s merge ref is not what ran');
+  assert.match(logOf(id), new RegExp(`^runner: PR #7: head ${head}, origin/main ${tip}, merge ${merge}$`, 'm'));
+  const row = (await sql`select merge_base, merge_head from cb.jobs where id = ${id}`)[0]!;
+  assert.deepEqual({ ...row }, { merge_base: tip, merge_head: head });
+  // a moved PR: the next job merges the new head
+  git('checkout', '-q', `pr7-head`);
+  const head2 = commit('pr 7 moved', { 'pr7b.txt': 'y\n' });
+  git('push', '-q', 'origin', 'HEAD:refs/heads/pr7', `HEAD:refs/pull/7/head`);
+  git('checkout', '-q', 'main');
+  const k = await ended(await addPr(7));
+  assert.equal(k.state, 'passed', k.summary);
+  const n = PR_LINE.exec(k.summary);
+  assert.deepEqual([n?.[3], n?.[4]], [tip, head2], k.summary);
+});
+
+test('a PR that conflicts with the current origin main ends in words naming the PR and the files, runs nothing, and the slot runs on (#6652)', async () => {
+  prHead(11, 'pr11', { 'clash11.txt': 'from the pr\n', 'pr11.txt': 'x\n' });
+  const tip = advanceMain({ 'clash11.txt': 'from main\n' });
+  const id = await addPr(11, null, 'tree');
+  const j = await ended(id);
+  assert.equal(j.state, 'error', j.summary);
+  assert.equal(j.exit_code, null);
+  assert.equal(j.summary, `error: merge conflict: PR #11 does not merge onto main ${tip.slice(0, 12)} (clash11.txt): rebase it on main`);
+  assert.doesNotMatch(logOf(id), /^tree=/m, 'the recipe did not run');
+  const row = (await sql`select merge_base, merge_head from cb.jobs where id = ${id}`)[0]!;
+  assert.equal(row.merge_base, null, 'no merge was built, so none is recorded');
+  // both slots still take jobs (a conflicted merge left behind would fail the next checkout)
+  for (let i = 0; i < 3; i++) assert.equal((await ended(await add('ok'))).state, 'passed');
+});
+
+test('a PR whose head is on no branch of origin (a fork) is refused, and one with no head on origin says so (#6388)', async () => {
+  prHead(8, null);
+  const f = await ended(await addPr(8));
+  assert.equal(f.state, 'error');
+  assert.match(f.summary, /^error: PR #8 is not from a branch of this repo/);
+  const n = await ended(await addPr(9));
+  assert.equal(n.state, 'error');
+  assert.match(n.summary, /^error: PR #9 has no head on origin/);
+});
+// round 2 (PR 428 review): "on a branch of origin" is refs/remotes/origin/ alone; a ref an earlier job's code planted under another
+// remote's name in the slot clone (git fetch --prune cleans origin only) must not count, on the sha path or the PR path
+const plant = (sha: string) => {
+  let n = 0;
+  for (const s of [1, 2, 3]) {
+    const dir = join(TMP, 'r', `demo-${s}`);
+    try { execFileSync('git', ['-C', dir, 'cat-file', '-e', `${sha}^{commit}`], { env: gitEnv, stdio: 'ignore' }); } catch { continue; }
+    execFileSync('git', ['-C', dir, 'update-ref', 'refs/remotes/x/y', sha], { env: gitEnv });
+    n++;
+  }
+  return n;
+};
+test('a ref planted under another remote name does not put a commit on a branch of origin (#6388)', async () => {
+  git('checkout', '-q', '-b', 'planted-ref', 'main');
+  const P = commit('planted', { 'plant.txt': 'x\n' });
+  git('push', '-q', 'origin', 'planted-ref');
+  git('checkout', '-q', 'main');
+  assert.equal((await ended(await add('ok', P))).state, 'passed'); // the slot clone now holds the commit
+  git('push', '-q', 'origin', '--delete', 'planted-ref');
+  assert.ok(plant(P) > 0, 'the commit is in a slot clone to plant a ref at');
+  const j = await ended(await add('ok', P));
+  assert.equal(j.state, 'error');
+  assert.equal(j.summary, 'error: not on a branch of origin');
+});
+
+test('a ref planted under another remote name does not make a PR head one of this repo (#6388)', async () => {
+  const head = prHead(10, null);
+  assert.match((await ended(await addPr(10))).summary, /^error: PR #10 is not from a branch of this repo/);
+  assert.ok(plant(head) > 0, 'the PR head is in a slot clone to plant a ref at');
+  const j = await ended(await addPr(10));
+  assert.equal(j.state, 'error');
+  assert.match(j.summary, /^error: PR #10 is not from a branch of this repo/);
 });
 
 test('a job over its timeout is killed', async () => {
@@ -316,7 +450,63 @@ test('the pid record holds only live roots and goes with the job', async () => {
   assert.deepEqual(records(), []);
 });
 
-test('#5230 review: signal shutdown waits for its owned job and never reaps its aborted records', async () => {
+test('#6233: a first signal drains: the running job finishes and passes, nothing new is claimed, then the runner exits 0', async () => {
+  const action = join(TMP, 'drain-action'), trace = join(TMP, 'drain-trace');
+  runner.child.kill('SIGKILL'); await runner.exited;
+  runner = startRunner(CFG, HOME, NAME, {
+    NODE_OPTIONS: `--import ${pathToFileURL(join(process.cwd(), 'test/fixtures/runner-signal.mjs')).href}`,
+    CB_TEST_RUNNER_SIGNAL_ACTION: action, CB_TEST_RUNNER_SIGNAL_TRACE: trace,
+  });
+  try {
+    await up(runner);
+    const id = await add('multi');
+    await pidOf(id);
+    writeFileSync(trace, '');
+    writeFileSync(action, 'SIGTERM');
+    await until('the runner to say it drains', () => /SIGTERM: draining: no new jobs; 1 running job/.test(runner.out) || undefined, 20_000);
+    const later = await add('ok'); // queued while draining: a claim would start it
+    await sleep(1_500);
+    assert.equal(runner.child.exitCode, null, 'the runner waits for the running job');
+    assert.equal((await get(id)).state, 'running', 'the running job was not cut');
+    assert.equal((await get(later)).state, 'queued', 'nothing new is claimed while draining');
+    writeFileSync(STOP, '');
+    assert.equal(await runner.exited, 0);
+    const done = await get(id);
+    assert.equal(done.state, 'passed', done.summary);
+    assert.equal(readFileSync(trace, 'utf8'), '', 'no process tree was stopped');
+    assert.doesNotMatch(runner.out, /cancelled/);
+    await session`select cb.job_cancel(${later}, 'B1@mac')`;
+  } finally {
+    rmSync(STOP, { force: true });
+    if (runner.child.exitCode === null && runner.child.signalCode === null) runner.child.kill('SIGKILL');
+    await runner.exited;
+    runner = startRunner(); await up(runner);
+  }
+});
+
+test('#6233: the drain file drains as a signal does, once', async () => {
+  runner.child.kill('SIGKILL'); await runner.exited;
+  runner = startRunner(); await up(runner);
+  try {
+    const id = await add('multi');
+    await pidOf(id);
+    writeFileSync(join(HOME, 'drain'), '');
+    await until('the runner to say it drains', () => /drain requested: draining: no new jobs; 1 running job/.test(runner.out) || undefined, 20_000);
+    await sleep(3_000);
+    assert.equal(runner.out.split('drain requested').length - 1, 1, 'said once, though the file stays until the exit');
+    assert.equal((await get(id)).state, 'running');
+    writeFileSync(STOP, '');
+    assert.equal(await runner.exited, 0);
+    assert.equal((await get(id)).state, 'passed');
+  } finally {
+    rmSync(STOP, { force: true });
+    if (runner.child.exitCode === null && runner.child.signalCode === null) runner.child.kill('SIGKILL');
+    await runner.exited;
+    runner = startRunner(); await up(runner);
+  }
+});
+
+test('#5230 review: a second signal stops the owned job, waits for it and never reaps its aborted records', async () => {
   const action = join(TMP, 'signal-action'), trace = join(TMP, 'signal-trace');
   runner.child.kill('SIGKILL'); await runner.exited;
   runner = startRunner(CFG, HOME, NAME, {
@@ -328,6 +518,8 @@ test('#5230 review: signal shutdown waits for its owned job and never reaps its 
     const id = await add('multi');
     await pidOf(id);
     writeFileSync(trace, '');
+    writeFileSync(action, 'SIGTERM');
+    await until('the runner to drain', () => /draining/.test(runner.out) || undefined, 20_000);
     writeFileSync(action, 'SIGTERM');
     await runner.exited;
     assert.equal(readFileSync(trace, 'utf8'), 'owned-stop\n', 'only the owned job ends its tree; no orphan reap runs');
@@ -341,9 +533,12 @@ test('#5230 review: signal shutdown waits for its owned job and never reaps its 
 });
 
 test('bad parameters end the job before any git work', async () => {
-  const id = await add('pick', MAIN, { files: ['ok.mjs', 'fail.mjs'] });
+  // #6208: job_add now refuses a value the published pattern rejects, naming it (the runner's own check is for a row written around it)
+  await assert.rejects(add('pick', MAIN, { files: ['ok.mjs', 'fail.mjs'] }), /takes these parameters \(files: fail\.mjs does not match \^ok\\\.mjs\$\)/);
+  const id = await raw('demo', 'pick', MAIN, { files: ['ok.mjs', 'fail.mjs'] });
+  await poke();
   const j = await ended(id);
-  assert.equal(j.summary, 'error: bad parameter files: fail.mjs');
+  assert.equal(j.summary, 'error: bad parameter files: fail.mjs does not match ^ok\\.mjs$');
   assert.doesNotMatch(logOf(id), /git/);
 });
 
@@ -384,7 +579,26 @@ test('a row written around job_add is refused', async () => {
 test('zero tests is not a pass', async () => {
   const j = await ended(await add('zero'));
   assert.equal(j.state, 'failed');
-  assert.match(j.summary, /^no tests ran/);
+  assert.equal(j.summary, 'nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.');
+});
+
+test('every test skipped, or no test file found, is not a pass; a recipe may say it is (#6697)', async () => {
+  const all = await ended(await add('allskip'));
+  assert.equal(all.state, 'failed');
+  assert.equal(all.exit_code, 0);
+  assert.equal(all.summary, 'nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?). 0 passed, 0 failed, 3 skipped.');
+  const none = await ended(await add('nofile'));
+  assert.equal(none.state, 'failed');
+  assert.match(none.summary, /^nothing ran: no test file was found \(check the file names and the recipe's folder\)\. No test files found/);
+  const none1 = await ended(await add('nofile1'));
+  assert.equal(none1.state, 'failed');
+  assert.match(none1.summary, /^nothing ran: no test file was found/, 'a non-zero exit with no file found says so too');
+  const may = await ended(await add('mayskip'));
+  assert.equal(may.state, 'passed', may.summary);
+  assert.equal(may.summary, '0 passed, 0 failed, 3 skipped.');
+  const mixed = await ended(await add('mixed'));
+  assert.equal(mixed.state, 'passed', 'one package ran tests, another found no file: a pass');
+  assert.equal(mixed.summary, '5 passed, 0 failed, 0 skipped.');
 });
 
 test('an unreachable origin is an error, not a hang', async () => {
@@ -568,11 +782,15 @@ test('hooks, config and git locks a job plants in the slot clone never run or st
   ].join('\n');
   git('checkout', '-q', '-b', 'plant', 'main');
   const P = commit('plant', { 'plant.mjs': plant, 'x.txt': 'a\n' });
-  const Q = commit('next', { 'x.txt': 'b\n' }); // checking it out rewrites x.txt: the filter would run
   git('push', '-q', 'origin', 'plant');
   git('checkout', '-q', 'main');
   const jp = await ended(await add('plant', P));
   assert.equal(jp.state, 'passed', jp.summary);
+  // pushed after the first job: a job at a commit its branch has moved past is superseded (#6430) and would not run
+  git('checkout', '-q', 'plant');
+  const Q = commit('next', { 'x.txt': 'b\n' }); // checking it out rewrites x.txt: the filter would run
+  git('push', '-q', 'origin', 'plant');
+  git('checkout', '-q', 'main');
   const jq = await ended(await add('ok', Q));
   assert.equal(jq.state, 'passed', jq.summary);
   assert.equal(existsSync(hookMark), false, 'the planted hook ran');
@@ -898,4 +1116,38 @@ test('a slot reset drops each package\'s node_modules/.cache, keeps the install'
   assert.equal((await direct('caches', ORIGIN, 900032, C))?.state, 'passed');
   assert.ok(!existsSync(join(slot, 'node_modules', '.cache')), 'the root cache is gone');
   assert.doesNotMatch(dlog(900032), /^installed$/m, 'no reinstall');
+});
+
+// #6862: the slot's git clean -ffdx removed turbo's cache (.turbo/cache at the root, .turbo/ beside each package), so every job
+// of a turbo project rebuilt everything ("Cached: 0 cached"). The slot reset keeps every .turbo folder; other untracked files still go.
+test('a slot reset keeps turbo\'s .turbo cache folders and still removes other untracked files', async () => {
+  git('checkout', '-q', '-b', 'turbo-cache', 'main');
+  mkdirSync(join(WORK, 'pkg', 'a'), { recursive: true });
+  const C = commit('turbo', { 'package.json': '{"name":"root"}\n', 'pkg/a/package.json': '{"name":"a"}\n' });
+  git('push', '-q', 'origin', 'turbo-cache');
+  git('checkout', '-q', 'main');
+  assert.equal((await direct('turbo-cache', ORIGIN, 900040, C))?.state, 'passed');
+  const slot = join(TMP, 'direct', 'turbo-cache-1');
+  const plant = (rel: string) => { mkdirSync(join(slot, rel, '..'), { recursive: true }); writeFileSync(join(slot, rel), '1'); };
+  for (const f of ['.turbo/cache/abc.tar.zst', 'pkg/a/.turbo/turbo-build.log', 'stray.txt', 'pkg/a/dist/out.js']) plant(f);
+  assert.equal((await direct('turbo-cache', ORIGIN, 900041, C))?.state, 'passed');
+  assert.ok(existsSync(join(slot, '.turbo', 'cache', 'abc.tar.zst')), 'the root turbo cache stays');
+  assert.ok(existsSync(join(slot, 'pkg', 'a', '.turbo', 'turbo-build.log')), 'a package\'s .turbo stays');
+  assert.ok(!existsSync(join(slot, 'stray.txt')) && !existsSync(join(slot, 'pkg', 'a', 'dist')), 'other untracked files and build output are cleaned');
+});
+
+// #6438, #6652: --fresh failed a PR job whose GitHub merge ref was stale. A localmerge runner builds every PR job on the main it just
+// fetched, so nothing is stale: --fresh is taken and changes nothing, and no STALE BASE line is written
+const addPrFresh = async (pr: number) =>
+  Number((await session`select cb.job_add('demo', 'ok', null, '{}'::jsonb, null, 'B1@mac', null, null, ${pr}::int, true) as r`)[0]!.r.id);
+test('--fresh on a PR whose GitHub merge ref is on an old main runs on the current main and passes: a no-op on a localmerge runner (#6652)', async () => {
+  const head = prHead(33, 'pr33');
+  const tip = advanceMain({ 'mainmove33.txt': 'x\n' }); // GitHub's merge ref of PR 33 is now stale
+  const id = await addPrFresh(33);
+  const j = await ended(id);
+  assert.equal(j.state, 'passed', j.summary);
+  const m = PR_LINE.exec(j.summary);
+  assert.deepEqual([m?.[3], m?.[4]], [tip, head], j.summary);
+  assert.doesNotMatch(j.summary, /STALE BASE|stale merge ref/);
+  assert.equal((await sql`select fresh from cb.jobs where id = ${id}`)[0]!.fresh, true);
 });

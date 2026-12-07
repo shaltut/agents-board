@@ -34,6 +34,8 @@ export function formatPassReport(pr: any, opts: { indent?: string; heading?: str
 export function cardBlock(c: any, head = true): string {
   const ind = (s: string) => s.split('\n').map((l) => `    ${l}`).join('\n');
   return [head && `#${c.id} [${c.status}] ${c.title}`, `  stage: ${c.stage_words}`,
+    c.parent && `  subtask of #${c.parent.id} [${c.parent.status}] ${flat(c.parent.title)}; its page: cb page show ${c.parent.id}`,
+    c.kids?.length && `  subtasks: ${c.kids.filter((k: any) => k.status === 'done' || k.status === 'cancelled').length} of ${c.kids.length} finished: ${c.kids.map((k: any) => `#${k.id} [${k.status}]`).join(', ')}`,
     c.part && `  your part: ${c.part.repo}`, c.parts && `  parts: ${c.parts}`, `  finish with: ${c.finish}`,
     c.page && `  page (v${c.page.version}${c.page.approved ? ', approved' : ''}):\n${ind(c.page.body)}`,
     c.pass_report && formatPassReport(c.pass_report, { indent: '  ', heading: 'pass report' }),

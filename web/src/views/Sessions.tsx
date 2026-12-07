@@ -4,17 +4,20 @@ import { toast } from 'sonner'
 import { ArrowLeft } from 'lucide-react'
 import { get, qs, rpc, useDigest, useProjects, useQuestions, useTasks, type CbEvent, type Task } from '@/lib/api'
 import { ago, splitActor, STATUS } from '@/lib/format'
-import { go, type Route } from '@/lib/route'
+import { go, href, isOwner, type Route } from '@/lib/route'
 import { liveRows } from '@/lib/projects'
+import { relayWords } from '@/lib/relay'
 import { cn } from '@/lib/utils'
 import { ActorChip, Priority, ProjectChip, StatusDot, TaskId } from '@/components/Chips'
 import { Timeline } from '@/components/Timeline'
+import { useWho } from '@/components/Account'
 import { Md } from '@/components/Md'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 
 export interface SessionRow {
   actor: string; project: string | null; machine: string | null; pane: string | null; last_seen: string | null; live: boolean
+  relay_down?: string | null // #6798: why its relay is not there (refused: ..., or the words it left with)
   lead?: boolean // leads its project (by role, #3746, #3771)
   doing: { id: number; title: string; priority: Task['priority']; status: Task['status'] }[]
   queued: number; done_24h: number; open_questions: number
@@ -24,6 +27,28 @@ export interface SessionRow {
 // last_seen moves every time the session's relay checks in, so poll to keep the live dots honest.
 export const useSessions = (project?: string) =>
   useQuery({ queryKey: ['sessions', project], queryFn: () => get<SessionRow[]>(`/api/sessions${qs({ project })}`), refetchInterval: 30_000 })
+
+/** #6867: each machine's latest health reading (cb hosts). */
+interface HostRow {
+  machine: string; state: 'ok' | 'warn' | 'critical'; stale: boolean; at: string | null
+  reading: { mem_free_pct?: number; cpu_busy_pct?: number | null; disks?: { label: string; free_pct?: number; free_gb?: number }[] }
+}
+const useHosts = () => useQuery({ queryKey: ['hosts'], queryFn: () => get<HostRow[]>('/api/hosts'), refetchInterval: 60_000 })
+
+/** One machine as cb sessions prints it: memory, the fullest disk, CPU, and the board's state. */
+function HostChip({ h }: { h: HostRow }) {
+  const r = h.reading ?? {}
+  const low = (Array.isArray(r.disks) ? r.disks : []).filter((d) => typeof d.free_pct === 'number').sort((a, b) => a.free_pct! - b.free_pct!)[0]
+  const parts = [typeof r.mem_free_pct === 'number' && `mem ${r.mem_free_pct}% free`, low && `disk ${low.free_pct}% free (${low.label})`,
+    typeof r.cpu_busy_pct === 'number' && `cpu ${r.cpu_busy_pct}% busy`].filter(Boolean)
+  return (
+    <span className={cn('rounded-md border px-2.5 py-1 text-xs', h.stale ? 'text-muted-foreground'
+      : h.state === 'critical' ? 'border-destructive text-destructive' : h.state === 'warn' ? 'text-lamp' : 'text-muted-foreground')}>
+      <span className="font-medium">{h.machine}</span> {parts.join(' · ')} · {h.state === 'ok' ? 'ok' : h.state.toUpperCase()}
+      {h.stale && <> · {h.at ? `no reading since ${ago(h.at)}` : 'no reading yet'}</>}
+    </span>
+  )
+}
 
 /** The names that lead their project (sessions_overview's lead, by role: #3746, #3779), for actorLabel. undefined until read. */
 export function useLeads(): ReadonlySet<string> | undefined {
@@ -36,19 +61,33 @@ export function Sessions({ route }: { route: Route }) {
   const projects = useProjects().data
   const pipeline = !!projects?.find((p) => p.slug === route.project)?.pipeline
   const { data: digest = [] } = useDigest(route.project, pipeline)
+  const { data: allHosts = [] } = useHosts() // before the early return: hooks run in the same order every render
+  const owner = isOwner(useWho().data)
   if (route.actor) return <SessionDetail route={route} row={rows.find((s) => s.actor === route.actor)} />
   const data = route.project ? rows : liveRows(rows, projects ?? [])
   const live = data.filter((s) => s.live).length
+  const machines = new Set(data.map((s) => s.machine))
+  const hosts = allHosts.filter((h) => machines.has(h.machine))
   const asking = data.filter((s) => s.open_questions > 0).length
 
   return (
     <div>
       <header className="mb-6">
-        <h1 className="text-[28px] leading-tight font-semibold tracking-[-0.015em]">Sessions</h1>
+        <div className="flex flex-wrap items-baseline gap-x-3">
+          <h1 className="text-[28px] leading-tight font-semibold tracking-[-0.015em]">Sessions</h1>
+          {/* #6857: what the supervisor decides for this project's seats, and its rules */}
+          {owner && route.project && (
+            <a href={`${href({ view: 'settings', project: route.project })}&tab=supervisor`}
+              className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">Supervisor</a>
+          )}
+        </div>
         {data.length > 0 && (
           <p className="mt-1 text-sm text-muted-foreground">
             {data.length} known, {live} with a live relay{asking > 0 && <>; <span className="font-medium text-lamp">{asking} asking you</span></>}.
           </p>
+        )}
+        {hosts.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-2" aria-label="Machines">{hosts.map((h) => <HostChip key={h.machine} h={h} />)}</div>
         )}
         {digest.length > 0 && (
           <div className="mt-3 text-sm" aria-label="Digest">
@@ -93,11 +132,13 @@ export function Sessions({ route }: { route: Route }) {
 /** Relay state: a steady green light when answers reach the session by themselves. */
 export function LiveDot({ s }: { s: SessionRow }) {
   const title = s.live ? 'Relay live: answers and changes reach this session by themselves'
+    : s.relay_down ? `Relay not running: ${s.relay_down}`
     : s.last_seen ? `Relay last checked in ${ago(s.last_seen)}` : 'No relay: this session only sees the board when it runs cb'
   return (
-    <span title={title} className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+    <span title={title} className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-xs text-muted-foreground">
       <span className={cn('size-2 shrink-0 rounded-full', s.live ? 'bg-clear shadow-[0_0_8px_var(--clear)]' : 'border border-muted-foreground/60')} />
-      {s.live ? 'relay live' : s.last_seen ? `relay seen ${ago(s.last_seen)}` : 'no relay'}
+      {/* #6798: a refusal's words can be long: one line here, whole in the title */}
+      <span className="truncate">{s.live || s.relay_down ? relayWords(s) : s.last_seen ? `relay seen ${ago(s.last_seen)}` : 'no relay'}</span>
     </span>
   )
 }

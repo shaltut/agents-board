@@ -19,16 +19,21 @@ export function childEnv(env: NodeJS.ProcessEnv = process.env): Record<string, s
   return Object.fromEntries(KEEP.filter((k) => typeof env[k] === 'string').map((k) => [k, env[k]!]));
 }
 
+/** #6654 (R1): a headless read-only run stays in its folder. -p alone denies a read outside it only in manual mode; an auto-mode
+ *  run would read it unasked (a prompt in the input could then quote ~/.claude or the runner's config). So: reads outside the
+ *  working directories blocked by setting, and dontAsk (whatever is not allowed is denied, never asked). Needs claude 2.1.302+. */
+export const READ_FENCE = ['--permission-mode', 'dontAsk', '--settings', JSON.stringify({ permissions: { blockReadsOutsideWorkingDirectories: true } })];
+
 export function claudeArgs(o: { model: string; budget: number; schema: object; board: string }) {
   return ['-p', '--model', o.model, '--tools', 'Read,Grep,Glob', '--json-schema', JSON.stringify(o.schema),
     '--output-format', 'json', '--max-budget-usd', o.budget.toFixed(2), '--no-session-persistence',
     '--strict-mcp-config', '--mcp-config', `${o.board.replace(/[\\/]+$/, '')}/kit/mcp/none.json`,
-    '--setting-sources', '', '--disable-slash-commands'];
+    '--setting-sources', '', '--disable-slash-commands', ...READ_FENCE];
 }
 
 // What the judge may read: the code and its docs, never deploy/ (env templates) or anything outside these.
 export const JUDGE_PATHS = ['bin', 'cli', 'db', 'prompts', 'server', 'hooks', 'kit', 'docs', 'CLAUDE.md', 'README.md'];
-const SECRET = /(?:^|[\\/])(?:\.env[^\\/]*|[^\\/]*\.(?:pem|key|p12|pfx|keystore|jks)|id_[a-z0-9]+|[^\\/]*(?:credential|secret|token|passw|apikey|api[-_]key)[^\\/]*|\.npmrc|\.netrc|\.pgpass)$/i;
+export const SECRET = /(?:^|[\\/])(?:\.env[^\\/]*|[^\\/]*\.(?:pem|key|p12|pfx|keystore|jks)|id_[a-z0-9]+|[^\\/]*(?:credential|secret|token|passw|apikey|api[-_]key)[^\\/]*|\.npmrc|\.netrc|\.pgpass)$/i;
 
 /** A temporary copy of the tracked code for the judge to run in (#4535 review I2). A checkout's root holds the board's
  *  .env, and Read needs no approval inside the working folder, while the prompt carries untrusted card titles. In a

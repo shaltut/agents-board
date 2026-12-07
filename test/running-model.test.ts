@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createAgyAdapter } from '../cli/agents/agy.ts';
 import { getAdapter } from '../cli/agents/index.ts';
 import { readRunningModel } from '../cli/relay-seat.ts';
-import { modelDrift } from '../cli/squad-show.ts';
+import { modelDrift, quotaWords } from '../cli/squad-show.ts';
 
 const agy = createAgyAdapter((() => ({ status: 0 })) as any);
 // the shape of the footer as it was reported from an agy seat: mode, the model's display name, the effort
@@ -54,4 +54,12 @@ test('cb sessions names both models only when the board says they differ', () =>
     '  ⚠ model: started on claude-opus-5-5-high, now runs gemini-4-neon-high');
   assert.equal(modelDrift({ model: 'sonnet', running_model: 'claude-sonnet-5-5', model_differs: false }), null);
   assert.equal(modelDrift({ model: null, running_model: null }), null);
+});
+
+test('#6689: cb sessions words a quota stop from the parsed reset: until a time, a past reset, another day, none', () => {
+  const now = Date.parse('2026-01-10T13:05:00Z');
+  assert.equal(quotaWords('2026-01-10T16:20:03.5+00:00', now), 'quota until ~16:20Z');
+  assert.equal(quotaWords('2026-01-10T12:00:00Z', now), 'quota stop, its reset was due ~12:00Z');
+  assert.equal(quotaWords('2026-01-11T01:30:00Z', now), 'quota until ~01-11 01:30Z');
+  for (const none of [null, undefined, '', 'not a time']) assert.equal(quotaWords(none, now), 'quota stop');
 });

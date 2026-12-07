@@ -47,3 +47,22 @@ export function herdrNameForPane(list: unknown, pane: string, agent: string): st
   const a = agents.find((x: any) => x && x.pane_id === pane && x.agent === agent && typeof x.name === 'string' && x.name);
   return a ? a.name : null;
 }
+
+/** #6177: a codex typed by hand in the seat's pane is listed by herdr with no name (only `herdr agent start <name>` gives
+ *  one). Is there an agent of this kind in this pane that has none? */
+export function unnamedAgentInPane(list: unknown, pane: string, agent: string): boolean {
+  const agents = (list as any)?.result?.agents ?? (list as any)?.agents;
+  return Array.isArray(agents) && agents.some((x: any) => x && x.pane_id === pane && x.agent === agent && !(typeof x.name === 'string' && x.name));
+}
+
+const HERDR_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
+
+/** #6177: the name to give such an agent: the one this seat's earlier relay kept (what its pane was called, as W1, W2 and W4
+ *  on dev-vps still are), else derived (squad-up's herdrName of the seat's name, which the supervisor addresses it by; the
+ *  caller passes it, so there is one rule). Null when neither is a valid herdr name or a live agent already holds it: the
+ *  relay then cannot name the agent and says so. */
+export function nameForUnnamed(list: unknown, kept: string | undefined, derived: string | undefined): string | null {
+  const agents = (list as any)?.result?.agents ?? (list as any)?.agents;
+  const held = new Set(Array.isArray(agents) ? agents.map((x: any) => x?.name).filter((n: unknown) => typeof n === 'string') : []);
+  return [kept, derived].find((n) => n && HERDR_NAME.test(n) && !held.has(n)) ?? null;
+}

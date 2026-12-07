@@ -16,7 +16,7 @@ const named = (src: string, caller: RegExp) => [...src.matchAll(caller)].flatMap
 
 // these call call() by that name; cb.ts hands the same call() to squad-up and squad-trust, which know it as callFn
 const CALL_FILES = ['cli/cb.ts', 'cli/relay.ts', 'cli/relay-refusal.ts', 'cli/jobs.ts', 'cli/usage.ts', 'cli/update-install.ts',
-  'cli/stage-words.ts', 'cli/tick.ts', 'hooks/session-start.mjs', 'hooks/usage-stop.mjs'];
+  'cli/stage-words.ts', 'cli/tick.ts', 'cli/verdict.ts', 'hooks/session-start.mjs', 'hooks/usage-stop.mjs'];
 const CALLED = [...new Set([
   ...CALL_FILES.flatMap((f) => named(read(f), /(?<![\w.])call\(/g)),
   // #4942: the relay's mark() is call() behind its ownership fence for pushes and their bookkeeping
@@ -79,6 +79,10 @@ test('only the supervisor\'s two writes about another session take any actor, an
   for (const fn of flagged) assert.deepEqual(OPS[fn]!.kinds, ['supervisor'], fn);
 });
 
+// kept for cb older than #6178: it calls session_project_of before every bound tell, and a missing operation would fail those
+// tells (no 42883 fallback); the project fence itself is cb.tell's now. Remove it when no such cb is left.
+const KEPT_FOR_OLDER_CB = ['session_project_of'];
 test('OPS holds nothing cb does not call', () => {
-  assert.deepEqual(Object.keys(OPS).filter((fn) => !CALLED.includes(fn)), []);
+  assert.deepEqual(Object.keys(OPS).filter((fn) => !CALLED.includes(fn) && !KEPT_FOR_OLDER_CB.includes(fn)), []);
+  for (const fn of KEPT_FOR_OLDER_CB) assert.ok(Object.hasOwn(OPS, fn), `${fn} is kept for older cb: do not drop it before they are gone`);
 });
