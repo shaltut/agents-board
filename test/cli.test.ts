@@ -236,7 +236,7 @@ test('#6704: with no supervisor running, cb sessions says so first, and cb pendi
   await sql`select cb.squad_set('iris', ${sql.json(squad)}, 'ahmed')`;
   await sql`select cb.iam('test', 'w1:p1', 'W1@test', 'iris', role => 'lead')`;
   await sql`select cb.iam('test', 'w1:p2', 'B2@test', 'iris', role => 'builder')`;
-  const DOWN = /^⚠ supervisor not running \(it has never run on this board\): no seat is started, restored or closed.*for iris until Ahmed starts it \(cb supervise\)/;
+  const DOWN = /^⚠ supervisor not running \(it has never run on this board\): no seat is started, restored or closed.*for iris until Ahmed starts it \(cb supervise start\)/;
   const s = cb(['sessions', 'iris']);
   assert.equal(s.code, 0, s.err);
   assert.match(s.out, DOWN);

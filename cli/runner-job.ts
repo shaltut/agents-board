@@ -521,7 +521,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     let fetched = false;
     if (u.code === 0) {
       copyFileSync(join(gitDir, 'config'), saved);
-      const f = await git(['fetch', '--prune', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
+      const f = await git(['fetch', '--write-commit-graph', '--prune', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
       if (stop.aborted) return null;
       fetched = f.code === 0;
     }
