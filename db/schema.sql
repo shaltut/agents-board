@@ -7094,7 +7094,9 @@ end $$;
 -- each role's seats (its scope, letter, capabilities for CB_CAPS, default model)
 drop function if exists cb.role_library cascade;
 create function cb.role_library() returns jsonb language sql stable as $$
-  select coalesce(jsonb_agg(jsonb_build_object('name', r.name, 'caps', to_jsonb(r.caps), 'scope', r.scope, 'letter', r.letter, 'model', r.model, 'agent', r.agent, 'builtin', r.builtin)
+  select coalesce(jsonb_agg(jsonb_build_object('name', r.name, 'caps', to_jsonb(r.caps), 'scope', r.scope, 'letter', r.letter, 'model', r.model, 'agent', r.agent, 'builtin', r.builtin,
+                                               -- the projects whose saved squad lists it (#6854 slice 4: the Roles page)
+                                               'squads', coalesce((select jsonb_agg(pr.slug order by pr.slug) from cb.projects pr where coalesce(pr.squad -> 'roles' ? r.name, false)), '[]'))
                             order by array_position(array['lead','architect','owner','builder','reviewer','qa','investigator'], r.name), r.name), '[]')
     from cb.roles r
 $$;
@@ -7158,9 +7160,19 @@ begin
     if bad is not null then raise exception 'the squad of %: repo % would have builders but no reviewers. Keep a review role counting there first', sq, bad; end if;
   end loop;
   insert into cb.events (actor, project, kind, summary, data)
-    values (a, null, 'updated', 'role ' || n || ' set', jsonb_build_object('role', n, 'before', to_jsonb(old), 'caps', to_jsonb(c), 'scope', sc, 'letter', l, 'model', m, 'agent', ag));
+    values (a, null, 'updated', 'role ' || n || ' set', jsonb_build_object('role', n, 'before', case when old.name is not null then to_jsonb(old) end, 'caps', to_jsonb(c), 'scope', sc, 'letter', l, 'model', m, 'agent', ag));
   return jsonb_build_object('role', n, 'changed', true);
 end $$;
+
+-- #6854: a role's changes, newest first, for the Roles page: role_set and role_drop write each as an event with the row
+-- before (and, on a drop, the role's text), so no separate history table
+drop function if exists cb.role_history cascade;
+create function cb.role_history(name text) returns jsonb language sql stable as $$
+  select coalesce(jsonb_agg(jsonb_build_object('id', e.id, 'at', e.at, 'actor', e.actor, 'summary', e.summary,
+                                               'before', e.data -> 'before', 'after', e.data - 'before' - 'role') order by e.id desc), '[]')
+    from (select * from cb.events x where x.kind = 'updated' and x.data ->> 'role' = name
+             and x.summary in ('role ' || name || ' set', 'role ' || name || ' dropped') order by x.id desc limit 50) e
+$$;
 
 drop function if exists cb.role_drop cascade;
 create function cb.role_drop(name text, actor text default null) returns jsonb language plpgsql as $$
