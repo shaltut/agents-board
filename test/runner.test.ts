@@ -890,8 +890,26 @@ const PG_BIN = process.env.CB_PG_BIN ?? 'C:/Program Files/PostgreSQL/16/bin';
 const pgUp = (dir: string) => { try { execFileSync(join(PG_BIN, 'pg_ctl.exe'), ['-D', dir, 'status'], { stdio: 'ignore' }); return true; } catch { return false; } };
 const pgDown = (dir: string) => { try { execFileSync(join(PG_BIN, 'pg_ctl.exe'), ['-D', dir, 'stop', '-m', 'immediate', '-w'], { stdio: 'ignore' }); } catch {} };
 const slotOf = (id: number) => new RegExp(`job #${id} started in slot (\\d+)`).exec(runner.out)?.[1];
+// #6960: a test whose next job must reuse the slot of the job before runs on a one-slot runner. With two, the next job can
+// take the other slot under load: the runner writes a job's end to the board before it frees the slot, and a claim picks
+// its free slot before it asks the board for a job (cli/runner-claim.ts), so it can pick the other one while the first job runs
+const restartRunner = async () => {
+  runner.child.kill('SIGKILL'); // this process alone, by its handle: never a reused number
+  await runner.exited;
+  runner = startRunner();
+  await up(runner);
+};
+const oneSlot = async (body: () => Promise<void>) => {
+  await sql`select cb.runner_limits_set(${NAME}, 1, null, 'ahmed')`;
+  await restartRunner();
+  assert.match(runner.out, / up .*, 1 slots and /, 'the runner took the one slot');
+  try { await body(); } finally {
+    await sql`select cb.runner_limits_set(${NAME}, null, null, 'ahmed', true, true)`;
+    await restartRunner();
+  }
+};
 
-test('a Postgres a job leaves running in the slot is stopped before the next job, and only that one', { skip: !WIN && 'Windows only', timeout: 300_000 }, async () => {
+test('a Postgres a job leaves running in the slot is stopped before the next job, and only that one', { skip: !WIN && 'Windows only', timeout: 300_000 }, () => oneSlot(async () => {
   const port = await freePort(), otherPort = await freePort();
   git('checkout', '-q', '-b', 'leavepg', 'main');
   const P = commit('leavepg', { 'leavepg.mjs': `import { spawnSync } from 'node:child_process';
@@ -925,7 +943,7 @@ ${logOf(second)}`);
     pgDown(pgdata);
     pgDown(other);
   }
-});
+}));
 
 test("servesFolder: only a postmaster whose -D is that very folder", () => {
   const cmd = '"C:/Program Files/PostgreSQL/16/bin/postgres.exe"  -D "C:/r/demo-1/.pgdata" -p 5434';
@@ -938,27 +956,31 @@ test("servesFolder: only a postmaster whose -D is that very folder", () => {
   assert.ok(!servesFolder('', slot));
 });
 
-test('a non-ref file a job leaves under .git/refs starts the slot over, not a failed fetch', async () => {
+test('a non-ref file a job leaves under .git/refs starts the slot over, not a failed fetch', () => oneSlot(async () => {
   git('checkout', '-q', '-b', 'junk', 'main');
   const P = commit('junk', { 'junk.mjs': "import { writeFileSync } from 'node:fs'; writeFileSync('.git/refs/junk', 'not a ref'); console.log('planted');" });
   git('push', '-q', 'origin', 'junk');
   git('checkout', '-q', 'main');
-  const jp = await ended(await add('junkref', P));
+  const first = await add('junkref', P);
+  const jp = await ended(first);
   assert.equal(jp.state, 'passed', jp.summary);
   const id = await add('ok');
   const jq = await ended(id);
   assert.equal(jq.state, 'passed', jq.summary);
+  assert.equal(slotOf(id), slotOf(first), 'the same slot');
   assert.match(logOf(id), /git clone/); // the fetch failed, the slot was cloned again
-});
+}));
 
-test('a job that empties .git/HEAD does not fault the slot: the next job starts it over', async () => {
-  const jp = await ended(await add('headless'));
+test('a job that empties .git/HEAD does not fault the slot: the next job starts it over', () => oneSlot(async () => {
+  const first = await add('headless');
+  const jp = await ended(first);
   assert.equal(jp.state, 'passed', jp.summary);
   const id = await add('ok');
   const jq = await ended(id);
   assert.equal(jq.state, 'passed', jq.summary);
+  assert.equal(slotOf(id), slotOf(first), 'the same slot');
   assert.match(logOf(id), /git clone/); // git could not read the clone: it was cloned again
-});
+}));
 
 test('the runner reports its slots, and at start runs Ahmed\'s board setting over runner.json, beyond the old cap (#4527)', async () => {
   const row = async () => ({ ...(await sql`select slots, db_lanes from cb.runners where name = ${NAME}`)[0] });
