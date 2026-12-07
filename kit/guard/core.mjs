@@ -211,7 +211,6 @@ function lineIndex(text, re) {
   };
 }
 function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredocs bash reads, as offsets in the answer
-  if (!text.includes('<<') || !text.includes('\n')) return text;
   const ends = lineIndex(text, END_LINE), closings = lineIndex(text, CLOSING_LINE);
   const bash = bashReader(text);
   // whether bash reads the heredoc found at `at` on the line ending at nl, with its body ending where the guard's does
@@ -1669,8 +1668,6 @@ function pushArgs(w, j) {
 // each refspec's destination: dst of src:dst (:dst too), a bare src itself, and under --delete the word as given
 const destination = (r, del) => { const s = r.replace(/^\+/, ''); return del || !s.includes(':') ? s : s.slice(s.lastIndexOf(':') + 1); };
 
-// A literal command with no arguments cannot name a push destination. An open $( starts another such command.
-const PUSH_FREE_STATEMENT = /^[ \t]*(?:\$\([ \t]*)?[\w./-]+[ \t]*$/;
 // The protected branch a git push in cmd writes to, or null. A git ... push anywhere in a segment counts, like the
 // patterns above, so it fails closed (echo git push origin development blocks). A branch the shell fills in ($B, $(...),
 // backticks) cannot be checked: that word is returned, so it blocks too. So is a wildcard destination (refs/heads/*,
@@ -1684,10 +1681,9 @@ export function protectedPush(cmd, list) {
   // read as a command of its own, nested ones in turn, to the depth and the size the seat-variable rule reads (below)
   const budget = { left: 8 * text.length + 4000 };
   const walk = (t, depth) => {
-    const simple = depth > 0 && t.split(';').every((s) => !s || PUSH_FREE_STATEMENT.test(s));
-    const found = simple ? null : pushIn(t, hit, list);
+    const found = pushIn(t, hit, list);
     if (found) return found;
-    const bodies = /\$\(|\x60/.test(t) ? substitutionBodies(simple ? t : stripMessages(t)) : [];
+    const bodies = /\$\(|\x60/.test(t) ? substitutionBodies(stripMessages(t)) : [];
     if (depth >= SUBSTITUTION_DEPTH) return bodies.length ? '$' : null; // left unread: the branch is unknown, refused
     for (const body of bodies) {
       budget.left -= body.length;
