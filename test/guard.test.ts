@@ -30,12 +30,14 @@ test('#7049: literal printer output is checked when consumed as program text', (
   const marker = 'bash marker.sh';
   const checkText = (command: string) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command,
     readScript: (path: string) => path === 'marker.sh' ? ' '.repeat(1024 * 1024 + 1) : null });
-  assert.equal(checkText(marker).allow, false);
+  const refusal = checkText(marker);
+  assert.equal(refusal.allow, false);
   for (const command of [
     `sh -c "$(echo '${marker}')"`, `eval "$(printf '%s' '${marker}')"`,
     ...['eval', 'sh -c', 'bash -c'].map(value => `alias print_run='${value}'; print_run '${marker}'`),
-  ]) assert.equal(checkText(command).allow, false, command);
-  for (const command of [`echo '${marker}'`, `printf '%s' '${marker}'`, `echo "$(echo '${marker}')"`])
+  ]) assert.deepEqual(checkText(command), refusal, command);
+  for (const command of [`echo '${marker}'`, `printf '%s' '${marker}'`, `echo "$(echo '${marker}')"`,
+    'sh -c "$(printf %s pwd)"', "alias show=eval; show 'pwd'"])
     assert.equal(checkText(command).allow, true, command);
 });
 // One hook run. The bulk of the rows call runClaudeShim in this process: a real run now starts a judge child process
