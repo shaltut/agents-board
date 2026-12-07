@@ -25,10 +25,13 @@ const keyCheck = (kind?: Kind) => (kind && kind !== 'machine' ? `cb key check ${
 
 /** The error a reply that is not a success stands for. mine: the board wrote it (it carries x-cb-proto), not a proxy
  *  on the way. CB_NOT_RUN is safe to send again (connect-retry.ts); CB_NO_ANSWER may have run. */
-function refusal(status: number, mine: boolean, body: any, kind?: Kind): Error {
+function refusal(status: number, mine: boolean, body: any, kind?: Kind, retryAfter?: string | string[]): Error {
   const said = mine && typeof body?.error === 'string' ? body.error : '';
   if (status === 429 || (status === 503 && mine && body?.never_ran === true)) {
-    return error('CB_NOT_RUN', `the board did not take the call (${status}${said ? `: ${said}` : ''})`);
+    const e = error('CB_NOT_RUN', `the board did not take the call (${status}${said ? `: ${said}` : ''})`);
+    // #6669: the board's word on when to come back (whole seconds, at most its one-minute window), for connect-retry and the relay
+    const after = typeof retryAfter === 'string' && /^\d{1,2}$/.test(retryAfter.trim()) ? Number(retryAfter) : 0;
+    return after > 0 && after <= 60 ? Object.assign(e, { retryAfter: after }) : e;
   }
   if (status === 401 && mine) {
     const what = kind && kind !== 'machine' ? `${kind} key` : 'key';
@@ -107,7 +110,7 @@ export function apiBoard(o: ApiOpts) {
       });
       const reply = parsed(await read(res)), mine = !!res.headers['x-cb-proto'];
       if (res.statusCode === 200 && mine && reply?.ok === true) return reply;
-      throw refusal(res.statusCode!, mine, reply, o.kind);
+      throw refusal(res.statusCode!, mine, reply, o.kind, mine ? res.headers['retry-after'] : undefined);
     } finally {
       clearTimeout(timer);
     }

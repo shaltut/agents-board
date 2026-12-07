@@ -55,8 +55,10 @@ function framed(sock: net.Socket, onMessage: (m: any) => void) {
   return (m: any) => { const b = v8.serialize(m); const h = Buffer.alloc(4); h.writeUInt32BE(b.length); sock.write(Buffer.concat([h, b])); };
 }
 
-// syscall: cb retries a timed-out or unreachable board only when it came from connect() (connect-retry.ts, #4337)
-const errorOut = (e: any) => ({ message: String(e?.message ?? e), name: e?.name, code: e?.code, syscall: e?.syscall, detail: e?.detail, hint: e?.hint, severity: e?.severity });
+// syscall: cb retries a timed-out or unreachable board only when it came from connect() (connect-retry.ts, #4337). retryAfter:
+// the worker API's 429 said when to come back (#6669), so a seat's cb through its relay waits that with a spread, not in lockstep
+const errorOut = (e: any) => ({ message: String(e?.message ?? e), name: e?.name, code: e?.code, syscall: e?.syscall, detail: e?.detail, hint: e?.hint, severity: e?.severity,
+  ...(e?.retryAfter > 0 ? { retryAfter: e.retryAfter } : {}) });
 
 /** What the relay adds (#3256): binding(who) is the pane's cb iam binding when the relay holds it, handed over with
  *  the hello so cb skips its own lookup; served(fn) is told each call it ran, once it returned. */
