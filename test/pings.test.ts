@@ -142,6 +142,45 @@ test('pings_due: assigned blocked cards and blocked cards without open task bloc
   for (const id of [manual, historical]) assert.deepEqual(nudges.filter((m) => m.task === id).map((m) => m.recipient), ['orch@pc']);
 });
 
+// #7030: #4961 and #4963 sit blocked and unassigned because the owner has the next step (the block note says so, or it
+// names the question). No seat can move them. The lead's hourly "still waits" is an answer to the nudge, and it must
+// not start another one. A blocked card with any other reason, and one a seat holds, are still asked about.
+test('#7030: an unassigned blocked card waiting on the owner is not nudged hourly', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo'), cb.iam('pc', 'p1', 'W1@pc', 'demo'), cb.iam('pc', 'p2', 'orch@pc', 'demo')`;
+  const add = async (title: string, assignee: string | null = null) => String((await sql`
+    select cb.task_add(project => 'demo', title => ${title}, status => 'next', assignee => ${assignee}, actor => 'orch@pc') as id`)[0].id);
+  const owner = await add('Failover try');
+  const question = await add('Blocked on a question');
+  const postponed = await add('Postponed question');
+  const design = await add('Needs a design');
+  const held = await add('Held, waits on the owner', 'W1@pc');
+  await sql`select cb.task_move(${owner}, 'blocked', 'Waits on Ahmed: the failover try needs the owner present', 'orch@pc')`;
+  await sql`select cb.task_move(${question}, 'blocked', 'blocked on Q3411', 'orch@pc')`;
+  await sql`select cb.task_move(${postponed}, 'blocked', 'postponed with Q3270 until he picks it up', 'orch@pc')`;
+  await sql`select cb.task_move(${design}, 'blocked', 'Needs a design page first', 'orch@pc')`;
+  await sql`select cb.task_move(${held}, 'blocked', 'Waits on Ahmed: the owner tries it once', 'orch@pc')`;
+  const quiet = [owner, question, postponed];
+  const ids = [...quiet, design, held];
+  for (const id of ids) await sql`select cb.task_ping_set(${id}, true, 'ahmed')`;
+  const age = async (id: string) => {
+    await sql`update cb.tasks set updated_at = now() - interval '3 hours' where id = ${id}`;
+    await sql`update cb.events set at = now() - interval '3 hours' where task_id = ${id} and not (data ? 'nudge')`;
+  };
+  for (const id of ids) await age(id);
+  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 3, 'the design card and the held card; the owner waits are quiet');
+  const nudges = await sql`select task_id::text as task, data ->> 'to' as recipient from cb.events where task_id in ${sql(ids)} and data ? 'nudge'`;
+  for (const id of quiet) assert.deepEqual(nudges.filter((m) => m.task === id), [], `#${id}`);
+  assert.deepEqual(nudges.filter((m) => m.task === design).map((m) => m.recipient), ['orch@pc']);
+  assert.deepEqual(nudges.filter((m) => m.task === held).map((m) => m.recipient).sort(), ['W1@pc', 'orch@pc']);
+  for (const id of quiet) assert.equal((await sql`select last_ping_at from cb.task_pings where task_id = ${id}`)[0].last_ping_at, null);
+
+  await sql`select cb.log('demo', 'Lead: still waits on the postponed question', ${owner}, '{}', 'orch@pc')`;
+  await age(owner);
+  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 0, 'the still-waits note does not start another hourly nudge');
+  assert.equal((await sql`select count(*)::int n from cb.events where task_id = ${owner} and data ? 'nudge'`)[0].n, 0);
+});
+
 test('pings_due: a worker whose session is gone is not pinged, its orchestrator is told so', async () => {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`; // cb.iam refuses a project that does not exist
