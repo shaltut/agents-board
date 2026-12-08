@@ -9092,16 +9092,14 @@ const ansiRead = (text) => (text.includes("$'") ? text.replace(ANSI_WORD, (w) =>
 // (a switch with one dash or plus, or cmd's: a long option such as --rcfile is no -c cluster; Git Bash keeps // for cmd's)
 const C_FLAG = /^(?:[-+][a-z]{1,10}|\/{1,2}[a-z]{1,10})$/i;
 const isCFlag = (w) => C_FLAG.test(w) && /[ck]/i.test(w);
-// shellsOnly (#7422): the strings a shell -c takes, not the one an eval word takes (the eval's string is judged where the eval is)
-function layeredCommands(raw, shellsOnly = false) {
+function layeredCommands(raw) {
   const found = new Set(), out = [], limit = 8 * raw.length + 4096;
   let spent = 0, over = false;
-  const queue = shellsOnly ? [[raw, 1, false]] : [[raw, 1, false], [raw, 1, true]]; // shellsOnly: bash's reading of the words, bash-family strings
+  const queue = [[raw, 1, false], [raw, 1, true]];
   while (queue.length) {
     const [text, depth, ps] = queue.pop();
     let shell = null, takes = false, childPs = false, childCmd = false, args = [], i = 0;
     const add = (given) => {
-      if (shellsOnly && (childPs || childCmd)) return;
       const value = childCmd ? given.replace(/"/g, '').replace(CMD_EMPTY, '').replace(CMD_CARET, '$1') : given; // cmd drops its escape ^ before it runs the string
       const key = `${childPs ? 'p' : 'b'}${value}`;
       if (!value || found.has(key)) return;
@@ -9137,7 +9135,7 @@ function layeredCommands(raw, shellsOnly = false) {
         const name = value.replace(/^.*[\\/]/, '');
         if (SHELLISH.test(name)) {
           shell = name;
-          if (EVALS.test(name)) { if (shellsOnly) shell = null; else { takes = true; childPs = /^(?:iex|invoke-expression)$/i.test(name); } }
+          if (EVALS.test(name)) { takes = true; childPs = /^(?:iex|invoke-expression)$/i.test(name); }
         } else if (shell !== null && isCFlag(value)) { takes = true; childPs = PS_SHELL.test(shell); childCmd = /^cmd(?:\.exe)?$/i.test(shell); }
       }
       i = Math.max(end, i + 1);
@@ -11866,7 +11864,8 @@ function bashTextOnly(text) {
   return true;
 }
 // shell: the hook's own word for the line (see bashTextOnly); where it names PowerShell or nothing, both readings stay (#6951)
-export function innerCommands(text, shell) {
+// programs (#7422): when an array, it takes the program of each bash-family shell -c on a line, as the shell reads it (nested ones too)
+export function innerCommands(text, shell, programs = null) {
   const found = new Set(), done = new Set(), judged = new Set();
   let room = 8 * text.length + 4000; // all the putting in place of one command: it keeps the work linear
   // true while reading a string whose later words could not be put in place: a split command word met deeper is refused
@@ -11943,7 +11942,7 @@ export function innerCommands(text, shell) {
   };
   // Every word of a line is looked at once, however far along: the string after a shell's -c, past further options,
   // and what eval, ssh, cmd, pwsh and iex take of the rest of the line
-  const line = (words, value, depth, aliases, readPrinters = true) => {
+  const line = (words, value, depth, aliases, readPrinters = true, ps = false) => {
     if (!words.length) return;
     const first = value(words[0]);
     if (aliases && first === 'alias') {
@@ -11966,6 +11965,13 @@ export function innerCommands(text, shell) {
       }
     };
     let shell = false, pending = false, skip = false, takers = 0;
+    let leads = false;
+    for (const w of words) {
+      const v = value(w);
+      if (/^[A-Za-z_]\w*=|^-/.test(v) || WRAPPER_WORDS.has(cmdName(bareWord(v)))) continue;
+      leads = POSIX_SHELLS.has(cmdName(bareWord(v))) && cmdName(bareWord(v)) !== 'fish';
+      break;
+    }
     for (let i = 0; i < words.length; i++) {
       const x = value(words[i]);
       if (pending) {
@@ -11973,6 +11979,7 @@ export function innerCommands(text, shell) {
         else if (/^(?:-$|[-+].)/.test(x)) skip = SHELL_VALUE_OPTION.test(x);
         else {
           pending = false;
+          if (programs !== null && leads && !ps && programs.length < MAX_SPLIT_STRINGS && !NAMES_WORDS.test(x) && !(MOVES_WORDS.test(x) && i + 1 < words.length)) { programs.push(x); read(x, false, depth + 1); }
           program(x);
           judge(x, outerOff(words[i]), false, depth, NAMES_WORDS.test(x) || MOVES_WORDS.test(x) ? placed(x, words, i) : undefined);
         }
@@ -12027,19 +12034,19 @@ export function innerCommands(text, shell) {
       }
       if (!SEPARATOR_TOKEN.test(token)) words.push(token);
       else if (words.length) {
-        line(words, value, depth, aliases);
+        line(words, value, depth, aliases, true, ps);
         words = [];
       }
     }
-    line(words, value, depth, aliases);
+    line(words, value, depth, aliases, true, ps);
     if (printerWords?.size) {
       // Keep the original inner-command readings as well. Only the complete words above supply printer arguments.
       words = [];
       for (const [token] of command.matchAll(ps ? PS_WORDS : BASH_WORDS)) {
         if (!SEPARATOR_TOKEN.test(token)) words.push(token);
-        else if (words.length) { line(words, decode, depth, null, false); words = []; }
+        else if (words.length) { line(words, decode, depth, null, false, ps); words = []; }
       }
-      line(words, decode, depth, null, false);
+      line(words, decode, depth, null, false, ps);
     }
   };
   read(text, false, 0);
@@ -12069,6 +12076,7 @@ export function innerCommands(text, shell) {
 // One pass over the words, and an inner command is a substring read at most SESSION_DEPTH times deeper: linear. Fail
 // closed: an unknown option to docker or kubectl -i, a docker run -i, or a nesting past the limit counts as a session.
 const SESSION_DEPTH = 4;
+const WRAPPER_WORDS = new Set(['env', 'sudo', 'nohup', 'exec', 'command', 'time', 'nice']);
 const POSIX_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'yash', 'fish', 'csh', 'tcsh']);
 const PYTHON = /^(?:python[\d.]*|py|pypy[\d.]*|ipython[\d.]*)$/;
 // Interpreters: s = short options, l = long ones; code ends the options with code or an exit (a one-shot), inter makes it
@@ -14581,7 +14589,8 @@ function evaluateOne(req) {
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
         // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
         // #7422: and the same for the program of a shell -c word (bash -lc 'a=$X; $a'), which is a command line the shell runs
-        const layers = HAS_C_FLAG.test(written) ? layeredCommands(stripMessages(written), true).found : [];
+        const layers = []; // the programs of the shell -c words on the line, bash's reading of them
+        if (HAS_C_FLAG.test(written)) innerCommands(stripMessages(written), shell, layers);
         if (role) {
           for (const text of [written, ...layers]) {
             const ps = psCodeStrings(text, freshShell === true && !inScript, shell !== 'powershell');
