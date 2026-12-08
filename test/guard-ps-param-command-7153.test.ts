@@ -14,6 +14,14 @@ test('#7153: PowerShell checks an expanded program name after its call operator'
   }
 });
 
+test('#7153: PowerShell launchers check their program operand', () => {
+  const ask = (command: string) => evaluate({ tool: 'shell', shell: 'powershell', role: 'builder', command });
+  for (const command of ['Start-Process where$ext', 'saps -FilePath "where$ext"', 'start -FilePath:where$ext', 'cmd /c where$ext']) {
+    assert.equal(ask(command).allow, false, command);
+  }
+  assert.equal(ask('Start-Process where.exe -ArgumentList prefix$ext').allow, true);
+});
+
 test('#7153: Windows PowerShell expands the harmless command name in both positions', { skip: process.platform !== 'win32' }, () => {
   const command = "$ErrorActionPreference='Stop'; $tail='put'; & Write-Out$tail first; Write-Out$tail second";
   const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8' });
