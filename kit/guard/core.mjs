@@ -12106,13 +12106,14 @@ const UNWRAP_VALUE = /^(?:[\d.]+[smhd]?|0x[\da-f]+|[\d,-]+|[A-Z][A-Z\d]{1,9})$/;
 const UNWRAP_HINT = /timeout|stdbuf|nice|ionice|nohup|env|setsid|taskset|chrt|flock|time|unbuffer|watch|parallel|xargs|command|exec|builtin|chroot|find|-ok/;
 const UNWRAP_START = /(?:^|[;&|(\n{])[ \t]*(?:(?:then|do|else)[ \t]+)?(?:[A-Za-z_]\w*=[^\s"'`$\\]*[ \t]+)*/g;
 const UNWRAP_WORD = /[ \t]*([^\s;&|()<>]+)/y;
+const UNWRAP_QUOTED = /[ \t]*(?:\x22(?:[^\x22\\\x60\x24])*\x22|\x27[^\x27]*\x27)/y;
 function unwrapLaunchers(command) {
   if (command.length > 100000 || !UNWRAP_HINT.test(command)) return command;
   let out = '', from = 0;
   for (const m of command.matchAll(UNWRAP_START)) {
     const start = m.index + m[0].length;
     if (start < from) continue;
-    let pos = start, seen = false, found = false, needFile = false;
+    let pos = start, seen = false, found = false, needFile = false, prevOpt = false;
     for (let n = 0; n < 40; n++) {
       UNWRAP_WORD.lastIndex = pos;
       const w = UNWRAP_WORD.exec(command);
@@ -12132,10 +12133,19 @@ function unwrapLaunchers(command) {
       if (n === 0 && /^-(?:exec|execdir|ok|okdir)$/.test(word)) { pos += w[0].length; seen = found = true; break; } // after the \; of an earlier -exec
       if (UNWRAP_LAUNCHERS.has(name)) { seen = found = true; pos += w[0].length; needFile = name === 'flock'; continue; }
       if (!seen) break;
+      if (/^[\x22\x27\x60\x24]/.test(word)) { // a plain quoted word right after an option is its value (env -S 'cmd'); any other is not read
+        UNWRAP_QUOTED.lastIndex = pos;
+        const q = prevOpt ? UNWRAP_QUOTED.exec(command) : null;
+        if (q === null) { found = false; break; }
+        pos += q[0].length;
+        prevOpt = false;
+        continue;
+      }
       // an option, a number or signal, an x=1 word, or the lock file flock takes first: otherwise this is the program
       if (needFile && !word.startsWith('-')) needFile = false;
       else if (!(word.startsWith('-') || /^[A-Za-z_]\w*=/.test(word) || UNWRAP_VALUE.test(word))) break;
       pos += w[0].length;
+      prevOpt = word.startsWith('-');
     }
     if (!found) continue;
     UNWRAP_WORD.lastIndex = pos;
