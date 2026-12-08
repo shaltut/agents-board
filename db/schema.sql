@@ -10705,6 +10705,7 @@ alter table cb.verdicts add column if not exists withdrawn_by text;
 
 drop function if exists cb._is_pr_link cascade;
 drop function if exists cb._pr_builders cascade;
+drop function if exists cb._verdict_card_hint cascade;
 drop function if exists cb.verdict_add cascade;
 drop function if exists cb.verdict_list cascade;
 drop function if exists cb.verdict_withdraw cascade;
@@ -10793,6 +10794,27 @@ create function cb.pr_builders(repo text, pr int, project text default null) ret
   select coalesce(cb._pr_builders(lower(trim($1)), $2, $3, null), '{}')
 $$;
 
+-- #660: what to do when a verdict has no card of the PR: the card that links it, else open its review card (the cb add the tick prints for a moved head)
+create function cb._verdict_card_hint(project text, repo text, pr int) returns text language plpgsql stable as $$
+#variable_conflict use_variable
+declare ids bigint[];
+begin
+  -- a card whose link, or a part's link, is this PR (cb search misses one whose title does not say it); a cancelled card is no card of it
+  select array_agg(x.id order by x.id) into ids from (
+    select t.id from cb.tasks t
+     where t.status <> 'cancelled' and (project is null or t.project = project) -- the reviewer's own project: a verdict refuses another's card
+       and (position(pr::text in coalesce(t.links ->> 'pr', '')) > 0 or exists (select 1 from cb.task_parts p where p.task_id = t.id and position(pr::text in coalesce(p.pr, '')) > 0))
+       and (cb._is_pr_link(t.links ->> 'pr', repo, pr, t.project, t.project)
+            or exists (select 1 from cb.task_parts p where p.task_id = t.id and cb._is_pr_link(p.pr, repo, pr, t.project, t.project)))
+     order by t.id limit 3) x;
+  if ids is not null then
+    return format('Card #%s already links PR %s: name it with -t %s%s', ids[1], pr, ids[1],
+                  case when cardinality(ids) > 1 then format(' (also %s)', (select string_agg('#' || i, ', ') from unnest(ids[2:]) i)) else '' end);
+  end if;
+  return format('Find it: cb search "PR %s"; none yet: cb add %s "Review PR %s" -s next -l review --link pr=https://github.com/%s/pull/%s, then -t its id',
+                pr, coalesce(project, '<project>'), pr, repo, pr);
+end $$;
+
 -- Record a verdict. The actor is a seat of the verdict's project
 -- (the card's, else the seat's own) and: GO a reviewer seat that did not build the PR and names its card (-t), NO-GO a
 -- reviewer seat, PASS a qa seat, WORDS the
@@ -10822,8 +10844,9 @@ begin
      and (nullif(t.links ->> 'pr', '') is not null or exists (select 1 from cb.task_parts p where p.task_id = t.id and nullif(p.pr, '') is not null))
      and not (cb._is_pr_link(t.links ->> 'pr', r, pr, t.project, t.project)
               or exists (select 1 from cb.task_parts p where p.task_id = t.id and cb._is_pr_link(p.pr, r, pr, t.project, t.project))) then
-    raise exception 'card #% links %, not %#%: name the card of that PR (or its review card) with -t',
-      t.id, coalesce(nullif(t.links ->> 'pr', ''), (select string_agg(p.pr, ', ') from cb.task_parts p where p.task_id = t.id and nullif(p.pr, '') is not null)), r, pr;
+    raise exception 'card #% links %, not %#%: name the card of that PR (or its review card) with -t. %',
+      t.id, coalesce(nullif(t.links ->> 'pr', ''), (select string_agg(p.pr, ', ') from cb.task_parts p where p.task_id = t.id and nullif(p.pr, '') is not null)), r, pr,
+      cb._verdict_card_hint(coalesce(cb.session_project_of(a), t.project), r, pr);
   end if;
   seat := cb.session_project_of(a);
   proj := coalesce(t.project, seat);
@@ -10841,7 +10864,7 @@ begin
     end if;
     -- #6670: a GO counts toward a merge, so it is tied to a card: its project is the card's, and the card's holders are known
     if k in ('GO', 'LEAD') and t.id is null then
-      raise exception 'a % names its card: -t <card> (the PR''s card or its review card)', k;
+      raise exception 'a % names its card: -t <card> (the PR''s card or its review card). %', k, cb._verdict_card_hint(seat, r, pr);
     end if;
     if proj is not null and seat is distinct from proj then
       raise exception '% is a seat of %, not of %: a verdict comes from a seat of the card''s project', a, coalesce(seat, 'no project'), proj;
