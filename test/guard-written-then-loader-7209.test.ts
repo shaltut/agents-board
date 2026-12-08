@@ -40,7 +40,8 @@ test('#7209: a body that starts a process in the language of the loader is refus
   const bodies = [`import os\nos.system("${MERGE}")`, `import subprocess\nsubprocess.run("${MERGE}", shell=True)`, `require('child_process').execSync('${MERGE}')`, `system("${MERGE}")`, `${MERGE}`];
   const open: string[] = [];
   for (const b of bodies) for (const role of ROLES) {
-    const c = `cat > conftest.py <<'EOF'\n${b}\nEOF\npytest -q`;
+    // the extension names the language (#7209 ext rule): a Node body is code in a .mjs, not in a conftest.py
+    const c = `cat > ${b.startsWith('require') ? 'conftest.mjs' : 'conftest.py'} <<'EOF'\n${b}\nEOF\npytest -q`;
     if (run(c, role).allow) open.push(`${role}: ${b.slice(0, 40)}`);
   }
   assert.deepEqual(open, []);
