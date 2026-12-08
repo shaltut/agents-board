@@ -27,13 +27,13 @@ const paths = [
 const list = '/scratch/ch7260-aa';
 for (const [label, files] of [
   ['literal paths', paths.join(' ')],
-  ['list file', '$(cat ' + list + ')'],
+  ['list file', '$(cat "$S/ch7260-aa")'],
 ]) {
   test('#7275: reported builder guard accepts ' + label, () => {
     const reads: string[] = [];
     const result = evaluate({
       tool: 'shell', shell: 'bash', role: 'builder', cwd: '/repo', freshShell: true,
-      command: 'cd /workspace && cb run guard --pr 732 --files ' + files + ' --card 7260 | tail',
+      command: 'cd /workspace && S=/scratch && cb run guard --pr 732 --files ' + files + ' --card 7260 2>&1 | tail -1',
       readScript(path: string) {
         reads.push(path);
         return path === list ? paths.join('\n') + '\n' : null;
