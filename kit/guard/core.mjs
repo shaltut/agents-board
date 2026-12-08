@@ -11152,7 +11152,7 @@ function blankMessages(s) {
   return s.replace(MESSAGE_SPAN, (m, off) => (all || MESSAGE_OPT.test(s.slice(Math.max(0, off - 12), off)) ? ' '.repeat(m.length) : m));
 }
 // the language a runner reads a written file in: a shell's text is judged as shell, the rest as the heredoc an interpreter reads (its strings that start a process)
-const langOf = (name) => (/^python[\d.]*$|^py$/.test(name) ? 'python3' : /^(?:ruby|rake)$/.test(name) ? 'ruby' : /^(?:node|nodejs|deno|bun)$/.test(name) ? 'node' : /^(?:npm|yarn|pnpm|npx)$/.test(name) ? 'package' : /^(?:perl|php|lua)$/.test(name) ? name : 'shell');
+const langOf = (name) => (/^python[\d.]*$|^py$/.test(name) ? 'python3' : /^(?:ruby|rake)$/.test(name) ? 'ruby' : /^(?:node|nodejs|deno|bun)$/.test(name) ? 'node' : /^(?:npm|yarn|pnpm|npx)$/.test(name) ? 'package' : /^(?:perl|php|lua)$/.test(name) ? name : /^(?:awk|gawk|mawk)$/.test(name) ? 'awk' : name === 'sed' ? 'sed' : 'shell');
 const runName = (w) => unquote(w).replace(/^.*\//, '').replace(/\.exe$/i, '').toLowerCase();
 function runnerOperands(words) {
   const out = [];
@@ -11192,12 +11192,25 @@ function runnerOperands(words) {
     out.push(ops);
   }
   if (k0 < words.length && COMPUTED.test(words[k0])) out.push([words[k0]]);
+  // a file fed to the stdin of a program that is no plain filter (ssh host < f, docker exec -i c < f, su < f) may be run as commands there
+  const prog = stageWrites(words).cmd;
+  if (!isRunName(prog) && !STDIN_PLAIN.has(prog)) {
+    const ins = [];
+    for (let k = 0; k < words.length; k++) {
+      const w = words[k], m = /^\d*<(?![<(&])(.+)$/.exec(w);
+      if (/^\d*<$/.test(w) && k + 1 < words.length) ins.push(words[++k]); else if (m) ins.push(m[1]);
+    }
+    if (ins.length) { ins.lang = 'shell'; out.push(ins); }
+  }
   return out;
 }
 // commands that change no file but through a redirect or tee: a statement of only these does not make a name one the guard cannot read
 const NO_WRITE = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'cut', 'ls', 'stat', 'file', 'chmod', 'chown', 'test', '[', '[[', 'diff', 'cmp', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'realpath', 'readlink', 'dirname', 'basename', 'less', 'more', 'nl', 'od', 'xxd', 'cd', 'pwd', 'echo', 'printf', 'true', 'false']);
 // a stage whose program is known to write only the files stageWrites names (a copy's source is read, git diff reads): it mentions no other name
+// programs that read their stdin as data: a file fed to them is not run (the others, ssh and the like, may read it as commands)
+const STDIN_FILTERS = ['sort', 'uniq', 'tr', 'sed', 'awk', 'gawk', 'mawk', 'jq', 'tac', 'rev', 'column', 'paste', 'fold', 'fmt', 'base64', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'comm', 'join', 'expand', 'unexpand', 'iconv', 'dos2unix', 'tee', 'read', 'mapfile', 'readarray', 'cp', 'mv', 'rm', 'python3', 'ruby'];
 const GIT_NO_WRITE = new Set(['diff', 'log', 'show', 'status', 'blame', 'grep', 'ls-files', 'rev-parse', 'cat-file', 'add', 'fetch', 'remote', 'tag', 'branch', 'shortlog', 'describe']);
+const STDIN_PLAIN = new Set([...NO_WRITE, ...STDIN_FILTERS]);
 const KNOWN_STAGE = new Set([...NO_WRITE, 'jq', 'cp', 'mv', 'ln', 'install', 'ginstall', 'rsync', 'tee']);
 const knownStage = (w) => KNOWN_STAGE.has(w.cmd) || (w.cmd === 'git' && GIT_NO_WRITE.has(w.args.find((a) => !a.startsWith('-')) ?? ''));
 // what a statement writes and whether the guard reads the text it writes whole: a first stage that is cat (no operands) or tee, for a heredoc,
@@ -11311,8 +11324,25 @@ function writtenBodies(command) {
 }
 // a body run by a shell is a command line; one an interpreter reads is judged as the heredoc fed to that interpreter (where its strings that start a process are read)
 const LANG_END = 'B7198_END';
+// one line of a sed script that neither runs a command nor writes a file: blank, a comment, an address and a one-letter command, or s///flags and y/// with no e or w flag
+function sedLineIsPlain(line) {
+  const l = line.trim();
+  if (!l || l.startsWith('#')) return true;
+  const m = /^(?:[0-9$]+(?:,[0-9$]+)?|\/[^\/]*\/)?!?\s*([a-zA-Z=])(.*)$/.exec(l);
+  if (!m) return false;
+  if (/^[pdqnPDNGHghx=lz]$/.test(m[1]) && !m[2].trim()) return true;
+  if (m[1] !== 's' && m[1] !== 'y') return false;
+  const d = m[2][0];
+  if (!d || /[\\\n]/.test(d)) return false;
+  let at = 1, parts = 0; // the two delimiters after the first, each not escaped
+  for (; at < m[2].length && parts < 2; at++) { if (m[2][at] === '\\') at++; else if (m[2][at] === d) parts++; }
+  return parts === 2 && /^[gpiI0-9]*\s*$/.test(m[2].slice(at));
+}
 function bodyCommand({ text, lang }) {
   if (lang === 'shell') return text;
+  // an awk program that starts a process (system, a pipe, getline) or a sed script that runs or writes (the e and w forms): refused unless it holds neither
+  if (lang === 'awk') return /system\s*\(|getline|\|(?!\|)|ENVIRON|-f\s/.test(text.replaceAll('||', '')) ? null : ':';
+  if (lang === 'sed') return text.split('\n').every(sedLineIsPlain) ? ':' : null;
   if (lang === 'package') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
     try {
       const scripts = JSON.parse(text)?.scripts;

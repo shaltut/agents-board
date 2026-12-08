@@ -285,6 +285,28 @@ test('#7198: a written file that itself writes and runs another is judged to the
   for (const role of ROLES) assert.equal(run(c, role).allow, false, role);
 });
 
+// R2's FAIL on a99efdf8: a written file fed to a program's stdin, and written awk and sed programs
+test('#7198: a written file read as stdin by a program that may run it (ssh host < f) is judged as code', () => {
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of [`echo '${MERGE}' > f; ssh host < f`, `echo '${MERGE}' > f; ssh host <f`, `echo '${MERGE}' > f; ssh -T host 0< f`, `cat > f <<'E'\n${MERGE}\nE\nssh host < f`, `echo '${MERGE}' > f; docker exec -i c < f`, `echo '${MERGE}' > f; su -s /bin/sh < f`]) {
+    if (run(c, role).allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 70)}`);
+  }
+  assert.deepEqual(open, []);
+  for (const c of [`echo hi > f; ssh host < f`, `echo '${MERGE}' > f; sort < f`, `echo '${MERGE}' > f; tr a b < f`, `echo '${MERGE}' > f; wc -l < f`, `echo '${MERGE}' > f; grep x < f`]) assert.equal(run(c, 'builder').allow, true, c);
+});
+
+test('#7198: a written awk or sed program that runs a command is refused; a plain one is allowed', () => {
+  const awkBad = [`BEGIN{system("${MERGE}")}`, `BEGIN{ "${MERGE}" | getline x }`, `{ print ${D}1 | "sh" }`, `BEGIN{ while (("ls" | getline l) > 0) print l }`];
+  const sedBad = [`s/x/y/e`, `1e ${MERGE}`, `w /tmp/out`, `s/a/b/w /tmp/out`];
+  const open: string[] = [];
+  for (const role of ROLES) {
+    for (const b of awkBad) for (const c of [`cat > p.awk <<'E'\n${b}\nE\nawk -f p.awk x`, `cat > p.awk <<'E'\n${b}\nE\ngawk --file=p.awk x`]) if (run(c, role).allow) open.push(`${role}: ${c.slice(0, 60)}`);
+    for (const b of sedBad) for (const c of [`cat > p.sed <<'E'\n${b}\nE\nsed -f p.sed x`, `cat > p.sed <<'E'\n${b}\nE\nsed --file=p.sed x`, `cat > p.sed <<'E'\n${b}\nE\nsed -n -f p.sed x`]) if (run(c, role).allow) open.push(`${role}: ${c.slice(0, 60)}`);
+  }
+  assert.deepEqual(open, []);
+  for (const c of [`cat > p.awk <<'E'\nBEGIN{print 1}\n{ n++ } END{print n}\nE\nawk -f p.awk x`, `cat > p.sed <<'E'\ns/x/y/g\n# a note\n/a/d\nE\nsed -f p.sed x`, `echo 's/a/b/' > p.sed; sed -f p.sed x`]) assert.equal(run(c, 'builder').allow, true, c);
+});
+
 test('#7198: a long command is judged in linear time', () => {
   const at = (k: number) => `${`echo '${MERGE}' > /tmp/r${k}.md\n`.repeat(0)}${'echo hello > /tmp/q.md\n'.repeat(k)}ls`;
   const time = (k: number) => { const t0 = performance.now(); run(at(k), 'builder'); return performance.now() - t0; };
