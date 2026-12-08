@@ -10029,18 +10029,47 @@ const GLUE_TAIL_NAMES = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'pwsh', 'po
 const GLUE_UNMODELLED_PAREN = /[\\#]|<<|\$\{|(?<![\w-])case(?![\w-])/;
 const GLUE_NAME_BUILT = 'a command or variable name built with a substitution the guard cannot read exactly: write the name out';
 const PARAMETER = /\$(?:\{|[A-Za-z_]\w*|[0-9@*?#!$-])/g;
+const PS_PARAMETER = /\$(?:\{|(?:[A-Za-z_]\w*:)?(?:\w+|[?^$]))/g;
 const PARAM_HINT = /\$[\w{@*?#!$^\\`-]/;
 const PARAM_MARK = '\x07';
 const PARAM_NAMES = new Set(['parameter-built']);
 const PARAM_NEIGHBOR = /[\w.$`-]/;
 const METHOD_AFTER = /\.(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\(/y;
-function parameterBuildsCommand(source) {
+const START_VALUES = ['argumentlist', 'args', 'credential', 'environment', 'redirectstandarderror', 'redirectstandardinput',
+  'redirectstandardoutput', 'verb', 'windowstyle', 'workingdirectory', 'erroraction', 'errorvariable', 'outvariable'];
+const START_SWITCHES = ['loaduserprofile', 'nonewwindow', 'passthru', 'usenewenvironment', 'wait', 'whatif', 'confirm', 'verbose', 'debug'];
+const builtPsFile = (word = '') => {
+  const file = word.replace(/["']/g, '').split(/[\\/]/).at(-1);
+  return file.includes(PARAM_MARK) && file !== PARAM_MARK;
+};
+function psLauncherBuildsFile(raw, i) {
+  const name = cmdName(raw[i]);
+  if (name === 'cmd') {
+    const at = raw.findIndex((w, j) => j > i && /^\/{1,2}[ck]$/i.test(w));
+    if (at < 0 || !raw[at + 1]) return false;
+    const command = unquote(raw[at + 1]);
+    return builtPsFile(command.match(WORD)?.[0]) || (/^[^\s]*[\\/]/.test(command) && builtPsFile(command));
+  }
+  if (!['start-process', 'saps', 'start'].includes(name)) return false;
+  let positional, unknown = false;
+  for (let j = i + 1; j < raw.length; j++) {
+    const opt = /^-([^:]+)(?::(.*))?$/.exec(raw[j]);
+    if (!opt) { positional ??= raw[j]; continue; }
+    const flag = opt[1].toLowerCase();
+    if ('filepath'.startsWith(flag) || flag === 'pspath') return builtPsFile(opt[2] || raw[j + 1]);
+    if (START_VALUES.some((p) => p.startsWith(flag))) {
+      if (!opt[2]) j++;
+    } else if (!START_SWITCHES.some((p) => p.startsWith(flag))) unknown = true;
+  }
+  return builtPsFile(positional) || (unknown && raw.slice(i + 1).some(builtPsFile));
+}
+function parameterBuildsCommand(source, ps = false) {
   // Recognize a quoted redirect filename while its variable still has its original spelling.
   const text = dotTargets(source);
-  const read = maskLiteral(dataBodyBlanked(text));
+  const read = maskLiteral(ps ? text : dataBodyBlanked(text), ps);
   const closeBrace = read.includes('${') ? substitutionEnds(read).closeBrace : null;
   let marked = '', from = 0;
-  for (const m of read.matchAll(PARAMETER)) {
+  for (const m of read.matchAll(ps ? PS_PARAMETER : PARAMETER)) {
     if (m.index < from) continue;
     const end = m[0] === '${' ? closeBrace.get(m.index) : m.index + m[0].length;
     if (end === undefined) continue;
@@ -10058,8 +10087,22 @@ function parameterBuildsCommand(source) {
     from = end;
   }
   if (!from) return false;
+  marked += text.slice(from);
+  if (ps) {
+    for (const part of marked.matchAll(SEGMENT)) {
+      const raw = part[0].match(WORD) ?? [];
+      const dot = raw[0] === '.', word = raw[dot ? 1 : 0];
+      if (!word) continue;
+      const called = dot || (marked[part.index - 1] === '&' && marked[part.index - 2] !== '&');
+      if (called && builtPsFile(word)) return true;
+      // PowerShell looks up a bare command name literally. Its launcher arguments expand.
+      if (!called && /^["'$@[(\x07]/.test(word)) continue;
+      if (psLauncherBuildsFile(raw, dot ? 1 : 0)) return true;
+    }
+    return false;
+  }
   // Keep the expansion in its shell word while the shared scanner locates the program.
-  return scanCommands(marked + text.slice(from), PARAM_NAMES, () => true, runnerArg, (w, _names, i) => {
+  return scanCommands(marked, PARAM_NAMES, () => true, runnerArg, (w, _names, i) => {
     const word = w[i];
     if (!word.includes(PARAM_MARK) || ASSIGNMENT.test(word)) return false;
     const name = word.slice(word.lastIndexOf('/') + 1);
@@ -12849,7 +12892,7 @@ function evaluateOne(req) {
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
       const parameterCommands = new Set();
       const judge = (command, depth, fromScript = false) => {
-      if (shell !== 'powershell' && PARAM_HINT.test(command)) parameterCommands.add(command);
+      if (PARAM_HINT.test(command)) parameterCommands.add(command);
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
       const spellings = readings(command, shell, shell !== 'bash').flatMap((r) => unredirected(r)); // #4776, #4803
@@ -12943,10 +12986,10 @@ function evaluateOne(req) {
       const session = typed.map((text) => stdinSession(text, shell)).find(Boolean) ?? null;
       if (session) return block('role', SESSION(session));
       if (unreadVar) return block('role', unreadVar);
-      // Check the Bash source after the existing verdicts; PowerShell's extra readings are not Bash commands.
+      // Judge the typed source after existing verdicts, using the named shell's expansion rules.
       for (const text of parameterCommands) {
-        const joined = text.replace(/\\\r?\n/g, '');
-        if (parameterBuildsCommand(text) || (joined !== text && parameterBuildsCommand(joined))) return block('role', GLUE_NAME_BUILT);
+        const ps = shell === 'powershell', joined = text.replace(ps ? /`\r?\n/g : /\\\r?\n/g, '');
+        if (parameterBuildsCommand(text, ps) || (joined !== text && parameterBuildsCommand(joined, ps))) return block('role', GLUE_NAME_BUILT);
       }
       return { allow: true };
     }
