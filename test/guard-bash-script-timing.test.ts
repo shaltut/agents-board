@@ -13,7 +13,7 @@ test('#7267: the shim judges a 13 KB Bash report script in under one second of C
     const functions = Array.from({ length: 12 }, (_, i) => [
       `report_${i}() {`,
       '  local path="${REPORT_DIR:-reports}/daily" repo="${PROJECT_ROOT:-.}" today="${1:-today}"',
-      '  printf "%s\\n" "$today" "$repo" "$path" | while IFS= read -r item; do',
+      i < 6 ? '  while IFS= read -r item; do' : '  printf "%s\\n" "$today" "$repo" "$path" | while IFS= read -r item; do',
       '    number=$(printf "%s\\n" "$item" | grep -F "$(basename "$repo")" | sort -u | head -n 1)',
       i < 7 ? '    title=$(gh pr view "$number" --json title,reviewDecision --jq \'.title // "unknown"\' 2>/dev/null)'
         : '    title=$(git -C "$repo" log -1 --format="%s" -- "reports/$number.txt")',
@@ -21,7 +21,7 @@ test('#7267: the shim judges a 13 KB Bash report script in under one second of C
         : '    printf "%s\\n" "$title" | head -n 1 | sed -e \'s/[[:space:]]*$//\' > "$path/status.txt"',
       '    git -C "$repo" diff ' + (i === 0 ? '\\\n      ' : '') + '--stat HEAD -- README.md > "$path-$number.txt"; git -C "$repo" log -1 --format="%h %s" >> "$path-$number.txt"',
       '    case "$status" in *done*) printf "%s\\n" "$item";; *) printf "%s\\n" "Request is pending review";; esac',
-      '  done',
+      i < 6 ? '  done < <(printf "%s\\n" "$today" "$repo" "$path")' : '  done',
       i < 5 ? '  printf "%s\\n" "$status" | bash "$path/summary.sh" "$repo" "$status" "$number"' : '  printf "%s\\n" "$repo" "$status" "$number"',
       i % 2 ? '  label=$(printf "%s %s\\n" "$today" "$title" | head -c 100)' : '  printf "%s\\n" "$label" "$today" "$title"',
       '  printf "{\\"number\\":\\"%s\\",\\"state\\":\\"%s\\"}\\n" "$number" "$status" >> "$path/daily-log.txt"',
