@@ -47,6 +47,21 @@ test('#7182: compiler providers, compilation methods and assembly instance calls
   assert.equal(judge("Write-Output 'CSharpCodeProvider.CompileAssemblyFromSource()'").allow, true);
 });
 
+test('#7182: New-Object accepts literal generic, array, constructor and COM names', () => {
+  const allowed = [
+    'New-Object System.Collections.Generic.List[string]',
+    'New-Object System.Collections.Generic.Dictionary[string,int]',
+    'New-Object System.Collections.ArrayList(,$items)',
+    'New-Object Byte[] 16',
+    'New-Object PSCredential($u, $p)',
+    'New-Object -ComObject Shell.Application',
+  ];
+  assert.deepEqual(allowed.filter(command => !judge(command).allow), []);
+  for (const command of ['New-Object List[$itemType]', 'New-Object -ComObject $name']) {
+    assert.equal(judge(command).allow, false, command);
+  }
+});
+
 test('#7182: literal type names, assembly loads, reflection inspection and messages stay allowed', () => {
   for (const command of [
     "[string].GetMethods()", "[type]::GetType('System.String')",
