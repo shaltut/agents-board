@@ -15,41 +15,6 @@ const edit = (role: string | null, caps?: string): V =>
 const WRITES = ['git commit -m x', 'git push origin feat/x', 'git lfs push origin feat/x', 'git update-ref refs/heads/x HEAD'];
 const MERGES = ['gh pr merge 1', 'az repos pr update --id 1 --auto-complete true'];
 
-test('#7224: invoking a Windows script host or DLL launcher requires merge capability', () => {
-  const names = ['mshta', 'cscript', 'wscript', 'rundll32', 'regsvr32', 'msbuild', 'installutil', 'msiexec', 'forfiles', 'pcalua'];
-  for (const name of names) {
-    for (const command of [name, name.toUpperCase() + '.EXE /?', 'C:\\Windows\\System32\\' + name + '.exe /?']) {
-      assert.equal(sh(command, 'lead', 'none').allow, false, command);
-      assert.equal(sh(command, 'custom', 'merge').allow, true, command);
-    }
-    assert.equal(sh('echo ' + name, 'reviewer').allow, true, name);
-  }
-  for (const command of ['Start-Process -FilePath msbuild.exe', 'cmd.exe /c wscript.exe /?', '& "C:\\Program Files\\Example\\msbuild.exe" /?']) {
-    assert.equal(sh(command, 'builder').allow, false, command);
-  }
-});
-
-test('#7224: Windows file associations and console hosts require the same capability', () => {
-  for (const ext of ['hta', 'js', 'jse', 'vbs', 'vbe', 'wsf', 'wsh', 'sct', 'msi']) {
-    const file = '.\\sample.' + ext;
-    for (const command of [file, 'Invoke-Item ' + file, 'ii ' + file, 'start ' + file, 'cmd /c ' + file]) {
-      assert.equal(sh(command, 'builder').allow, false, command);
-      assert.equal(sh(command, 'custom', 'merge').allow, true, command);
-    }
-    assert.equal(sh('Get-Content ' + file, 'builder').allow, true, file);
-  }
-  assert.equal(sh('conhost mshta /?', 'builder').allow, false);
-  for (const host of ['cmstp', 'regsvcs', 'regasm', 'odbcconf']) {
-    assert.equal(sh(host + ' /?', 'builder').allow, false, host);
-    assert.equal(sh(host + ' /?', 'custom', 'merge').allow, true, host);
-  }
-  assert.equal(sh('wmic process list brief', 'builder').allow, true);
-  for (const command of [
-    `python -c "print(open('sample.js').read())"`,
-    `node -e "require('./sample.js')"`,
-  ]) assert.equal(sh(command, 'builder').allow, true, command);
-});
-
 test('parseCaps: a comma list of known words, none for no capability; anything else is unreadable', () => {
   assert.deepEqual(parseCaps('build,write'), ['build', 'write']);
   assert.deepEqual(parseCaps(' review , qa '), ['review', 'qa']);

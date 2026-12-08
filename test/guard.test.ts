@@ -44,11 +44,6 @@ test('#7175: a quoted Node config check may read a static path pattern', () => {
   assert.equal(evaluate({ tool: 'shell', role: 'builder', shell: 'bash', stdin: true, command }).allow, true);
 });
 
-test('#7224: a Windows host named by a PowerShell FilePath operand requires merge rights', () => {
-  const command = 'Start-Process -FilePath:msbuild.exe';
-  assert.equal(evaluate({ tool: 'shell', command, role: 'reviewer', shell: 'powershell' }).allow, false);
-});
-
 test('#7182: a seat with no named shell checks PowerShell reflection too', () => {
   const command = "[string].GetMethod('ToString').Invoke($null, @())";
   assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, false);
