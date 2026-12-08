@@ -61,8 +61,9 @@ test('#7343: a script of many such sets and uses is read in linear time', () => 
 test('#7343 (R3): many values for one name, and a long value used many times, are read in linear time and refused past the limit', () => {
   const run = (text: string) => sized((again: number) => evaluate({ tool: 'shell', command: 'bash x.sh' + ' '.repeat(again), role: 'builder', shell: 'bash',
     protectedBranches: ['main'], readScript: () => text } as never), text);
-  // one name set to ever more different gh commands, never used (each set was looked up among all the values kept so far)
-  const values = (kb: number) => { let s = ''; for (let k = 0; s.length < kb * 1000; k++) s += `T="gh ${k}"\n`; return s; };
+  // one name set to ever more different gh commands, never used (each set was looked up among all the values kept so far); the
+  // echo of another variable puts a $ in the text, so the sets are collected (R3: with none, the reading returned before them)
+  const values = (kb: number) => { let s = 'echo "$X"\n'; for (let k = 0; s.length < kb * 1000; k++) s += `T="gh ${k}"\n`; return s; };
   withinBudgetOrGrowth('#7343 values of one name', run(values(200)), run(values(50)), machineBudget());
   // a long value used as often as it is long: what is read out grows with the product (a gh read, so every line is judged)
   const copies = (kb: number) => `T=node\nT="gh pr view ${'a'.repeat(kb * 50)}"\n` + `${V}\n`.repeat(kb * 50);
