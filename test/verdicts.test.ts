@@ -575,3 +575,15 @@ test('#6714: a PR link names its repo with the characters GitHub allows, nothing
   assert.equal(await ref('https://github.com/Acme/my-app.v2_x/pull/12'), 'acme/my-app.v2_x#12');
   for (const s of ['https://github.com/ac me/app/pull/12', 'https://github.com/acme/app$x/pull/12', 'https://github.com/acme/app/extra/pull/12']) assert.equal(await ref(s), null, s);
 });
+
+// #660: a refused verdict names the next command: the card of the PR is found with cb search, and a PR with none gets a review card
+// (the same cb add the tick prints for a moved head), then -t names it. PR 724's reviewer had to work this out from the refusal
+test('#660: a GO with no card, or with a card of another PR, names the cb add that opens the PR\'s review card', async () => {
+  const sql = await db();
+  await seed(sql);
+  const next = /cb search "PR 12"; none yet: cb add demo "Review PR 12" -s next -l review --link pr=https:\/\/github\.com\/acme\/app\/pull\/12, then -t its id/;
+  await assert.rejects(add(sql, 'GO', 'R1@m'), next);
+  const [{ id: c13 }] = await sql`select cb.task_add(project => 'demo', title => 'fix rounding', status => 'review', assignee => 'B1@m',
+    links => ${sql.json({ pr: URL + '13' })}, actor => 'B1@m') as id`;
+  await assert.rejects(add(sql, 'GO', 'R1@m', { task: Number(c13) }), next);
+});
