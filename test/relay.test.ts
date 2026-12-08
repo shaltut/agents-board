@@ -901,7 +901,7 @@ test('a session cannot change another project\'s tasks', async () => {
   const run = (args: string[]) => spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8', env });
   await sql`select cb.task_add(project => 'iris', title => 'builders task', status => 'in_progress', assignee => 'builder')`;
   await sql`select cb.task_add(project => 'board', title => 'mine', status => 'in_progress')`;
-  run(['iam', 'board-dev', 'board']);
+  run(['iam', 'board-dev', 'board', '--role', 'builder']);
   for (const args of [['done', '1', 'oops'], ['move', '1', 'review'], ['edit', '1', '--priority', 'P0'], ['log', 'iris', 'x', '-t', '1']]) {
     const r = run(args);
     assert.equal(r.status, 1, args.join(' '));
