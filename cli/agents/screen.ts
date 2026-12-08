@@ -17,6 +17,14 @@ const TOP_OUTPUT = /^[●⏺•]/;
 // lines the limit message may wrap or continue over, plus a status line, before the input area
 const MORE_LINES = 3;
 
+/** An empty input line at the bottom of the screen. A draft, menu or unknown footer keeps the seat running. */
+export function emptyInputPrompt(tail: string): boolean {
+  const lines = tail.trimEnd().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const prompt = lines.findLastIndex((line) => /^(?:[│┃]\s*)?[>❯›]\s*(?:[│┃])?$/.test(line));
+  return prompt >= 0 && lines.slice(prompt + 1).every((line) =>
+    /^[─━╰╯│┃\s]+$/.test(line) || /^\? for shortcuts$/i.test(line) || /^gpt-[\w.-]+\b/i.test(line));
+}
+
 /** Index where the current input area (prompt + framing rules + footer) begins, or lines.length when none is present. */
 function inputAreaStart(lines: string[]): number {
   let at = -1;

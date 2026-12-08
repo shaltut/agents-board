@@ -52,7 +52,10 @@ test('a due quota return is claimed once, resumes its original pane, and recheck
   at = await setAge(1);
   assert.equal(await step('claim', false), false, 'no confirmed idle prompt');
   assert.equal(await step('start'), false, 'an unclaimed return cannot start');
-  assert.equal(await step('claim'), true);
+  assert.equal(await step('claim'), true, JSON.stringify((await sql`select cb._switching('sv') as switching, cb._can(${B1}, 'lead') as lead,
+    b.reset_at = ${at}::timestamptz as same_reset, b.reset_at between now() - interval '24 hours' and now() as due,
+    s.agent, s.model, s.pane, b.agent as backup_agent, b.model as backup_model,
+    (select count(*) from cb.seat_returns) as receipts from cb.seat_backups b join cb.sessions s using (actor) where b.actor = ${B1}`)[0]));
   assert.equal(await step('claim'), true, 'retry resumes the existing claim');
   assert.equal(await step('close', true, 'replacement'), false);
   assert.equal(await step('close', false), false, 'idle must still hold immediately before closing');

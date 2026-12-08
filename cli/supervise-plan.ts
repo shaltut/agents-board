@@ -18,7 +18,8 @@ export type Session = { actor: string; role: string; area: string | null; repo: 
   backup?: Backup | null; // #4787: the squad backup it was moved to; null or absent: it runs its own setting
   model?: string | null; // the model it bound with (cb iam --model, #4332); null or absent: unknown, never judged
   effort?: string | null }; // the effort it said it was started with (#4766: a level or 'default'); null or absent: unknown, never judged
-export type Backup = { n: number; agent: AgentKind; model: string; effort?: string };
+export type Backup = { n: number; agent: AgentKind; model: string; effort?: string; reset_at?: string; due?: boolean;
+  return_pane?: string; phase?: 'claimed' | 'closing' | 'starting' | 'done' };
 export type State = { project: string; squad: Squad; supervised: boolean;
   auto_backup?: boolean; // #4787: Ahmed's per-project switch
   // #4806: false: no stages, so no waiting work is counted; absent (an older board): stages. supervised_unstaged: a
