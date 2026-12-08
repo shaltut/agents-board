@@ -37,6 +37,9 @@ test('#5171: a write through a PowerShell variable the command sets, where it na
     // ...a bare word is a command run without arguments, and a value that goes on into a pipeline is its output (R3 on 14516cf0)
     `$p = Get-Clipboard; Remove-Item $p; Get-Content ${F}`, `$p = Get-Clipboard | Out-String; Remove-Item $p; Get-Content ${F}`,
     `$p = 'x' | Out-String; Remove-Item $p; Get-Content ${F}`, `$p = 'a', 'b' | % { $_ }; Set-Content $p y; Get-Content ${F}`,
+    // ...and a list is never a literal: an array added to or piped on is computed (R3 on 75a5f170; lead: one quoted string or number only)
+    `$p = @('x') + @(Get-Content list.txt); Remove-Item $p; Get-Content ${F}`, `$p = @('x') | Sort-Object; Set-Content $p y; Get-Content ${F}`,
+    `$p = 'x', 'y'; Remove-Item $p; Get-Content ${F}`,
     // the card's second shape: refused on main already
     `Set-Location ~/.config; Set-Content opencode/opencode.json '{}'`, `cd ~/.config; Remove-Item opencode/opencode.json`,
     `sl ~/.config; ni opencode/opencode.json -Force`,
