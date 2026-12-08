@@ -7953,6 +7953,7 @@ drop function if exists cb.board_now cascade;
 drop function if exists cb.runner_queue cascade;
 drop function if exists cb.job_retry cascade;
 drop function if exists cb.job_move cascade;
+drop function if exists cb.job_pin cascade;
 drop function if exists cb.job_hold cascade;
 drop function if exists cb.runner_set cascade;
 drop function if exists cb.runner_limits_set cascade;
@@ -8612,10 +8613,10 @@ begin
     update cb.jobs x set pin_told_at = now() where x.id = j.id;
     n := n + 1;
     begin  -- best effort, as cb._job_tell_one: an unknown requester must not stop the others
-      new_id := cb.tell(j.requester, format('job #%s %s%s at %s pinned to %s, still queued: %s, so no runner takes it. Cancel it and queue it again without --runner or on a live runner (cb jobs lists them): cb job cancel %s',
+      new_id := cb.tell(j.requester, format('job #%s %s%s at %s pinned to %s, still queued: %s, so no runner takes it. Move it and keep its place: cb job move %s --unpin (any runner that offers it takes it), or cb job move %s --runner <a live runner from cb jobs>',
         j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
         case when j.train is not null then 'train ' || array_to_string(j.train, ',') when j.pr is not null then format('PR #%s', j.pr) else left(j.sha, 7) end,
-        j.pin, why, j.id), 'runner');
+        j.pin, why, j.id, j.id), 'runner');
       if j.task_id is not null then update cb.events e set data = e.data || jsonb_build_object('task', j.task_id) where e.id = new_id; end if;
     exception when others then null;
     end;
@@ -9034,6 +9035,28 @@ begin
     end loop;
   end if;
   return jsonb_build_object('id', j.id, 'moved', k <> i);
+end $$;
+
+-- #6712: clear or change a waiting job's pin in place, so it keeps its place in the queue (cancel and queue again loses it). The requester, the
+-- project's lead or an architect, or Ahmed. A new pin passes the rule the queue applies (cb._need_runner): a live runner that offers the
+-- recipe with these parameters; null (unpin) needs a live runner that takes the job, as queueing it unpinned would. The stuck-pin notice
+-- (cb.job_pins_due) may fire again for the new pin.
+create function cb.job_pin(id bigint, runner text default null, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); j cb.jobs; was text;
+begin
+  select * into j from cb.jobs x where x.id = id for update;
+  if not found then raise exception 'no job #%: cb jobs lists queued and running jobs, cb jobs --ended the ended ones', id; end if;
+  if not cb._is_owner(a) and j.requester <> a and not cb._is_lead(a, j.project) and not cb._is_architect(a, j.project) then
+    raise exception 'only the requester, the project''s lead or Ahmed can change the pin of job #%', id;
+  end if;
+  if j.state <> 'queued' then raise exception 'job #% is not waiting any more: it started or ended', id; end if;
+  was := j.pin;
+  if was is not distinct from runner then return jsonb_build_object('id', j.id, 'pin', was, 'was', was, 'changed', false); end if;
+  perform cb._need_runner(j.project, j.repo, j.recipe, j.params, runner, j.pr, fresh => j.fresh, train => j.train is not null);
+  update cb.jobs x set pin = runner, pin_told_at = null where x.id = id;
+  perform pg_notify('cb_jobs', id::text); -- the runners look at it now, not at their next tick
+  return jsonb_build_object('id', j.id, 'pin', runner, 'was', was, 'changed', true);
 end $$;
 
 -- Hold or release a project's waiting jobs (#4527): Ahmed or the project's lead. Running jobs carry on; the runner keeps
