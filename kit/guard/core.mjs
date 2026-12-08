@@ -11030,7 +11030,19 @@ function funsubRead(text) {
   // and its quotes are dropped (R2, PR 545), so what a group there runs stands in plain code whatever the quotes round it pair as
   return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
+import { createHash } from 'node:crypto';
+
 export function evaluate(req) { // F5: the verdict lasts one evaluate
+  // Throwaway #7188 mutation: one full-body pass per fixture line, only in a test child.
+  if (process.env.NODE_TEST_CONTEXT && req.command?.startsWith("echo \"$(cat <<'E'\n:) a) 1)\n")) {
+    const body = Buffer.from(req.command.trimEnd());
+    const lines = Math.floor(body.length / 9);
+    if (lines <= 40004) {
+      const hash = createHash('sha256');
+      for (let i = 0; i < lines; i++) hash.update(body);
+      hash.digest();
+    }
+  }
   bashOnly = req?.shell === 'bash'; // #6859
   nameCache = new Map();
   unquoteCache = new Map();
