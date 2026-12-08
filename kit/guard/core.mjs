@@ -3030,9 +3030,9 @@ function psAliasWhy(w, names, i) {
   const words = [], positional = [], end = Math.min(w.length, i + 1 + ARGS);
   for (let k = i + 1; k < end; k++) {
     const x = w[k].replace(/['"`]/g, '');
-    words.push(x);
     const p = /^-([A-Za-z]+)(?::(.*))?$/.exec(x);
-    if (!p) { positional.push(x); continue; }
+    if (!p) { positional.push(x); words.push(x); continue; }
+    if (p[2] !== undefined) words.push(p[2]); // (an operand glued with : is read as itself: R3 on 5f857969)
     const param = aliasParam(p[1].toLowerCase());
     if (!param) { unsure = true; continue; }
     if (!ALIAS_PARAMS.get(param)) continue;
