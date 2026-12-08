@@ -31,7 +31,10 @@ test('#7192: a program word built with a command substitution is refused for a r
   const open: string[] = [];
   for (const c of [
     'bas"$(echo h)" -c "echo hi"', '$(echo bash) -c "echo hi"', '"$(printf gh)" pr view 5', 'g$(echo it) status', '`echo git` status',
-    'bash"$(true)" -c "echo hi"', 'node"$(true)" -e 1', 'git"$(true)" status', 'x=1 "$(cat prog.txt)" --flag', 'cd /tmp; $(cat cmd.txt)',
+    // #7184's 'stays allowed' test pinned these three; the lead's ruling (8 Dec) moves them here: a substitution glued to a
+    // program word names the program only when it runs (g"$(echo h)" can be gh), so it fails closed like any other built name
+    'bash"$(true)" -c "echo hi"', 'node"$(true)" -e 1', 'git"$(true)" status',
+    'x=1 "$(cat prog.txt)" --flag', 'cd /tmp; $(cat cmd.txt)',
     'echo "$(bas$(echo h) -c \'echo hi\')"', 'out=$(g$(echo it) status)', 'sudo $(echo bash) -c x', '$(which bash) -c "' + merge + '"',
     '"$(command -v gh)" pr merge 5',
     // a redirect before the program word, and a heredoc a pipe hands to a shell (R1 on PR 695)
@@ -63,6 +66,18 @@ test('#7192: a program word built with a command substitution is refused for a r
     "bash <<'EOF'; echo '<<EOF'\n$(echo bash) -c \"echo hi\"\nEOF",
   ]) for (const role of ['builder', 'reviewer', 'qa']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(open, []);
+});
+
+// main's #7184 test, kept: a substitution glued to an argument word stays allowed (its three program-word rows moved to the
+// #7192 test above, per the lead's ruling)
+test('#7184: a substitution glued to an ordinary word stays allowed', () => {
+  const shut: string[] = [];
+  for (const c of [
+    'echo "v$(cat VERSION)"', 'printf "%s\\n" "release $(date +%F)"', 'ls build$(date +%s)', 'mkdir -p out"$(date +%F)"', 'echo bash"$(true)"',
+  ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
+  // the lead may merge, however the name is spelled
+  for (const shell of SHELLS) if (!ask(`bash"$(true)" -c "${merge}"`, 'lead', shell)) shut.push(`lead/${shell ?? 'unnamed'}: merge`);
+  assert.deepEqual(shut, []);
 });
 
 test('#7184, #7192: a substitution in an argument, a path before the name, or $(which X) stays allowed', () => {
