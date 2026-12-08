@@ -4239,6 +4239,34 @@ test('#4923, #5061: long runs of search words, quotes and separators are read in
   }
 });
 
+// #6866: cb ckpt restore rewrites a worktree's files; a seat that only reads never runs it. list, diff and take stay open.
+test('#6866: reviewer, qa and investigator never run cb ckpt restore; a builder may; text naming it is fine', () => {
+  const runs = ['cb ckpt restore 3 --yes', 'cd x && cb --as me ckpt restore 3', 'bash -c "cb ckpt restore 3 --yes"',
+    'cb ckpt --yes restore 3', 'cb --json ckpt restore 3', 'cb CKPT Restore 3', 'cb ckp`t restore 3', 'FOO=1 cb ckpt restore 3'];
+  for (const role of ['reviewer', 'qa', 'investigator']) {
+    for (const cmd of runs) {
+      const r = evaluate({ tool: 'shell', command: cmd, role });
+      assert.equal(r.allow, false, `${role}: ${cmd}`);
+      assert.match(r.reason, /cb ckpt restore/, `${role}: ${cmd}`);
+    }
+    for (const cmd of ['cb ckpt list', 'cb ckpt diff 3', 'cb ckpt take', 'cb log 1 "ran cb ckpt restore 3 for the builder"'])
+      assert.deepEqual(evaluate({ tool: 'shell', command: cmd, role }), { allow: true }, `${role}: ${cmd}`);
+  }
+  for (const role of ['builder', 'lead']) assert.deepEqual(evaluate({ tool: 'shell', command: 'cb ckpt restore 3 --yes', role }), { allow: true });
+});
+
+// R2 on PR 498: judged by the seat's capabilities (CB_CAPS, #6854), and a filled word where restore stands counts as it
+test('#6866: cb ckpt restore follows CB_CAPS write; a filled subcommand after ckpt is restore', () => {
+  const sh = (command: string, role: string, caps?: string) => evaluate({ tool: 'shell', command, role, caps });
+  for (const caps of ['review', 'none', 'qa,research']) assert.equal(sh('cb ckpt restore 3 --yes', 'auditor', caps).allow, false, `auditor ${caps}`);
+  assert.deepEqual(sh('cb ckpt restore 3 --yes', 'auditor', 'build,write'), { allow: true });
+  assert.deepEqual(sh('cb ckpt restore 3 --yes', 'reviewer', 'review,write'), { allow: true }, 'write decides, not the name');
+  for (const cmd of ['cb ckpt $r 3', 'x=restore; cb ckpt $x 3', 'cb ckpt --yes "$R" 3', 'cb ckpt %R% 3', 'cb ckpt ${R:-restore} 3'])
+    assert.equal(sh(cmd, 'reviewer').allow, false, cmd);
+  for (const cmd of ['cb ckpt diff $n', 'cb ckpt list --all', 'cb --as $ME ckpt list'])
+    assert.deepEqual(sh(cmd, 'reviewer'), { allow: true }, cmd);
+});
+
 // #4852: text a command writes to a file and runs in the same command does not exist when the guard reads the file, so
 // the body written (a heredoc) is judged, and other literal text (echo, printf, cat, tee) written to a file run later is refused
 test('#4852: a heredoc body written to a script the same command runs is judged', () => {

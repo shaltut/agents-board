@@ -8524,6 +8524,24 @@ function squadTrustRun(command) {
   }, runnerArg);
 }
 
+// #6866: cb ckpt restore rewrites a worktree's files from a checkpoint; a seat that only reads (reviewer, qa,
+// investigator) never runs it. cb itself refuses it too; this is the fail-closed half. Same reading as squadTrustRun:
+// where a shell runs cb, both words anywhere (options may sit between them), any case, a PowerShell backtick dropped.
+function ckptRestoreRun(command, role) {
+  if (!readOnlySeat(role)) return null; // R2 on PR 498: the seat's capabilities (CB_CAPS, #6854), not the role's name
+  // the inner loop is bounded: scanCommands reads at most 16 cb words a segment and refuses more (fails closed)
+  return scanCommands(String(command ?? '').replace(/`(?=\w)/g, ''), CB_NAMES, (w, i) => {
+    let ckpt = false, restore = false, sub = false;
+    for (let j = i + 1; j < w.length; j++) {
+      const x = w[j].toLowerCase();
+      // the first word past ckpt's options is its subcommand: one the shell fills in ($R, %R%) may be restore (PR 453's reading)
+      if (ckpt && !sub && !x.startsWith('-')) { sub = true; restore ||= filledPart(x); }
+      ckpt ||= x === 'ckpt'; restore ||= x === 'restore';
+    }
+    return ckpt && restore ? `cb ckpt restore rewrites a worktree's files: ${readsOnly(role)}` : null;
+  }, runnerArg);
+}
+
 // #6681: cb merge-green --go merges pull requests, and cb runs gh pr merge itself, so the merge rule below never sees it: every
 // role but the lead is refused it (the caller checks the role), and --as a lead's name changes nothing here. A dry run (no --go)
 // stays allowed. rv453: the subcommand is read as cli/cb.ts reads it (commandIndex): the first word that does not start with -,
@@ -9349,6 +9367,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (gitSettings) return gitSettings;
   const trust = squadTrustRun(command);
   if (trust) return trust;
+  const ckpt = ckptRestoreRun(command, role); // #6866
+  if (ckpt) return ckpt;
   const pi = piRun(command);
   if (pi) return pi;
   const readOnly = readOnlySeat(role);

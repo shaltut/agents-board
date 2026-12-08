@@ -53,7 +53,7 @@ function sameExactPath(a: string, b: string): boolean {
 /** True when `candidate` is `target` itself or sits inside `target`. Uses exact canonical filesystem realpaths when
  *  both exist on disk (so drive/folder case canonicalizes on NTFS while case-sensitive siblings stay distinct), falling
  *  back to normalized resolved paths when a folder is gone. */
-function isSameOrInside(candidate: string, target: string, platform: NodeJS.Platform): boolean {
+export function isSameOrInside(candidate: string, target: string, platform: NodeJS.Platform): boolean {
   let candReal: string | null = null;
   let targetReal: string | null = null;
   try { candReal = realpathSync.native(resolve(candidate)); } catch {}
