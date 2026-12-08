@@ -7,7 +7,9 @@ import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:net';
 import { API, REFUSED, boardAt, freshDb, inRun } from './cb-run.ts';
+import { noTestDb } from './helpers.ts';
 import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, wordsText, parseWords, literals, buildWords, faultsOn, CAP_BYTES, sourceFiles, unterminated } from '../kit/fault-line.mjs';
 import { argvShape, kindOf } from '../cli/fault-hook.ts';
 
@@ -531,4 +533,28 @@ test('#5260: an unclosed quote followed by 2 MB of escaped quotes is read in one
 // a growth bound only (the earlier reader was linear here too): the closing bracket is missing, so every line is read alone
 test('#5260: a damaged file of 2 MB of lines is read line by line in one pass', () => {
   readsInOnePass(`'[' + nl + ('"ab",' + nl + '"w' + B + '"i' + nl).repeat(200000)`, 200000);
+});
+
+// #7277: the rows above that open the test database (freshDb) fail with ECONNREFUSED on a machine whose runner recipe has none (the Mac's guard sets:
+// no Postgres at 127.0.0.1:5434, and only Windows starts a cluster of its own). They skip there, saying why; every other row is pure.
+test('#7277: noTestDb says why a row needing the test database skips where none answers, and nothing where one does', async () => {
+  const listener = createServer();
+  await new Promise<void>((ok) => listener.listen(0, '127.0.0.1', ok));
+  const port = (listener.address() as { port: number }).port;
+  const up = `postgres://u@127.0.0.1:${port}/claude_board_test`;
+  assert.equal(await noTestDb(up, 'linux', {}), false, 'a database that answers: no skip');
+  await new Promise<void>((ok) => listener.close(() => ok()));
+  const down = up; // the same port, now closed
+  assert.match(String(await noTestDb(down, 'linux', {})), new RegExp(`no test database answers at 127\\.0\\.0\\.1:${port} here`));
+  assert.match(String(await noTestDb(down, 'darwin', {})), /no test database answers/);
+  assert.equal(await noTestDb(down, 'win32', {}), false, 'Windows starts its own cluster: a refusal there is a real failure, never a skip');
+  assert.equal(await noTestDb(down, 'linux', { CB_TEST_REQUIRE_DB: '1' }), false, 'a runner that must have a database fails instead of skipping');
+});
+
+test('#7277: the four rows that open the test database carry the skip', () => {
+  const src = readFileSync(new URL(import.meta.url), 'utf8').replace(/^[\s\S]*?\r?\n(?=test\()/, '');
+  const rows = [...src.matchAll(/^test\((['"`])((?:(?!\1)[^\\\n]|\\.)*)\1(,[^\n]*)?/gm)];
+  const opening = rows.filter((m) => src.slice(m.index!, src.indexOf('\ntest(', m.index! + 1) < 0 ? undefined : src.indexOf('\ntest(', m.index! + 1)).includes('await freshDb()'));
+  assert.equal(opening.length, 4, opening.map((m) => m[2]).join(' | '));
+  for (const m of opening) assert.match(m[0], /\{ skip: NO_DB \}/, `${m[2]} must carry { skip: NO_DB }`);
 });
