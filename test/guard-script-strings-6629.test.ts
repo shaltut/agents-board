@@ -14,6 +14,12 @@ const misjudged = (allowed: string[], refused: string[], roles: string[], shell?
 ]);
 const PUSH_F = 'git push -f origin feat';
 
+test('#7157: a quoted command passed to a script still gets the role check', () => {
+  const result = ask("node file.mjs 'gh pr merge 5'", 'builder', 'bash');
+  assert.equal(result.allow, false);
+  assert.match(result.reason ?? '', /merge/i);
+});
+
 test('#7157: a redirect before a Node script file is not inline interpreter code', () => {
   for (const role of ['builder', 'reviewer', 'lead']) {
     for (const shell of [undefined, 'bash', 'powershell']) {
