@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { GCProfiler } from 'node:v8';
+import { GCProfiler, setFlagsFromString } from 'node:v8';
 import { Session } from 'node:inspector/promises';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -24,6 +24,8 @@ async function profilePrintf(label: string, full: (n: number) => unknown, quarte
   try {
     await session.post('Profiler.enable');
     for (const [size, work] of [['full', full], ['quarter', quarter]] as const) {
+      console.log('TRACE_START', label, size);
+      setFlagsFromString('--trace-deopt');
       await session.post('Profiler.start');
       const start = cpuNow();
       for (let i = 0; i < 3; i++) {
@@ -32,6 +34,8 @@ async function profilePrintf(label: string, full: (n: number) => unknown, quarte
       }
       const cpu = cpuNow() - start;
       const { profile } = await session.post('Profiler.stop');
+      setFlagsFromString('--no-trace-deopt');
+      console.log('TRACE_END', label, size);
       const top = profile.nodes.filter(n => n.hitCount).sort((a,b) => b.hitCount! - a.hitCount!).slice(0,12)
         .map(n => [n.callFrame.functionName, n.callFrame.lineNumber, n.hitCount]);
       console.log('PROFILE', JSON.stringify({ label, size, cpu, top }));
