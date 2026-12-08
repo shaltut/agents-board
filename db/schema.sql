@@ -2688,10 +2688,10 @@ create table if not exists cb.task_pings (
 -- Older silent ticks also stamped last_ping_at. Restore the last message from the current opt-in period.
 update cb.task_pings p set last_ping_at = (
   select max(e.at) from cb.events e where e.task_id = p.task_id and e.at between p.since and p.last_ping_at
-    and e.actor = 'board' and e.kind = 'message' and e.data ? 'nudge')
+    and e.actor = 'board' and e.kind = 'message' and e.data ? 'nudge' and not (e.data ? 'stall'))
 where p.last_ping_at is not null and not exists (
   select 1 from cb.events e where e.task_id = p.task_id and e.at = p.last_ping_at
-    and e.actor = 'board' and e.kind = 'message' and e.data ? 'nudge');
+    and e.actor = 'board' and e.kind = 'message' and e.data ? 'nudge' and not (e.data ? 'stall'));
 
 create function cb.task_ping_set(id text, enabled boolean, actor text default null) returns boolean language plpgsql as $$
 #variable_conflict use_variable
