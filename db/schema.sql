@@ -5305,10 +5305,11 @@ begin
     if prev.page_version = v then return prev.id; end if;
     update cb.questions q set status = 'withdrawn' where q.id = prev.id;
   end if;
+  perform set_config('cb.actor', 'board', true); -- #7314: the board's name is borrowed here, not passed (set_actor refuses a client's 'board'); put back below
   qid := cb.ask(t.project, format('Approve the design of #%s "%s", v%s?', tid, t.title, v),
                 jsonb_build_array(jsonb_build_object('label', 'Approve', 'description', format('approve v%s of the page', v)),
                                   jsonb_build_object('label', 'Changes needed', 'description', 'say what to change')),
-                task_id => tid::text, context => pv.body || E'\n\nv' || v || ', written by ' || pv.updated_by || '; asked by ' || a, actor => 'board');
+                task_id => tid::text, context => pv.body || E'\n\nv' || v || ', written by ' || pv.updated_by || '; asked by ' || a);
   perform set_config('cb.actor', coalesce(saved, ''), true);
   update cb.questions q set approval_for = tid, page_version = v, page_ask = true where q.id = qid;
   return qid;

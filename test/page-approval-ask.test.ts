@@ -187,8 +187,8 @@ test('#6997: a seat cannot rewrite the board\'s page question or add a picture t
   const before = await q(sql, id);
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
   for (const who of ['board', 'B1@m']) {
-    await assert.rejects(seat`select cb.reask(${String(id)}, 'Approve the design of something else?', actor => ${who})`, /is the board's approval question: only Ahmed changes it/);
-    await assert.rejects(seat`select cb.question_image_add(${String(id)}, ${png}, 'x', false, ${who})`, /is the board's approval question: only Ahmed changes it/);
+    await assert.rejects(seat`select cb.reask(${String(id)}, 'Approve the design of something else?', actor => ${who})`, /is the board's approval question: only Ahmed changes it|is the board's own name/);
+    await assert.rejects(seat`select cb.question_image_add(${String(id)}, ${png}, 'x', false, ${who})`, /is the board's approval question: only Ahmed changes it|is the board's own name/);
   }
   const after = await q(sql, id);
   assert.equal(after.body, before.body); assert.deepEqual(after.options, before.options); assert.equal(after.context, before.context);
