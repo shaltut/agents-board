@@ -74,6 +74,9 @@ const PS_STRING_BODY = /(?:\\.|[^"\\$`])*/y;
 // broadcast, huddle open/say/close, mem add), and git -C <dir> commit
 const MESSAGE_HEAD = String.raw`\bcb(?:\.ts)?[ \t]+(?:--as[ \t]+\S+[ \t]+)?(?:(?:tell|ask|log|add|bug|done|move|fail|pass|edit|block|reply|broadcast)|(?:huddle[ \t]+(?:open|say|close)|mem[ \t]+add))\b|\bgit(?:[ \t]+-C[ \t]+(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^\s"']+))?[ \t]+commit\b|\bgh[ \t]+pr[ \t]+(?:create|comment|review)\b|\bherdr(?:[ \t]+--machine[ \t]+\S+)?[ \t]+agent[ \t]+prompt\b`;
 const MESSAGE_AT = new RegExp(MESSAGE_HEAD, 'g');
+// A standalone Bash bug report with two literal arguments, including apostrophes quoted by the caller.
+const BUG_LITERAL = String.raw`'(?!-)[^']*'(?:\\''[^']*')*`;
+const LITERAL_BUG = new RegExp(String.raw`^cb[ \t]+bug[ \t]+[\w.-]+[ \t]+${BUG_LITERAL}[ \t]+${BUG_LITERAL}[ \t]*$`);
 const ARG_BLANKS = /[ \t]+/y;
 const ARG_BLANKS_JOINED = /(?:[ \t]|\\\n)+/y; // under bash a backslash and LF between arguments join them (#6859); backslash CR LF does not: GNU bash escapes the CR
 const ARG_PIECE = new RegExp(String.raw`(${QUOTED})|\\.|[^\s;&|"'\\]+`, 'y'); // a quoted run, an escaped pair or bare text
@@ -358,6 +361,11 @@ const STOP_AT = /-[\x22\x27\x60\u2018-\u201f]*-[\x22\x27\x60\u2018-\u201f]*%/y;
 // #6877: gh pr create, comment and review read their text from stdin with --body-file - (or -F -), as git commit does (a line with the PowerShell
 // stop-parsing word --% is never text: writesText; gh pr edit has its own rule)
 const MESSAGE_READER = /^[ \t]*(?:cb[ \t]|git[ \t]+commit\b.*-F[ \t]+-|gh[ \t]+pr[ \t]+(?:create|comment|review)\b.*(?:-F|--body-file)(?:[ \t]+|=)-(?=[ \t]|$))/;
+// #6657: gh pr edit and gh issue create, comment and edit read their body from stdin the same way. They are no message heads (their quoted
+// arguments stay code, and no fed-pipe check follows them), so their body is text only by the seat rule's allow list (#4758: GH_BODY_LINE,
+// isTextDoc): the command's first line, after at most a cd to a plain path, is the whole gh call, plain words, ending at the quoted delimiter
+const GH_BODY_HEAD = /^[ \t]*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?gh[ \t]+(?:pr[ \t]+edit|issue[ \t]+(?:create|comment|edit))[ \t]/;
+const ghBodyDoc = (line) => GH_BODY_HEAD.test(line) && !STOP_WORD.test(line) && BODY_FROM_STDIN.test(GH_BODY_LINE.exec(line)?.[1] ?? '');
 
 // #4834: a cat's body is its output: text only when that goes to a file. A device may be the pipe itself (/dev/stdout,
 // /proc/self/fd/1), and a command piped on may hand the body to a shell, whatever the target is called ($OUT)
@@ -414,14 +422,16 @@ function writesText(line, startsAt) {
 // #4774: inner = cmd is the inside of a quoted word, which a rule reads as a command of its own. The word may have been
 // in double quotes, where a $( ) or backtick runs whatever quotes this reading sees around it, so text holding one stays
 let stripLast = null;
+// #6657: checkRole is reading a script file's text, which what ran before it reaches (a redefined gh): no first line there is a gh call as typed
+let scriptText = false;
 const SUBSTITUTES = /\$\(|\x60/;
 // in a word read again, a backtick may already stand as $ (the push and kill rules read it so), so there any $ counts
 const SUBSTITUTES_INNER = /[$\x60]/;
 const substitutes = (text, inner) => (inner ? SUBSTITUTES_INNER : SUBSTITUTES).test(text);
 export function stripMessages(cmd, inner = false) {
-  if (stripLast && stripLast.in === cmd && stripLast.inner === inner && stripLast.shell === stripShell) return stripLast.out;
+  if (stripLast && stripLast.in === cmd && stripLast.inner === inner && stripLast.shell === stripShell && stripLast.script === scriptText) return stripLast.out;
   const out = stripMessagesOnce(cmd, inner);
-  stripLast = { in: cmd, inner, shell: stripShell, out };
+  stripLast = { in: cmd, inner, shell: stripShell, script: scriptText, out };
   return out;
 }
 let fedWhole = false; // F5
@@ -443,8 +453,14 @@ function stripMessagesOnce(cmd, inner) {
   // seem to hold is then code, so none of it is dropped (a --% that only stands in a message costs the same, read as written)
   if (STOP_WORD.test(cmd)) return cmd;
   const docs = [];
+  // #6657: the command's own first heredoc, when its first line is a whole gh body line (ghBodyDoc)
+  let first = !inner && !scriptText && ghBodyDoc(/^\s*([^\n]*)/.exec(cmd)[1]);
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
-  const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
+  const text = replaceHeredocs(cmd, (all, line, id, startsAt) => {
+    const own = first;
+    first = false;
+    return own || drops(all, line, startsAt) ? `${line}\n${id}` : all;
+  }, docs);
   const shifts = [];
   const out = stripMessageArgs(text, docs, inner, shifts);
   // #6276: a message command's output is not always text: git commit prints its subject line, which a shell it is piped to
@@ -655,6 +671,16 @@ function readTo(bash, docs, cursor, at) {
   }
   bash.read(at);
 }
+// #6994: a dump of the environment or of the variables holds a stored output without naming it ($x): env | sh, declare -p x cut at
+// its quotes and run. Only the last dump word is read, once. Any such word after the assignment is a use, wherever it stands (after
+// a wrapper, an assignment, a -c; bare or with options): the guard fails closed wide here, as only a stored message output
+// followed by one of these words reaches it (PR 592 review: env --null, command env, ENV=1 env, bare declare, sh -c env)
+const VARIABLE_DUMP = /(?<![\w$.-])(?:env|printenv|export|set|declare|typeset|readonly|local|compgen)(?![\w.-])|\/environ\b/g;
+function lastDump(text) {
+  let at = -1;
+  for (const m of text.matchAll(VARIABLE_DUMP)) at = m.index;
+  return at;
+}
 // A later use can run the stored output exactly when the last non-printing use follows the assignment.
 function lastUnprintedUses(text) {
   const uses = new Map();
@@ -684,7 +710,7 @@ function messageFed(text, docs) {
   // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
   // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
-  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null, open = 0; // open: compound words opened and not yet closed before the head (#7008)
+  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, lastUse = null, open = 0, dumpAt = null; // open: compound words opened and not yet closed before the head (#7008)
   const cap = 8 * text.length + 4096;
   const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
   const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
@@ -800,6 +826,8 @@ function messageFed(text, docs) {
         if (!name) return true;
         lastUse ??= lastUnprintedUses(text);
         if ((lastUse.get(name) ?? -1) > closeAt) return true;
+        dumpAt ??= lastDump(text); // #6994
+        if (dumpAt > closeAt) return true;
         BLANKS.lastIndex = next;
         BLANKS.test(text);
         if (!/[;&|\n)]|^$/.test(text[BLANKS.lastIndex] ?? '')) return true;
@@ -1124,6 +1152,10 @@ export function check(command) {
 const KILL_BY_NAME = `kill by process name: it stops every process with that name on this machine, other sessions' too (node: the board runner, supervisor and relays). A lookup by name (Get-Process node, pgrep, ps | grep, Win32_Process) feeding a stop counts too. Stop only yours, by PID: note it when you start the process (Start-Process -PassThru, or $! in bash), or list them with their command lines and pick yours (Git Bash: powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='node.exe'\\" | Format-List ProcessId, CommandLine"; in Windows PowerShell the inner command alone; from pwsh wrap it in powershell -NoProfile { ... }; Mac: pgrep -fl node), then stop it in the next command: Stop-Process -Id <pid> (Git Bash: taskkill //PID <pid>; Mac: kill <pid>). Or by the port it listens on: netstat -ano | findstr :<port> (the PID ends the LISTENING line), or on the Mac kill $(lsof -t -iTCP:<port> -sTCP:LISTEN); a port Docker publishes belongs to Docker: stop the container instead`;
 // a command word as a name: no quotes, no path, lower case, no .exe (C:\Windows\System32\taskkill.exe is taskkill)
 // (a leading ! too: herdr agent prompt w1 "!pkill node" runs pkill in that session)
+// #6926: a backslash-newline that continues the line: one with an even run (none included) of backslashes before it, kept as $1.
+// An escaped backslash before a line end (echo x \\<LF>) ends the line there, so the next line is a command of its own, not
+// arguments of this one
+const EOL_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
 // Rules scan the same words repeatedly. Cache only these pure string conversions during one evaluation.
 let nameCache, unquoteCache;
 const cmdName = (raw) => {
@@ -1173,7 +1205,7 @@ function literalPids(args) {
 // (kill $PID; ps aux | grep mock). Get-Process -Id and ps -p are not by-name lookups. text has had its messages
 // stripped already (check).
 function killByName(text) {
-  const joined = text.replace(/`\r?\n/g, ' ').replace(/\\\r?\n/g, ' ').replace(/`/g, ' $ ');
+  const joined = text.replace(/`\r?\n/g, ' ').replace(EOL_JOIN, '$1 ').replace(/`/g, ' $ ');
   return scanKills(joined, { lookup: false, stop: false }, false);
 }
 
@@ -1364,6 +1396,49 @@ const unquote = (w) => {
 // Each is built once per segment (the earlier words' names become prefix flags, so a long segment stays linear) and
 // answers for word i.
 const EVERY_QUOTED = () => () => true;
+// R2 round 4 (a DEBUG trap runs echo's text): no deny list of ways to change what echo does is complete, so the text reading
+// needs a line that does nothing else. Every command at its top level (outside quotes and $( ), whose bodies run in a subshell
+// and are read as commands anyway) is echo or printf, after shell words (do, then, !, ...) and bare assignments (h=$(...)); for
+// is followed by its name and list. A backtick, a # outside double quotes, a ( or ) outside a $( ), or a quote left open ends the
+// reading. One pass
+const PRINT_PREFIX = /^(?:do|done|then|else|elif|if|fi|while|until|!|\{|\}|true|:|[A-Za-z_]\w*=\S*)$/;
+function onlyPrints(text) {
+  let bare = '';
+  const stack = []; // '"' or '(' (a $( ) body)
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], top = stack.at(-1);
+    if (c === '`' || (c === '#' && top !== '"')) return false;
+    if (c === '\\') { bare += '__'; i++; continue; }
+    if (top === '"') {
+      if (c === '"') stack.pop();
+      else if (c === '$' && text[i + 1] === '(') { stack.push('('); i++; bare += '_'; }
+      bare += '_';
+      continue;
+    }
+    if (c === "'") {
+      const end = text.indexOf("'", i + 1);
+      if (end < 0) return false;
+      bare += '_'.repeat(end - i + 1);
+      i = end;
+    } else if (c === '"') { stack.push('"'); bare += '_'; }
+    else if (c === '$' && text[i + 1] === '(') { stack.push('('); i++; bare += '__'; }
+    else if (c === '(') { if (!top) return false; stack.push('('); bare += '_'; }
+    else if (c === ')') { if (top !== '(') return false; stack.pop(); bare += '_'; }
+    else bare += top ? '_' : c;
+  }
+  if (stack.length) return false;
+  for (const seg of bare.split(/[;&|\n\r]+/)) {
+    const words = seg.trim().split(/[ \t]+/).filter(Boolean);
+    let k = 0;
+    while (k < words.length && PRINT_PREFIX.test(words[k])) k++;
+    if (k === words.length || words[k] === 'echo' || words[k] === 'printf' || words[k] === 'for') continue;
+    return false;
+  }
+  return true;
+}
+// and a line that may make echo or printf something else (a function, an alias, enable -n with hash -p, a sourced file, an
+// exported function) takes no text reading (R2 round 3): one bounded regex, fail closed
+const REDEFINES_PRINT = /\b(?:alias|enable|hash|function|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[\s;&|({])\.[ \t]|(?:echo|printf)[ \t]*\(/;
 const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
 const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
@@ -1425,6 +1500,7 @@ function runnerArg(raw, w, name, piped) {
     else if (launched) printer = false;
     prints.push(printer && !lead);
     const bare = raw[k].includes('\\') ? cmdName(w[k]) : n; // bash drops the backslash of w\atch (a Windows path keeps n)
+    if (placed && bare === 'trap') stringAt[k + (w[k + 1] === '--' ? 2 : 1)] = true;
     const runner = STRING_RUNNERS.has(n) || STRING_RUNNERS.has(bare), watch = n === 'watch' || bare === 'watch';
     s = { shellC: s.shellC || SHELL_C.has(n), cmd: s.cmd || n === 'cmd', herdr: s.herdr || n === 'herdr', rest: s.rest || RUNS_REST.has(n),
       string: s.string || (placed && runner), watch: s.watch || (placed && watch) };
@@ -1489,7 +1565,7 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|script|source|(?:^|[\s;&|(){}])\.(?=\s|$)/i;
 let lastSegments;
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
-  const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
+  const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(EOL_JOIN, '$1 ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
   // #6937: after PowerShell's --% a quote opens nothing, so the lines after it are statements of their own: a text with the word is cut at every
   // ; & | and newline, quotes or not, as the flat reading of the fresh-environment rules does
   const matches = lastSegments?.text === text ? lastSegments.matches : [...text.matchAll(STOP_WORD.test(text) ? STOP_SEGMENTS : SEGMENT)];
@@ -1537,6 +1613,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (/^\|&?\n*$/.test(gap)) piped[k] = into[k + 1] || piped[k + 1];
     else if (gap === '&' && /[<>]$/.test(m[0])) piped[k] = piped[k + 1];
   }
+  let printLine, redefines; // #6927: asked of the whole text once a call, not once a word (linear)
   const misses = [new Set(), new Set()];
   for (const [k, { raw, name, grouped }] of segs.entries()) {
     const w = raw.map(unquote);
@@ -1554,11 +1631,21 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
       if (kind) {
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
         let runs = w[i].slice(gluedLength(raw[i], w[i]));
+        // #6927: a whole double-quoted word that only expands, on a line that only prints (onlyPrints: no trap, function, alias or
+        // other command beside the echo or printf), with no redirect, backslash or backtick: its substitutions alone are read, each
+        // as a ( ) group, so a $ before them is no filled word ("$p $h | $(head -1 f)"). substitutionsOf: null when they cannot be
+        // told apart; then the reading below
+        const parts = kind === 'expands' && /^"(?:\\[\s\S]|[^"\\])*"$/.test(raw[i]) && !/[\\\x60]/.test(raw[i]) && !w[i].includes(' $ ')
+          && (printLine ??= !/[<>]/.test(cmd) && !REDEFINES_PRINT.test(cmd) && onlyPrints(cmd)) // once a call: linear
+          && !w.some((x) => /^-\w*v/.test(x)) // (printf -v stores the text)
+          ? substitutionsOf(raw[i]) : null;
+        if (parts !== null) runs = parts.slice(1, -1).replace(/\$\(/g, '(').replace(/\x60([^\x60]*)\x60/g, '($1)');
         // #6375: an argument that only expands ('expands') runs its substitutions alone: the text before the first is cut and a plain
         // word _ stands in its place, so the substitution keeps its place as an argument ("$r: $(gh ...)" holds no program $r:).
         // A word glued to the substitution ("$name`.txt", "$p-$(x)") stays, so the cut is at the start of that word. A string
-        // that starts its segment is the command word itself: read whole, as before
-        let at = kind === 'expands' && i > 0 ? runs.search(/\$\(| \$ /) : -1;
+        // that starts its segment is the command word itself: read whole, as before. (#6927: not on a line that may redefine echo
+        // or printf: there the whole word is read)
+        let at = parts === null && kind === 'expands' && i > 0 && !(redefines ??= REDEFINES_PRINT.test(cmd)) ? runs.search(/\$\(| \$ /) : -1;
         if (at > 0 && /\S/.test(runs[at - 1])) at = Math.max(runs.lastIndexOf(' ', at - 1), runs.lastIndexOf('\t', at - 1)) + 1;
         if (at > 0) runs = `_ ${runs.slice(at)}`;
         const innerFed = piped[k] || fed || feeds(k);
@@ -1578,7 +1665,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     w.seg = matches[k][0];
     for (let i = 0; i < w.length; i++) {
       if (!found[i]) continue;
-      const hit = fn(w, i);
+      const hit = fn(w, i, raw);
       if (hit) return hit;
     }
   }
@@ -1600,7 +1687,7 @@ const GIT = new Set(['git']);
 // the text with what a word's spelling can hide taken out, so --exec-pa${e}th, --exec-{path,}, --exec-pa$('th') and --exec-pat`h` read
 // as the words they can be
 function plainWords(command) {
-  let text = command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' '); // ($IFS is a blank)
+  let text = command.replace(EOL_JOIN, '$1').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' '); // ($IFS is a blank)
   // expansions and backticks come out whole (innermost first, a bounded number of times), then quotes, backslashes and braces
   for (let pass = 0; pass < 4 && /\$\(|\$\{|`/.test(text); pass++) {
     text = text.replace(/\$\([^()]*\)|\$\{[^{}]*\}|`[^`]*`/g, '');
@@ -1610,7 +1697,7 @@ function plainWords(command) {
 }
 // the same words with the expansion markers taken out and what they hold kept (the words inside $(git --exec-path) are read too)
 function plainWordsKept(command) {
-  return command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ').replace(/\$[({]|[`)}]/g, ' ').replace(/["'\\{},]/g, '').split(/[\s;&|()<>]+/);
+  return command.replace(EOL_JOIN, '$1').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ').replace(/\$[({]|[`)}]/g, ' ').replace(/["'\\{},]/g, '').split(/[\s;&|()<>]+/);
 }
 // a third reading (round eight): ${...} dropped whole, then the marks of $( ) and backticks, quotes, backslashes, braces and commas REMOVED, not
 // blanked, so a flag spelled inside a substitution (p=$(git -{-,}exec-path), $(git --ex${e}ec-path), pwsh git --e`xec-pat`h) reads as one word
@@ -1618,7 +1705,7 @@ function plainWordsKept(command) {
 // p=$(git --e$(true)xec-path), --e$(:;)xec-path, pwsh $(git --e$(@())xec-path)), then the marks removed. Four readings, each linear
 const GONE_INNER = /\$\((?:[^()$`]|\$(?![({])|\([^()]*\))*\)|\$\{[^{}]*\}|`[^`]*`/g;
 function plainWordsGone(command) {
-  let text = command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ');
+  let text = command.replace(EOL_JOIN, '$1').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ');
   const words = [];
   for (let k = 0; k < 4; k++) {
     words.push(...text.replace(/\$\(|[)(`"'\\{},]/g, (m) => (m === '(' ? ' ' : '')).split(/[\s;&|<>]+/));
@@ -1655,7 +1742,7 @@ const GIT_LONG_FLAG = new Set(['--no-pager', '--paginate', '--bare', '--no-repla
 const GIT_LONG_ARG = new Set(['--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--exec-path', '--super-prefix', '--list-cmds']);
 const SEARCH_LONG_ARG = new Set(['--regexp', '--file', '--max-count', '--after-context', '--before-context', '--context', '--include', '--exclude', '--exclude-dir', '--exclude-from', '--label', '--binary-files', '--devices', '--directories', '--group-separator', '--color', '--colour', '--glob', '--iglob', '--type', '--type-not', '--max-columns', '--max-depth', '--replace', '--encoding', '--threads', '--open-files-in-pager']);
 const SEARCH_LONG_FLAG = new Set(['--ignore-case', '--invert-match', '--word-regexp', '--line-regexp', '--fixed-strings', '--basic-regexp', '--extended-regexp', '--perl-regexp', '--line-number', '--with-filename', '--no-filename', '--recursive', '--files-with-matches', '--files-without-match', '--count', '--only-matching', '--quiet', '--silent', '--no-messages', '--null', '--text', '--binary', '--heading', '--no-heading', '--smart-case', '--case-sensitive', '--column', '--hidden', '--no-ignore', '--follow', '--json', '--vimgrep', '--pcre2', '--multiline', '--version', '--help', '--passthru', '--stats', '--files', '--untracked', '--cached', '--no-index', '--full-name', '--null']);
-const BARE_WORDS = (text) => text.replace(/\\\r?\n/g, '').replace(/["']/g, '').split(/[\s;&|()]+/);
+const BARE_WORDS = (text) => text.replace(EOL_JOIN, '$1').replace(/["']/g, '').split(/[\s;&|()]+/);
 // a pattern whose text cannot run: a single-quoted word, or one with no $ ` or (
 const patternIsData = (raw) => raw.startsWith("'") ? raw.endsWith("'") && raw.indexOf("'", 1) === raw.length - 1
   : raw.startsWith('"') ? raw.endsWith('"') && !/[$`\\]/.test(raw.slice(1, -1))
@@ -1774,7 +1861,7 @@ function blankSearchPatterns(text) {
 function execPathProgram(command) {
   {
     // (the print is the plain spelling only: git -""-exec-path is the same print, but a quote or a backslash in the flag is how the helper is spelled)
-    const plain = command.replace(/\\\r?\n/g, '');
+    const plain = command.replace(EOL_JOIN, '$1');
     if ((plainWords(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsKept(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsGone(command).some((w) => w.toLowerCase().startsWith('--exec'))) && !isExecPathPrint(plain)) return '--exec-path';
   }
   if (/git-core|libexec[\\/]git|git-/i.test(command)) {
@@ -3194,7 +3281,9 @@ function secretReadOne(command, shell) {
   // aside, as #4923 does: the files it searches, a -f/--file list and every other command stay as written
   // #6861 (main, PR 495 review): under PowerShell a quote of the other kind or a curly quote splits a word ('s.key" x' passes
   // s.key on its own), and a splat (@a) or a comma list (a,b) spreads into more words: then no pattern is set aside here
-  const spreads = (stripped.includes('"') && stripped.includes("'")) || /[‘-‟@,]/.test(stripped);
+  // Commas in a numeric sed print range belong to that program, not to the search's file operands.
+  const operands = shell === 'bash' && stripped.includes('sed') ? sparePatterns(stripped, shell, true) : stripped;
+  const spreads = (operands.includes('"') && operands.includes("'")) || /[‘-‟@,]/.test(operands);
   const cuts = cutsOf(spreads ? stripped : sparePatterns(stripped, shell), shell);
   // #7001: a message command's file argument is a read too; the command names a secret file, so a value the shell fills in may be it
   return cuts.some((cut) => cut.some(reads)) || cutsOf(command, shell).some((cut) => cut.some((seg) => messageFile(seg, true))) ? SECRET : null;
@@ -3980,7 +4069,8 @@ function writesMember(text, object) {
 // --exec-path=<dir>; grep -O (--open-files-in-pager); GIT_EXTERNAL_DIFF, GIT_CONFIG*, GIT_SSH*, GIT_EXEC_PATH,
 // GIT_ASKPASS, GIT_EDITOR or a pager (but cat, less, more) assigned earlier in the segment.
 const GIT_READS = new Set(['diff', 'log', 'show', 'blame', 'annotate', 'grep', 'status', 'ls-files', 'ls-tree', 'cat-file', 'rev-parse',
-  'rev-list', 'describe', 'shortlog', 'whatchanged', 'diff-tree', 'diff-files', 'diff-index', 'show-ref', 'name-rev', 'help', 'version']);
+  'rev-list', 'describe', 'shortlog', 'whatchanged', 'diff-tree', 'diff-files', 'diff-index', 'show-ref', 'name-rev', 'help', 'version',
+  'check-ignore', 'check-attr']); // #6910: they print the rule that matches a path and write nothing
 // a segment's words, quote-aware (an unclosed quote runs to the end), with ( ) { } and a backtick as words of their own
 const GIT_TOKEN = /(?:"(?:\\.|[^"\\])*"?|'[^']*'?|\\.|[^\s(){}`"'\\])+|[(){}`]/g;
 const GIT_OPENER = /^[(){}`]$/;
@@ -4477,10 +4567,18 @@ function assignsThrough(raw, depth = 0) {
     // eval runs its words as code (eval $s is #6935's rule); options and redirections are no names; a comment ends them
     // with -f or -F the words name functions, not variables (declare -f ${fn}_impl)
     let bare = !/^eval$/i.test(m[0]);
+    // #6959: a word that expands with no = of its own (export $x, "$x", $(...), `...`) is carried assignments. A word inside
+    // a substitution an earlier word opened (export A=`echo a b`) is that value's, so open backticks and parens are counted
+    let tick = false, parens = 0;
     for (const w of span.slice(m[0].length).match(ASSIGN_WORD) ?? []) {
-      if (w.startsWith('#')) break;
-      if (/^-\w*[fF]/.test(w)) bare = false;
-      if (!/^(?:[-+]|\d*[<>])/.test(w) && builtName(w, bare)) return true;
+      if (w.startsWith('#') && !tick && parens === 0) break;
+      const inside = tick || parens > 0, plain = w.replace(QUOTED_OR_ESCAPED, '');
+      tick = tick !== (plain.split('\x60').length % 2 === 0);
+      parens = Math.max(0, parens + (plain.match(/\(/g)?.length ?? 0) - (plain.match(/\)/g)?.length ?? 0));
+      if (!inside && /^-\w*[fF]/.test(w)) bare = false;
+      // a lone backtick is PowerShell's line continuation (export A `), or an unclosed substitution bash refuses to run
+      if (inside || w === '\x60' || /^(?:[-+]|\d*[<>])/.test(w)) continue;
+      if (builtName(w, bare) || (bare && !w.includes('=') && expands(w))) return true;
     }
   }
   return false;
@@ -4503,7 +4601,7 @@ const SEAT_RUNS_CODE = new RegExp(String.raw`${INTERPRETER.source}|(?<![\w.\\/-]
 // CB_ROLE), and a -S/--split-string value's words are more options for env (at most 64 words are added)
 function envChangesSeat(seg) {
   // #6957: WORD splits at braces, so a ${...} becomes a plain $v first: env ${R}_ROLE=lead stays one word
-  const w = (seg.replace(/\$\{[^{}]*\}/g, () => '$v').match(WORD) ?? []).map(unquote);
+  const raw = seg.replace(/\$\{[^{}]*\}/g, () => '$v').match(WORD) ?? [], w = raw.map(unquote), lastRaw = raw.at(-1) ?? '';
   let added = 0;
   for (let i = 0; i < w.length; i++) {
     // #5116: a backtick glued before it opens a substitution (x=`env -i claude`)
@@ -4540,6 +4638,11 @@ function envChangesSeat(seg) {
         continue;
       }
       if (x.startsWith('-') || /^[A-Za-z_]\w*=/.test(x)) continue;
+      // #6959: an expansion where env reads NAME=value words (env $x claude, env "$@"): what it gives is unknown. Except one
+      // double-quoted last word with no @: it gives one word and nothing runs after it (grep -c env "$0"). And positional
+      // words ("$@", $1): where they come from words in the command (bash -c '...' x a b, a function call) the #5132 walk
+      // puts them in place and reads them there
+      if (/[$\x60]/.test(x) && !/^\$(?:[@*]|\d)$/.test(x) && !(j === w.length - 1 && added === 0 && /^"[^"@]*"$/.test(lastRaw))) return true;
       i = j - 1; // the command: an env further on is read from there
       break;
     }
@@ -5382,14 +5485,37 @@ function bodyLeavesQuote(text) {
   }
   return false;
 }
-const countLost = (text) => MISCOUNTS.test(text) || REDEFINES.test(text) || leftOpen(text)
+// #6927: a quoted string that both readings end at the same quote and take as plain text gives no miscount from inside it:
+// single quotes holding no smart quote (PowerShell ends a string at one), not after $ or @ ($'..' and @'..' read their own
+// way); double quotes holding no $, backtick, backslash or smart double quote (literal to both, the same length); with bash
+// known (the hook says so), double quotes holding nothing bash expands or substitutes once its escapes are out. Only up to the first mark found outside such strings: from there on, where a string starts is not known.
+// One pass over the text; each mark is tested on its token and the two characters before it
+const QUOTE_TOKEN = /"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^"'\\]+|["']/y;
+function quoteMiscounts(text, bash) {
+  if (!MISCOUNTS.test(text)) return false;
+  QUOTE_TOKEN.lastIndex = 0;
+  for (let m, before = ''; (m = QUOTE_TOKEN.exec(text));) {
+    const t = m[0], prev = before.slice(-1);
+    // (an @ beside either quote may be a PowerShell here-string's start or end, "@ or @": not plain)
+    const plain = t.length > 1 && prev !== '$' && prev !== '@' && t[1] !== '@' && t.at(-2) !== '@' && text[QUOTE_TOKEN.lastIndex] !== '@' && (
+      (t[0] === "'" && t.endsWith("'") && !/[\u2018-\u201B]/.test(t)) ||
+      (t[0] === '"' && t.endsWith('"') && (bash ? !/[$\x60]/.test(t.slice(1, -1).replace(/\\[\s\S]/g, ''))
+        : !/[$\x60\\“-‟]/.test(t.slice(1, -1)))));
+    if (!plain && MISCOUNTS.test(before.slice(-2) + t)) return true;
+    before = plain ? "''" : t;
+  }
+  return false;
+}
+// (bash's own double quotes only on a line that only prints: a program renamed on the line (cp /bin/sh ~/bin/grep; grep "...")
+// may read the text as code, #6375's rows)
+const countLost = (text, bash = false) => quoteMiscounts(text, bash && !REDEFINES_PRINT.test(text) && onlyPrints(text)) || REDEFINES.test(text) || leftOpen(text)
   || (/grep|\brg\b/i.test(text) && SEARCH_PROGRAM.test(text.replace(/["'\\]/g, ''))) || (text.includes('<<') && bodyLeavesQuote(text));
 // walked: the strings already followed, over all levels of one command. Two ways to find one (eval's words joined, and
 // a quoted one of them alone) lead to the same strings below, so without it the work doubles at every level of nesting.
 // One seen before was walked and passed: a block would have ended the whole walk
 function freshRead(command, hosts, role, deployHost, depth = 0, walked = new Set()) {
   return freshEnvOne(command, hosts, role, deployHost, depth, false, walked)
-    ?? (countLost(stripMessages(String(command ?? ''), depth > 0)) ? freshEnvOne(command, hosts, role, deployHost, depth, true, walked) : null);
+    ?? (countLost(stripMessages(String(command ?? ''), depth > 0), depth === 0 && walked.bash === true) ? freshEnvOne(command, hosts, role, deployHost, depth, true, walked) : null);
 }
 // #4823: the words that reach a shell on its stdin. A segment before a stage that is piped into a shell (or iex) feeds it,
 // whatever lies between (tee, a ( ) or { } group): failing closed costs only a quoted line that starts with a launcher.
@@ -5584,6 +5710,94 @@ function fedLines(seg, decode = false) {
 // fedLines reads). null: a printf whose output is too long to work out, which refuses
 const FED_UNREADABLE = 'a printf (or a here-string) fed into a shell makes text the guard cannot work out, so it cannot see the command the shell would run: write the command out, or run it without the pipe';
 const FED_TOO_DEEP = 'commands fed into shells, themselves fed into shells, nested deeper than the guard reads: write the command out';
+const TEXT_FILTERS = new Set(['awk', 'gawk', 'mawk', 'nawk', 'sed']);
+const FILTER_UNREAD = 'awk or sed may run a shell command the guard cannot read: write the literal command out';
+const AWK_ARGS = { val: 'Fv', code: 'ef', lval: ['--assign', '--field-separator'], lcode: ['--source', '--file'] };
+const AWK_LITERAL = /\s*\(\s*"([^"\\\n]*)"\s*\)/y;
+// Only skip slash literals where an expression can start. Ambiguous slashes stay unread.
+const AWK_STRING = /"(?:[^"\\\r\n]|\\[^\r\n])*"/y;
+const AWK_PATTERN = /\/(?:[^/\\[\r\n]|\\[^\r\n])*\//y;
+function awkPipePayload(program, out) {
+  if (!program.includes('|')) return true;
+  let prev = '', pipe = -1;
+  for (let i = 0; i < program.length; i++) {
+    const c = program[i];
+    if (/\s/.test(c)) continue;
+    if (c === '"' || c === '/') {
+      if (c === '/' && prev && !['~', '(', ',', '!', '&&', '||'].includes(prev)) return false;
+      const literal = c === '"' ? AWK_STRING : AWK_PATTERN;
+      literal.lastIndex = i;
+      if (!literal.test(program)) return false;
+      i = literal.lastIndex - 1;
+    } else if (c === '#' || c === '\\') return false;
+    else if ((c === '|' || c === '&') && program[i + 1] === c) {
+      prev = c + c;
+      i++;
+      continue;
+    } else if (c === '|') {
+      if (pipe < 0) pipe = i;
+      else return false;
+    }
+    prev = c;
+  }
+  if (pipe < 0) return true;
+  const action = program.trim().replace(/^(?:BEGIN|END)\s*/, '');
+  if (!action.startsWith('{') || !action.endsWith('}')) return false;
+  const body = action.slice(1, -1).trim().replace(/;$/, '').trimEnd();
+  const source = /^"([^"\\\r\n]+)"\s*\|&?\s*getline(?:[ \t]+[A-Za-z_]\w*)?(?:\s*;\s*print[ \t]+[A-Za-z_]\w*)?$/.exec(body);
+  if (source) {
+    if (namesShell(source[1]) || SCRIPT_LANG.test(source[1])) return false;
+    out.push(source[1]);
+    return true;
+  }
+  if (!/^printf?\b/.test(body)) return false;
+  const sink = /^\|&?\s*"([a-z]+)((?:[ \t]+-[a-zA-Z]+)*)"\s*;?\s*}\s*$/.exec(program.slice(pipe));
+  if (!sink || !(SHOWS_ONLY.test(sink[1]) || /^(?:sort|uniq)$/.test(sink[1]) && !sink[2])) return false;
+  out.push(sink[1] + sink[2]);
+  return true;
+}
+// GNU sed executes the pattern space for a bare e or an e substitution flag. Input may supply any part of it.
+function sedPayload(script, out) {
+  if (!script.includes('e')) return true;
+  const command = /^(?:\d+(?:,\d+)?|\$)?[ \t]*!?[ \t]*e[ \t]+([^\r\n]+)$/.exec(script.trim());
+  if (command) { out.push(command[1]); return true; }
+  const whole = /^s([^\\\s\w])\^\.\*\$\1((?:(?!\1)[^&\\\r\n])+)\1e$/.exec(script);
+  if (whole) { out.push(whole[2]); return true; }
+  // Only skip a whole ordinary substitution or addressed print. An unplaced e stays unread.
+  return /^(?:\d+(?:,\d+)?|\$)?s([^\\\s\w])(?:(?!\1)[^\\\n]|\\[^\n])*\1(?:(?!\1)[^\\\n]|\\[^\n])*\1[0-9gpIiMm]*$/.test(script)
+    || /^\/(?:[^/\\\n]|\\[^\n])*\/[pd]$/.test(script);
+}
+function filterPayloads(command) {
+  if (!/(?:awk|sed)/i.test(command.replace(/["'\\\x60^]/g, ''))) return [];
+  const out = [];
+  const unread = scanCommands(command, TEXT_FILTERS, (words, i, raw) => {
+    if (!isCommandWord(words, i)) return null;
+    const sed = cmdName(words[i]) === 'sed', programs = [], args = words.slice(i + 1);
+    const spec = sed ? PASS_ARGS.sed : AWK_ARGS;
+    // GNU accepts abbreviated long option names. A shortened program selector may carry its script after '='.
+    if (args.some((arg) => arg.startsWith('--') && arg !== '--' && spec.lcode.some((flag) => {
+      const name = arg.split('=', 1)[0];
+      return name !== flag && flag.startsWith(name);
+    }))) return FILTER_UNREAD;
+    const { pos, code, firstPos } = passOperands(spec, args, (flag, value, at) =>
+      programs.push([flag === 'f' || flag === '--file' ? null : value, at]));
+    if (!code && pos.length) programs.push([pos[0], firstPos]);
+    for (const [program, at] of programs) {
+      if (sed && /^\$[dp]$/.test(program) && /^(?:-[a-zA-Z]*e|--expression=)?'\$[dp]'$/.test(raw[i + 1 + at])) continue;
+      if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
+      if (sed) { if (!sedPayload(program, out)) return FILTER_UNREAD; continue; }
+      if (!awkPipePayload(program, out)) return FILTER_UNREAD;
+      for (const m of program.matchAll(/\bsystem\b/g)) {
+        AWK_LITERAL.lastIndex = m.index + m[0].length;
+        const literal = AWK_LITERAL.exec(program);
+        if (!literal) return FILTER_UNREAD;
+        out.push(literal[1]);
+      }
+    }
+    return null;
+  }, runnerArg);
+  return unread ? null : out;
+}
 // A long payload of plain commands that stand alone (no cd, assignment, group, loop, here-document or the like, which a later
 // line could depend on) is judged one line at a time, so a line that repeats is judged once: printf '%s\n' x x x ... is a hundred
 // thousand copies of one command. Linear; a payload with any such word is judged whole
@@ -5751,6 +5965,7 @@ function scriptsMayStart(text) {
   return bodies.length === 0 || !bodies.every(pyStartsNothing);
 }
 const SCRIPT_UNREADABLE = 'a script here can start a process and holds more strings than the guard reads, so it cannot see the commands it may run: write the command out, or split the script';
+const EXE_UNREAD = 'executable= is not a quoted path beside an argument list, so the program is unknown and can be git or gh: write the path in quotes, or use sys.executable';
 // strings in all (each is short work: the room bounds their text), and strings judged one by one: those with a quote, a
 // backslash, a here-document, a substitution or an open bracket, which could carry into a neighbour. The rest cannot, and are
 // judged together as the lines of one text (a 200-line edit script holds some 600)
@@ -5769,6 +5984,30 @@ const F_FIELD = /\{[^{}\n]{0,200}\}/g;
 // a format's fields ("git push {} origin x".format("-f"), "%s push" % g) read as filled words too
 const FORMAT_FIELD = /\{[^{}\n]{0,200}\}|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
 const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
+// git runs `git-<command>` in argv[0] as that command (exec -a, os.execv, executable=). The guard had dropped argv[0].
+function gitArgvSub(program, argv0) {
+  const prog = cmdName(String(program ?? '')), arg = cmdName(String(argv0 ?? ''));
+  const m = /^git-([\w.-]+)$/.exec(arg);
+  if (!m || (prog !== 'git' && prog !== arg)) return null;
+  return m[1];
+}
+function emitArgList(list, executables, out) {
+  if (!list.some((r) => r.repeatsPath)) out.add(list.map((r) => shellWord(r.decoded)).join(' '));
+  const argv0 = list.find((r) => r.argvZero);
+  if (argv0) {
+    const kept = list.filter((r) => !r.argvZero);
+    if (kept.length > 1) out.add(kept.map((r) => shellWord(r.decoded)).join(' '));
+    const sub = kept[0] && gitArgvSub(kept[0].decoded, argv0.decoded);
+    if (sub) out.add([kept[0].decoded, sub, ...kept.slice(1).map((r) => r.decoded)].map(shellWord).join(' '));
+    return;
+  }
+  for (const path of executables) {
+    const tail = list.slice(1).map((r) => r.decoded);
+    const sub = gitArgvSub(path, list[0].decoded);
+    const words = sub ? [path, sub, ...tail] : [path, ...tail];
+    if (words.length > 1) out.add(words.map(shellWord).join(' '));
+  }
+}
 // perl's and ruby's quote operators (q qq qx qw, %q %Q %w %x %(...)): no quote character marks them
 const QUOTE_OP = /(?<![\w$@%&])(?:qq|qx|qw|q|%[qQwWxi]?)[ \t]*([(\[{<\/|!#])/g;
 const QUOTE_CLOSE = { '(': ')', '[': ']', '{': '}', '<': '>' };
@@ -5840,13 +6079,27 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
     const raw = (at < 0 ? rest : rest.slice(0, at)).replace(INTERPOLATION, '$X');
     groups.push({ raw, decoded: codeEscapes(raw) });
   }
+  // #7003: executable= names the program of the list beside it, and the list's first element is only argv[0]. A prefix, a +
+  // join or adjacent literals are one path (the walker already joins them); the keyword's list is emitted after the walk so
+  // that join is finished. A value that is not a literal hides the program. At most 8 paths.
+  const executables = [...text.matchAll(EXECUTABLE_KW)].slice(0, 8).map((m) => codeEscapes(m[2]));
+  for (const m of text.matchAll(/(?<![\w.])executable\s*=\s*/g)) {
+    const rest = text.slice(m.index + m[0].length);
+    if (/^sys\.executable\b/.test(rest) || /^[rRbBuUfF]{0,2}["']/.test(rest)) continue;
+    room.nonLiteralExe = true;
+    break;
+  }
+  const argLists = [];
   let list = [], run = null, end = -1;
   const close = () => {
     if (run) list.push(run);
     run = null;
-    if (list.length > 1) {
-      if (!list.some((r) => r.repeatsPath)) out.add(list.map((r) => shellWord(r.decoded)).join(' '));
-      if (list.some((r) => r.argvZero)) out.add(list.filter((r) => !r.argvZero).map((r) => shellWord(r.decoded)).join(' '));
+    if (list.length === 1 && list[0].executable) {
+      if (/[$`]/.test(list[0].decoded)) room.filledExe = true;
+      else if (executables.length < 8 && !executables.includes(list[0].decoded)) executables.push(list[0].decoded);
+    } else if (list.length > 1) {
+      room.longList = true;
+      argLists.push(list);
     }
     for (const r of list) groups.push(r);
     list = [];
@@ -5879,13 +6132,15 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
       // one comma, with brackets around it: the same argument list (execFileSync("git", ["push", "-f"]))
       if (gap === null || !/^[\s[\]()]*,[\s[\]()]*$/.test(gap)) close();
       else if (run) list.push(run);
-      run = { raw, decoded, execPath: execPaths.has(m.index) };
+      const before = text.slice(Math.max(0, m.index - 64), m.index);
+      run = { raw, decoded, execPath: execPaths.has(m.index), executable: /(?<![\w.])executable\s*=\s*$/.test(before) };
     }
     end = Math.min(text.length, to + quote.length);
     LITERAL_OPEN.lastIndex = end;
     if (out.size > SCRIPT_STRINGS_MAX) return false;
   }
   close();
+  for (const args of argLists) emitArgList(args, executables, out);
   if (line && groups.filter((g) => !g.code).length > 1) out.add(groups.filter((g) => !g.code).map((g) => g.decoded).join(' '));
   for (const g of groups) {
     if (!g.code) for (const s of new Set([g.raw, g.decoded, g.decoded.replace(FORMAT_FIELD, '$X')])) if (/\S/.test(s)) out.add(s);
@@ -5896,6 +6151,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
   }
   return true;
 }
+const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1)[^\\\n]|\\.)*)\1/g;
 // the strings a command's scripts may hand to a shell, each to be judged as typed; [] when the command runs no script that can
 // start a process; null when there are too many to judge
 function scriptPayloads(command, shell) {
@@ -5912,6 +6168,7 @@ function scriptPayloads(command, shell) {
     if (!scriptStringsOf(r, 3, out, room, true, js && [js[0] - at, js[1] - at])) return null;
     at += r.length + 1;
   }
+  if ((room.nonLiteralExe || room.filledExe) && room.longList) return EXE_UNREAD;
   out.delete(text);
   return [...out];
 }
@@ -5933,6 +6190,14 @@ function jsBody(text) {
 }
 // flat: the second reading. It follows the same strings as the first, since after a lost quote count only it sees them.
 // A string it follows gets the second reading only, so the readings never multiply from one level to the next
+// #6927: one command with no ; & | newline or backtick outside quotes, no <, and each > to a plain data file name (.txt .md .log
+// .json .csv). Quoted strings are blanked first (bash quoting: '...' whole, "..." with its escapes). One pass each: linear
+const BLANK_QUOTED = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g;
+const DATA_TARGET = />>?[ \t]*[\w./-]+\.(?:txt|md|log|json|csv)(?=[ \t]|$)/g;
+function onlyWritesText(command) {
+  const bare = command.replace(BLANK_QUOTED, '""');
+  return !/[;&|\n\r<\x60\\]/.test(bare) && !bare.replace(DATA_TARGET, ' ').includes('>') && !REDEFINES_PRINT.test(command) && onlyPrints(command);
+}
 function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   if (depth > 8) return FRESH_ENV('commands nested deeper than the guard reads');
   const stripped = stripMessages(String(command ?? ''), depth > 0); // past 0 it is the inside of a followed string
@@ -6003,7 +6268,12 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       }
       if (ends(i)) open = 0;
       // #6622: a $( ) in the word counts too, with no space in it: "$(batch)" runs batch
-      const runs = /["'\\]/.test(w[i]) && (/[\s;&|]/.test(u[i]) || u[i].includes('$(')) && runsQuote(i);
+      let runs = /["'\\]/.test(w[i]) && (/[\s;&|]/.test(u[i]) || u[i].includes('$(')) && runsQuote(i);
+      // #6927: with bash known, a double-quoted word whose every $ and backtick is escaped (\$( ), \`at\`) substitutes nothing
+      // (PowerShell has no such escape, so only where the hook says bash)
+      // and only when the line is one echo/printf whose output goes nowhere or to a data file (> s.sh; bash s.sh would run it)
+      if (runs === 'expands' && depth === 0 && walked.bash === true && !/[$\x60]/.test(w[i].slice(1, -1).replace(/\\[\s\S]/g, ''))
+        && onlyWritesText(String(command ?? ''))) runs = false;
       if (runs) {
         const why = follow(u[i].slice(gluedLength(w[i], u[i])), runs);
         if (why) return why;
@@ -6254,9 +6524,11 @@ function ticksRead(written, shell) {
     .some((t) => FRESH_NAME.test(t) || CODE_CARRIER.test(t) || FRESH_FIND_WORD.test(t) || /(?<![\w.-])env(?![\w.-])|win32|wmic/i.test(t));
   return named ? read : null;
 }
-const freshEnv = (raw, hosts, role = null, deployHost) => {
+// shell: the hook's word for the shell ('bash' lets the miscount test take bash's own quoting at the top level, #6927)
+const freshEnv = (raw, hosts, role = null, deployHost, shell) => {
   const joined = joinLines(raw);
-  return freshRead(raw, hosts, role, deployHost) ?? (joined === raw ? null : freshRead(joined, hosts, role, deployHost));
+  const walk = () => Object.assign(new Set(), { bash: shell === 'bash' });
+  return freshRead(raw, hosts, role, deployHost, 0, walk()) ?? (joined === raw ? null : freshRead(joined, hosts, role, deployHost, 0, walk()));
 };
 // #6375: the body of a quoted heredoc a script interpreter reads (#4949's header) is that language's text: `batch = 15` or a
 // TypeScript string holding delete process.env[X] there is data, no scheduler and no child. Only a body that can start no process
@@ -6305,9 +6577,9 @@ function pyRunsNothing(code) {
   return true;
 }
 const scriptRunsNothing = (split) => PY_HEADER.test(split.header) && pyRunsNothing(split.body);
-const freshEnvOutsideScript = (raw, hosts, role, deployHost) => {
+const freshEnvOutsideScript = (raw, hosts, role, deployHost, shell) => {
   const split = scriptBody(raw, false, true);
-  return freshEnv(split && scriptRunsNothing(split) ? split.outside : raw, hosts, role, deployHost);
+  return freshEnv(split && scriptRunsNothing(split) ? split.outside : raw, hosts, role, deployHost, shell);
 };
 const FRESH_ENV = (what) => `starting a process with a fresh environment (${what}): another user (sudo, su), a login to this machine, a scheduler (at, cron, systemd-run, schtasks, launchctl), WSL, WMI, or a pane that tmux, screen or herdr starts or types into gives it an environment without CB_ROLE and CB_AGENT, so it runs outside the seat with the dangerous-command rules only. Run the command in this pane itself; for a change to how your seat runs: cb ask`;
 
@@ -7636,6 +7908,9 @@ function bodyEnd(text, at, ps) {
 // reading is bounded and the linear-time pins stay as they are.
 const MESSAGE_DOC = /"\$\([ \t]*cat[ \t]*<<-?[ \t]*['"]/;
 const MESSAGE_DOC_MAX = 32768;
+// #6927: and the same for a quoted heredoc outside any substitution that stripMessages drops as text (cat > r.mjs <<'EOF' with
+// `read '$1'` in a JS line): bash expands nothing in it. A body it keeps (bash <<'EOF', cat <<'EOF' | sh) is read as before
+const TEXT_DOC = /<<-?[ \t]*['"]/;
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
   const outside = cut(command), joined = joinLines(command);
   const own = seatVarChangeOne(command, outside, typed, ps) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed, ps));
@@ -7647,7 +7922,7 @@ function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0
     }
   }
   if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
-  const scanned = typed && command.length <= MESSAGE_DOC_MAX && MESSAGE_DOC.test(outside) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
+  const scanned = typed && command.length <= MESSAGE_DOC_MAX && (MESSAGE_DOC.test(outside) || TEXT_DOC.test(outside)) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
   // a body left unread at the depth limit is refused, not passed
   if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(scanned, ps).length > 0 ? SEAT_VARS_CHANGE : null;
   for (const body of substitutionBodies(scanned, ps)) {
@@ -7708,6 +7983,45 @@ function seatVarChange(command, shell) {
   const ps = shell === 'powershell'; // only where the hook says so: a cmdlet name in a bash command must not switch the reading
   const why = judgeSeatVars(command, withoutScriptBody, true, 0, undefined, ps);
   return why && onlyFromScript(command) ? SEAT_VARS_IN_SCRIPT : why;
+}
+// #7050: ${g:-F}, ${g:=F}, ${g-F}, ${g+F}, ${g:?F} can each stand for F, so the text is judged once more with every such
+// expansion read as its word. Innermost first, a bounded number of passes; a nesting deeper than that keeps its $ and
+// is refused where a fenced path is named
+// The name is a word (with an array subscript), a digit run (${1:-F}, ${10:-F}) or a special parameter (${@:-F} ${*:-F} ${#:-F} ${?:-F} ${$:-F} ${!:-F} ${-:-F}): bash gives each the word when it is unset or empty
+const PARAM_DEFAULT_NAME = String.raw`(?:[A-Za-z_]\w*(?:\[[^\]{}]*\])?|\d+|[@*#?$!-])`;
+const PARAM_DEFAULT = new RegExp(String.raw`\$\{${PARAM_DEFAULT_NAME}:?[-=+?]([^{}]*)\}`, 'g');
+const PARAM_LEFT = new RegExp(String.raw`\$\{${PARAM_DEFAULT_NAME}:?[-=+?][^{}]*\}`);
+// what is left after the passes (a nesting deeper than PARAM_PASSES): the openers and braces are blanked so the word between them is judged
+const PARAM_OPEN = new RegExp(String.raw`\$\{${PARAM_DEFAULT_NAME}:?[-=+?]|[{}]`, 'g');
+const PARAM_PASSES = 8;
+function paramDefaults(text) {
+  let out = text;
+  for (let i = 0; i < PARAM_PASSES && out.includes('${'); i++) {
+    const next = out.replace(PARAM_DEFAULT, '$1');
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+// #7050: xargs hands the names a stage before it prints (echo F | xargs -I{} cp /tmp/x {}) to the command it runs. Where
+// such a stage names a fenced path, the run is refused if it writes them: a writer, or a > into the -I/-i/--replace
+// string. With a replace string the run must use it; without one the names are appended, so any writer counts. The run
+// is read to the end of its statement, past later pipes, as a quoted -c string may hold one. One pass per statement
+const XARGS_REPLACE = /(?<=^|\s)(?:-I[ \t]*(["']?)(\S+?)\1(?=\s)|-i(\S*)|--replace(?:=(\S+))?)(?=\s)/;
+function xargsFenceWrite(text, printed) {
+  if (!XARGS.test(text)) return false;
+  for (const statement of text.split(/;|&&|\|\||\n/)) {
+    const at = statement.search(XARGS);
+    if (at < 0 || !fencePath(statement.slice(0, at))) continue;
+    let run = statement.slice(at).replace(XARGS, ' ') + ' ';
+    const m = XARGS_REPLACE.exec(run);
+    const mark = m ? (m[2] ?? (m[3] || m[4] || '{}')) : null;
+    if (m) run = run.slice(0, m.index) + ' ' + run.slice(m.index + m[0].length);
+    if (mark && !run.includes(mark)) continue;
+    if (FENCE_WRITER.test(run) || (run.match(SEGMENTS) ?? []).some((s) => writes(s, printed, () => false))) return true;
+    if (mark && new RegExp(String.raw`>[ \t]*["']?${mark.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}`).test(run)) return true;
+  }
+  return false;
 }
 // statements: the further reading of #5086, where a line may be one statement of an inline script
 // #7010: a variable the same command sets to a literal (f=.claude/settings.json; echo x >> $f) is its value where it is used,
@@ -7782,6 +8096,14 @@ function unresolvedFenceWrite(text) {
   return false;
 }
 function fenceWriteOne(command, statements = false, cwd = null, filledOnce = false) {
+  if (!statements && command.includes('${')) {
+    const plain = paramDefaults(command);
+    if (plain !== command) {
+      if (PARAM_LEFT.test(plain)) {
+        if (fencePath(plain.replace(PARAM_OPEN, ' '))) return FENCE;
+      } else if (fenceWriteOne(plain, false, cwd)) return FENCE;
+    }
+  }
   if (!statements && !filledOnce && command.includes('$')) {
     if (redirectsUnsafe(command)) return FENCE;
     const filled = fillVars(command);
@@ -7809,6 +8131,7 @@ function fenceWriteOne(command, statements = false, cwd = null, filledOnce = fal
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   const printed = lonePrint(command);
+  if (!statements && named && xargsFenceWrite(text, printed)) return FENCE;
   return views.some((view) => segmentsWrite(view, printed, parent, statements, cwd, stands, guardedPath)) ? FENCE : null;
 }
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
@@ -7975,6 +8298,98 @@ function squadTrustRun(command) {
     for (let j = i + 1; j < w.length; j++) { const x = w[j].toLowerCase(); squad ||= x === 'squad'; trust ||= x === 'trust'; }
     return squad && trust ? SQUAD_TRUST : null;
   }, runnerArg);
+}
+
+// #6681: cb merge-green --go merges pull requests, and cb runs gh pr merge itself, so the merge rule below never sees it: every
+// role but the lead is refused it (the caller checks the role), and --as a lead's name changes nothing here. A dry run (no --go)
+// stays allowed. rv453: the subcommand is read as cli/cb.ts reads it (commandIndex): the first word that does not start with -,
+// past each option in CB_VALUE_OPTIONS and its value (pinned to cb's OPTIONS by test/guard-merge-green.test.ts). Fail closed:
+// a word the shell fills in ($x, ${x}, "$@", $(...), a backtick, %X%, a PowerShell @splat) before the subcommand, or as it, may
+// be merge-green and --go both; with merge-green, a filled word that is no option's value may be --go. Words are compared in
+// any case and split at blanks and commas (a PowerShell list, one quoted argument string). After Start-Process (start, saps),
+// whose own options take values, the subcommand is not placed: any merge-green or filled word counts. The program counts as
+// cb too when the shell fills it in (x=cb; $x ...; & $x) where a program stands and merge-green is written after it, or its
+// first argument is filled in as well (& $x @a). Linear: one pass per cb, one suffix scan per segment.
+export const CB_VALUE_OPTIONS = new Set(['--as', '--status', '-s', '--priority', '-p', '--body', '-b', '--labels', '-l', '--link', '--pr',
+  '--commit', '--branch', '--title', '--assignee', '--project', '--task', '-t', '--option', '-o', '--image', '-i', '--to', '--context', '-c',
+  '--reply-to', '--tag', '--type', '--epic', '--parent', '--by', '--after', '--if', '--area', '--role', '--model', '--effort', '--file', '-f', '--budget',
+  '--max', '--kind', '-k', '--review', '--machine', '--stage', '--why', '--sha', '--card', '--tail', '--repo', '--runner', '--ref', '--agent',
+  '--cards-in', '--notify', '--watcher', '--since', '--root', '--manifest', '--from', '--report', '--train']);
+const MERGE_GREEN = `cb merge-green --go merges pull requests (cb runs gh pr merge itself): ${LEAD_MERGES}. Without --go it is a dry run that shows what it would merge`;
+// (R2: a PowerShell grouping expression, ('--' + 'go') or ([string]'--go'), is filled in too; round 2: so is a brace word, {}
+// or {1}, that xargs -I, find -exec or parallel fills in)
+const cbFilled = (x) => filledPart(x) || x.startsWith('@') || x.startsWith('(') || x.includes('{');
+const STARTS = new Set(['start-process', 'start', 'saps']);
+const isMergeGreen = (x) => x.toLowerCase() === 'merge-green';
+// per segment, from each word on: some word (split at blanks and commas) is merge-green [0], is --go or filled in [1], is filled in [2]
+const LATER = new WeakMap();
+function later(w) {
+  let r = LATER.get(w);
+  if (!r) {
+    r = [new Uint8Array(w.length + 1), new Uint8Array(w.length + 1), new Uint8Array(w.length + 1)];
+    for (let k = w.length - 1; k >= 0; k--) {
+      const xs = w[k].split(/[\s,]+/);
+      r[0][k] = r[0][k + 1] || xs.some(isMergeGreen) ? 1 : 0;
+      r[2][k] = r[2][k + 1] || xs.some(cbFilled) ? 1 : 0;
+      r[1][k] = r[2][k] || r[1][k + 1] || xs.some((x) => /^--go(?:=|$)/i.test(x)) ? 1 : 0;
+    }
+    LATER.set(w, r);
+  }
+  return r;
+}
+// the program the shell fills in (filledName: not a path ending in a literal name, not $x, in a list), where a program
+// stands (after & or . in PowerShell too)
+const filledCb = (w, i) => filledName(w[i]) && (i < FILLED_REACH ? isProgram(w, i) || /^[&.]$/.test(w[i - 1] ?? '') : true)
+  && (later(w)[0][i + 1] === 1 || (i < FILLED_REACH && cbFilled(w[i + 1] ?? '') && !/^@[BG]$/.test(w[i + 1]))); // (not a mark put in below)
+// R2 (rounds 1-3): an alias can carry cb, or a whole cb merge-green command, in more shapes than the guard reads (alias m='env cb',
+// c\b, sal, nal, Set-Item alias:m, Set-Alias -Value (Get-Command cb).Source). Fail closed instead of reading them: a command that
+// makes an alias in any form and names cb anywhere (backslashes and quotes out) is a merge when it also names merge-green and
+// --go, either of them beside a word the shell fills in, or only such words. One linear pass of each pattern over the text.
+// (round 4: bash's command hash and its alias arrays too; an alias file, Import-Alias or ipal, names no target the guard can read,
+// so for it cb need not be named)
+const ALIAS_MAKE = /\b(?:alias|set-alias|new-alias|sal|nal|hash|BASH_CMDS|BASH_ALIASES)\b|\balias:/i;
+const ALIAS_FILE = /\b(?:import-alias|ipal)\b/i;
+const CB_WORD = /(?:^|[^\w.-])cb(?:\.(?:cmd|ps1|ts|mjs|js|exe|bat))?(?![\w-])/i;
+const aliasMerge = (text) => {
+  const file = ALIAS_FILE.test(text);
+  if (!file && !ALIAS_MAKE.test(text)) return false;
+  const t = text.replace(/[\\\x22\x27\x60]/g, '');
+  const filled = /[$@{(%]/.test(t);
+  return (file || CB_WORD.test(t)) && (/merge-green/i.test(t) || filled) && (/--go\b/i.test(t) || filled);
+};
+function mergeGreenRun(command) {
+  const text = String(command ?? '');
+  if (aliasMerge(text)) return MERGE_GREEN;
+  return mergeGreenWords(spacedStaticAssign(text), CB_NAMES);
+}
+function mergeGreenWords(command, names) {
+  // (a PowerShell escape inside a word is the word without it; R2: a ( that starts a word is a PowerShell grouping
+  // expression the words split off as its own command: a filled word @G is left in its place, which is no program; round 2:
+  // round 3: every brace outside a ${name} may be a placeholder xargs -I, find -exec or parallel fills in ({}, {x}, {1}), a
+  // brace expansion ({a,b}, {1..2}) or a group: a filled word @B stands beside it, so after merge-green it may be --go)
+  return scanCommands(command.replace(/\x60(?=\w)/g, '').replace(/(?<=[ \t])\(/g, '@G (')
+    .replace(/\$\{[^{}]*\}|[{}]/g, (m) => (m.length > 1 ? m : ` @B ${m} `)), names, (w, i) => {
+    const [green, goes, filled] = later(w);
+    // after Start-Process the subcommand is not placed (past FILLED_REACH words, fail closed, the same)
+    const before = i < FILLED_REACH ? w.slice(0, i).map(cmdName) : null;
+    if (!before || before.some((x) => STARTS.has(x))) return (green[i + 1] || filled[i + 1]) && goes[i + 1] ? MERGE_GREEN : null;
+    // R2: xargs and parallel append words from stdin or a file: they may be the subcommand or --go
+    const appended = before.includes('xargs') || before.includes('parallel');
+    // the subcommand, past the options before it and their values; past FILLED_REACH such words, fail closed as filled
+    let go = false, value = false, n = 0;
+    for (let j = i + 1; j < w.length; j++) {
+      for (const x of w[j].split(/[\s,]+/)) {
+        if (!x) continue;
+        if (/^--go(?:=|$)/i.test(x)) go = true;
+        if (value) { value = false; continue; } // (a filled value of --as cannot be --go: cb takes it as the value)
+        if (cbFilled(x) || ++n > FILLED_REACH) return goes[j] ? MERGE_GREEN : null; // may be merge-green, and --go after it
+        if (x.startsWith('-')) { value = CB_VALUE_OPTIONS.has(x); continue; }
+        if (appended && x.startsWith(':::')) return MERGE_GREEN; // parallel's argument lists: the subcommand comes from them
+        return isMergeGreen(x) && (go || goes[j + 1] || appended) ? MERGE_GREEN : null;
+      }
+    }
+    return appended ? MERGE_GREEN : null;
+  }, runnerArg, (w, name, i) => names.has(name[i]) || filledCb(w, i));
 }
 
 // #4964: the board's Pi extension is loaded only by the command line cb squad up starts a seat with, so a Pi a seat starts
@@ -8436,7 +8851,7 @@ const endSlashes = (text, shell) => text.replace(/[^\s"';&|()]+/g, (word, at) =>
 // read as written (a bash quoted path, a POSIX one) and with \ as the separator it is to PowerShell and cmd
 function aboveRead(command, cwd, shell) {
   if (!ABOVE_HINT.test(command.replace(/["'\\\x60^]/g, '')) && !ABOVE_HINT.test(command)) return null;
-  const text = stripMessages(command).replace(/\$\{((?:env:)?(?:HOME|USERPROFILE|HOMEPATH))\}/gi, '$$$1').replace(/\\\r?\n/g, ' ').replace(/\x60\r?\n/g, ' ').replace(/\x60/g, ' $ ');
+  const text = stripMessages(command).replace(/\$\{((?:env:)?(?:HOME|USERPROFILE|HOMEPATH))\}/gi, '$$$1').replace(EOL_JOIN, '$1 ').replace(/\x60\r?\n/g, ' ').replace(/\x60/g, ' $ ');
   const base = typeof cwd === 'string' && cwd ? folderOf(cwd) : null;
   // #5115: from the first backslash of a run only, or a run that matches nothing is read again from each of them
   const slashed = endSlashes(text, shell).replace(/(?<!\\)\\+(?=[\w.*~$%?-])/g, (run) => '/'.repeat(run.length));
@@ -8553,7 +8968,7 @@ function searchSpans(words) {
   }
   return done();
 }
-export function sparePatterns(command, shell) {
+export function sparePatterns(command, shell, sedOnly = false) {
   if (command.length > 1024 * 1024) return command;
   const token = SEARCH_TOKEN[shell === 'bash' ? 'bash' : 'strict'];
   const segments = [];
@@ -8578,6 +8993,12 @@ export function sparePatterns(command, shell) {
   for (const { words: seg, piped: fed } of segments) {
     if (!seg.length) continue; // an empty piece (a trailing ; or a blank line)
     const head = seg[0].text;
+    // A numeric sed print program contains addresses only. Keep the file operands in every reading.
+    if (head === 'sed' && seg[1]?.text === '-n' && /^'\d+(?:,\d+)?p(?:;\d+(?:,\d+)?p)*'$/.test(seg[2]?.text)) {
+      spans.push([seg[2].start, seg[2].end]);
+      searches++;
+      continue;
+    }
     if (head === 'cd' && seg.length === 2) continue;
     if (SEARCH_FEED.test(head)) continue;
     // #6375: another command may stand beside a search or start its pipeline (cb job log 1 2>&1 | grep -E "#1|at x"): it is judged
@@ -8588,6 +9009,7 @@ export function sparePatterns(command, shell) {
       if (fed || SEARCH_RENAMES.test(head) || head.includes('=') || seg.some((x) => namesSearcher(x.text))) return command;
       continue;
     }
+    if (sedOnly) continue;
     const found = searchSpans(seg);
     if (!found) return command;
     spans.push(...found);
@@ -8624,14 +9046,16 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const hostList = Array.isArray(hosts) ? hosts : [];
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
   const ticked = ticksRead(spared, shell); // #6622: a second reading, which only adds refusals
-  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnvOutsideScript(spared, hostList, role, deployHost)
-    ?? (ticked === null ? null : freshEnvOutsideScript(ticked, hostList, role, deployHost));
+  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnvOutsideScript(spared, hostList, role, deployHost, shell)
+    ?? (ticked === null ? null : freshEnvOutsideScript(ticked, hostList, role, deployHost, shell));
   if (seatVars) return seatVars;
   const rgConfig = ripgrepConfigSet(String(command ?? '')); // #6956
   if (rgConfig) return rgConfig;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
     let bytes = 0;
+    scriptText = true; // #6657
+    try {
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
       const { path: p, cwd, deployHost: vps } = pending[i], key = `${cwd}\n${p}\n${vps}`;
@@ -8661,12 +9085,13 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       const named = /\r(?!\n)/.test(text) ? read : read.slice(-1);
       for (const t of named) pending.push(...calledIn(t, cwd, vps));
     }
+    } finally { scriptText = false; }
   }
   const secret = secretRead(String(command ?? ''), shell);
   if (secret) return secret;
   const above = rawAndJoined((c) => aboveRead(c, cwd, shell))(String(command ?? '')); // #5012
   if (above) return above;
-  const fence = fenceWrite(spared, cwd, shell);
+  const fence = fenceWrite(shell === 'bash' && LITERAL_BUG.test(spared) ? 'cb bug' : spared, cwd, shell);
   if (fence) return fence;
   const gitConfig = gitConfigFileWrite(String(command ?? ''), shell); // #4661 S1
   if (gitConfig) return gitConfig;
@@ -8729,6 +9154,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (aliased) return aliased;
   if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
   if (can(role, 'merge')) return null;
+  const green = mergeGreenRun(command); // #6681
+  if (green) return green;
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
   // repos/{owner}/{repo}/pulls/5/merge -X PUT)
@@ -9146,6 +9573,59 @@ const NAMED_WORD = /\x22\$(?:([@*\d])|\{([@*]|\d+)\})\x22|\$\{([@*]|\d+)\}|\$([@
 // words put in place either: a=$1, export a=$1, a=("$@"), printf -v a "$1", read a <<< "$1", for a; do, for a in "$@"
 const MOVES_WORDS = /\$\{!|\$\{(?:[@*]|\d+)(?![@*\d}])|(?<![\w-])(?:shift|set[ \t]+--|mapfile|readarray|getopts|read|printf[ \t]+-v)(?![\w-])|=[^;&|\n]{0,300}?\$[@*\d{]|(?<![\w-])(?:for|select)[ \t]+[\w]{1,64}[ \t]{0,4}(?:;|do(?![\w-])|in[ \t][^;\n]{0,400}\$[@*\d{])|<<<[ \t]{0,4}[\x22\x27]?\$[@*\d{]/;
 const UNPLACED_WORDS = 'a split command word in a -c string whose later words the guard cannot put in place: write the command in the string';
+// In program position, a quoted substitution passes the printer's output to the interpreter.
+const PRINTED_PROGRAM = /(\$\(|\x60)[ \t]*(echo|printf)(?=[ \t])/g;
+const PRINT_END = /[ \t]*([)\x60])/y;
+const LITERAL_PRINT_WORD = /[ \t]+('[^']*'|"[^"$\\\x60]*"|[^\s'"$\\\x60();|&<>*?\[\]{}~#]+)/y;
+function printerOutput(name, args, size) {
+  let output;
+  if (name === 'printf') {
+    const format = handedOn(args[0] ?? '');
+    if (format.startsWith('-') || format.replace(/%%|%s/g, '').includes('%') || /\\(?![ntr\\])/.test(format)) throw new Refusal(FED_UNREADABLE);
+    output = printfOutput(args, 4 * size + 1000, true);
+    if (output === null) throw new Refusal(FED_UNREADABLE);
+  } else {
+    const values = args.map(handedOn);
+    if (values[0] === '-n') values.shift();
+    if (/^-[neE]+$/.test(values[0]) || values.some(word => word.includes('\\'))) throw new Refusal(FED_UNREADABLE);
+    output = values.join(' ');
+  }
+  let end = output.length;
+  while (end && output[end - 1] === '\n') end--;
+  return output.slice(0, end);
+}
+function printedProgram(code) {
+  const chunks = [];
+  let end = 0;
+  PRINTED_PROGRAM.lastIndex = 0;
+  for (let head; (head = PRINTED_PROGRAM.exec(code));) {
+    const args = [];
+    LITERAL_PRINT_WORD.lastIndex = PRINTED_PROGRAM.lastIndex;
+    let at = LITERAL_PRINT_WORD.lastIndex;
+    for (let word; (word = LITERAL_PRINT_WORD.exec(code));) {
+      args.push(word[1]);
+      at = LITERAL_PRINT_WORD.lastIndex;
+    }
+    PRINT_END.lastIndex = at;
+    if (PRINT_END.exec(code)?.[1] !== (head[1] === '$(' ? ')' : '`')) throw new Refusal(FED_UNREADABLE);
+    chunks.push(code.slice(end, head.index), printerOutput(head[2], args, at - head.index));
+    end = PRINTED_PROGRAM.lastIndex = PRINT_END.lastIndex;
+  }
+  return chunks.length ? chunks.join('') + code.slice(end) : null;
+}
+
+function interpreterAlias(value) {
+  const words = value.trim().split(/[ \t]+/);
+  let i = 0;
+  while (words[i] === 'command' || words[i] === 'builtin') i++;
+  const name = cmdName(words[i] ?? '');
+  if (name === 'eval' && i + 1 === words.length) return 'eval';
+  if (SHELL_PLAIN.has(name) && i + 2 === words.length && /^-[A-Za-z]*c[A-Za-z]*$/.test(words[i + 1]) && !/[oO]/.test(words[i + 1])) return name + ' -c';
+  if (/\beval\b/.test(value) || (/\b(?:ba|da|k|z)?sh\b/.test(value) && /[ \t]-[A-Za-z]*c/.test(value))) {
+    throw new Refusal('write the interpreter command directly so its program can be checked');
+  }
+  return null;
+}
 export function innerCommands(text) {
   const found = new Set(), done = new Set(), judged = new Set();
   let room = 8 * text.length + 4000; // all the putting in place of one command: it keeps the work linear
@@ -9223,7 +9703,28 @@ export function innerCommands(text) {
   };
   // Every word of a line is looked at once, however far along: the string after a shell's -c, past further options,
   // and what eval, ssh, cmd, pwsh and iex take of the rest of the line
-  const line = (words, value, depth) => {
+  const line = (words, value, depth, aliases, readPrinters = true) => {
+    if (!words.length) return;
+    const first = value(words[0]);
+    if (aliases && first === 'alias') {
+      for (const word of words.slice(1)) {
+        const def = /^([\w.-]+)=([\s\S]*)$/.exec(value(word));
+        if (def) {
+          const target = interpreterAlias(def[2]);
+          if (target) aliases.set(def[1], target);
+        }
+      }
+    }
+    const alias = aliases?.get(first);
+    if (alias) words = [...alias.split(/[ \t]+/), ...words.slice(1)];
+    const program = (code) => {
+      const printed = readPrinters && (code.includes('$(') || code.includes('`')) && !PRINTERS.has(cmdName(first)) ? printedProgram(code) : null;
+      if (printed !== null || alias) {
+        const inner = printed ?? code;
+        found.add(inner);
+        read(inner, false, depth + 1);
+      }
+    };
     let shell = false, pending = false, skip = false, takers = 0;
     for (let i = 0; i < words.length; i++) {
       const x = value(words[i]);
@@ -9232,6 +9733,7 @@ export function innerCommands(text) {
         else if (/^(?:-$|[-+].)/.test(x)) skip = SHELL_VALUE_OPTION.test(x);
         else {
           pending = false;
+          program(x);
           judge(x, outerOff(words[i]), false, depth, NAMES_WORDS.test(x) || MOVES_WORDS.test(x) ? placed(x, words, i) : undefined);
         }
       }
@@ -9251,7 +9753,10 @@ export function innerCommands(text) {
         const codes = spaced ? spaced.map(value) : codeStrings(name, args, false, value);
         const plain = spaced ? spaced.map(outerOff) : codeStrings(name, args, false, outerOff);
         takers = codes.length ? MAX_REST_TAKERS : takers + 1;
-        codes.forEach((code, k) => judge(code, plain[k] ?? '', POWERSHELL_STRING.has(name), depth));
+        codes.forEach((code, k) => {
+          if (name === 'eval') program(code);
+          judge(code, plain[k] ?? '', POWERSHELL_STRING.has(name), depth);
+        });
       }
     }
   };
@@ -9260,16 +9765,41 @@ export function innerCommands(text) {
     // each string once: one taken both as the rest of a line and as the word after -c must not double the work per level
     if (depth > 8 || found.size > MAX_SPLIT_STRINGS || !SPLITTERS.test(command) || done.has(key)) return;
     done.add(key);
-    const value = ps ? psValue : bashValue;
+    const decode = ps ? psValue : bashValue;
+    const printerWords = command.includes('"') && /\$\([ \t]*(?:echo|printf)[ \t]/.test(command) ? new Map() : null;
+    const value = printerWords ? (word) => printerWords.get(word) ?? decode(word) : decode;
+    const aliases = command.includes('alias') ? new Map() : null;
     let words = [];
-    for (const [token] of command.matchAll(ps ? PS_WORDS : BASH_WORDS)) {
+    const tokens = new RegExp(ps ? PS_WORDS : BASH_WORDS);
+    for (let match; (match = tokens.exec(command));) {
+      let token = match[0];
+      // An inner quote in "$(echo "two words")" belongs to the substitution, so the shell argument continues past it.
+      if (printerWords && token.includes('"') && /\$\([ \t]*(?:echo|printf)[ \t]/.test(token)) {
+        const { word, read } = targetWord(command, match.index, '\\', null);
+        room -= read;
+        if (room < 0) throw new Refusal(FED_UNREADABLE);
+        if (word !== null && read >= token.length) {
+          token = command.slice(match.index, match.index + read);
+          tokens.lastIndex = match.index + read;
+          printerWords.set(token, word);
+        }
+      }
       if (!SEPARATOR_TOKEN.test(token)) words.push(token);
       else if (words.length) {
-        line(words, value, depth);
+        line(words, value, depth, aliases);
         words = [];
       }
     }
-    line(words, value, depth);
+    line(words, value, depth, aliases);
+    if (printerWords?.size) {
+      // Keep the original inner-command readings as well. Only the complete words above supply printer arguments.
+      words = [];
+      for (const [token] of command.matchAll(ps ? PS_WORDS : BASH_WORDS)) {
+        if (!SEPARATOR_TOKEN.test(token)) words.push(token);
+        else if (words.length) { line(words, decode, depth, null, false); words = []; }
+      }
+      line(words, decode, depth, null, false);
+    }
   };
   read(text, false, 0);
   read(text, true, 0);
@@ -9580,7 +10110,7 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
   // B2: a stdin copy (<&0, exec 3<&0; <&3, < /dev/stdin) goes before the split (its & would cut the segment): removing it
   // only takes a feed away, never adds one
   // #4658: find's {} is a word of its own, not a brace that ends the command (-exec bash {} runs each file as a script)
-  const text = cmd.replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(STDIN_REDIR, ' ').replace(/(?<=[ \t])\{\}(?=[\s;+\\]|$)/g, '__found__');
+  const text = cmd.replace(EOL_JOIN, '$1 ').replace(/`\r?\n/g, ' ').replace(STDIN_REDIR, ' ').replace(/(?<=[ \t])\{\}(?=[\s;+\\]|$)/g, '__found__');
   if (PS_READ.test(replaceQuoted(text.replace(/'[^']*'/g, "''"), (q) => (q[0] === '"' ? '""' : q), PS_STRING_AT, PS_STRING_BODY))) return 'a PowerShell console read (Read-Host, [Console]::ReadLine, $input)';
   const segs = [...text.matchAll(SEGMENT)].map((m) => ({ start: m.index, end: m.index + m[0].length, s: m[0] }));
   const n = segs.length;
@@ -9699,16 +10229,19 @@ const PASS_ARGS = {
   cut: { val: 'dfcb', code: '', lval: ['--delimiter', '--fields', '--characters', '--bytes', '--output-delimiter'], lcode: [] },
 };
 PASS_ARGS.egrep = PASS_ARGS.grep; PASS_ARGS.fgrep = PASS_ARGS.grep;
-function passOperands(spec, args) {
+function passOperands(spec, args, onCode) {
   const pos = [];
-  let code = false;
+  let code = false, firstPos = -1;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--') { pos.push(...args.slice(i + 1)); break; }
+    if (a === '--') { if (firstPos < 0) firstPos = i + 1; pos.push(...args.slice(i + 1)); break; }
     if (spec.count && /^[-+]\d+$/.test(a)) continue; // head -5, tail +5
     if (a.startsWith('--')) {
       const n = a.split('=')[0];
-      if (spec.lcode.includes(n)) code = true;
+      if (spec.lcode.includes(n)) {
+        code = true;
+        onCode?.(n, a.includes('=') ? a.slice(n.length + 1) : args[i + 1], a.includes('=') ? i : i + 1);
+      }
       if ((spec.lval.includes(n) || spec.lcode.includes(n)) && !a.includes('=')) i++;
       continue;
     }
@@ -9716,14 +10249,18 @@ function passOperands(spec, args) {
       for (let c = 1; c < a.length; c++) {
         const ch = a[c];
         if (ch === spec.suffix) break; // sed -i.bak: the rest is the suffix
-        if (spec.code.includes(ch)) code = true;
+        if (spec.code.includes(ch)) {
+          code = true;
+          onCode?.(ch, a.slice(c + 1) || args[i + 1], c + 1 < a.length ? i : i + 1);
+        }
         if (spec.val.includes(ch) || spec.code.includes(ch)) { if (c === a.length - 1) i++; break; }
       }
       continue;
     }
+    if (firstPos < 0) firstPos = i;
     pos.push(a);
   }
-  return { pos, code };
+  return { pos, code, firstPos };
 }
 function passReads(name, args) {
   if (name === 'tee' || name === 'tr') return true;
@@ -10038,6 +10575,52 @@ function psBraced(text) {
 // #6911: bash drops a backslash-newline (one not itself escaped) before it splits words, so gi<backslash-newline>t is git: under bash
 // and with no shell named, the text is judged joined too, never instead. PowerShell keeps a backslash as a plain character
 const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
+// #6968: outside a single-quoted string PowerShell's backtick escapes the next character, so `' and `" there are no quotes;
+// bash pairs them with the next quote and hides the statements between. One pass: in '...' a backtick is plain
+const PS_ESCAPED_QUOTE = /\x60['"\u2018-\u201f]/;
+const PS_SQ = /['\u2018-\u201b]/, PS_DQ = /["\u201c-\u201f]/;
+// eqComment: whether a # right after = starts a comment. It does after the operator ($x =#...), not inside an argument word (a=#...),
+// and a scan cannot tell the two apart, so readings() reads both ways (PR 589 review)
+function psEscapedQuotes(text, eqComment = true) {
+  let out = '', from = 0, q = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q === "'") { if (PS_SQ.test(c)) q = null; continue; }
+    // a here-string (@' or @" where a token starts, then only blanks to the line end) is text up to a line that starts with '@ or "@:
+    // a lone quote in it opens nothing (PR 589 review). None closing it is a parse error there: nothing runs, bash's reading is enough
+    if (q === null && c === '@' && (text[i + 1] === "'" || text[i + 1] === '"') && (i === 0 || /[\s;|&(){},=]/.test(text[i - 1]))) {
+      let e = i + 2;
+      while (text[e] === ' ' || text[e] === '\t' || text[e] === '\r') e++;
+      if (text[e] === '\n') {
+        const close = text.indexOf(`\n${text[i + 1]}@`, e);
+        if (close < 0) return text;
+        i = close + 2;
+        continue;
+      }
+    }
+    if (c === '\x60') {
+      if (PS_SQ.test(text[i + 1] ?? '') || PS_DQ.test(text[i + 1] ?? '')) { out += text.slice(from, i) + '__'; from = i + 2; }
+      i++;
+      continue;
+    }
+    if (q === '"') { if (PS_DQ.test(c)) q = null; continue; }
+    // a comment's quotes are no quotes (# it's): # where a token starts runs to the line's end, <# to #>
+    if (c === '#' && (i === 0 || /[\s;|&(){},]/.test(text[i - 1]) || (eqComment && text[i - 1] === '='))) { i = text.indexOf('\n', i); if (i < 0) break; continue; }
+    if (c === '<' && text[i + 1] === '#') { i = text.indexOf('#>', i + 2); if (i < 0) break; i++; continue; }
+    if (PS_SQ.test(c)) q = "'"; else if (PS_DQ.test(c)) q = '"';
+  }
+  // a quote still open is a PowerShell parse error: nothing runs there, so bash's reading alone is enough
+  // ("`pwd`/`date`" spelled "`pwd`/`date__ would read the tail as an open bash quote)
+  if (!out || q) return text;
+  if (!text.includes('<<')) return out + text.slice(from);
+  // each pair keeps its length, so a heredoc bash reads in this spelling has the same offsets in text: its body goes back
+  // as written (a script's own `" stays its own). A << only a backtick-quote hid is in a string here, never a heredoc
+  let read = out + text.slice(from);
+  const docs = [];
+  replaceHeredocs(read, (seg) => seg, docs);
+  for (const d of docs) read = read.slice(0, d.nl + 1) + text.slice(d.nl + 1, d.end) + read.slice(d.end);
+  return read;
+}
 // #6947: PowerShell passes an expression's value as the argument: Get-Content ('.e'+'nv') reads .env. Its literal expressions are folded:
 // quoted pieces joined by +, a quoted literal in ( ) or $( ) unwrapped, a $('x') in a double-quoted string put in its place. A double-quoted
 // piece with a $ or backtick is no literal. Each pass is linear (every pattern steps over a quoted run once); three passes fold a nesting
@@ -10110,6 +10693,11 @@ function readings(text, shell, smart = shell === 'powershell') {
   }
   // #7004: where the line is bash or no shell is named, also with a backtick body that holds a quote blanked (bashBackticksBlanked)
   if (shell !== 'powershell' && text.includes('\x60')) read.push(...read.map(bashBackticksBlanked).filter((r, i) => r !== read[i]));
+  // #6968: and with each backtick-escaped quote outside a single-quoted string spelled as two plain characters
+  if (smart && PS_ESCAPED_QUOTE.test(text)) {
+    const more = new Set(read.flatMap((r) => [psEscapedQuotes(r), psEscapedQuotes(r, false)]));
+    read.push(...[...more].filter((r) => !read.includes(r)));
+  }
   // #6947: where the line is not bash, also with PowerShell's literal expressions folded to their values (psFolded)
   if (shell !== 'bash' && /[+(]/.test(text)) read.push(...read.map(psFolded).filter((r, i) => r !== read[i]));
   // #6675: and with PowerShell's braced variables read out, beside, never instead: once as PowerShell pairs quotes, and once with every
@@ -11007,6 +11595,9 @@ function evaluateOne(req) {
       if (readings(command, shell).some(unplacedRedirect)) return block('input', UNPLACED); // #7046: same as a script, bash does not also drop \"
       const fed = fedPayloads(command);
       if (fed === null) return block('input', FED_UNREADABLE);
+      const filters = filterPayloads(command);
+      if (filters === null) return block('input', FILTER_UNREAD);
+      for (const payload of filters) fed.push(payload);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
       for (const payload of fed) {
         if (--budget.left < 0) return block('input', FED_TOO_DEEP);
@@ -11017,6 +11608,7 @@ function evaluateOne(req) {
       // string is judged without reading its own strings again
       if (fromScript) return null;
       const scripted = scriptPayloads(command, shell);
+      if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
       // #7077: a JS template's field that is the program word of the string (it starts it) is the script's own program, as
       // g + " push" is: such a string is judged twice, with that field as a filled word, $X, by every rule but the unread-variable
@@ -11096,13 +11688,21 @@ function evaluateOne(req) {
 // would be case-sensitive on Windows: cb_role is CB_ROLE there). `file` is the shim's path; makeBlock(reason) shapes the
 // block in the shim's own CLI format. CB_GUARD_BOUND_MS may only make the bound shorter.
 const GUARD_BOUND_MS = 8000;
+// #6412 (Q4158): the bound above counts the judging only, from the child's "loaded" (one blank it writes before it reads its input;
+// JSON.parse skips it). Starting it (node and the guard's modules: 5-33 s on a loaded PC, against 2-5 ms of judging) has a bound of
+// its own, counted from this hook process's own start, so the whole answer stays under the agent's hook timeout, past which the
+// hook is skipped (allowed): Claude's default 60 s (checkWiring refuses an explicit one under 35 s), Codex and Cursor 30 s, agy and
+// the OpenCode and Pi plugins 15 s. A child that never says it loaded (an older shim) is held to this bound alone. Both refuse.
+const START_BOUND_MS = { 'shim-claude.mjs': 30_000, 'shim-codex.mjs': 25_000, 'shim-cursor.mjs': 25_000 };
+export const startBound = (file) => START_BOUND_MS[String(file).split(/[\\/]/).pop()] ?? 12_000;
+const shorter = (value, most) => { const n = Number(value); return Number.isFinite(n) && n > 0 ? Math.min(n, most) : most; };
 export async function runGuarded(file, raw, makeBlock, env = process.env) {
   const { spawn } = await import('node:child_process');
   const { setPriority, constants } = await import('node:os');
-  const asked = Number(env.CB_GUARD_BOUND_MS);
-  const bound = Number.isFinite(asked) && asked > 0 ? Math.min(asked, GUARD_BOUND_MS) : GUARD_BOUND_MS;
+  const bound = shorter(env.CB_GUARD_BOUND_MS, GUARD_BOUND_MS);
+  const start = shorter(env.CB_GUARD_START_MS, startBound(file));
   return new Promise((done) => {
-    let child = null, over = false, timer = null, out = '';
+    let child = null, over = false, timer = null, out = '', loaded = false;
     const finish = (answer) => {
       if (over) return;
       over = true;
@@ -11111,14 +11711,24 @@ export async function runGuarded(file, raw, makeBlock, env = process.env) {
       done(answer);
     };
     const fail = (why) => finish(makeBlock(`Blocked: guard ${why}`));
-    timer = setTimeout(() => fail(`did not answer within ${bound} ms, so the command is refused (a hook that overruns would be skipped)`), bound);
+    const left = () => Math.max(0, start - performance.now()); // performance.now(): ms since this process started
+    timer = setTimeout(() => fail(`did not start its judge within ${start} ms, so the command is refused (the machine is too busy; a hook that overruns would be skipped)`), left());
     try {
       child = spawn(process.execPath, ['--max-old-space-size=512', file, '--cb-guard-child'], { env: process.env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
       // #6412: on a busy PC the bound is spent starting this process, not judging (2-5 ms): above normal priority, a CPU
       // spike delays it less. Windows needs no privilege for it; elsewhere it is refused and the judge keeps its priority
       try { setPriority(child.pid, constants.priority.PRIORITY_ABOVE_NORMAL); } catch { /* not allowed here */ }
       child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (d) => { out += d; if (out.length > 1_000_000) fail('gave an answer too long to be one'); });
+      child.stdout.on('data', (d) => {
+        out += d;
+        if (out.length > 1_000_000) return fail('gave an answer too long to be one');
+        if (loaded || over) return;
+        loaded = true; // the judging bound from here, never past the start-up bound's end
+        clearTimeout(timer);
+        timer = left() < bound
+          ? setTimeout(() => fail(`did not answer within ${start} ms of the hook starting, so the command is refused (the machine is too busy; a hook that overruns would be skipped)`), left())
+          : setTimeout(() => fail(`did not answer within ${bound} ms, so the command is refused (a hook that overruns would be skipped)`), bound);
+      });
       child.stdin.on('error', () => {}); // a child that died first: its exit says so
       child.on('error', (e) => fail(`could not start its judge (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`));
       child.on('close', (code, signal) => {
