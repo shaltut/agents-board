@@ -13,6 +13,7 @@ import { noTestDb } from './helpers.ts';
 import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, wordsText, parseWords, literals, buildWords, faultsOn, CAP_BYTES, sourceFiles, unterminated } from '../kit/fault-line.mjs';
 import { argvShape, kindOf } from '../cli/fault-hook.ts';
 
+const NO_DB = await noTestDb(); // #7277: false, or why the rows that open the test database skip here
 const clients: any[] = [];
 const temps: string[] = [];
 after(async () => { await Promise.all(clients.map((c) => c.end())); for (const t of temps) rmSync(t, { recursive: true, force: true }); });
@@ -31,7 +32,7 @@ function lines(dir: string): any[] {
 }
 const allText = (dir: string) => existsSync(dir) && statSync(dir).isDirectory() ? readdirSync(dir, { recursive: true } as any).map((n: any) => { try { return readFileSync(join(dir, String(n)), 'utf8'); } catch { return ''; } }).join('\n') : '';
 
-test('canaries: no argument value, flag value, URL part, path or environment value reaches the fault log', async () => {
+test('canaries: no argument value, flag value, URL part, path or environment value reaches the fault log', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const rnd = () => `zq${createHash('sha1').update(String(Math.random())).digest('hex').slice(0, 10)}`;
   const C = Array.from({ length: 8 }, rnd);
@@ -130,7 +131,7 @@ test('minor: console.error of an object with no toString still prints and exits 
   assert.match(r.stdout, /after/);
 });
 
-test('kinds: wrong use, a refusal, a database error, a crash, the board unreachable', async () => {
+test('kinds: wrong use, a refusal, a database error, a crash, the board unreachable', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const usage = cb(['show', '--bogus']);
   assert.equal(usage.code, 1);
@@ -153,7 +154,7 @@ test('kinds: wrong use, a refusal, a database error, a crash, the board unreacha
   assert.equal(kindOf(Object.assign(new Error('nope'), { code: 'P0001' }), null, 'nope'), 'refused');
 });
 
-test('not faults: a queued lock (exit 2) writes nothing; cb start unreachable exits 0 and writes not_run; slow writes slow', async () => {
+test('not faults: a queued lock (exit 2) writes nothing; cb start unreachable exits 0 and writes not_run; slow writes slow', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   assert.equal(cb(['lock', 'take', 'db'], { CB_ACTOR: 'A1@testbox' }).code, 0);
   const queued = cb(['lock', 'take', 'db'], { CB_ACTOR: 'B1@testbox' });
@@ -211,7 +212,7 @@ test('templates: the same fault with other values is one group; an outage is one
   assert.equal(argvShape(['show', '42'], {}).sub, null);
 });
 
-test('#5060: worktree remove keeps its subcommand, including after global flags, while its path stays masked', async () => {
+test('#5060: worktree remove keeps its subcommand, including after global flags, while its path stays masked', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const path = join(temp(), 'not-registered');
   const options = { json: { type: 'boolean' }, as: { type: 'string' }, force: { type: 'boolean' } };
@@ -554,7 +555,7 @@ test('#7277: noTestDb says why a row needing the test database skips where none 
 test('#7277: the four rows that open the test database carry the skip', () => {
   const src = readFileSync(new URL(import.meta.url), 'utf8').replace(/^[\s\S]*?\r?\n(?=test\()/, '');
   const rows = [...src.matchAll(/^test\((['"`])((?:(?!\1)[^\\\n]|\\.)*)\1(,[^\n]*)?/gm)];
-  const opening = rows.filter((m) => src.slice(m.index!, src.indexOf('\ntest(', m.index! + 1) < 0 ? undefined : src.indexOf('\ntest(', m.index! + 1)).includes('await freshDb()'));
+  const opening = rows.filter((m) => src.slice(m.index!, src.indexOf('\ntest(', m.index! + 1) < 0 ? undefined : src.indexOf('\ntest(', m.index! + 1)).includes(['await', 'freshDb()'].join(' '))); // (built, so this row does not count itself)
   assert.equal(opening.length, 4, opening.map((m) => m[2]).join(' | '));
   for (const m of opening) assert.match(m[0], /\{ skip: NO_DB \}/, `${m[2]} must carry { skip: NO_DB }`);
 });
