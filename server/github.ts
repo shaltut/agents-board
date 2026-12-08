@@ -6,7 +6,9 @@
 // A PR that names a card in project or card_projects (#4334) logs on that card instead of getting a card of its own.
 import { execFile } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { sql } from './db.ts';
+import { connect } from './db.ts';
+// #7314 step 2: the poller's own small pool, named so that the board's database knows 'github' as a connection (cb._is_github), not as a word any caller may pass
+const sql = connect(undefined, { app: 'cb-github', max: 2 });
 import { callFn, selectFn } from './rpc.ts';
 
 /** Runs `gh <args>` and returns its stdout; throws on failure. Injectable: tests never run the real gh. */

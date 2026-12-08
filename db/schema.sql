@@ -457,6 +457,7 @@ create index if not exists questions_status on cb.questions (status);
 
 drop function if exists cb.set_actor cascade;
 drop function if exists cb._reserved_actor cascade;
+drop function if exists cb._is_github cascade;
 drop function if exists cb.not_ahmed cascade;
 drop function if exists cb.dashboard_only cascade;
 drop function if exists cb.ahmed_like cascade;
@@ -606,10 +607,14 @@ end $$;
 -- #7314: the names the board writes under itself. A caller that NAMES one (--as, the actor argument) must be that part of the board: 'board'
 -- is never a client's (the board's own SQL sets cb.actor itself and passes no name), 'runner' and 'supervisor' only from their own connections
 -- (cb-runner%, cb-supervisor%). A deterrent like cb-web: a direct connection chooses its own name; through the worker API the server sets it from
--- the key's kind. 'github' and 'relay' stay open until the poller and the relay have connection names of their own (step 2 of #7314).
+-- the key's kind. Step 2: 'github' only from the poller's own pool (cb-github%); 'relay' from no connection at all: on the worker API the relay
+-- shares the seats' key kind and name, so the one call it signs, cb.answer_delivered, takes the name itself and no other function accepts it.
+create function cb._is_github() returns boolean language sql stable as $$ select current_setting('application_name') like 'cb-github%' $$;
+
 create function cb._reserved_actor(a text) returns void language plpgsql as $$
 begin
-  if a = 'board' or (a = 'runner' and not cb._is_runner()) or (a = 'supervisor' and not cb._is_supervisor()) then
+  if a in ('board', 'relay') or (a = 'runner' and not cb._is_runner()) or (a = 'supervisor' and not cb._is_supervisor())
+     or (a = 'github' and not cb._is_github()) then
     raise exception '% is the board''s own name: write as yourself (cb iam shows your name)', a;
   end if;
 end $$;
@@ -1948,7 +1953,9 @@ returns void language plpgsql as $$
 #variable_conflict use_variable
 declare qid bigint := cb.norm_id(id); cur text; ans text; at_ timestamptz;
 begin
-  perform cb.set_actor(actor);
+  -- #7314 step 2: the relay signs its marks 'relay' (its connection is a seat's on the worker API); cb.set_actor refuses that name to everyone
+  -- else, so this one function takes it itself. What it opens is what it did before: marking an answer delivered for the seat it names.
+  if trim(coalesce(actor, '')) = 'relay' then perform set_config('cb.actor', 'relay', true); else perform cb.set_actor(actor); end if;
   select q.status, q.answer, q.answered_at into cur, ans, at_ from cb.questions q where q.id = qid for update;
   if cur is null then raise exception 'question Q% not found', qid; end if;
   if cur = 'delivered' then return; end if;

@@ -1,8 +1,9 @@
 // #7314 step 1: cb.set_actor refuses a NAMED actor that is the board's own: 'board' from any client, 'runner' from any connection but the
 // runner's (cb-runner%), 'supervisor' from any but the supervisor's (cb-supervisor%). The board's own SQL (the approval trigger, the runner's
-// notices) sets cb.actor itself and still works on a seat's connection. 'github' and 'relay' stay open until step 2 (they share a connection name).
+// notices) sets cb.actor itself and still works on a seat's connection. Step 2 (below): github from cb-github% only; relay from no connection (cb.answer_delivered takes the name itself).
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { freshDb, postgres, TEST_URL } from './helpers.ts';
 
 const clients: any[] = [];
@@ -28,7 +29,6 @@ test('#7314: a seat cannot write as board, runner or supervisor, with log or tel
     await assert.rejects(log(sql, who), OWN, 'the dashboard connection is no part of the board either');
   }
   await log(seat, 'B1@mac'); await tell(seat, 'B1@mac');
-  await log(seat, 'github'); await log(seat, 'relay'); // step 2
   assert.equal((await sql`select count(*)::int as n from cb.events where actor in ('board', 'runner', 'supervisor') and summary = 'a note'`)[0].n, 0);
 });
 
@@ -116,4 +116,46 @@ test('#7314: a runner notice that fails inside its catching block leaves the cal
   const [e] = await sql`select actor from cb.events where summary = 'written after the failed notice'`;
   assert.equal(e.actor, 'orch@pc');
   assert.equal((await sql`select count(*)::int as n from cb.events where kind = 'message' and actor = 'runner' and summary like '%cancelled your queued job%'`)[0].n, 0, 'no notice was written');
+});
+
+// ---- step 2 (page v2, approved): github and relay
+test('#7314 step 2: a seat cannot write as github or relay; the poller\'s own connection writes as github and as nothing else of the board\'s', async () => {
+  const { sql, seat } = await setup();
+  for (const who of ['github', 'relay']) {
+    await assert.rejects(log(seat, who), OWN);
+    await assert.rejects(tell(seat, who), OWN);
+    await assert.rejects(log(sql, who), OWN);
+  }
+  const gh = conn('cb-github/test');
+  await log(gh, 'github');
+  for (const who of ['relay', 'board', 'runner', 'supervisor']) await assert.rejects(log(gh, who), OWN);
+  // and the runner and the supervisor connections are no github
+  await assert.rejects(log(conn('cb-runner/test'), 'github'), OWN);
+  await assert.rejects(log(conn('cb-supervisor/test'), 'github'), OWN);
+  assert.deepEqual((await sql`select actor from cb.events where summary = 'a note' order by id`).map((r: any) => r.actor), ['github']);
+});
+
+// the relay's one signed call: it marks an answer delivered. It arrives from cb-relay% (direct database) or from a seat-named connection (the worker
+// API, whose key kind the relay shares with every seat), so the function takes the name itself: nothing else accepts it
+test('#7314 step 2: answer_delivered takes the name relay from a seat connection and from the relay\'s, and marks only for the seat it names', async () => {
+  const { sql, seat } = await setup();
+  const relay = conn('cb-relay/test');
+  const ask = async (actor: string) => Number((await seat`select cb.ask('demo', 'which?', '["a","b"]'::jsonb, actor => ${actor}) as q`)[0].q);
+  const q1 = await ask('B1@mac'), q2 = await ask('B1@mac'), q3 = await ask('B1@mac');
+  for (const q of [q1, q2, q3]) await sql`select cb.answer(${String(q)}, 'a', 'ahmed')`;
+  await seat`select cb.answer_delivered(${String(q1)}, 'B1@mac', 'relay')`;
+  await relay`select cb.answer_delivered(${String(q2)}, 'B1@mac', 'relay')`;
+  assert.deepEqual((await sql`select status from cb.questions where id in (${q1}, ${q2}) order by id`).map((r: any) => r.status), ['delivered', 'delivered']);
+  await assert.rejects(seat`select cb.answer_delivered(${String(q3)}, 'B2@mac', 'relay')`, /answer goes to B1@mac, not B2@mac/);
+  assert.equal((await sql`select status from cb.questions where id = ${q3}`)[0].status, 'answered');
+  // a delivered answer is final and a second mark by the relay is a no-op, as before
+  await seat`select cb.answer_delivered(${String(q1)}, 'B1@mac', 'relay')`;
+});
+
+// the poller: its own small pool named cb-github, so that github is a connection's name and not a word anyone may pass
+test('#7314 step 2: the poller\'s database pool is its own, named cb-github, at most two connections', () => {
+  const src = readFileSync(new URL('../server/github.ts', import.meta.url), 'utf8');
+  assert.match(src, /app: 'cb-github'/);
+  assert.match(src, /max: 2\b/);
+  assert.doesNotMatch(src, /import \{ sql \} from '\.\/db\.ts'/, 'the shared pool named cb is no longer the poller\'s');
 });
