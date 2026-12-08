@@ -31,6 +31,22 @@ test('rpc task_add returns id', async () => {
   assert.deepEqual(await res.json(), { ok: true, result: 1 });
 });
 
+test('#7448: Settings reads the default and the selected project’s saved flow in order', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('demo'), cb.ensure_project('custom')`;
+  const steps = [{ key: 'spec', kind: 'page', label: 'Outline', cap: 'design' },
+    { key: 'signoff', kind: 'approve', on_fail: 'spec' }];
+  await sql`insert into cb.flows(project, version, steps, updated_by) values ('custom', 2, ${sql.json(steps)}, 'ahmed')`;
+  const standard = await rpc('flow_of', { project: 'demo' });
+  assert.equal(standard.status, 200);
+  const { result } = await standard.json();
+  assert.deepEqual([result.version, result.saved, result.steps.map((s: { key: string }) => s.key)],
+    [1, false, ['design', 'approval', 'build', 'review', 'merge', 'qa']]);
+  const custom = await rpc('flow_of', { project: 'custom' });
+  assert.equal(custom.status, 200);
+  assert.deepEqual(await custom.json(), { ok: true, result: { version: 2, saved: true, steps } });
+});
+
 test('rpc error is 400 with message', async () => {
   await db();
   await rpc('task_add', { project: 'demo', title: 'T1' });
