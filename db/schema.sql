@@ -1556,7 +1556,7 @@ declare qid bigint := cb.norm_id(regexp_replace(trim(coalesce(id, '')), '^[qQ]',
 begin
   select * into q from cb.questions x where x.id = qid for update;
   if q.id is null then raise exception 'question Q% not found', qid; end if;
-  if q.approval_for is not null and not cb._is_dashboard() then -- #7313: as cb.reask, the board's approval question is fixed
+  if q.approval_for is not null and not cb._is_owner(a) then -- #7313: as cb.reask, the board's approval question is fixed (Ahmed's: another signed-in admin is on cb-web too)
     raise exception 'Q% is the board''s approval question: its words are fixed, so no picture goes on it', qid;
   end if;
   if a <> q.asked_by then raise exception 'Q% was asked by %: only its asker adds pictures to it', qid, q.asked_by; end if;
@@ -1855,7 +1855,7 @@ begin
   select * into q from cb.questions x where x.id = qid for update;
   if q.id is null then raise exception 'question Q% not found', qid; end if;
   -- #7313: the board's design-approval question has fixed words, and 'board' is no reserved name: only Ahmed's dashboard rewrites it
-  if q.approval_for is not null and not cb._is_dashboard() then
+  if q.approval_for is not null and not cb._is_owner(a) then
     raise exception 'Q% is the board''s approval question: its words are fixed, so it takes no rewrite. Change the page (cb page set) and ask again', qid;
   end if;
   if not cb._is_dashboard() and a <> q.asked_by then
@@ -5761,8 +5761,8 @@ begin
     raise exception 'Q% is the approval for #%: the designer takes it back with cb fail % "<why>"', qid, tid, tid;
   end if;
   -- #7313: the same outside the pipeline step (the pipeline switched off, the card moved on): a live approval question is Ahmed's alone to
-  -- withdraw, reassign or send back. 'board' is no reserved name, so the asker check proves nothing here.
-  if not cb._is_dashboard() and current_setting('cb.stage_ok', true) is distinct from 'on'
+  -- withdraw, reassign or send back (the owner on the dashboard, not any signed-in admin: they share cb-web under their own names). 'board' is no reserved name, so the asker check proves nothing here.
+  if not cb._is_owner(current_setting('cb.actor', true)) and current_setting('cb.stage_ok', true) is distinct from 'on'
      and exists (select 1 from cb.questions q where q.id = qid and q.approval_for is not null and q.status in ('open', 'answered', 'dormant', 'sent_back')) then
     raise exception 'Q% is the board''s approval question: only Ahmed changes it, on the board', qid;
   end if;

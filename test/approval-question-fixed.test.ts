@@ -64,6 +64,11 @@ test('#7313: a seat cannot withdraw or reassign an approval question outside the
     await assert.rejects(seat`select cb.withdraw(${String(id)}, ${who})`, /is the board's approval question: only Ahmed changes it/);
     await assert.rejects(seat`select cb.question_assign(${String(id)}, 'guest1', ${who})`, /is the board's approval question: only Ahmed changes it/);
   }
+  // another signed-in admin is on the dashboard connection too, under their own name: not Ahmed
+  await assert.rejects(sql`select cb.withdraw(${String(id)}, 'guest1')`, /is the board's approval question: only Ahmed changes it/);
+  await assert.rejects(sql`select cb.question_assign(${String(id)}, 'guest1', 'guest1')`, /is the board's approval question: only Ahmed changes it/);
+  await assert.rejects(sql`select cb.reask(${String(id)}, 'Approve something else?', actor => 'guest1')`, /is the board's approval question: its words are fixed/);
+  await assert.rejects(sql`select cb.question_image_add(${String(id)}, ${PNG}, 'x', false, 'guest1')`, /is the board's approval question: its words are fixed/);
   const [row] = await sql`select status, assigned_to from cb.questions where id = ${id}`;
   assert.equal(row.status, 'open'); assert.equal(row.assigned_to, null);
   await sql`select cb.question_assign(${String(id)}, 'guest1', 'ahmed')`;
