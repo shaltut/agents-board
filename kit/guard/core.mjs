@@ -8380,7 +8380,7 @@ function xargsFenceWrite(text, printed) {
 const FILLED_NAME = /(?:>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?\$\{?([A-Za-z_]\w*)/g;
 // names a command gives a value it reads at run time: a loop word, read and mapfile's names, printf -v, and an assignment
 // whose value starts with $, a backtick or a quote (a literal one was filled in already)
-const BOUND_VAR = /(?:^|[\s;&|(])(?:(?:for|select)[ \t]+([A-Za-z_]\w*)|printf[ \t]+-v[ \t]*([A-Za-z_]\w*)|([A-Za-z_]\w*)=(?=[$`"']))/g;
+const BOUND_VAR = /(?:^|[\s;&|(])(?:(?:for|select)[ \t]+([A-Za-z_]\w*)|printf[ \t]+-v[ \t]*([A-Za-z_]\w*)|([A-Za-z_]\w*)\+?=(?=[$`"']|\([^()]*[$`\\(]))/g; // (#7288: an array that is not literal too)
 const READ_SEG = /(?:^|[\s;&|(])(?:read|mapfile|readarray)(?=[ \t])([^;&|\n]*)/g;
 const TARGET_VAR = /\$\{?([A-Za-z_]\w*)/g;
 const FILL_VAR = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
@@ -8450,8 +8450,35 @@ function literalAssignments(text) {
   }
   return { vars, unsafe, refs };
 }
+// #7288: an array the command sets to literal words (a=(x y), a+=(z), declare -a, local -a, [k]=v items) is its words where
+// it is expanded: ${a[@]}, ${a[*]} and a key that is no plain index as all of them, ${a[i]} as the i-th, $a as the first.
+// A value with $, a backtick, a backslash or a paren is not literal: that array is set at run time (BOUND_VAR). One map of
+// the last literal (+= appends), one replace
+const ARRAY_SET = /(?:^|[\s;&|(])(?:(?:declare|local|typeset|readonly|export)[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)(\+?)=\(([^()]*)\)/g;
+const ARRAY_WORD = /(?:'[^']*'|"[^"$`\\]*"|[^\s'"$`\\])+/g;
+const ARRAY_USE = /\$\{([A-Za-z_]\w*)\[([^\]{}]*)\]\}|\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)(?![\w[])/g;
+function fillArrays(text) {
+  if (!text.includes('=(')) return text;
+  const arrays = new Map();
+  for (const m of text.matchAll(ARRAY_SET)) {
+    const [, name, add, body] = m;
+    const words = /[$`\\]/.test(body) || body.replace(ARRAY_WORD, '').trim() ? null : (body.match(ARRAY_WORD) ?? []);
+    if (!words) { arrays.delete(name); continue; }
+    const keyed = words.some((w) => /^\[[^\]]*\]=/.test(w));
+    const items = words.map((w) => w.replace(/^\[[^\]]*\]=/, '').replace(/'([^']*)'|"([^"]*)"/g, '$1$2'));
+    const was = add && arrays.get(name);
+    arrays.set(name, was ? { items: was.items.concat(items), keyed: was.keyed || keyed } : { items, keyed });
+  }
+  if (arrays.size === 0) return text;
+  return text.replace(ARRAY_USE, (all, name, key, braced, bare) => {
+    const a = arrays.get(name ?? braced ?? bare);
+    if (!a) return all;
+    if (name === undefined) return a.items[0] ?? '';
+    return /^\d+$/.test(key) && !a.keyed ? (a.items[Number(key)] ?? '') : a.items.join(' ');
+  });
+}
 function fillVars(text) {
-  let out = text;
+  let out = fillArrays(text);
   for (let pass = 0; pass < 3 && out.includes('$'); pass++) {
     const { vars } = literalAssignments(out);
     if (vars.size === 0) break;
