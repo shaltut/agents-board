@@ -2300,6 +2300,27 @@ function dashedGitWords(w, i) {
   return sub ? ['git', sub, ...w.slice(i + 1)] : null;
 }
 const gitOrFilled = (w, name, i) => GIT.has(name[i]) || filledGit(w, i) >= 0 || /^git-[\w.-]+$/.test(name[i]);
+// #7178: a static .NET call that only reads or computes ([Diagnostics.Process]::GetProcessById($id), [int]::Parse($s)): by its method's name, an
+// allowlist (Start, Load, Create, Invoke and the rest stay unread). Its ( opens arguments, not a subshell; where its ) ends the call is found
+// by counting (quotes are blanked in text), and a call that is called on or chained (.Kill(), ($c)) is no read: the position of each ( kept
+const STATIC_READ = /\[[\w.]+\]::(?:Get|Is|Try|Parse|Exists|Join|Combine|Abs|Min|Max|Round|Floor|Ceiling|Pow|Sqrt|Equals|Compare|Contains|Concat|Format)\w*(?=\()/gi;
+const STATIC_READ_SPAN = 512;
+function staticReadParens(text) {
+  const found = [];
+  for (const m of text.matchAll(STATIC_READ)) {
+    const open = m.index + m[0].length;
+    let depth = 0, close = -1;
+    for (let k = open, end = Math.min(text.length, open + STATIC_READ_SPAN); k < end; k++) {
+      if (text[k] === '(') depth++;
+      else if (text[k] === ')' && --depth === 0) { close = k; break; }
+    }
+    if (close < 0 || /^[ \t]*(?:\(|\.[ \t]*\w+[ \t]*\()/.test(text.slice(close + 1, close + 1 + 128))) continue;
+    // a pair inside the arguments is a group the shell may run: only one level, none inside ( ($x) ) or $( )
+    if (/[()]/.test(text.slice(open + 1, close))) continue;
+    found.push(open);
+  }
+  return found;
+}
 // what the block adds for such a word, and the mark protectedPush puts on its branch so pushReason can add it
 const filledNote = (word) => ` (${word.slice(0, 40)} is filled in by the shell and read as git: write the command's own name)`;
 const FILLED_MARK = '\u0002';
@@ -14033,7 +14054,8 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
   let args = 0;
   const carried = new Set([...refs, ...progs].map((r) => r[0])); // (a variable a carrier above runs, or & or . calls, is read there)
   // #7071: the opening parenthesis of an assigned static method introduces arguments.
-  const methodParens = bash && unmasked.includes(']::') ? new Set(Array.from(unmasked.matchAll(STATIC_ASSIGN), m => m.index + m[0].length + m[3].length)) : undefined;
+  // #7178: and the one of a read-only static call on its own ([Diagnostics.Process]::GetProcessById($id)), unless the call is chained or called on
+  const methodParens = bash && unmasked.includes(']::') ? new Set([...Array.from(unmasked.matchAll(STATIC_ASSIGN), m => m.index + m[0].length + m[3].length), ...staticReadParens(unmasked)]) : undefined;
   // (export, local and readonly with a value are plain assignments, read as such: PLAIN_ASSIGN; without one the name's other
   // word makes it unread)
   for (let i = 0; bash && i < t.length; i++) { // (PowerShell runs no variable's text in command position, nor splits one)
