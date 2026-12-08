@@ -10251,6 +10251,13 @@ function nestedPowerShell(req) {
 // fromScript: command is a string a script may hand to a shell (#6629), not a line the seat typed
 // #7238 comes last: a rule that names the command (cb merge-green --go, gh pr merge, a push) says so first, and a script the guard cannot read is
 // refused only when no other rule had a better reason. PowerShell's . $c is no bash source: its own rules read it
+// #7355: a script file's text held to the fence as the same text typed inline is: a shell's as a bash -c string (fenceWrite), a
+// PowerShell file's as pwsh -c's. Only what a fence rule already reads. Other languages' files are not read here (#7026's reader)
+function scriptFence(path, text, shell, cwd) {
+  if (!RAW_HINT.test(text) && !standing(cwd)) return null;
+  if (shellScript(path, text)) return fenceWrite(text, cwd, shell === 'powershell' ? 'bash' : shell);
+  return /\.ps1$/i.test(path) ? fenceWrite(text, cwd, 'powershell') : null;
+}
 export function checkRole(command, role, options = {}) {
   const why = checkRoleRules(command, role, options);
   if (why || !role || options.fromScript || options.shell === 'powershell' || can(role, 'merge')) return why;
@@ -10268,7 +10275,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   const rgConfig = ripgrepConfigSet(String(command ?? '')); // #6956
   if (rgConfig) return rgConfig;
   if (typeof readScript === 'function') {
-    const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
+    const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set(), seatCwd = cwd;
     let bytes = 0;
     scriptText = true; // #6657
     try {
@@ -10303,6 +10310,9 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
         if (why === TOO_MANY_STRINGS) return `running ${p.slice(0, 120)}: ${why}`;
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
+      // #7355: and to the fence, as the same text typed inline is; bash -n only reads it
+      const fenced = checkOnly ? null : scriptFence(p, text, bodyShell, seatCwd);
+      if (fenced) return `running ${p.slice(0, 120)}, whose text writes: ${fenced}`;
       // other languages quote their own way, so only a shell's script is held to this
       if (shellScript(p, text) && read.some(unplacedRedirect)) return `running ${p.slice(0, 120)}: ${UNPLACED}`;
       // the scripts it runs, as read without them, so a CRLF script's calls count once; with a CR alone (PowerShell ends
