@@ -292,14 +292,17 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
 const COMMENT_QUOTE = /["'`\u2018-\u201f]/;
 const ANSI_QUOTED = /\$'(?:\\[\s\S]|[^'\\])*'/y;
 const ANY_HEADER = /<<-?[ \t]*(["']?)\\?([A-Za-z_]\w*)\1/y;
-export function uncommented(text) {
+// #7357: every: a whole-line comment blanked too, quote or not (the script reading of the lead-only rules: a comment line that says source
+// turned off the reading of an echo argument as its substitutions, REDEFINES_PRINT). Whole line: its first non-blank character is the #,
+// and no quote, $( ), ( ) or ${ } is open there (R1 on 792: ${x/ #/y} holds no comment); ${ } is tracked in this mode only
+export function uncommented(text, every = false) {
   if (!text.includes('#')) return text;
   let ends;
   const open = [], pending = [];
   let out = '', done = 0, i = 0, ansi = true, block = true;
-  const comment = (to) => {
+  const comment = (to, whole = false) => {
     const said = text.slice(i, to);
-    if (COMMENT_QUOTE.test(said)) { out += text.slice(done, i) + said.replace(/[^\r\n]/g, ' '); done = to; }
+    if (whole || COMMENT_QUOTE.test(said)) { out += text.slice(done, i) + said.replace(/[^\r\n]/g, ' '); done = to; }
     i = to;
   };
   while (i < text.length) {
@@ -314,6 +317,14 @@ export function uncommented(text) {
     }
     if (c === '\\') { i += 2; continue; }
     if (c === '$' && text[i + 1] === '(') { open.push('('); i += 2; continue; }
+    if (every && c === '$' && text[i + 1] === '{') { open.push('{'); i += 2; continue; }
+    if (open.at(-1) === '{') { // inside ${ }: no comment; a quoted } does not close it
+      if (c === '}') open.pop();
+      else if (c === '"') open.push('"');
+      else if (c === "'") { const end = text.indexOf("'", i + 1); i = end < 0 ? text.length : end; }
+      i++;
+      continue;
+    }
     if (open.at(-1) === '"') { if (c === '"') open.pop(); i++; continue; }
     if (c === '$' && text[i + 1] === "'" && ansi) {
       ANSI_QUOTED.lastIndex = i;
@@ -334,7 +345,7 @@ export function uncommented(text) {
     }
     if (c === '#' && (i === 0 || WORD_START.test(text[i - 1]))) {
       const nl = text.indexOf('\n', i);
-      comment(nl < 0 ? text.length : nl);
+      comment(nl < 0 ? text.length : nl, every && open.length === 0 && /^[ \t]*$/.test(text.slice(text.lastIndexOf('\n', i - 1) + 1, i)));
       continue;
     }
     if (c === '"' || c === '(') open.push(c);
@@ -5524,6 +5535,22 @@ const envCleared = (text) => ENV_WORD.test(text) && (text.match(SEGMENTS) ?? [])
 // -a's), printf -v's, getopts's. A seat variable there, or a name the guard cannot read, counts
 const ENV_WORD = /env/i;
 const TAKER_WORD = /read|mapfile|printf|getopts/i;
+// In the flat segment walk a semicolon inside a printf format can separate a prose "read" from its
+// opening quote. Its operand scan then reaches beyond the format into the next argument (#7358).
+// Keep both pieces for that walk. Only split after a complete literal word whose tail is plain text.
+const PRINT_READ_FORMAT = /(?:^|[;\n])[ \t]*printf[ \t]+'([^'\r\n]*)'(?=[ \t])/g;
+function flatTakerText(text) {
+  if (!text.includes('printf') || !text.includes(';') || !text.includes('read')) return text;
+  let quoted;
+  return text.replace(PRINT_READ_FORMAT, (word, format, at) => {
+    const tail = format.slice(format.lastIndexOf(';') + 1);
+    const read = /\bread\b/.exec(tail);
+    if (tail === format || !read || !/^(?:[ A-Za-z.,:!?-]|\\n)*$/.test(tail.slice(read.index + 4))) return word;
+    const open = at + word.indexOf("'");
+    quoted ??= quoteAt(uncommented(text));
+    return quoted(open + 1) === open ? word + ';' : word;
+  });
+}
 const TAKER_ARG = { read: new Set(['-d', '-i', '-n', '-N', '-p', '-t', '-u']), mapfile: new Set(['-d', '-n', '-O', '-s', '-u', '-C', '-c']) };
 TAKER_ARG.readarray = TAKER_ARG.mapfile;
 const takenName = (t) => /[$`]/.test(t) || SEAT_VAR.test(unquote(t).split(/[<>[]/)[0]);
@@ -5927,7 +5954,8 @@ function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   if (envCleared(raw)) return SEAT_VARS_CHANGE;
   const takers = oneLineSingles(takerText === command ? raw : stripMessages(takerText));
   // #4952: and cut quote-aware too, as a quoted ; | & in an earlier value (x="a;b" read "$n") cuts the plain split inside its string
-  for (const seg of [...(takers.match(SEGMENTS) ?? []), ...(TAKER_WORD.test(takers) ? quotedSegments(takers) : [])]) {
+  const flat = !typed && bashOnly ? flatTakerText(takers) : takers;
+  for (const seg of [...(flat.match(SEGMENTS) ?? []), ...(TAKER_WORD.test(takers) ? quotedSegments(takers) : [])]) {
     if (TAKER_WORD.test(seg) && scriptPart(nameTakers, seg)) return SEAT_VARS_CHANGE;
   }
   // the Env: drive and .NET take the name as text: judged unblanked (Remove-Item ("Env:" + $n), Env:CB_*)
@@ -7235,6 +7263,12 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
     const decoded = codeEscapes(raw); // a raw string's text is raw itself, read too
     const gap = end < 0 ? null : text.slice(end, m.index);
     end = Math.min(text.length, to + quote.length);
+    // #7367: a quoted variable that is the command word of the line ("$P" -e 1 after P=node;) is the program, which the variable rules read; it is no string a script
+    // hands to a shell, and judged alone as one ($P) it was an unread variable, which refused P=node; "$P" -e 1 (allowed before #6629)
+    if (quote === '"' && /^\$(?:\w+|\{\w+\})$/.test(raw) && (m.index > 64 ? /[;&|\n][ \t]*$/ : /(?:^|[;&|\n])[ \t]*$/).test(text.slice(Math.max(0, m.index - 64), m.index)) && /^[ \t]+\S/.test(text.slice(end, end + 8))) {
+      LITERAL_OPEN.lastIndex = end;
+      continue;
+    }
     const joined = run && gap && LIST_PLUS_SPLIT.exec(gap);
     if (joined) {
       METHOD_DOT.lastIndex = end;
@@ -7706,7 +7740,7 @@ const PY_HEADER = new RegExp(String.raw`(?:^|&&)[ \t]*${PYTHON_SCRIPT}(?![\w.-])
 // A coding cookie on any comment line (# coding: utf-7, -*- coding: x -*-, vim's fileencoding=) or a byte order mark: python
 // decodes the source by it, and UTF-7 writes import os as +AGkAbQBwAG8AcgB0ACAAbwBz-, so no word would be seen (review C1).
 // Python reads a cookie on lines 1 and 2 only; any line is simpler and costs nothing real. encoding="utf-8" in code is no comment
-const PY_COOKIE = /^[ \t\f\v]*#[^\n\r]*coding[:=]|﻿/m;
+const PY_COOKIE = /^[ \t\f\v]*#[^\n\r]*coding[:=]|\uFEFF/m;
 // review C2: python reads identifiers as NFKC (fullwidth ｏｓ, bold 𝐨𝐬, _＿class_＿ name os, system and __), so a body with any
 // character outside printable ASCII (tab, CR, LF, FF aside) is read as written. One test, linear
 const PY_NOT_ASCII = /[^\x20-\x7e\t\r\n\f]/;
@@ -10533,6 +10567,46 @@ function scriptLiterals(text) {
     return s && at >= s.at ? s.value : all;
   });
 }
+// #7357: a one-line function whose body hands its arguments to a command (q() { cb "$@" 2>&1 | head -1; }: "$@" the body's only
+// positional parameter, last in its command but for redirects) is read, for the lead-only rules, at each call: q run x as cb run x,
+// and "$@" in the body as nothing. Left as written: a name defined twice, never called, or written anywhere but at a command position
+// (eval q, xargs q, f=q, "q"); a body with "$1" or the like, or words after "$@"; every function of a text that sources a file or evals
+// (what q is there is unseen). At most SCRIPT_FUNCTIONS functions, one pass of the text each
+const SCRIPT_FUNCTIONS = 8;
+const SCRIPT_FUNCTION = /^[ \t]*(?:function[ \t]+([A-Za-z_][\w-]*)[ \t]*(?:\(\)[ \t]*)?|([A-Za-z_][\w-]*)[ \t]*\(\)[ \t]*)\{(.*)\}[ \t]*;?[ \t]*$/gm;
+const SCRIPT_POSITIONAL = /\$(?:[0-9*#@]|\{[!#]?[0-9*#@])/g;
+const ARGS_LAST = /(?:^|[;&|({])[ \t]*([^;&|({]*?)[ \t]*(?:"\$@"|\$@)((?:[ \t]+\d*(?:>>?|<)&?[ \t]*[^\s;&|)}]+)*)[ \t]*(?=[;&|)}]|$)/;
+const SCRIPT_UNSEEN = /(?:^|[\n;&|({\x60])[ \t]*(?:(?:then|do|else|elif|if|while|until|!)[ \t]+)*(?:source|eval|\.)(?=[ \t])/;
+function scriptFunctionArgs(text) {
+  if (!text.includes('$@') || SCRIPT_UNSEEN.test(text)) return text;
+  const defs = new Map();
+  for (const m of text.matchAll(SCRIPT_FUNCTION)) {
+    const name = m[1] ?? m[2];
+    if (defs.has(name)) { defs.set(name, null); continue; }
+    const uses = m[3].match(SCRIPT_POSITIONAL) ?? [], last = ARGS_LAST.exec(m[3]);
+    defs.set(name, uses.length === 1 && uses[0] === '$@' && last && last[1] && !/^\$|["'\\]/.test(last[1]) ? { prefix: last[1], def: m[0] } : null);
+  }
+  let out = text, n = 0;
+  for (const [name, d] of defs) {
+    if (!d || ++n > SCRIPT_FUNCTIONS) continue;
+    const at = out.indexOf(d.def);
+    if (at < 0) continue; // (an earlier function's calls changed it: left as written)
+    const end = at + d.def.length, word = new RegExp(`(?<![\\w$./-])${name.replace(/-/g, '\\-')}(?![\\w./=-])`, 'g');
+    const rest = out.slice(0, at) + '\0'.repeat(d.def.length) + out.slice(end);
+    let calls = 0;
+    for (const m of rest.matchAll(word)) {
+      let k = m.index - 1;
+      while (k >= 0 && (rest[k] === ' ' || rest[k] === '\t')) k--;
+      const before = /[A-Za-z_]+$/.exec(rest.slice(Math.max(0, k - 15), k + 1))?.[0];
+      if (!(k < 0 || /[\n;&|({!\x60]/.test(rest[k]) || (before !== undefined && SCRIPT_LEADS.has(before)))) { calls = -1; break; }
+      calls++;
+    }
+    if (calls <= 0) continue;
+    const head = d.def.slice(0, d.def.indexOf('{') + 1);
+    out = out.slice(0, at).replace(word, d.prefix) + head + d.def.slice(head.length).replace(/"\$@"|\$@/, '') + out.slice(end).replace(word, d.prefix);
+  }
+  return out;
+}
 function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) {
   const checked = new Set();
   const freshChecked = new Set();
@@ -10550,8 +10624,9 @@ function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) 
     const inner = innerCommands(stripMessages(r));
     if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
     // #7149: the gh and az rules of a role that may not merge. #7341: with the script's set-once literals read in, and the quotes in
-    // its comments blanked (# RLEAD's kit: a quote bash never pairs, which these rules paired with the next one and lost the lines between)
-    const lead = role ? leadOnlyRules(uncommented(scriptLiterals(r)), role, shell) : null;
+    // its comments blanked (# RLEAD's kit: a quote bash never pairs, which these rules paired with the next one and lost the lines between).
+    // #7357: every comment blanked, and a "$@" wrapper's calls read as its command
+    const lead = role ? leadOnlyRules(uncommented(scriptFunctionArgs(scriptLiterals(r)), true), role, shell) : null;
     if (lead) return lead;
     for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
       // Joining lines and stripping redirects or comments can produce the same script reading.

@@ -109,7 +109,8 @@ test('role_set refuses a capability change that breaks the rules of a saved squa
 
 test('a role\'s agent: one the board can start, with a model for it; a squad that names no agent for the role runs it', async () => {
   const sql = await setup();
-  await assert.rejects(() => roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T', agent: 'cursor' }), /role tester agent "cursor": the board starts claude, codex, opencode, opencode2, agy, pi/);
+  await assert.rejects(() => roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T', agent: 'unknown' }), /role tester agent "unknown": the board starts/);
+  await assert.rejects(() => roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T', agent: 'cursor' }), /role tester model for cursor must be a Grok model id/);
   await assert.rejects(() => roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T', agent: 'codex' }), /role tester model/);
   await assert.rejects(() => roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T', model: 'gpt-x' }), /role tester model must be opus, sonnet, haiku or fable/);
   await roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T', agent: 'codex', model: 'gpt-x' });
