@@ -6362,7 +6362,7 @@ begin
   return jsonb_build_array(head) || rest;
 end $$;
 
--- The 60 s tick. A pipeline project with a lead seen in the last day gets a digest when 15 minutes have passed since the
+-- The 60 s tick. All enabled projects can send the daily parked list. A pipeline project with a lead seen in the last day gets a digest when 15 minutes have passed since the
 -- last one, or a P0 card was created since. Only the stage line = nothing to say: no message, but the time is recorded.
 -- The digest is one message to each lead and writes nothing on any card, so it never counts as card activity.
 create function cb.digests_due() returns int language plpgsql as $$
@@ -6372,14 +6372,14 @@ begin
   -- #4559: only enabled projects; after an enable the digest covers the time since then, never the time disabled
   for r in select pr.slug, pr.state_at, pr.pipeline from cb.projects pr where pr.state = 'enabled' loop
     select array_agg(distinct s.actor) into leads from cb.sessions s
-     where s.project = r.slug and cb._can(s.actor, 'lead') and s.last_seen > now() - interval '1 day';
+     where s.project = r.slug and cb._is_lead(s.actor, r.slug) and s.last_seen > now() - interval '1 day';
     continue when leads is null;
     continue when not pg_try_advisory_xact_lock(hashtext('cb.digest:' || r.slug));
     select (st.value ->> 'at')::timestamptz, st.value ->> 'hash', (st.value ->> 'parked_day')::date
       into last_at, last_hash, parked_day from cb.settings st where st.key = 'digest:' || r.slug;
     last_at := greatest(last_at, r.state_at);  -- greatest skips a null: no digest yet, or a state never changed
     -- a card raised to P0 since counts as new too (#3221 review), as cb.digest's first group names it
-    newp0 := last_at is not null and exists (select 1 from cb.tasks t where t.project = r.slug and t.priority = 'P0'
+    newp0 := r.pipeline and last_at is not null and exists (select 1 from cb.tasks t where t.project = r.slug and t.priority = 'P0'
                                                and (t.created_at > last_at or exists (select 1 from cb.events e where e.task_id = t.id and e.at > last_at
                                                                                          and e.data -> 'fields' ? 'priority')));
     continue when last_at is not null and last_at > now() - interval '15 minutes' and not newp0;
@@ -6388,7 +6388,7 @@ begin
     untold := case when r.pipeline then cb._supervisor_untold(r.slug) end;
     lines := case when r.pipeline then cb.digest(r.slug, coalesce(last_at, now() - interval '15 minutes')) else '[]'::jsonb end;
     -- #3221: a digest with a new P0 or a session the supervisor could not keep up is never held by the lead's relay
-    urgent := newp0 or exists (select 1 from cb.events e where e.project = r.slug and e.kind = 'supervisor'
+    urgent := newp0 or r.pipeline and exists (select 1 from cb.events e where e.project = r.slug and e.kind = 'supervisor'
                                   and e.at > coalesce(last_at, now() - interval '15 minutes')
                                   and e.data ->> 'what' in ('down_again', 'blocked', 'failed', 'quota', 'switch', 'no_backup', 'refused'))
               -- #6704: and one whose window a supervisor outage began in
