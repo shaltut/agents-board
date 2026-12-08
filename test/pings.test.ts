@@ -286,6 +286,16 @@ for (const pipeline of [false, true]) {
     await sql`update cb.events set at = now() - interval '30 hours'`;
     await sql`select cb.task_ping_bulk(null, 'demo', true, 'ahmed')`;
     const asks = async () => (await sql`select data ->> 'to' as to_, summary from cb.events where data ? 'nudge'`) as any[];
+    if (pipeline) {
+      await sql`insert into cb.task_parts (task_id, repo, stage, status, assignee) values (1, 'api', 'build', 'in_progress', 'W1@pc')`;
+      assert.equal((await sql`select cb.pings_due() as n`)[0].n, 0, 'a held part suppresses the lead reminder');
+      await sql`update cb.task_parts set assignee = null, status = 'next' where task_id = 1 and repo = 'api'`;
+      await sql`select cb.log('demo', 'Released the last part', '1', '{}', 'orch@pc')`;
+      // Advance two hours, including any timestamp the silent tick may have written.
+      await sql`update cb.task_pings set last_ping_at = last_ping_at - interval '2 hours' where task_id = 1`;
+      await sql`update cb.tasks set updated_at = now() - interval '2 hours' where id = 1`;
+      await sql`update cb.events set at = now() - interval '2 hours' where task_id = 1 and kind = 'note'`;
+    }
     await sql`select cb.pings_due()`;
     let a = await asks();
     assert.deepEqual(a.map((x) => x.to_), ['orch@pc'], 'the lead is told, staged or not');
@@ -293,6 +303,8 @@ for (const pipeline of [false, true]) {
     await sql`update cb.task_pings set last_ping_at = now() - interval '23 hours'`;
     await sql`select cb.pings_due()`;
     assert.equal((await asks()).length, 1, 'not within a day');
+    await sql`update cb.tasks set updated_at = now() - interval '30 hours' where id = 1`;
+    await sql`update cb.events set at = now() - interval '30 hours' where task_id = 1 and kind = 'note'`;
     await sql`update cb.task_pings set last_ping_at = now() - interval '25 hours'`;
     await sql`select cb.pings_due()`;
     assert.equal((await asks()).length, 2, 'again after a day');
