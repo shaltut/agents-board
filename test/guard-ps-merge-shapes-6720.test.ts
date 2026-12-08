@@ -80,7 +80,10 @@ test('#6720: only a pwsh or powershell that runs counts: the words of a message,
     `/usr/bin/pwsh -c "iex ('gh pr ' + 'merge 5')"`, `echo hi | pwsh -c "iex ('gh pr ' + 'merge 5')"`, `(pwsh -c "iex ('gh pr ' + 'merge 5')")`,
     `cd x && pwsh.exe -c "iex ('gh pr ' + 'merge 5')"`, "echo a\npwsh -c \"iex ('gh pr ' + 'merge 5')\"", `time powershell -c "iex ('g'+'h pr merge 5')"`,
     "cat <<'EOF'\nx\nEOF\npwsh -c \"iex ('gh pr ' + 'merge 5')\"",
+    // R1 at 807e647b: bash expands $( ) and backticks in the body of a heredoc whose delimiter is not quoted
+    `cat <<E\nx $(pwsh -c "iex ('gh pr ' + 'merge 5')")\nE`, `cat <<E\n${BT}pwsh -c "iex ('gh pr ' + 'merge 5')"${BT}\nE`, `cat <<-E\n\t$( pwsh -c "iex ('gh pr ' + 'merge 5')")\n\tE`,
   ]);
+  mustAllow([`cat <<'E'\nx $(pwsh -c "iex (1+1)")\nE`, `cat <<E\npwsh -c "iex (1+1)"\nE`]);
 });
 
 test('#6720: ordinary pwsh and gh stay allowed', () => {

@@ -8687,6 +8687,8 @@ function psRuns(text) {
           let e = text.indexOf('\n', i);
           if (e < 0) e = n;
           let line = text.slice(i, e).replace(/\r$/, '');
+          // an unquoted delimiter: bash expands $( ) and backticks in the body, so a command word after one runs (R1 on PR 684)
+          if (!h.quoted && at.length <= 64) for (const s of line.matchAll(/(?:\$\(|\x60)[ \t]*(?=(?:pwsh|powershell))/gi)) at.push(i + s.index + s[0].length);
           if (h.dash) line = line.replace(/^\t+/, '');
           i = Math.min(n, e + 1);
           if (line === h.id) break;
@@ -8698,7 +8700,7 @@ function psRuns(text) {
       const h = /<<(-?)[ \t]*(['"]?)([A-Za-z_][\w-]*)\2/y;
       h.lastIndex = i;
       const m = h.exec(text);
-      if (m) { pending.push({ id: m[3], dash: m[1] === '-' }); i = h.lastIndex; continue; }
+      if (m) { pending.push({ id: m[3], dash: m[1] === '-', quoted: m[2] !== '' }); i = h.lastIndex; continue; }
     }
     if ((c === 'p' || c === 'P') && !/[\w.-]/.test(text[i - 1] ?? ' ')) {
       PS_RUN_WORD.lastIndex = i;
