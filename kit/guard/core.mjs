@@ -4971,7 +4971,8 @@ function writesMember(text, object) {
 // GIT_ASKPASS, GIT_EDITOR or a pager (but cat, less, more) assigned earlier in the segment.
 const GIT_READS = new Set(['diff', 'log', 'show', 'blame', 'annotate', 'grep', 'status', 'ls-files', 'ls-tree', 'cat-file', 'rev-parse',
   'rev-list', 'describe', 'shortlog', 'whatchanged', 'diff-tree', 'diff-files', 'diff-index', 'show-ref', 'name-rev', 'help', 'version',
-  'check-ignore', 'check-attr']); // #6910: they print the rule that matches a path and write nothing
+  'check-ignore', 'check-attr', // #6910: they print the rule that matches a path and write nothing
+  'merge-base']); // #7383: it prints a commit and writes nothing
 // a segment's words, quote-aware (an unclosed quote runs to the end), with ( ) { } and a backtick as words of their own
 const GIT_TOKEN = /(?:"(?:\\.|[^"\\])*"?|'[^']*'?|\\.|[^\s(){}`"'\\])+|[(){}`]/g;
 const GIT_OPENER = /^[(){}`]$/;
@@ -10838,7 +10839,30 @@ function searchSpans(words) {
   }
   return done();
 }
-export function sparePatterns(command, shell, sedOnly = false) {
+// Only query operands are search text. Option arguments (especially --jq and --template) keep their own reading.
+function ghQuerySpans(words) {
+  const group = words[1]?.text, sub = words[2]?.text;
+  const list = (group === 'pr' || group === 'issue') && sub === 'list';
+  if (!list && !(group === 'search' && /^(?:code|commits|issues|prs|repos)$/.test(sub))) return [];
+  const spans = [];
+  let options = true;
+  for (let i = 3; i < words.length; i++) {
+    const w = words[i], value = shellValue(w.text);
+    if (options && value === '--') { options = false; continue; }
+    if (options && value.startsWith('-')) {
+      if (list && (w.text === '--search' || w.text === '-S')) {
+        const query = words[++i];
+        if (query) spans.push([query.start, query.end]);
+      } else if (list && w.text.startsWith('--search=')) {
+        spans.push([w.start + '--search='.length, w.end]);
+      } else if (!value.includes('=') && !/^-[A-Za-z].+/.test(value) && !/^(?:--draft|-d|--web|-w|--help|-h)$/.test(value)) {
+        i++; // An unknown option may consume the next word. Leave both visible.
+      }
+    } else if (!list) spans.push([w.start, w.end]);
+  }
+  return spans;
+}
+export function sparePatterns(command, shell, sedOnly = false, ghQueries = false) {
   if (command.length > 1024 * 1024) return command;
   const token = SEARCH_TOKEN[shell === 'bash' ? 'bash' : 'strict'];
   const segments = [];
@@ -10858,11 +10882,16 @@ export function sparePatterns(command, shell, sedOnly = false) {
     pos += text.length;
   }
   segments.push({ words, piped });
+  const loneGh = ghQueries && command.includes('gh') && segments.filter(({ words }) => words.length && !SEARCH_FEED.test(words[0].text)).length === 1;
   const spans = [];
   let searches = 0;
   for (const { words: seg, piped: fed } of segments) {
     if (!seg.length) continue; // an empty piece (a trailing ; or a blank line)
     const head = seg[0].text;
+    if (head === 'gh' && loneGh) {
+      const queries = ghQuerySpans(seg);
+      if (queries.length) { spans.push(...queries); searches++; continue; }
+    }
     // A numeric sed print program contains addresses only. Keep the file operands in every reading.
     if (head === 'sed' && seg[1]?.text === '-n' && /^'\d+(?:,\d+)?p(?:;\d+(?:,\d+)?p)*'$/.test(seg[2]?.text)) {
       spans.push([seg[2].start, seg[2].end]);
@@ -14500,7 +14529,7 @@ function evaluateOne(req) {
         if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
         // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
         for (const text of [...new Set([written, ...readOut, bareCommands(shown), ...(splicedShown === null ? [] : [bareCommands(splicedShown)]), ...inner])].flatMap(withUncommented)) {
-          const danger = check(sparePatterns(text, shell)); // #4923
+          const danger = check(sparePatterns(text, shell, false, true)); // #4923, #7372
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
