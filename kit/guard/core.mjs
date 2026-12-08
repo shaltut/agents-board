@@ -1656,6 +1656,7 @@ function runnerArg(raw, w, name, piped, quiet = false) {
   }
   let cut;
   const optionCut = (i) => (cut ??= optionCutter(w, name))(i);
+  const onlyAssignments = raw.every((x) => ASSIGNMENT.test(x)); // M='text' alone; FOO='text' cmd hands the value to a program
   const isCommand = (i) => {
     if (piped) return true;
     const flag = (w[i - 1] ?? '').toLowerCase();
@@ -1675,7 +1676,8 @@ function runnerArg(raw, w, name, piped, quiet = false) {
       if (expandsIn(raw[i], true) || expandsIn(raw[i], false)) return prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true;
       // only inside '...', which the shell keeps as written: a printer prints it, and code that can start no process keeps it as
       // text (python3 -c 'x="```"'). Any other program may hand it to a shell (os.system("git $(echo push) ...")): read whole
-      return !(quiet && (prints[i] || codeRunsNothing(heads[i], flag, w[i])));
+      // #7102: the value of an assignment alone (M='text') is data too: nothing runs it here, and where it is used is judged there
+      return !(onlyAssignments || (quiet && (prints[i] || codeRunsNothing(heads[i], flag, w[i]))));
     }
     return runsAll;
   };
