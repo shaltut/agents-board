@@ -3721,12 +3721,14 @@ const HOME_AGENT_FENCE = new RegExp(HOME + String.raw`(?:(?:\.gemini\.*|gemini~\
 // or in the receiver of a reading method, or in a name an earlier statement set to one. A name outside quotes is a
 // property (row.key), one beside the call is data ('.env' in open('.gitignore').read()), and a write-only open reads
 // nothing. Each call looks at a capped stretch, which keeps the pass linear
-const SCRIPT_READ_OTHER = /(?<!\w)(?:open(?:Sync)?|readFile(?:Sync)?|readTextFile(?:Sync)?|createReadStream|openAsBlob|copyfile|copy2|copytree|copy|copyFile(?:Sync)?|cp(?:Sync)?|move|require|(?:File|IO)\.(?:read|readlines|binread|foreach|new)|Bun\.file|FileInput|fileinput\.input|getlines?|read_text|read_bytes)(?!\w)/g;
-// PHP names its functions in any case (FILE_GET_CONTENTS(".env") runs), so these are written out as classes of both cases; the other languages' names stay exact (#5145, R3)
+const SCRIPT_READ = /(?<!\w)(?:open(?:Sync)?|readFile(?:Sync)?|readTextFile(?:Sync)?|createReadStream|openAsBlob|copyfile|copy2|copytree|copy|copyFile(?:Sync)?|cp(?:Sync)?|move|require|(?:File|IO)\.(?:read|readlines|binread|foreach|new)|Bun\.file|FileInput|fileinput\.input|getlines?|read_text|read_bytes)(?!\w)/g;
+// PHP names its functions in any case (FILE_GET_CONTENTS(".env") runs), so these are written out as classes of both cases, and read only in a statement of PHP code
+// (the other languages' names stay exact: File(".env") there is an in-memory file or an alias, #5145 R3)
 const anyCase = (word) => word.replace(/[a-z]/gi, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`);
 const PHP_READS = ['file_get_contents', 'readfile', 'fopen', 'fpassthru', 'parse_ini_file', 'copy', 'file'].map(anyCase).join('|');
-const SCRIPT_READ = new RegExp(`(?:${SCRIPT_READ_OTHER.source})|(?<!\\w)(?:${PHP_READS})(?!\\w)`, 'g');
-const COPIES = /^(?:copy|cp|move)/i;
+const SCRIPT_READ_PHP = new RegExp(`(?:${SCRIPT_READ.source})|(?<!\\w)(?:${PHP_READS})(?!\\w)`, 'g');
+const COPIES = /^(?:copy|cp|move)/;
+const COPIES_PHP = /^(?:copy|cp|move)/i;
 const NO_PARENS = /^[ \t]+(?:(?:my|local)[ \t]+)?(?:[$*]?\w+[ \t]*,|\\?[\x22\x27])/;
 const WRITE_ONLY = /[(,][ \t]*(?:mode[ \t]*=[ \t]*|flags?[ \t]*:[ \t]*)?\\?[\x22\x27](?:(?:[wax][bt]?|[bt][wax]|>>?)\\?[\x22\x27]|>)/;
 const LITERAL = /\\?([\x22\x27\x60])((?:(?!\\?\1)[^\n])*)\\?\1/g;
@@ -3776,13 +3778,14 @@ const STRING = /\\?([\x22\x27])((?:(?!\\?\1)[^\n])*)\\?\1/g;
 function* readsIn(statement) {
   const strings = statement.matchAll(STRING);
   let text = strings.next().value;
-  for (const m of statement.matchAll(SCRIPT_READ)) {
+  const php = statement.startsWith(CODE_MARK + PHP_MARK);
+  for (const m of statement.matchAll(php ? SCRIPT_READ_PHP : SCRIPT_READ)) {
     while (text && text.index + text[0].length <= m.index) text = strings.next().value;
     if (text && text.index < m.index) continue;
     const name = m[0], after = m.index + name.length;
     const method = statement[m.index - 1] === '.';
     const paren = /^[ \t]*\(/.exec(statement.slice(after, after + 8));
-    const found = paren ? argumentsAt(statement, after + paren[0].length - 1, COPIES.test(name))
+    const found = paren ? argumentsAt(statement, after + paren[0].length - 1, (php ? COPIES_PHP : COPIES).test(name))
       : /^(?:open|File\.|IO\.)/.test(name) && NO_PARENS.test(statement.slice(after, after + 80)) ? { text: statement.slice(after, after + SCRIPT_ARGS), cut: statement.length > after + SCRIPT_ARGS } : null;
     if (found === null || (name.startsWith('open') && WRITE_ONLY.test(found.text))) continue;
     const receiver = method && /^(?:open$|read_)/.test(name) ? receiverAt(statement, m.index - 1) : null;
@@ -7406,6 +7409,7 @@ const CODE_HEREDOC = /(?<!<)<<(?!<)-?[ \t]*["']?(\w+)/;
 const QUOTED_RUNNER = /^(?:[^\n;&|]*[\\/])?(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl|php[\d.]*)(?:\.exe)?$/i;
 // statements end at ; and at line ends outside ( ) and [ ]; & and | are the code's operators, not the shell's. What a
 // string or a / / literal holds is text: nothing there counts or ends a statement. A comment is taken out
+const PHP_MARK = '\x02'; // after CODE_MARK: the statement is PHP's
 const CODE_MARK = '\x01'; // no command line holds it: what starts with it in the further reading is one statement of code
 const CODE_MARKS = /\\[\x22\x27]|[\x22\x27\x60#\/()[\];&|\n]/g;
 // each kind of text from its opening to its close; \" and \' are the quotes of code held in a shell's double quotes
@@ -7551,14 +7555,15 @@ function readStatements(code, runner, whole) {
   const marks = new RegExp(CODE_MARKS), unclosed = {};
   let cut = false;
   // kept: how far such a comment read as code reaches, and floor the depth it began at: it closes nothing opened before it
-  let depth = 0, floor = 0, kept = 0, out = `\n${CODE_MARK} `, done = 0, unsure = false;
+  const lead = `\n${CODE_MARK}${/^php/i.test(runner) ? PHP_MARK : ''} `;
+  let depth = 0, floor = 0, kept = 0, out = lead, done = 0, unsure = false;
   const put = (from, to, text) => { out += code.slice(done, from) + text; done = to; };
   for (let m; (m = marks.exec(code));) {
     const c = m[0], i = m.index;
     if (c === '(' || c === '[') depth++;
     else if (c === ')' || c === ']') { if (depth > (i < kept ? floor : 0)) depth--; }
     else if (c === '\n' && lineGoesOn(code, i) >= 0) put(lineGoesOn(code, i), i + 1, ' '); // #5123: p = \<newline>'.claude/...', const p =<newline>'...'
-    else if (c === ';' || c === '\n') put(i, i + 1, depth || (whole && c === ';' && i < kept) ? ' ' : `\n${CODE_MARK} `);
+    else if (c === ';' || c === '\n') put(i, i + 1, depth || (whole && c === ';' && i < kept) ? ' ' : lead);
     else if (c === '&' || c === '|') put(i, i + 1, ' ');
     else {
       const note = i < kept ? i : pastComment(code, i, c, runner, unclosed);

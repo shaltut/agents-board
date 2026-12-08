@@ -23,12 +23,15 @@ const REFUSED = [
   // R3 on 3f8a6302: PHP function names are case-insensitive
   "php -r 'echo FILE_GET_CONTENTS(\".env\");'", "php -r 'echo File_Get_Contents(\".env\");'", "php -r 'READFILE(\".env\");'", "php -r '$f=Fopen(\".env\",\"r\");FPASSTHRU($f);'", "php -r 'print_r(PARSE_INI_FILE(\".env\"));'",
   "php -r 'echo \\file_get_contents(\".env\");'", "php -r 'echo \\FILE_GET_CONTENTS(\".env\");'", "php -r 'COPY(\".env\",\"/tmp/a\");'", "php -r 'Copy(\"id_rsa\",\"/tmp/a\");'", "php -r 'print_r(FILE(\".env\"));'", "php -r 'echo FILE_GET_CONTENTS(\"/proc/self/environ\");'",
-  "PHP -r 'echo FILE_GET_CONTENTS(\".env\");'",
+  "PHP -r 'echo FILE_GET_CONTENTS(\".env\");'", "php <<'EOF'\n<?php echo FILE_GET_CONTENTS(\".env\");\nEOF", "python3 -c 'print(1)'; php -r 'echo FILE_GET_CONTENTS(\".env\");'",
 ];
 const ALLOWED = [
   "perl -ne 'print' README.md", "perl -ne 'print if /environ/' README.md", "perl -e 'print 1' /proc/self/environ", "ruby -pe '' notes.txt", "perl -ne 'print' /proc/self/status", "perl -ne 'print' environ.txt",
   'cat ~/.codex/config.toml', 'ls ~/.codex', 'cat codex/auth.json', 'echo ~/.codex/auth.json', 'ls ~/.codex/auth.json.d',
-  "php -r 'echo 1;'", "php -r 'echo file_get_contents(\"README.md\");'", "php -r 'readfile(\"notes.txt\");'", "php -v", "php -r 'echo PHP_VERSION;'", "php -r 'echo FILE_GET_CONTENTS(\"README.md\");'", "php -r 'COPY(\"a.txt\",\"b.txt\");'", "php -r 'echo Strtoupper(\"x\");'", 'php artisan test', 'php -r \'echo "see .env for settings";\'',
+  "php -r 'echo 1;'", "php -r 'echo file_get_contents(\"README.md\");'", "php -r 'readfile(\"notes.txt\");'", "php -v", "php -r 'echo PHP_VERSION;'", "php -r 'echo FILE_GET_CONTENTS(\"README.md\");'", "php -r 'COPY(\"a.txt\",\"b.txt\");'", "php -r 'echo Strtoupper(\"x\");'",
+  // R3 on a1de2b4f: the PHP names are PHP's: File in other languages' code is an alias or an in-memory file, and read no disk file
+  "python3 -c \"from pathlib import PurePath as File; print(File('.env').suffix)\"", "node -e \"console.log(new File([], '.env').name)\"", "node -e \"console.log(new File([], 'notes.txt').name)\"",
+  "php -r 'echo 1;'; python3 -c \"from pathlib import PurePath as File; print(File('.env').suffix)\"", 'php artisan test', 'php -r \'echo "see .env for settings";\'',
 ];
 
 test('#5145: perl -n / ruby -pe over environ, php reading a secret file and ~/.codex/auth.json are refused, for every role and shell', () => {
