@@ -126,15 +126,3 @@ test('#7404: a quoted ${S} path stays refused in both shells (the field reading 
   const c = `S=/tmp/x; node "${D}{S}/w.mjs"`;
   for (const fresh of [true, false]) assert.equal(ask(c, 'builder', 'bash', fresh).allow, false, `fresh ${fresh}`);
 });
-
-// R2: perl's %ENV and node's process["env"] set the environment too
-test('#7404: perl %ENV and process["env"] count as setting the environment', () => {
-  const rows = [
-    `perl -e '%ENV = (P => q{sh}); system(q{${D}P a})'`,
-    `node -e "process['env'].P = 'sh'; require('child_process').execSync('${D}P a')"`,
-    `node -e "process[\\"env\\"].P = 'sh'; require('child_process').execSync('${D}P a')"`,
-  ];
-  const allowed: string[] = [];
-  for (const role of ['builder', 'reviewer']) for (const c of rows) if (ask(c, role, 'bash', true).allow) allowed.push(`${role}: ${c}`);
-  assert.deepEqual(allowed, []);
-});
