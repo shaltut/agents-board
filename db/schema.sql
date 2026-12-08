@@ -10513,11 +10513,26 @@ create function cb.pr_builders(repo text, pr int, project text default null) ret
   select coalesce(cb._pr_builders(lower(trim($1)), $2, $3, null), '{}')
 $$;
 
--- #660: what to do when a verdict has no card of the PR: find it, or open its review card (the cb add the tick prints for a moved head)
-create function cb._verdict_card_hint(project text, repo text, pr int) returns text language sql immutable as $$
-  select format('Find it: cb search "PR %s"; none yet: cb add %s "Review PR %s" -s next -l review --link pr=https://github.com/%s/pull/%s, then -t its id',
-                pr, coalesce(project, '<project>'), pr, repo, pr)
-$$;
+-- #660: what to do when a verdict has no card of the PR: the card that links it, else open its review card (the cb add the tick prints for a moved head)
+create function cb._verdict_card_hint(project text, repo text, pr int) returns text language plpgsql stable as $$
+#variable_conflict use_variable
+declare ids bigint[];
+begin
+  -- a card whose link, or a part's link, is this PR (cb search misses one whose title does not say it); a cancelled card is no card of it
+  select array_agg(x.id order by x.id) into ids from (
+    select t.id from cb.tasks t
+     where t.status <> 'cancelled'
+       and (position(pr::text in coalesce(t.links ->> 'pr', '')) > 0 or exists (select 1 from cb.task_parts p where p.task_id = t.id and position(pr::text in coalesce(p.pr, '')) > 0))
+       and (cb._is_pr_link(t.links ->> 'pr', repo, pr, t.project, t.project)
+            or exists (select 1 from cb.task_parts p where p.task_id = t.id and cb._is_pr_link(p.pr, repo, pr, t.project, t.project)))
+     order by t.id limit 3) x;
+  if ids is not null then
+    return format('Card #%s already links PR %s: name it with -t %s%s', ids[1], pr, ids[1],
+                  case when cardinality(ids) > 1 then format(' (also %s)', (select string_agg('#' || i, ', ') from unnest(ids[2:]) i)) else '' end);
+  end if;
+  return format('Find it: cb search "PR %s"; none yet: cb add %s "Review PR %s" -s next -l review --link pr=https://github.com/%s/pull/%s, then -t its id',
+                pr, coalesce(project, '<project>'), pr, repo, pr);
+end $$;
 
 -- Record a verdict. The actor is a seat of the verdict's project
 -- (the card's, else the seat's own) and: GO a reviewer seat that did not build the PR and names its card (-t), NO-GO a

@@ -576,14 +576,24 @@ test('#6714: a PR link names its repo with the characters GitHub allows, nothing
   for (const s of ['https://github.com/ac me/app/pull/12', 'https://github.com/acme/app$x/pull/12', 'https://github.com/acme/app/extra/pull/12']) assert.equal(await ref(s), null, s);
 });
 
-// #660: a refused verdict names the next command: the card of the PR is found with cb search, and a PR with none gets a review card
-// (the same cb add the tick prints for a moved head), then -t names it. PR 724's reviewer had to work this out from the refusal
-test('#660: a GO with no card, or with a card of another PR, names the cb add that opens the PR\'s review card', async () => {
+// #660: a refused verdict names the next command: the card that already links the PR (its link or a part's, any status but cancelled), else
+// the cb add that opens its review card (the same one the tick prints for a moved head). R4's NO-GO on PR 748: cb search misses a card
+// whose PR appears only in its link, so the hint reads the links itself
+test('#660: a GO with no card, or with a card of another PR, names the PR\'s own card, or the cb add that opens its review card', async () => {
   const sql = await db();
-  await seed(sql);
-  const next = /cb search "PR 12"; none yet: cb add demo "Review PR 12" -s next -l review --link pr=https:\/\/github\.com\/acme\/app\/pull\/12, then -t its id/;
-  await assert.rejects(add(sql, 'GO', 'R1@m'), next);
+  const card = await seed(sql);
+  // PR 12 has a card (its link only, no "PR 12" in the title): named, with -t
+  await assert.rejects(add(sql, 'GO', 'R1@m'), new RegExp(`Card #${card} already links PR 12: name it with -t ${card}`));
   const [{ id: c13 }] = await sql`select cb.task_add(project => 'demo', title => 'fix rounding', status => 'review', assignee => 'B1@m',
     links => ${sql.json({ pr: URL + '13' })}, actor => 'B1@m') as id`;
-  await assert.rejects(add(sql, 'GO', 'R1@m', { task: Number(c13) }), next);
+  await assert.rejects(add(sql, 'GO', 'R1@m', { task: Number(c13) }), new RegExp(`Card #${card} already links PR 12: name it with -t ${card}`));
+  // a card whose part links PR 14 is found too; a cancelled card is not
+  const [{ id: multi }] = await sql`select cb.task_add(project => 'demo', title => 'two repos', status => 'review', actor => 'B1@m') as id`;
+  await sql`insert into cb.task_parts (task_id, repo, stage, pr) values (${multi}, 'app', 'review', ${URL + '14'})`;
+  await assert.rejects(add(sql, 'GO', 'R1@m', { pr: 14 }), new RegExp(`Card #${multi} already links PR 14: name it with -t ${multi}`));
+  await sql`update cb.tasks set status = 'cancelled' where id = ${multi}`;
+  const none = /cb search "PR 14"; none yet: cb add demo "Review PR 14" -s next -l review --link pr=https:\/\/github\.com\/acme\/app\/pull\/14, then -t its id/;
+  await assert.rejects(add(sql, 'GO', 'R1@m', { pr: 14 }), none);
+  // no card at all for PR 15: the cb add
+  await assert.rejects(add(sql, 'GO', 'R1@m', { pr: 15 }), /cb add demo "Review PR 15" -s next -l review --link pr=https:\/\/github\.com\/acme\/app\/pull\/15, then -t its id/);
 });
