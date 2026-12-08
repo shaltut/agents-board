@@ -10323,12 +10323,26 @@ function psDotnetStarted(text) {
 const PS_PROCESS_TYPE = /diagnostics\.process|\[[ \t]*process[ \t]*\]/i;
 const PS_START_WORD = /(?<![\w-])start(?![\w-])/gi;
 const PS_START_ON_VALUE = /(?:\$[\w:]+|\))[ \t]*::[ \t]*start(?![\w-])/i;
-const PS_PROCESS_UNREAD = 'a .NET process start the guard cannot read (the Process type reached another way, ::Start on a variable, Start.Invoke, or a Process object started after its StartInfo is set): write the command out';
+// R2 on 57052a6f: a member whose name is not a plain word (::"Start", ::$n, ::$('Start'), ::St`art) is named by no Start word, so
+// where the line names the Process type such a :: member is refused. And a Process object, however it was made (New-Object of
+// pieces, Activator), gets its program from StartInfo: a StartInfo outside quotes with a start (.Start, or a member not a plain
+// word) on the same line is refused. Each mark is found in the text with its quotes blanked and judged on the text as written
+const PS_ODD_MEMBER = /[ \t]*(?:["'$(\x60]|[A-Za-z_]\w*\x60)/y;
+const oddMemberAfter = (text, bare, mark) => {
+  for (const m of bare.matchAll(mark)) {
+    PS_ODD_MEMBER.lastIndex = m.index + m[0].length;
+    if (PS_ODD_MEMBER.test(text)) return true;
+  }
+  return false;
+};
+const PS_PROCESS_UNREAD = 'a .NET process start the guard cannot read (the Process type reached another way, ::Start on a variable, Start.Invoke, a member name in quotes, a variable or with a backtick, or a Process object started after its StartInfo is set): write the command out';
 function psProcessUnread(text) {
-  if (!/start/i.test(text)) return false;
+  if (!/start|::/i.test(text)) return false;
   return [blankKeep(text), psBlankKeep(text)].some((bare) => {
     if (PS_START_ON_VALUE.test(bare)) return true;
+    if (/\.startinfo(?![\w-])/i.test(bare) && (/\.[ \t]*start(?![\w-])/i.test(bare) || oddMemberAfter(text, bare, /\./g))) return true;
     if (!PS_PROCESS_TYPE.test(text)) return false;
+    if (oddMemberAfter(text, bare, /::/g)) return true;
     const read = new Set([...bare.matchAll(PS_DOTNET_AT)].map((m) => m.index + m[0].toLowerCase().lastIndexOf('start')));
     for (const m of bare.matchAll(PS_START_WORD)) if (!read.has(m.index)) return true;
     return false;

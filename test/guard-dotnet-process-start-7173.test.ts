@@ -32,6 +32,14 @@ test('#7173: a .NET process start of a shell or gh that merges or pushes is refu
     "[Diagnostics.Process]::new() | % { $_.StartInfo.FileName = 'cmd'; $_.StartInfo.Arguments = '/c gh pr merge 5'; $_.Start() }",
     "$t = [type]'System.Diagnostics.Process'; $t::Start('cmd', '/c gh pr merge 5')", "$t::Start('cmd', '/c gh pr merge 5')",
     "$p = New-Object System.Diagnostics.Process; $p.StartInfo.FileName = 'cmd'; $p.StartInfo.Arguments = '/c gh pr merge 5'; $p.Start()",
+    // R2 on 57052a6f: a member name that is not a plain word, where the line names the Process type (quoted, a variable, a
+    // subexpression, a backtick); and a Process object, however it was made, given a StartInfo and started
+    `[Diagnostics.Process]::"Start"('cmd', '/c gh pr merge 5')`, "[Diagnostics.Process]::'Start'('cmd', '/c gh pr merge 5')",
+    "[Diagnostics.Process]::$('Start')('cmd', '/c gh pr merge 5')", "$n = 'Start'; [Diagnostics.Process]::$n('cmd', '/c gh pr merge 5')",
+    "[Diagnostics.Process]::St`art('cmd', '/c gh pr merge 5')",
+    "$p = New-Object ('Diagnostics.Pro' + 'cess'); $p.StartInfo.FileName = 'cmd'; $p.StartInfo.Arguments = '/c gh pr merge 5'; $p.Start()",
+    "$p = [Activator]::CreateInstance([type]::GetType('System.Diagnostics.' + 'Process')); $p.StartInfo.FileName = 'cmd'; $p.StartInfo.Arguments = '/c gh pr merge 5'; $p.Start()",
+    "$p = New-Object ('Diagnostics.Pro' + 'cess'); $p.StartInfo.FileName = 'cmd'; $p.StartInfo.Arguments = '/c gh pr merge 5'; $p.'Start'()",
   ]) for (const role of ['reviewer', 'builder']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   for (const shell of SHELLS) if (ask('[Diagnostics.Process]::Start($psi)', 'lead', shell)) open.push(`lead/${shell ?? 'unnamed'}: unread start`);
   assert.deepEqual(open, []);
@@ -45,6 +53,10 @@ test('#7173: everyday .NET process calls stay allowed', () => {
     "Write-Output '[Diagnostics.Process]::Start(cmd, $a)'", 'Write-Output "[Diagnostics.Process]::Start($c)"',
     "[Diagnostics.Process]::Start('code', $path)", '[Diagnostics.Process]::GetProcesses() | Select-Object -First 3', '$sw = [Diagnostics.Stopwatch]::StartNew(); $sw.Stop()',
     '$timer.Start()', "Write-Output '$t::Start(cmd)'",
+    // R2's no-false-block rows; a StartInfo read without a start
+    '[Diagnostics.Process]::GetProcessesByName("node") | Select-Object Id, StartTime', '(Get-Process -Id $PID).StartTime', 'Start-Job { 1 }; Start-Sleep 1',
+    "git log --format='%h start'", '$t = New-Object Timers.Timer; $t.Start()', '(Get-Process -Id $PID).StartInfo.FileName',
+    "[IO.Path]::Combine('a', 'b')",
   ]) for (const role of ['reviewer', 'builder']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   for (const shell of SHELLS) if (!ask("[Diagnostics.Process]::Start('cmd', '/c gh pr merge 5')", 'lead', shell)) shut.push(`lead/${shell ?? 'unnamed'}: merge`);
   assert.deepEqual(shut, []);
