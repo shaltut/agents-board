@@ -5793,6 +5793,7 @@ function scriptsMayStart(text) {
   return bodies.length === 0 || !bodies.every(pyStartsNothing);
 }
 const SCRIPT_UNREADABLE = 'a script here can start a process and holds more strings than the guard reads, so it cannot see the commands it may run: write the command out, or split the script';
+const EXE_UNREAD = 'executable= is not a quoted path beside an argument list, so the program is unknown and can be git or gh: write the path in quotes, or use sys.executable';
 // strings in all (each is short work: the room bounds their text), and strings judged one by one: those with a quote, a
 // backslash, a here-document, a substitution or an open bracket, which could carry into a neighbour. The rest cannot, and are
 // judged together as the lines of one text (a 200-line edit script holds some 600)
@@ -5811,6 +5812,30 @@ const F_FIELD = /\{[^{}\n]{0,200}\}/g;
 // a format's fields ("git push {} origin x".format("-f"), "%s push" % g) read as filled words too
 const FORMAT_FIELD = /\{[^{}\n]{0,200}\}|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
 const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
+// git runs `git-<command>` in argv[0] as that command (exec -a, os.execv, executable=). The guard had dropped argv[0].
+function gitArgvSub(program, argv0) {
+  const prog = cmdName(String(program ?? '')), arg = cmdName(String(argv0 ?? ''));
+  const m = /^git-([\w.-]+)$/.exec(arg);
+  if (!m || (prog !== 'git' && prog !== arg)) return null;
+  return m[1];
+}
+function emitArgList(list, executables, out) {
+  if (!list.some((r) => r.repeatsPath)) out.add(list.map((r) => shellWord(r.decoded)).join(' '));
+  const argv0 = list.find((r) => r.argvZero);
+  if (argv0) {
+    const kept = list.filter((r) => !r.argvZero);
+    if (kept.length > 1) out.add(kept.map((r) => shellWord(r.decoded)).join(' '));
+    const sub = kept[0] && gitArgvSub(kept[0].decoded, argv0.decoded);
+    if (sub) out.add([kept[0].decoded, sub, ...kept.slice(1).map((r) => r.decoded)].map(shellWord).join(' '));
+    return;
+  }
+  for (const path of executables) {
+    const tail = list.slice(1).map((r) => r.decoded);
+    const sub = gitArgvSub(path, list[0].decoded);
+    const words = sub ? [path, sub, ...tail] : [path, ...tail];
+    if (words.length > 1) out.add(words.map(shellWord).join(' '));
+  }
+}
 // perl's and ruby's quote operators (q qq qx qw, %q %Q %w %x %(...)): no quote character marks them
 const QUOTE_OP = /(?<![\w$@%&])(?:qq|qx|qw|q|%[qQwWxi]?)[ \t]*([(\[{<\/|!#])/g;
 const QUOTE_CLOSE = { '(': ')', '[': ']', '{': '}', '<': '>' };
@@ -5881,13 +5906,27 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     const raw = (at < 0 ? rest : rest.slice(0, at)).replace(INTERPOLATION, '$X');
     groups.push({ raw, decoded: codeEscapes(raw) });
   }
+  // #7003: executable= names the program of the list beside it, and the list's first element is only argv[0]. A prefix, a +
+  // join or adjacent literals are one path (the walker already joins them); the keyword's list is emitted after the walk so
+  // that join is finished. A value that is not a literal hides the program. At most 8 paths.
+  const executables = [...text.matchAll(EXECUTABLE_KW)].slice(0, 8).map((m) => codeEscapes(m[2]));
+  for (const m of text.matchAll(/(?<![\w.])executable\s*=\s*/g)) {
+    const rest = text.slice(m.index + m[0].length);
+    if (/^sys\.executable\b/.test(rest) || /^[rRbBuUfF]{0,2}["']/.test(rest)) continue;
+    room.nonLiteralExe = true;
+    break;
+  }
+  const argLists = [];
   let list = [], run = null, end = -1;
   const close = () => {
     if (run) list.push(run);
     run = null;
-    if (list.length > 1) {
-      if (!list.some((r) => r.repeatsPath)) out.add(list.map((r) => shellWord(r.decoded)).join(' '));
-      if (list.some((r) => r.argvZero)) out.add(list.filter((r) => !r.argvZero).map((r) => shellWord(r.decoded)).join(' '));
+    if (list.length === 1 && list[0].executable) {
+      if (/[$`]/.test(list[0].decoded)) room.filledExe = true;
+      else if (executables.length < 8 && !executables.includes(list[0].decoded)) executables.push(list[0].decoded);
+    } else if (list.length > 1) {
+      room.longList = true;
+      argLists.push(list);
     }
     for (const r of list) groups.push(r);
     list = [];
@@ -5918,13 +5957,15 @@ function scriptStringsOf(text, depth, out, room, line = false) {
       // one comma, with brackets around it: the same argument list (execFileSync("git", ["push", "-f"]))
       if (gap === null || !/^[\s[\]()]*,[\s[\]()]*$/.test(gap)) close();
       else if (run) list.push(run);
-      run = { raw, decoded, execPath: execPaths.has(m.index) };
+      const before = text.slice(Math.max(0, m.index - 64), m.index);
+      run = { raw, decoded, execPath: execPaths.has(m.index), executable: /(?<![\w.])executable\s*=\s*$/.test(before) };
     }
     end = Math.min(text.length, to + quote.length);
     LITERAL_OPEN.lastIndex = end;
     if (out.size > SCRIPT_STRINGS_MAX) return false;
   }
   close();
+  for (const args of argLists) emitArgList(args, executables, out);
   if (line && groups.filter((g) => !g.code).length > 1) out.add(groups.filter((g) => !g.code).map((g) => g.decoded).join(' '));
   for (const g of groups) {
     if (!g.code) for (const s of new Set([g.raw, g.decoded, g.decoded.replace(FORMAT_FIELD, '$X')])) if (/\S/.test(s)) out.add(s);
@@ -5935,6 +5976,7 @@ function scriptStringsOf(text, depth, out, room, line = false) {
   }
   return true;
 }
+const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1)[^\\\n]|\\.)*)\1/g;
 // the strings a command's scripts may hand to a shell, each to be judged as typed; [] when the command runs no script that can
 // start a process; null when there are too many to judge
 function scriptPayloads(command, shell) {
@@ -5946,6 +5988,7 @@ function scriptPayloads(command, shell) {
   const out = new Set(), room = { left: 16 * text.length + 4000 };
   if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'))) return null;
   if (text.includes('\n')) for (const r of text.split('\n')) if (!scriptStringsOf(r, 3, out, room, true)) return null;
+  if ((room.nonLiteralExe || room.filledExe) && room.longList) return EXE_UNREAD;
   out.delete(text);
   return [...out];
 }
@@ -11034,6 +11077,115 @@ function funsubRead(text) {
   // and its quotes are dropped (R2, PR 545), so what a group there runs stands in plain code whatever the quotes round it pair as
   return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
+// #7198: a file the command writes (a heredoc to cat or tee, an echo or printf redirect, echo | tee) and runs later in the same command is
+// code, whatever its delimiter or name says: stripMessages drops the body of a quoted heredoc a text writer reads, and the guard cannot read
+// a file the command is still writing. Where a later statement names the file and holds a shell, an interpreter or a wrapper (RUN_WORD), or
+// starts with the file as the program, the body is judged as a command line of its own (and a body that writes and runs another is read the
+// same way, three levels deep, then refused). A file nothing runs stays text. One pass over the statements; bodies capped
+const RUN_WORD = new RegExp(String.raw`(?:^|[\s;&|(\x60"'=])(?:sh|bash|zsh|dash|ksh|ash|csh|tcsh|fish|source|eval|exec|node|nodejs|deno|bun|python[\d.]*|py|ruby|perl|php|lua|pwsh|powershell|awk|gawk|sed|env|xargs|sudo|nohup|setsid|timeout|busybox|command|builtin)(?:\.exe)?(?=[\s;&|)\x60"'<]|$)|(?:^|[\s;&|(])\.(?=\s)`, 'i');
+const WRITTEN_MAX = 32;
+// the text cut at unquoted separators (a backslash and a quote pair as bash reads them; a quote left open runs to the end)
+function cutAt(text, seps) {
+  const out = [];
+  let from = 0, q = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = ''; continue; }
+    if (c === '\\') i++;
+    else if (c === "'" || c === '"') q = c;
+    else if (seps.includes(c)) { out.push(text.slice(from, i)); from = i + 1; }
+  }
+  out.push(text.slice(from));
+  return out;
+}
+const wordsOf = (stage) => cutAt(stage, ' \t\r').filter(Boolean);
+const IS_ASSIGN = /^[A-Za-z_]\w*=/;
+// the files one statement writes: a redirect target and the arguments of tee, as bash words
+function writtenFiles(statement) {
+  const files = [];
+  for (const stage of cutAt(statement, '|')) {
+    const w = wordsOf(stage);
+    for (let i = 0; i < w.length; i++) {
+      const r = /^(?:\d*|&)>>?(.*)$/.exec(w[i]);
+      if (r) {
+        const t = unquote(r[1] || w[i + 1] || '');
+        if (t && !t.startsWith('&') && t !== '/dev/null') files.push(t);
+      } else if (/(?:^|\/)tee$/.test(unquote(w[i]))) {
+        for (let k = i + 1; k < w.length && !/^[\d&]*[<>]/.test(w[k]); k++) if (!w[k].startsWith('-')) files.push(unquote(w[k]));
+      }
+    }
+  }
+  return files;
+}
+// the text an echo or printf of the statement writes: each argument alone, all of them joined by a space and by a line end, \n as a line end
+function printedTexts(statement) {
+  const texts = [];
+  for (const stage of cutAt(statement, '|')) {
+    const w = wordsOf(stage);
+    let k = 0;
+    while (k < w.length && IS_ASSIGN.test(w[k])) k++;
+    if (!/^(?:echo|printf)$/.test(unquote(w[k] ?? ''))) continue;
+    const args = [];
+    for (let i = k + 1; i < w.length; i++) {
+      if (/^[\d&]*[<>]/.test(w[i])) { if (/^[\d&]*>>?$/.test(w[i])) i++; continue; }
+      args.push(unquote(w[i]).replaceAll('\\n', '\n'));
+    }
+    texts.push(...args, args.join(' '), args.join('\n'));
+  }
+  return texts;
+}
+// the bodies of the files the command writes and later runs; null: more than the guard reads
+function writtenBodies(command) {
+  if (!/>|\btee\b/.test(command)) return [];
+  const docs = [];
+  const outside = replaceHeredocs(command, (all, line, id) => {
+    const nl = all.indexOf('\n'), last = all.lastIndexOf('\n');
+    docs.push({ line, body: last > nl ? all.slice(nl + 1, last) : '' });
+    return `${line}\n${id}`;
+  });
+  const written = new Map(); // base name of the file -> its candidate bodies
+  const add = (file, body) => {
+    const key = baseName(file);
+    if (!written.has(key)) written.set(key, new Set());
+    written.get(key).add(body);
+  };
+  for (const d of docs) for (const s of cutAt(d.line, ';&\n')) for (const f of writtenFiles(s)) add(f, d.body);
+  const statements = cutAt(outside, ';&\n');
+  for (const s of statements) {
+    const files = writtenFiles(s);
+    if (files.length) for (const t of printedTexts(s)) for (const f of files) add(f, t);
+  }
+  if (!written.size) return [];
+  const runs = new Set();
+  for (const s of statements) {
+    let runner = null;
+    for (const m of s.matchAll(NAME_TOKEN)) {
+      const key = baseName(m[0]);
+      if (!written.has(key) || runs.has(key)) continue;
+      // where it is written: after > or >> or tee
+      if (/(?:>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?$/.test(s.slice(Math.max(0, m.index - 40), m.index))) continue;
+      runner ??= RUN_WORD.test(s) || baseName(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*["']?(\S*)/.exec(s)[1].replace(/["']/g, '')) ;
+      if (runner === true || runner === key) runs.add(key);
+    }
+  }
+  const bodies = new Set();
+  for (const key of runs) for (const b of written.get(key)) if (b.trim()) bodies.add(b);
+  return bodies.size > WRITTEN_MAX ? null : [...bodies];
+}
+function judgeWritten(req, depth) {
+  const bodies = writtenBodies(req.command);
+  if (bodies === null || (depth >= 3 && bodies.length)) {
+    return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files three deep): split the command' };
+  }
+  for (const body of bodies) {
+    const sub = { ...req, command: body };
+    const r = evaluateOne(sub);
+    if (!r.allow) return { ...r, reason: `a file this command writes and then runs holds code the guard refuses: ${r.reason}` };
+    const deeper = judgeWritten(sub, depth + 1);
+    if (deeper) return deeper;
+  }
+  return null;
+}
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   bashOnly = req?.shell === 'bash'; // #6859
   nameCache = new Map();
@@ -11044,6 +11196,10 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     if (inert !== null && inert !== req.command) req = { ...req, command: inert };
     const first = evaluateOne(req);
     const command = req?.command;
+    if (first.allow && typeof command === 'string') { // #7198: a file the command writes and runs
+      const written = judgeWritten(req, 0);
+      if (written) return written;
+    }
     if (!first.allow || typeof command !== 'string' || !funsubGate(command)) return first;
     const read = funsubRead(command);
     if (read === command) return first;
@@ -11144,6 +11300,7 @@ function evaluateOne(req) {
       // string is judged without reading its own strings again
       if (fromScript) return null;
       const scripted = scriptPayloads(command, shell);
+      if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
       const alone = scripted.filter((s) => !STANDS_ALONE(s));
       if (alone.length > SCRIPT_ALONE_MAX) return block('input', SCRIPT_UNREADABLE);
