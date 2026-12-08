@@ -91,12 +91,13 @@ test('--check refuses what a seat\'s user could change, a drifted copy, an edite
 // #7277: the Mac runner's temp folder is a link (/var/folders is /private/var/folders), and --check reads the folders above the hook by their real
 // path, as it must (a link in the way is the folder it points at). A link of our own makes that case here, on any platform that can link.
 test('--check judges the folders above the hook by their real path: an etc reached through a link', { skip: process.platform === 'win32' }, (t) => {
-  const real = etcDir(t);
-  assert.ok(installGrokSystem(SRC, { etc: real, isRoot: true, platform: 'linux' }).ok);
+  const real = etcDir(t); // (not made yet: the install makes it)
   const linkRoot = mkdtempSync(join(tmpdir(), 'cb-grok-link-'));
   t.after(() => rmSync(linkRoot, { recursive: true, force: true }));
+  mkdirSync(dirname(dirname(real)), { recursive: true });
   symlinkSync(dirname(dirname(real)), join(linkRoot, 'l'), 'dir');
-  const etc = join(linkRoot, 'l', 'etc', 'grok'); // the same folder, named through the link
+  const etc = join(linkRoot, 'l', 'etc', 'grok'); // the folder, named through the link: installed and checked by that name (managed_config.toml holds its paths)
+  assert.ok(installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' }).ok);
   const check = (owner: (f: string) => { uid: number; mode: number }) => checkGrokSystem(SRC, { etc, owner, probes: false, platform: 'linux' });
   const only = (path: string, v: { uid: number; mode: number }) => (f: string) => (fwd(f) === fwd(path) ? v : rootOwned());
   assert.ok(check(rootOwned).ok, 'a link in the name is no problem by itself');
