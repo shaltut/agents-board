@@ -24,7 +24,16 @@ REFUSED.push(
   'find /tmp -maxdepth 0 -name tmp -delete', 'find /tmp -maxdepth 0 -exec rm -rf {} +', 'find /private/tmp -mindepth 1 -delete', 'rm -rf /private/tmp', 'rm -rf /private/tmp/*', 'rm -rf /private/var/tmp',
   'rm -rf //tmp', 'rm -rf //tmp/*', 'find //tmp -mindepth 1 -delete',
 );
+// R2 at a879fdeb: only a positive, unnegated name or path test that starts with a literal narrows the find; with -o every deleting branch needs one
+REFUSED.push(
+  "find /tmp -mindepth 1 -name '*' -delete", "find /tmp -mindepth 1 -not -name keep -delete", "find /tmp -mindepth 1 ! -name '.X11-unix' -delete", "find /tmp -mindepth 1 -path '/tmp/*' -delete", "find /tmp -mindepth 1 -regex '.*' -delete",
+  "find /tmp /x -name 'cb-*' -o -mindepth 1 -delete", "find /tmp -mindepth 1 -name '?*' -delete", "find /tmp -mindepth 1 -name '[a-z]*' -delete", "find /tmp -mindepth 1 -iname '*' -exec rm -rf {} +", "find /tmp -mindepth 1 -path '/tmp/**' -delete",
+  "find /tmp -mindepth 1 -regex '/tmp/.*' -delete", "find /tmp -mindepth 1 -not -path '/tmp/keep*' -delete", "find /tmp -name 'a*' -o -name 'b*' -o -delete", "find /tmp -mindepth 1 -name * -delete", "find /tmp -mindepth 1 -name -delete",
+);
 const ALLOWED = [
+  // a literal start narrows; with -o each deleting branch narrowed, or the deleting branch narrowed and the others only select
+  "find /tmp -name 'cb-*' -o -name 'ihop_*' -delete", "find /tmp \\( -name 'a*' -o -name 'b*' \\) -mindepth 1 -delete", "find /tmp -mindepth 1 -path '/tmp/ihop*' -delete", "find /tmp -regex '/tmp/ihop.*' -exec rm -rf {} +",
+  "find /tmp -maxdepth 1 -name 'ihop_*' -not -newer /tmp/stamp -delete", "find /tmp -mindepth 1 -name 'cb-test-*' -type d -exec rm -rf {} +",
   String.raw`find /tmp -maxdepth 1 -name 'a*' -delete`, "find /tmp -path '/tmp/ihop*' -delete", "find /tmp -iname 'IHOP*' -exec rm -rf {} +", "find /tmp -type f -name '*.log' -delete", "find $TMPDIR -name 'x*' -mmin +60 -delete",
   'find /tmp -maxdepth 1', 'find /tmp -mindepth 1 -maxdepth 1 -name x', "find /tmp -regex '/tmp/ihop.*' -delete", 'find /tmp -mindepth 1 -print', 'find /tmp -mindepth 1 -exec ls {} +', 'rm -rf /private/tmp/x',
   // named entries under the temp root
