@@ -40,6 +40,20 @@ test('#7288: ordinary arrays, a fenced file in an array only read, and a count s
   assert.deepEqual(shut, []);
 });
 
+// R3 on ec20d4e8: every use of a whole array was spelled out, so n items used m times made n*m text for the fence to scan. The
+// lead's ruling: past a cap on what the arrays expand to, the command is refused; no ordinary line comes near it
+// (the fenced file only read, which main allows, makes the fence scan the whole expanded text)
+const glued = (k: number) => 'a=(' + 'x '.repeat(k) + '); ' + 'cat "${a[@]}"; '.repeat(k) + `cat ${F}`;
+test('#7288: arrays that expand past the cap are refused, ordinary ones are not', () => {
+  assert.equal(ask(glued(400), 'builder', 'bash'), false);
+  assert.equal(ask(`a=(${'src/a.ts '.repeat(50)}); ` + 'cat "${a[@]}"; '.repeat(20), 'builder', 'bash'), true);
+});
+
+test('#7288: items and uses growing together are read in linear time (R3 on ec20d4e8)', () => {
+  const sized = (kb: number) => glued(Math.ceil(kb * 1000 / 17)); // 2 + 15 characters per item and use
+  timeFreshGuard('#7288, 40 KB of items and uses of one array', sized(40), sized(10), 'main', machineBudget());
+});
+
 test('#7288: many appends to one array are read in linear time (R3 on 458f6f5f)', () => {
   const appends = (kb: number) => 'a=(x); ' + 'a+=(y); '.repeat(Math.ceil(kb * 1000 / 8)) + 'rm "${a[@]}"';
   timeFreshGuard('#7288, 200 KB of appends to one array', appends(200), appends(50), 'main', machineBudget());
