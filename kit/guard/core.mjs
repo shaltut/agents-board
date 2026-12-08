@@ -9111,48 +9111,70 @@ const METHOD_AFTER = /\.(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\(/y;
 const SUB_BUILT = 'a program name built with a command substitution: the guard cannot know the program without running it. Write the name out, or use $(command -v NAME) or $(which NAME) with the name written out';
 const SUB_WHICH = /\$\([ \t]*(?:command[ \t]+-v|which)[ \t]+([\w.+-]+)[ \t]*\)|\x60[ \t]*(?:command[ \t]+-v|which)[ \t]+([\w.+-]+)[ \t]*\x60/g;
 const SUB_DEPTH = 6;
-// No line of a heredoc's body is a command of the line it is on (one fed to a shell, bash <<EOF, is judged as that shell's
-// input on its own), so the bodies are blanked for this scan, lengths kept
-// (replaceHeredocs places only quoted delimiters.) Only a body whose line starts with a program that reads it as data or as its
-// own language (cat, tee, python, node, gh, git, ...) is blanked: one a shell reads (bash <<EOF) is that shell's lines, judged
-// with the line. One pass over the lines; a << inside $(( )) is a shift, and a body with no end line is left as written
-const SUB_HEREDOC_HEADER = /(?<![<\w])<<-?[ \t]*(?:(['"])(\w+)\1|\\?(\w+))/g;
+// No line of a heredoc's body is a command of the line it is on, so a body a reader takes as data or as its own language (cat,
+// tee, python, node, gh, git, ...) is blanked for this scan, lengths kept. One a shell reads (bash <<EOF) is that shell's lines,
+// judged with the line. (replaceHeredocs places only quoted delimiters.) A header counts only where bash would open one: one
+// pass over the characters keeps single and double quotes, $( ) and backtick bodies, $(( )), a # that starts a word and a
+// backslash, so a <<WORD inside a quote, a comment or behind a backslash opens nothing. The reader is the header's own command's,
+// at the last separator before it (cd x && python3 - <<EOF); a quote, a ) or a <( >( between that start and the header makes it
+// unsure, and an unsure one, a line with a pipe to anything but a reader, a line with $((, or a body with no end line is not
+// blanked: each can only refuse more
+const SUB_HEREDOC_AT = /<<-?[ \t]*(?:(['"])(\w+)\1|\\?(\w+))/y;
 const SUB_HEREDOC_READER = /^[ \t]*(?:[A-Za-z_]\w*=\S*[ \t]+)*(?:cat|tee|python[\d.]*|node|deno|bun|ruby|perl|psql|sqlite3|mysql|jq|gh|git|cb|printf|echo)(?![\w.-])/;
-const SUB_READER_AT = new RegExp(SUB_HEREDOC_READER.source.slice(1), 'y'); // the same, at a pipe
+const SUB_READER_AT = new RegExp(SUB_HEREDOC_READER.source.slice(1), 'y'); // the same, at a position
 function heredocBodiesBlanked(text) {
   if (!text.includes('<<')) return text;
-  const lines = text.split('\n'), pending = [];
+  const lines = text.split('\n'), pending = [], stack = []; // stack: 'sq' 'dq' 'p' (a $( ) or ( ) body) 'bt' 'ar' ($(( )))
   let changed = false, head = 0;
   for (let k = 0; k < lines.length; k++) {
+    const line = lines[k];
     if (head < pending.length) {
       const doc = pending[head];
-      if (lines[k].replace(/^\t+/, '').trimEnd() !== doc.id) continue;
+      if (line.replace(/^\t+/, '').trimEnd() !== doc.id) continue;
       if (doc.blank) for (let j = doc.from; j < k; j++) lines[j] = ' '.repeat(lines[j].length);
       changed ||= doc.blank;
       if (++head < pending.length) pending[head].from = k + 1;
       continue;
     }
-    // a line with $(( may hold a shift that reads like a header, and a pipe may hand the body on to a shell (cat <<EOF | bash):
-    // nothing on such a line is blanked, unless every pipe leads to a reader too (| tee f), which can only refuse more
-    const line = lines[k];
     const piped = !line.includes('$((') && [...line.matchAll(/(?<!\|)\|(?!\|)&?/g)].every((m) => {
       SUB_READER_AT.lastIndex = m.index + m[0].length;
       return SUB_READER_AT.test(line);
     });
-    // the body is the header's own command's: a reader where that command starts (cd x && python3 - <<EOF), not the line's
-    // first one (python3 x && bash <<EOF). A quote, a ) or a process substitution between that start and the header may put
-    // the separator inside a string or a group (bash -c 'x; cat' <<EOF): then nothing is blanked, which can only refuse more.
-    // One pass: the separators and those marks are walked alongside the headers
-    const marks = [...line.matchAll(/[<>]\(|&&|\|\||[;&|({]|[)'"\x60]/g)];
-    let s = 0, start = 0, unsure = false;
-    for (const m of line.matchAll(SUB_HEREDOC_HEADER)) {
-      for (; s < marks.length && marks[s].index < m.index; s++) {
-        const t = marks[s][0];
-        if (t.length === 2 && t[1] === '(' || /[)'"\x60]/.test(t)) unsure = true;
-        else [start, unsure] = [marks[s].index + t.length, false];
+    let start = 0, unsure = false;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i], top = stack.at(-1);
+      if (top === 'sq') { if (c === '\'') stack.pop(); continue; }
+      if (c === '\\') { i++; continue; }
+      if (top === 'ar') { if (c === ')' && line[i + 1] === ')') { stack.pop(); i++; } continue; }
+      if (top === 'dq') {
+        if (c === '"') stack.pop();
+        else if (c === '$' && line[i + 1] === '(' && line[i + 2] === '(') { stack.push('ar'); i += 2; }
+        else if (c === '$' && line[i + 1] === '(') { stack.push('p'); i++; [start, unsure] = [i + 1, false]; }
+        else if (c === '\x60') { stack.push('bt'); [start, unsure] = [i + 1, false]; }
+        continue;
       }
-      SUB_READER_AT.lastIndex = start;
-      pending.push({ id: m[2] ?? m[3], from: k + 1, blank: piped && !unsure && SUB_READER_AT.test(line) });
+      // code: bare, or inside a $( ), ( ) or backtick body
+      if (c === '\'' || c === '"') { stack.push(c === '"' ? 'dq' : 'sq'); unsure = true; }
+      else if (c === '\x60') {
+        if (top === 'bt') { stack.pop(); unsure = true; } else { stack.push('bt'); [start, unsure] = [i + 1, false]; }
+      } else if (c === '#' && (i === 0 || /[\s;&|()]/.test(line[i - 1]))) break;
+      else if (c === '$' && line[i + 1] === '(' && line[i + 2] === '(') { stack.push('ar'); i += 2; }
+      else if (c === '$' && line[i + 1] === '(') { stack.push('p'); i++; [start, unsure] = [i + 1, false]; }
+      else if (c === '(') {
+        stack.push('p');
+        if (line[i - 1] === '<' || line[i - 1] === '>') unsure = true;
+        else [start, unsure] = [i + 1, false];
+      } else if (c === ')') { if (top === 'p') stack.pop(); unsure = true; }
+      else if (c === ';' || c === '&' || c === '|' || c === '{' || c === '\r') [start, unsure] = [i + 1, false];
+      else if (c === '<' && line[i + 1] === '<') {
+        if (line[i + 2] === '<') { i += 2; continue; } // a here-string
+        SUB_HEREDOC_AT.lastIndex = i;
+        const m = SUB_HEREDOC_AT.exec(line);
+        if (!m) { i++; continue; }
+        SUB_READER_AT.lastIndex = start;
+        pending.push({ id: m[2] ?? m[3], from: k + 1, blank: piped && !unsure && SUB_READER_AT.test(line) });
+        i += m[0].length - 1;
+      }
     }
   }
   return changed ? lines.join('\n') : text;
