@@ -428,9 +428,16 @@ const SUBSTITUTES = /\$\(|\x60/;
 // in a word read again, a backtick may already stand as $ (the push and kill rules read it so), so there any $ counts
 const SUBSTITUTES_INNER = /[$\x60]/;
 const substitutes = (text, inner) => (inner ? SUBSTITUTES_INNER : SUBSTITUTES).test(text);
+// #7267: long texts (a script the guard reads) are judged by many rules, each asking for the same stripped text, and the readings of one script
+// alternate: the last few long results are kept for this evaluate, by everything the result depends on (the module state stripMessagesOnce reads)
+let stripLong = null;
+const STRIP_LONG_MIN = 2048, STRIP_LONG_MAX = 12;
 export function stripMessages(cmd, inner = false) {
   if (stripLast && stripLast.in === cmd && stripLast.inner === inner && stripLast.shell === stripShell && stripLast.script === scriptText) return stripLast.out;
-  const out = stripMessagesOnce(cmd, inner);
+  const long = stripLong !== null && cmd.length >= STRIP_LONG_MIN;
+  const key = long ? `${inner ? 1 : 0}${scriptText ? 1 : 0}${fedWhole === true ? 1 : fedWhole ? 2 : 0}${bashOnly ? 1 : 0}${stripShell}\0${cmd}` : '';
+  const out = long && stripLong.has(key) ? stripLong.get(key) : stripMessagesOnce(cmd, inner);
+  if (long && !stripLong.has(key) && stripLong.size < STRIP_LONG_MAX) stripLong.set(key, out);
   stripLast = { in: cmd, inner, shell: stripShell, script: scriptText, out };
   return out;
 }
@@ -1214,12 +1221,15 @@ const KILL_BY_NAME = `kill by process name: it stops every process with that nam
 const EOL_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
 // Rules scan the same words repeatedly. Cache only these pure string conversions during one evaluation.
 let nameCache, unquoteCache;
+// #7267: one evaluate's caches of pure word conversions (cmdName, unquote) hold at most this many words: a script of 13 KB has some 3,000 distinct
+// ones and the old cap of 256 made every later word a miss
+const WORD_CACHE_MAX = 20000;
 const cmdName = (raw) => {
   const cached = nameCache?.get(raw);
   if (cached !== undefined) return cached;
   const base = raw.slice(Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\')) + 1);
   const name = base.replace(/["']/g, '').toLowerCase().replace(/\.(?:exe|com|bat|cmd)$/, '').replace(/^!/, '');
-  if (nameCache && nameCache.size < 256) nameCache.set(raw, name);
+  if (nameCache && nameCache.size < WORD_CACHE_MAX) nameCache.set(raw, name);
   return name;
 };
 const KILL_WORDS = new Set(['stop-process', 'spps', 'kill', 'taskkill', 'killall', 'pkill', 'remove-ciminstance', 'terminate',
@@ -1435,7 +1445,7 @@ const unquote = (w) => {
   const cached = unquoteCache?.get(w);
   if (cached !== undefined) return cached;
   const word = w.replace(UNQUOTE, (_all, dq, sq, esc) => (dq !== undefined ? dq.replace(/\\(["\\$`])/g, '$1') : sq ?? esc));
-  if (unquoteCache && unquoteCache.size < 256) unquoteCache.set(w, word);
+  if (unquoteCache && unquoteCache.size < WORD_CACHE_MAX) unquoteCache.set(w, word);
   return word;
 };
 
@@ -9093,7 +9103,18 @@ export const aboveProtected = (path) => typeof path === 'string' && path !== '' 
 // #4852: the text of a script (a file the command runs, or a heredoc body it writes and runs) judged as the commands it
 // holds: the seat-variable and fresh-environment rules, and the dangerous-command and push rules the same text typed in the
 // pane would meet
+// #7267: the answer for the same text and parameters, once an evaluate (checkRole reads a script once for each reading of the command that names it).
+// Keyed by every input, and by the module state the judgement reads: only an answer that came back is kept (a throw is asked again)
+let scriptWhyMemo = null;
 function scriptTextWhy(text, role, hostList, vps, protectedBranches, shell) {
+  if (scriptWhyMemo === null || text.length < STRIP_LONG_MIN) return scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell);
+  const key = JSON.stringify([role, hostList, vps, protectedBranches, shell, scriptText, fedWhole === true ? 1 : fedWhole ? 2 : 0, bashOnly, stripShell, seatCaps === null ? null : [...seatCaps], text]);
+  if (scriptWhyMemo.has(key)) return scriptWhyMemo.get(key);
+  const why = scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell);
+  if (scriptWhyMemo.size < 8) scriptWhyMemo.set(key, why);
+  return why;
+}
+function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) {
   const checked = new Set();
   for (const r of new Set(readings(text).flatMap((x) => unredirected(x)))) {
     const inner = innerCommands(stripMessages(r));
@@ -12144,10 +12165,12 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     bashOnly = r?.shell === 'bash';
     nameCache = new Map();
     unquoteCache = new Map();
+    stripLong = new Map();
+    scriptWhyMemo = new Map();
     try {
       return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
     } finally {
-      lastSegments = nameCache = unquoteCache = null;
+      lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = null;
       fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear();
     }
   };
