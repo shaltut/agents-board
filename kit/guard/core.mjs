@@ -9091,11 +9091,13 @@ export const aboveProtected = (path) => typeof path === 'string' && path !== '' 
 // #4852: the text of a script (a file the command runs, or a heredoc body it writes and runs) judged as the commands it
 // holds: the seat-variable and fresh-environment rules, and the dangerous-command and push rules the same text typed in the
 // pane would meet
-function scriptTextWhy(text, role, hostList, vps, protectedBranches) {
+function scriptTextWhy(text, role, hostList, vps, protectedBranches, shell) {
   const checked = new Set();
   for (const r of new Set(readings(text).flatMap((x) => unredirected(x)))) {
     const inner = innerCommands(stripMessages(r));
     if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
+    const lead = role ? leadOnlyRules(r, role, shell) : null; // #7149: the gh and az rules of a role that may not merge
+    if (lead) return lead;
     for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
       // Joining lines and stripping redirects or comments can produce the same script reading.
       if (checked.has(t)) continue;
@@ -9331,7 +9333,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       const read = readings(text, bodyShell);
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       {
-        const why = scriptTextWhy(text, role, hostList, vps, protectedBranches);
+        const why = scriptTextWhy(text, role, hostList, vps, protectedBranches, bodyShell);
         if (why === TOO_MANY_STRINGS) return `running ${p.slice(0, 120)}: ${why}`;
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
@@ -9409,9 +9411,15 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   }, runnerArg, aliasMaker);
   if (aliased) return aliased;
   if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
+  return leadOnlyRules(command, role, shell);
+}
+// The gh and az rules of a role that may not merge: only the lead merges, and a read-only seat changes nothing on GitHub.
+// #7149: checkRole holds a typed command to them, and the text of each script it reads before a run too
+function leadOnlyRules(command, role, shell) {
   if (can(role, 'merge')) return null;
   const green = mergeGreenRun(command); // #6681
   if (green) return green;
+  const readOnly = readOnlySeat(role);
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
   // repos/{owner}/{repo}/pulls/5/merge -X PUT)
@@ -12341,7 +12349,7 @@ function evaluateOne(req) {
       // the role rules bind a seat only: a hand-started session (no role) keeps the dangerous-command rules alone
       if (wrote.refuse && role) return block('role', wrote.refuse);
       for (const body of wrote.bodies) {
-        const why = scriptTextWhy(body, role, Array.isArray(hosts) ? hosts : [], deployHost, Array.isArray(protectedBranches) ? protectedBranches : []);
+        const why = scriptTextWhy(body, role, Array.isArray(hosts) ? hosts : [], deployHost, Array.isArray(protectedBranches) ? protectedBranches : [], shell);
         if (why) return block(role ? 'role' : 'dangerous', `a heredoc body the command then runs is ${why}`);
       }
       const fed = fedPayloads(command);
