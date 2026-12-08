@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { BACK_REASONS, get, onProject, rpc, useUsers, type BackReason, type Question } from '@/lib/api'
 import { ago } from '@/lib/format'
+import { parseAnswer, RECOMMENDED, sameAnswer } from '@/lib/answer'
 import { go } from '@/lib/route'
 import { VoiceTextarea } from './VoiceTextarea'
 import { Button } from '@/components/ui/button'
@@ -12,24 +13,6 @@ import { Kbd } from '@/components/ui/kbd'
 import { ActorChip, ProjectChip, TaskId } from './Chips'
 import { Md, mdLine } from './Md'
 import { AlreadyRuled, MakeRule } from './MakeRule'
-
-const RECOMMENDED = /\s*\(recommended\)\s*$/i
-
-/** What an answer was made of, so Change opens with it in place: the option(s) clicked and the note typed after
- *  " — " (withNote below), or free text. */
-function parseAnswer(q: Question): { picked: string[]; text: string } {
-  const a = q.answer ?? ''
-  const labels = (q.options ?? []).map((o) => o.label)
-  const bare = (l: string) => l.replace(RECOMMENDED, '')
-  const match = (part: string) => labels.find((l) => bare(l) === part.trim() || l === part.trim())
-  const cut = a.indexOf(' — ')
-  for (const [head, note] of cut >= 0 ? [[a.slice(0, cut), a.slice(cut + 3)], [a, '']] : [[a, '']]) {
-    const parts = q.multi ? head.split('; ') : [head]
-    const found = parts.map(match)
-    if (parts.length && found.every(Boolean)) return { picked: found as string[], text: note }
-  }
-  return { picked: [], text: a }
-}
 
 /** An open question from an agent, answerable in place: one click on an option sends it.
  *  Draft text lives here, keyed by question id, so live refetches never wipe what Ahmed is typing.
@@ -78,7 +61,7 @@ export function QuestionCard({ q, onAnswered, onClearing, onCleared, guest, onCh
   }
 
   async function change(answer: string, via: string, pick = false) {
-    if (answer.trim() === (q.answer ?? '').trim()) { toast('No change: same answer'); return onChanged!() }
+    if (sameAnswer(q, answer, pick)) { toast('No change: same answer'); return onChanged!() }
     setBusy(via)
     try {
       await rpc('answer', { id: q.id, answer, picked: pick })
