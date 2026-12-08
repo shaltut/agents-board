@@ -183,7 +183,9 @@ test('cb job log reads a loopback log address only for a job that ran on this ma
 
 test('cb job log cuts a huge log to the last 1 MB, and does not follow redirects', async () => {
   let mode = 'big';
+  let followed = false;
   const srv = createServer((req, res) => {
+    if (req.url === '/elsewhere') { followed = true; return res.end('unexpected redirect target'); }
     if (mode === 'redirect') { res.statusCode = 302; res.setHeader('location', '/elsewhere'); return res.end(); }
     res.end('x'.repeat(2 * 1024 * 1024) + '\nend\n');
   });
@@ -201,7 +203,12 @@ test('cb job log cuts a huge log to the last 1 MB, and does not follow redirects
     assert.match(j.log, /^\[job output · untrusted\] … \(log cut/, 'the --json log carries the same mark');
     assert.ok(j.log.endsWith('end'));
     mode = 'redirect';
-    assert.match((await cba(['job', 'log', '1'])).err, /not answering/);
+    await runner`select cb.job_finish(1, 'pc', 'passed', 0, 'stored result')`;
+    const redirect = await cba(['job', 'log', '1']);
+    assert.notEqual(redirect.code, 0);
+    assert.match(redirect.err, /runner on pc answered 302/);
+    assert.doesNotMatch(redirect.out, /stored result/);
+    assert.equal(followed, false);
   } finally { srv.close(); }
 });
 
@@ -386,7 +393,7 @@ test('cb job and cb run --card take #<id> as well as <id> (#4724)', async () => 
   assert.deepEqual(JSON.parse(cb(['job', 'cancel', '#2', '--json']).out), { id: 2, state: 'cancelled' });
   assert.match(cb(['job', 'retry', '#1'], lead).out, /again for job #1$/);
   await runner`select cb.job_claim('pc', false)`;
-  assert.match(cb(['job', 'log', '#3']).err, /not answering/);
+  assert.match(cb(['job', 'log', '#3']).err, /runner on pc is live.*log address is unreachable.*cb job 3/);
   // one leading # only
   assert.match(cb(['job', 'show', '##1']).err, /usage: cb job/);
   assert.match(cb(['run', 'test', '--sha', 'abc1234', '--files', 'c.test.ts', '--project', 'demo', '--card', `##${card}`]).err, /--card needs a card number/);
