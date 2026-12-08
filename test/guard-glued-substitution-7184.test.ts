@@ -54,6 +54,7 @@ test('#7192: a program word built with a command substitution is refused for a r
     // where only a reader takes the body, so a substitution where a command could stand (line start, after a word like done,
     // inside ( )) is refused: a known false block, write <<'EOF'
     'cat <<EOF | tee notes.txt\n$(date) started\nEOF', 'cat <<EOF || true\n$(date) started\nEOF',
+    'cat <<EOF\n"`date`"\nEOF', 'cat <<EOF\n`date`\nEOF',
     // a ) in an unquoted heredoc inside $( ) closes nothing: the substitution goes on to the next line (#4802's fence row)
     '"$(cat <<E\n)\nE\necho bash)" -c "echo hi"', '$(cat <<E\n)\nE\necho bash) -c "echo hi"',
     // a quote in an unquoted heredoc body is a character, opening no string past the end line; a later quoted <<WORD on the
