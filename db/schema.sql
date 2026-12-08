@@ -2550,8 +2550,9 @@ end $$;
 create function cb._quota_noted(who text, what text, bound timestamptz) returns boolean language sql stable as $$
   select exists (select 1 from cb.events e where e.actor = 'supervisor' and e.data ->> 'what' = what and e.data ->> 'session' = who
      and e.at > greatest(coalesce(bound, '-infinity'),
-                         coalesce((select max(x.at) from cb.events x where x.actor = who), '-infinity'),
-                         coalesce((select max(x.at) from cb.events x where x.actor = 'supervisor' and x.data ->> 'what' = 'switch'
+                         coalesce((select max(x.at) from cb.events x where x.actor = who and what <> 'refusal_menu'), '-infinity'),
+                         coalesce((select max(x.at) from cb.events x where x.actor = 'supervisor'
+                                     and (x.data ->> 'what' = 'switch' or (what = 'refusal_menu' and x.data ->> 'what' = 'menu_cleared'))
                                      and x.data ->> 'session' = who), '-infinity')))
 $$;
 
@@ -2614,6 +2615,7 @@ begin
         -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen
         case when s.delivery_fault is not null and s.last_seen > now() - interval '90 seconds' then 'delivery fails: ' || s.delivery_fault end,
         case when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal' end,
+        case when cb._quota_noted(a.actor, 'refusal_menu', s.started_at) then 'provider refusal menu' end,
         case when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota' end], null), '{}') as causes) st on true
     where a.actor is not null and a.actor not in ('ahmed', 'relay', 'unknown', 'board', 'supervisor', 'runner') and a.actor not in (select u.name from cb.users u)
     offset 0  -- #4353: a fence. Without it the planner copies r, every subquery above with it, into both sort keys
@@ -2685,6 +2687,14 @@ create table if not exists cb.task_pings (
   last_ping_at timestamptz
 );
 
+-- Older silent ticks also stamped last_ping_at. Restore the last message from the current opt-in period.
+update cb.task_pings p set last_ping_at = (
+  select max(e.at) from cb.events e where e.task_id = p.task_id and e.at between p.since and p.last_ping_at
+    and e.actor = 'board' and e.kind = 'message' and e.data ? 'nudge' and not (e.data ? 'stall'))
+where p.last_ping_at is not null and not exists (
+  select 1 from cb.events e where e.task_id = p.task_id and e.at = p.last_ping_at
+    and e.actor = 'board' and e.kind = 'message' and e.data ? 'nudge' and not (e.data ? 'stall'));
+
 create function cb.task_ping_set(id text, enabled boolean, actor text default null) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare tid bigint := cb.norm_id(id);
@@ -2732,7 +2742,7 @@ end $$;
 -- Sends what is due, returns how many messages. A worker whose session has not checked in for 10 minutes is not pinged
 -- (its messages would pile up and arrive in a heap): its orchestrator is, and told so.
 create function cb.pings_due() returns int language plpgsql as $$
-declare r record; o text; n int := 0; mins int; idle text; live boolean;
+declare r record; o text; n int := 0; before_card int; mins int; idle text; live boolean;
 begin
   for r in
     select t.id, t.project, left(t.title, 80) as title, nullif(trim(t.assignee), '') as assignee, t.status,  -- unassigned cards hold '' as well as null; a title is cut: GitHub cards carry strangers' text
@@ -2761,12 +2771,12 @@ begin
        and not exists (select 1 from cb.questions q where q.task_id = t.id and q.status = 'open')  -- waiting on a person is not silence (Q2357)
   loop
     continue when r.last_at > now() - interval '1 hour';
-    -- #4665: an in_progress card nobody holds is asked about once per quiet stretch (the fix is to move it back), not
-    -- every 30 minutes; an update starts a new stretch. #4679: and again each day, so it is not forgotten
+    -- #7229: after the first ask, give the lead a full day from the latest reminder or update.
     continue when r.status = 'in_progress' and r.assignee is null
-              and r.last_ping_at >= r.last_at and r.last_ping_at > now() - interval '24 hours';
+              and r.last_ping_at is not null and greatest(r.last_ping_at, r.last_at) > now() - interval '24 hours';
     mins := floor(extract(epoch from now() - r.last_at) / 60);
     idle := (mins / 60) || 'h ' || (mins % 60) || 'm';
+    before_card := n;
     live := r.assignee is not null and exists (select 1 from cb.sessions s where s.actor = r.assignee and s.last_seen > now() - interval '10 minutes');
     if live then
       insert into cb.events (actor, project, task_id, kind, summary, data)
@@ -2790,7 +2800,9 @@ begin
               jsonb_build_object('to', o, 'nudge', true));
       n := n + 1;
     end loop;
-    update cb.task_pings p set last_ping_at = now() where p.task_id = r.id;
+    if n > before_card then
+      update cb.task_pings p set last_ping_at = now() where p.task_id = r.id;
+    end if;
   end loop;
   return n;
 end $$;
@@ -9334,6 +9346,7 @@ begin
         'quota_told', cb._quota_noted(a.actor, 'quota', s.started_at),
         'no_backup_told', cb._quota_noted(a.actor, 'no_backup', s.started_at),
         'refused_told', cb._quota_noted(a.actor, 'refused', s.started_at),
+        'refusal_menu_told', cb._quota_noted(a.actor, 'refusal_menu', s.started_at),
         'backup', (select jsonb_strip_nulls(jsonb_build_object('n', b.n, 'agent', b.agent, 'model', b.model, 'effort', b.effort))
                      from cb.seat_backups b where b.project = p and b.actor = a.actor),
         -- a down_again since the name last bound: no automatic restore until it binds again (no crash loop)
@@ -9415,8 +9428,8 @@ begin
   note := nullif(left(trim(note), 200), '');
   hit := cb._sensitive(note);
   if hit is not null then raise exception 'the note looks like %; the board keeps no such text', hit; end if;
-  if what is null or what not in ('start', 'close', 'restore', 'blocked', 'failed', 'runner', 'down_again', 'restart', 'quota', 'switch', 'no_backup', 'refused') then
-    raise exception 'what must be one of start, close, restore, blocked, failed, runner, down_again, restart, quota, switch, no_backup, refused';
+  if what is null or what not in ('start', 'close', 'restore', 'blocked', 'failed', 'runner', 'down_again', 'restart', 'quota', 'switch', 'no_backup', 'refused', 'refusal_menu', 'menu_cleared') then
+    raise exception 'what must be one of start, close, restore, blocked, failed, runner, down_again, restart, quota, switch, no_backup, refused, refusal_menu, menu_cleared';
   end if;
   if retry_s is not null and (what <> 'quota' or retry_s < 1 or retry_s > 7 * 86400) then
     raise exception 'retry_s is for a quota note only: 1 to 604800 seconds (the reset the CLI printed), or none';
