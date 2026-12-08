@@ -11531,17 +11531,99 @@ function psLaunch(text, at) {
 // when its program is a shell, gh, git or az, or is not known. Only launches outside quotes: text naming one is no launch. Quotes
 // are paired the bash way and the PowerShell way, and a launch either leaves bare counts ("x\"; saps ... is one in PowerShell).
 // A double-quoted PowerShell string holding $( is code there, so it is not blanked
-const PS_LAUNCH_RISKY = /^(?:cmd|powershell|pwsh|bash|sh|wsl|gh|git|az)$/;
-const PS_LAUNCH_UNREAD = 'a Start-Process (saps, start) of a shell, gh, git or az, or of a program the guard cannot read, whose words it cannot read (a variable, a parameter it does not know): write the command out, or give the launch its program and quoted arguments';
+// one list for every launch rule (Start-Process, the .NET start, other launchers): add a launcher's programs here
+export const LAUNCH_RISKY_PROGRAMS = Object.freeze(['cmd', 'powershell', 'pwsh', 'bash', 'sh', 'wsl', 'gh', 'git', 'az']);
+const PS_LAUNCH_RISKY = new Set(LAUNCH_RISKY_PROGRAMS);
+const PS_LAUNCH_UNREAD = 'a Start-Process (saps, start) or [Diagnostics.Process]::Start of a shell, gh, git or az, or of a program the guard cannot read, whose words it cannot read (a variable, a parameter it does not know): write the command out, or give the launch its program and quoted arguments';
 const psLaunchRisky = (file) => {
   const base = String(file ?? '').split(/[\\/]/).at(-1).toLowerCase().replace(/\.(?:exe|cmd|bat|com)$/, '');
-  return !base || /[$\x60(]/.test(base) || PS_LAUNCH_RISKY.test(base);
+  return !base || /[$\x60(]/.test(base) || PS_LAUNCH_RISKY.has(base);
 };
 const PS_QUOTED_AT = /'(?:[^']|'')*'|"(?:[^"\x60]|\x60[\s\S]|"")*"/y;
 const PS_DQ_BODY = /(?:[^"\x60]|\x60[\s\S]|"")*/y;
 const psBlankKeep = (t) => replaceQuoted(t, (s) => (s[0] === '"' && s.includes('$(') ? s : s[0] + ' '.repeat(Math.max(0, s.length - 2)) + s[s.length - 1]), PS_QUOTED_AT, PS_DQ_BODY);
 function psLaunchUnread(text) {
-  return PS_LAUNCHER.test(text) && (launchUnreadIn(text, blankKeep(text)) || launchUnreadIn(text, psBlankKeep(text)));
+  const launch = PS_LAUNCHER.test(text), dotnet = PS_DOTNET_HEAD.test(text);
+  if (!launch && !dotnet) return false;
+  return [blankKeep(text), psBlankKeep(text)].some((bare) => (launch && launchUnreadIn(text, bare)) || (dotnet && dotnetUnreadIn(text, bare)));
+}
+// #7173: [Diagnostics.Process]::Start(program, arguments) starts the program with that argument string, as Start-Process does:
+// [Diagnostics.Process]::Start('cmd', '/c gh pr merge 5') runs cmd /c gh pr merge 5. psDotnetStarted spells a call of one or two
+// plain strings as that program typed with those words, as a statement of its own; dotnetUnreadIn refuses any other call (a
+// variable, a ProcessStartInfo, a third argument) of a shell, gh, git or az, or of a program it cannot read
+const PS_DOTNET_WORD = String.raw`\[[ \t]*(?:system\.)?(?:diagnostics\.)?process[ \t]*\]::start[ \t]*\(`;
+const PS_DOTNET_HEAD = new RegExp(PS_DOTNET_WORD, 'i');
+const PS_DOTNET_AT = new RegExp(PS_DOTNET_WORD, 'gi');
+const PS_DOTNET_ARG = /[ \t]*(?:'((?:[^'\n]|'')*)'|"([^"\n\x60$]*)")[ \t]*([,)])/y;
+// the call whose arguments start at `at`: { end, text, file } (text null unless its arguments are one or two plain strings)
+function psDotnetStart(text, at) {
+  const items = [];
+  for (let i = at; ;) {
+    PS_DOTNET_ARG.lastIndex = i;
+    const m = PS_DOTNET_ARG.exec(text);
+    if (!m) return { end: i, text: null, file: items[0] ?? null };
+    items.push(m[1] !== undefined ? m[1].replaceAll("''", "'") : m[2]);
+    i = PS_DOTNET_ARG.lastIndex;
+    if (m[3] === ')') {
+      if (items.length > 2) return { end: i, text: null, file: items[0] };
+      const program = /\s/.test(items[0]) ? `"${items[0]}"` : items[0];
+      return { end: i, text: items.length === 2 ? `${program} ${items[1]}` : program, file: items[0] };
+    }
+  }
+}
+function psDotnetStarted(text) {
+  let out = '', from = 0;
+  for (const m of text.matchAll(PS_DOTNET_AT)) {
+    if (m.index < from) continue;
+    const call = psDotnetStart(text, m.index + m[0].length);
+    if (call.text === null) continue;
+    out += `${text.slice(from, m.index)}\n${call.text}\n`;
+    from = call.end;
+  }
+  return from ? out + text.slice(from) : text;
+}
+// R2 on PR 683: the same start spelled another way, ([Diagnostics.Process])::Start, $t::Start, ::Start.Invoke, or a Process object
+// started after its StartInfo is set, is not read. So where the line names the Process type (in quotes too: [type]'...Process'), a
+// Start word outside quotes that is not a call psDotnetStart read is refused, and so is ::Start on a variable or on parentheses
+const PS_PROCESS_TYPE = /diagnostics\.process|\[[ \t]*process[ \t]*\]/i;
+// start, a backtick allowed before each letter (St`art); not Start-Process, Start-Job, StartInfo, StartTime
+const PS_START_WORD = /(?<![\w-])\x60?s\x60?t\x60?a\x60?r\x60?t(?![\w-])/gi;
+const PS_START_ON_VALUE = /(?:\$[\w:]+|\))[ \t]*::[ \t]*start(?![\w-])/i;
+// R2 on 57052a6f: a member whose name is not a plain word (::"Start", ::$n, ::$('Start'), ::St`art) is named by no Start word, so
+// where the line names the Process type such a :: member is refused. And a Process object, however it was made (New-Object of
+// pieces, Activator), gets its program from StartInfo: a StartInfo outside quotes with a start (.Start, or a member not a plain
+// word) on the same line is refused. Each mark is found in the text with its quotes blanked and judged on the text as written
+const PS_ODD_MEMBER = /[ \t]*(?:["'$(\x60]|[A-Za-z_]\w*\x60)/y;
+const oddMemberAfter = (text, bare, mark) => {
+  for (const m of bare.matchAll(mark)) {
+    PS_ODD_MEMBER.lastIndex = m.index + m[0].length;
+    if (PS_ODD_MEMBER.test(text)) return true;
+  }
+  return false;
+};
+const PS_PROCESS_UNREAD = 'a .NET process start the guard cannot read (the Process type reached another way, ::Start on a variable, Start.Invoke, a member name in quotes, a variable or with a backtick, or a Process object started after its StartInfo is set): write the command out';
+function psProcessUnread(text) {
+  if (!/s\x60?t\x60?a\x60?r\x60?t|::/i.test(text)) return false;
+  return [blankKeep(text), psBlankKeep(text)].some((bare) => {
+    if (PS_START_ON_VALUE.test(bare)) return true;
+    if (/\.startinfo(?![\w-])/i.test(bare) && (/\.[ \t]*start(?![\w-])/i.test(bare) || oddMemberAfter(text, bare, /\./g))) return true;
+    if (!PS_PROCESS_TYPE.test(text) && !/startinfo/i.test(text)) return false;
+    if (oddMemberAfter(text, bare, /::/g)) return true;
+    // R2 on 57e001be: one rule, not one more spelling (psobject.Methods['Start'], GetMethod('Start')): where the line names the type
+    // or StartInfo, any start word in the text, in quotes too and with backticks in it, that is not a call the reading took
+    // a call written out whole is exempt wherever it stands: outside quotes the reading and dotnetUnreadIn judge it, in quotes it is
+    // text (Write-Output '...::Start(...)'), or a string eval or iex runs, which is judged as typed
+    const read = new Set([...text.matchAll(PS_DOTNET_AT)].map((m) => m.index + m[0].toLowerCase().lastIndexOf('start')));
+    for (const m of text.matchAll(PS_START_WORD)) if (!read.has(m.index)) return true;
+    return false;
+  });
+}
+function dotnetUnreadIn(text, bare) {
+  for (const m of bare.matchAll(PS_DOTNET_AT)) {
+    const call = psDotnetStart(text, m.index + m[0].length);
+    if (call.text === null && psLaunchRisky(call.file)) return true;
+  }
+  return false;
 }
 function launchUnreadIn(text, bare) {
   let skip = 0;
@@ -11589,6 +11671,8 @@ function readings(text, shell, smart = shell === 'powershell') {
   if (shell !== 'bash' && /[+(]/.test(text)) read.push(...read.map(psFolded).filter((r, i) => r !== read[i]));
   // #7170: and with each Start-Process (saps, start) spelled as the program it starts, typed with its argument list (psLaunched)
   if (shell !== 'bash' && PS_LAUNCHER.test(text)) read.push(...read.map(psLaunched).filter((r, i) => r !== read[i]));
+  // #7173: and with each [Diagnostics.Process]::Start of plain strings spelled as the program it starts (psDotnetStarted)
+  if (shell !== 'bash' && PS_DOTNET_HEAD.test(text)) read.push(...read.map(psDotnetStarted).filter((r, i) => r !== read[i]));
   // #6675: and with PowerShell's braced variables read out, beside, never instead: once as PowerShell pairs quotes, and once with every
   // ${...} read out wherever it stands (R2: a quote psBraced reads otherwise, a curly one or one inside $( ), must not hide a pair).
   // Only where the line may be PowerShell (smart: evaluate() under powershell or no shell named; R2: under bash they refused must-pass
@@ -12896,6 +12980,7 @@ function evaluateOne(req) {
         }
       }
       if (shell !== 'bash' && psLaunchUnread(command)) return block('input', PS_LAUNCH_UNREAD); // #7170
+      if (shell !== 'bash' && psProcessUnread(command)) return block('input', PS_PROCESS_UNREAD); // #7173
       if (readings(command, shell).some(unplacedRedirect)) return block('input', UNPLACED); // #7046: same as a script, bash does not also drop \"
       // #4852: a body the command writes to a file it runs, or pipes to a shell, is judged as the commands it is
       const wrote = writtenAndRun(command);
