@@ -1160,11 +1160,25 @@ function climbs(t) {
 const HOME_TARGET = /^(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$env:USERPROFILE|%USERPROFILE%|\/(?:home|Users)(?:\/[^\/*?\[]+)?|\/root)(?:\/(?:\.?[*?])?)?$/i;
 // the one assignment of a name to the home folder or a path below it: NAME=$HOME, NAME="${HOME}", NAME=~, NAME=$HOME/x (export, local and readonly too)
 const HOME_SET = /(?:^|[\s;&|(])(?:(?:export|local|readonly|declare|typeset)[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)=(["']?)(~|\$\{?(?:HOME|USERPROFILE)\}?)((?:\/[\w.@%+,-]*)*)\2(?=[\s;&|)]|$)/g;
+// #7378: the top-level folders of a system (a delete of /etc, /usr, /var, /home takes the machine down). Named: no "any one-level folder", since /dist, /out are build folders
+// when a variable in front of them is empty. A literal path of exactly one of them (and its glob) is refused; a variable that may be empty in front of a path that starts with one
+// ($T/etc, $T/home/x: / when T is empty) is refused unless the text sets the variable for certain (a literal fills it before, ${T:?} stops the shell when it is empty) or it is
+// a variable of the environment that is never empty (HOME, PWD, TMPDIR ...)
+const SYSTEM_TOP = /^(?:etc|home|usr|var|bin|sbin|lib|lib32|lib64|opt|root|boot|dev|proc|sys|srv|mnt|media|run|users|library|system|applications|private|volumes|windows|programdata|program files(?: \(x86\))?)$/i;
+const NEVER_EMPTY = /^\$\{?(?:HOME|USERPROFILE|PWD|OLDPWD|TMPDIR|TEMP|TMP|XDG_\w+|APPDATA|LOCALAPPDATA)\b/i;
 // why a target can reach a root: a text, or null when it cannot
 function unreadableTarget(raw, cd) {
   const t = raw.replace(/["']/g, '');
   if (t === '') return null;
   if (HOME_TARGET.test(t)) return 'the home folder';
+  if (!hasVar(t)) {
+    const top = /^\/([^\/]+)(?:\/(?:\.?[*?])?)?$/.exec(pathOf(t));
+    if (top !== null && SYSTEM_TOP.test(top[1])) return 'a top-level system folder';
+  } else if (!NEVER_EMPTY.test(t)) {
+    // (a variable that may be empty: ${T:?} is not, it stops the shell; the rest of the name is taken out, and what stands first is the path)
+    const guarded = t.replace(/\$\{\w+:?\?[^}]*\}/g, 'X'), rest = guarded.replace(VAR_ANY, '').replace(/\/+/g, '/');
+    if (/^[$%\x60]/.test(guarded) && /^\/[^\/]+/.test(rest) && SYSTEM_TOP.test(/^\/([^\/]+)/.exec(rest)[1])) return 'a variable that can be empty in front of a top-level system folder';
+  }
   if (TEMP_WORD.test(t)) return 'the temp root';
   if (VAR_BARE.test(t)) {
     if (cd === 'root') return 'a variable or substitution in a root or the temp root';
@@ -1292,7 +1306,8 @@ const FRESH_SET = /^\s*(?:(?:export|local|declare|typeset|readonly)[ \t]+(?:-\w+
 const FRESH_TARGET = /^\$(?:\{(\w+)\}|(\w+))((?:\/[\w.@%+,-]+)*)\/?$/;
 const freshTarget = (w, fresh) => {
   const m = FRESH_TARGET.exec(w);
-  return m !== null && fresh.has(m[1] ?? m[2]) && !/(?:^|\/)\.\.?(?:\/|$)/.test(m[3]);
+  // (#7378: mktemp can fail and leave the name empty: $T is then nothing to delete, but $T/etc is /etc)
+  return m !== null && fresh.has(m[1] ?? m[2]) && !/(?:^|\/)\.\.?(?:\/|$)/.test(m[3]) && !SYSTEM_TOP.test(m[3].split('/')[1] ?? '');
 };
 const DELETE_HINT = /(?<![\w.-])(?:rm|remove-item|ri|rd|rmdir|del|erase)(?![\w.-])|(?<![\w-])-delete(?![\w-])/i; // and a find's -delete (#7228)
 const WORK_MAX = 20000; // words a command may hold and still be read; past it a command with a delete verb is refused (no real command is that long)
@@ -12246,7 +12261,7 @@ const SESSION_TTY = new Set(['vim', 'vi', 'nvim', 'view', 'vimdiff', 'nano', 'pi
 const GIT_INTERACTIVE = { add: ['ipe', ['--interactive', '--patch', '--edit']], commit: ['p', ['--interactive', '--patch']], clean: ['i', ['--interactive']],
   rebase: ['i', ['--interactive']], checkout: ['p', ['--patch']], reset: ['p', ['--patch']], restore: ['p', ['--patch']], stash: ['p', ['--patch']] };
 // B1: a literal assignment earlier in the command (X=bash, export X="python -i"), read through when $X is the command word
-const VAR_SET = /(?:^|[\s;&|(])(?:(?:export|local|readonly|declare|typeset)[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)=('[^']*'|"[^"$`\\]*"|[^\s;&|()$`'"\\]*)/g;
+const VAR_SET = /(?:^|[\s;&|(])(?:(?:export|local|readonly|declare|typeset)[ \t]+(?:-[\w-]*[ \t]+)*)?([A-Za-z_]\w*)=('[^']*'|"[^"$`\\]*"|[^\s;&|()$`'"\\]*)/g;
 const VAR_WORD = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/;
 // B1: a substitution as the command word ($(echo bash), `echo bash`), past assignments and a few wrappers
 const SUBST_CMD = /^[\s{(!]*(?:(?:[A-Za-z_]\w*=\S*|exec|command|builtin|eval|sudo|env|nohup|time|then|do|else)[ \t]+)*["']?(?:\$\(|`)/;

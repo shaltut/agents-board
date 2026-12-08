@@ -1,0 +1,53 @@
+// #7378 (found reviewing #7373): a recursive delete under a variable that may be empty was allowed after cd /: cd /; rm -rf $T/etc with T never set, and T=$(mktemp -d -p
+// /nonexistent); cd /; rm -rf $T/home (mktemp fails, T is empty). Each deletes a top-level folder of the machine (/etc, /home). Also T=/home; cd /; rm -rf $T (a literal in a
+// variable) and declare -- T=/home. The guard now names the top-level system folders (etc, home, usr, var, bin, sbin, lib, opt, root, boot, dev, proc, sys, srv, mnt, media, run,
+// Users, Library, System, Applications, private, Volumes, Windows, ProgramData, Program Files): a literal path that is exactly one of them (or its glob) is refused, and so is a
+// variable that may be empty in front of a path that starts with one ($T/etc). A fresh folder from mktemp (#7373) stays allowed bare and with a plain path under it, but not with
+// a system folder's name behind it. ${T:?} stops the shell when T is empty, and the environment's own names (HOME, PWD, TMPDIR ...) are never empty. Stricter only.
+// Pure: every string is only asked of the guard, none is run.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const ROLES = ['builder', 'reviewer', 'qa', 'investigator', 'architect', 'lead'];
+const SHELLS = ['bash', undefined] as const;
+const ask = (command: string, role: string, shell: string | undefined) =>
+  (evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
+
+const REFUSED = [
+  // the card: an empty variable in front of a system folder
+  'cd /; rm -rf $T/etc', 'T=$(mktemp -d -p /nonexistent); cd /; rm -rf $T/home', 'false && T=$(mktemp -d); cd /; rm -rf $T/etc', 'if false; then T=$(mktemp -d); fi; cd /; rm -rf $T/etc',
+  'T=$(mktemp -d); unset T; cd /; rm -rf $T/etc', 'rm -rf $T/etc', 'rm -rf "$T/usr/lib"', 'rm -rf ${T}/var', 'rm -rf $X/home/x', 'S=$(pwd); rm -rf $S/etc', 'rm -rf $T/Library', 'rm -rf $T/Users/u',
+  // a literal in a variable, and the folders themselves
+  'T=/home; cd /; rm -rf $T', 'declare -- T=/home; cd /; rm -rf $T', 'T=/etc; rm -rf $T', 'T=/usr; rm -rf "$T"', 'T=/var; cd /; rm -rf ${T}', 'rm -rf /etc', 'rm -rf /usr', 'rm -rf /var', 'rm -rf /etc/', 'rm -rf /etc/*', 'rm -rf /usr/*',
+  'rm -rf /bin /usr', 'rm -rf /opt', 'rm -rf /boot', 'rm -rf /Library', 'rm -rf /System', 'rm -rf /dev',
+  // a fresh folder from mktemp with a system folder behind it
+  'T=$(mktemp -d); cd /; rm -rf $T/home', 'T=$(mktemp -d); rm -rf $T/etc/x', 'T=$(mktemp -d); cd /; rm -rf "$T"/usr',
+];
+const ALLOWED = [
+  // a fresh folder (#7373): bare, and a plain path under it
+  'T=$(mktemp -d); cd /; rm -rf $T', 'T=$(mktemp -d); cd /; rm -rf $T/x', 'T=$(mktemp -d); cd /; rm -rf "$T"/a/b', 'T=$(mktemp -d); cd /; rm -rf $T/build $T/dist',
+  // stopped by the shell when empty, never empty, or a name that is not a system folder
+  'rm -rf $HOME/etc', 'rm -rf "$PWD/usr"', 'rm -rf $TMPDIR/etc', 'rm -rf $T/build', 'rm -rf $OUT/dist', 'rm -rf "$T/x/etc"', 'cd /; rm -rf $T/x', 'rm -rf $T/etcetera',
+  // a path below a system folder, or another name
+  'rm -rf /usr/local/x', 'rm -rf /var/tmp/x', 'rm -rf /opt/x/y', 'rm -rf /etcetera', 'rm -rf /etc/x', 'rm -rf /dist', 'rm -rf /home/u/x', 'rm -rf build', 'S=/tmp/s; rm -rf "$S/etc"', 'T=/home/u/x; rm -rf $T',
+];
+
+test('#7378: a delete of a system folder, or of one behind a variable that may be empty, is refused, for every role and shell', () => {
+  const open: string[] = [];
+  for (const role of ROLES) for (const shell of SHELLS) for (const c of REFUSED) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${JSON.stringify(c)}`);
+  assert.deepEqual(open, []);
+});
+
+// (bash only: with no shell named the text is read as PowerShell too, where ${T:?} is a variable of another name: refused, as before)
+test('#7378: ${T:?} in front of a system folder stays allowed in bash: the shell stops when T is empty', () => {
+  const shut: string[] = [];
+  for (const role of ROLES) for (const c of ['rm -rf "${T:?}/etc"', 'rm -rf "${T:?needs T}/home"', 'rm -rf ${T:?}/usr/lib']) if (!ask(c, role, 'bash')) shut.push(`${role}: ${JSON.stringify(c)}`);
+  assert.deepEqual(shut, []);
+});
+
+test('#7378: a fresh mktemp folder, a variable that cannot be empty, and paths below a system folder stay allowed, for every role and shell', () => {
+  const shut: string[] = [];
+  for (const role of ROLES) for (const shell of SHELLS) for (const c of ALLOWED) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${JSON.stringify(c)}`);
+  assert.deepEqual(shut, []);
+});
