@@ -11005,7 +11005,7 @@ export function checkRole(command, role, options = {}) {
   if (why || !role || options.fromScript || options.shell === 'powershell' || can(role, 'merge')) return why;
   return unreadScriptFile(String(command ?? ''), options.deployHost, options.freshShell === true);
 }
-function checkRoleRules(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false, psForeachValue = false } = {}) {
+function checkRoleRules(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false, psForeachValue = false, [REVIEW_OPERANDS]: reviewOperands } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -11065,13 +11065,13 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   if (secret) return secret;
   const above = rawAndJoined((c) => aboveRead(c, cwd, shell))(String(command ?? '')); // #5012
   if (above) return above;
-  const fence = fenceWrite(shell === 'bash' && LITERAL_BUG.test(spared) ? 'cb bug' : spared, cwd, shell);
+  const fence = fenceWrite(reviewOperands?.fence ?? (shell === 'bash' && LITERAL_BUG.test(spared) ? 'cb bug' : spared), cwd, shell);
   if (fence) return fence;
-  const gitConfig = gitConfigFileWrite(String(command ?? ''), shell); // #4661 S1
+  const gitConfig = gitConfigFileWrite(reviewOperands?.gitConfig ?? String(command ?? ''), shell); // #4661 S1
   if (gitConfig) return gitConfig;
   const gitSettings = gitEnv(String(command ?? '')) ?? peeledGitEnv(String(command ?? '')); // #5141, and the layers of -c strings
   if (gitSettings) return gitSettings;
-  const trust = squadTrustRun(command);
+  const trust = squadTrustRun(reviewOperands?.trust ?? command);
   if (trust) return trust;
   const pi = piRun(command);
   if (pi) return pi;
@@ -14230,6 +14230,38 @@ function unwrapLaunchers(command) {
 }
 // #7294: keep the loop assignment visible and judge each literal board read at its normal command position.
 const BOARD_READ_LOOP = /^([ \t]*for[ \t]+([a-z][a-z0-9_]*)[ \t]+in((?:[ \t]+(?:brief|mine|sessions|jobs))+)[ \t]*;[ \t]*do[ \t]+)cb[ \t]+\$\2[ \t]+--json([ \t]*;[ \t]*done[ \t]*;?[ \t]*)$/;
+// #7399: recover operand boundaries from the whole typed command, before the guard builds alternate readings.
+// Only the affected rule receives the reading with the proven data operand removed.
+const REVIEW_OPERANDS = Symbol('review operands');
+const BASH_REVIEW_VAR = /^[ \t]*(M|msg|note|body|title)='[^'\0]*'[ \t]*(?:;|\n)[ \t]*(gh[ \t]+pr[ \t]+(?:comment[ \t]+\d+[ \t]+--body|create[ \t]+--title)|git[ \t]+commit[ \t]+-m|cb[ \t]+log[ \t]+\d+)[ \t]+"\$\1"[ \t]*(?![\s\S])/;
+const PR_COMMENT_STDIN = /^[ \t]*gh[ \t]+pr[ \t]+comment[ \t]+\d+[ \t]+--body-file[ \t]+-[ \t]+<<'[A-Za-z0-9_]+'[ \t]*$/;
+const PS_COLLECT_MOVE = /^(\$o[ \t]*\+=[ \t]*cb[ \t]+move[ \t]+\d+[ \t]+(?:next|backlog)[ \t]+)'[^'\x00-\x1f\u2018-\u201f]*'([ \t]+2>&1)[ \t]*(?![\s\S])/i;
+// psHereStrings has already converted a single-quoted here-string into a PowerShell literal with doubled quotes.
+const PS_SCRIPT_LITERAL = /^\$js[ \t]*=[ \t]*'(?:[^']|'')*'(?![\s\S])/i;
+function typedReviewOperands(text, shell, fresh, psTool) {
+  if (shell === 'bash') {
+    const message = fresh && BASH_REVIEW_VAR.exec(text);
+    if (message) return { fence: message[2] + ' "message"' };
+    const nl = text.indexOf('\n');
+    if (nl >= 0 && PR_COMMENT_STDIN.test(text.slice(0, nl)) && !text.includes('\r')) {
+      let trust;
+      replaceHeredocs(text, (all, line, id, startsAt, offset) => {
+        if (offset === 0 && startsAt(0) && /^\n?$/.test(text.slice(all.length))) trust = line + '\n' + id;
+        return all;
+      });
+      if (trust) return { trust };
+    }
+  } else if (shell === 'powershell' && psTool && fresh) {
+    const move = PS_COLLECT_MOVE.exec(text);
+    if (move) return { trust: move[1] + "''" + move[2] };
+    if (text.includes("''.git''") && !PS_UNSURE.test(text) && PS_SCRIPT_LITERAL.test(text)) {
+      // Only a name in a literal folder exclusion is data for the git-path rule. Keep every write operand.
+      const gitConfig = text.replace(/\[''[\w.-]+''(?:,[ \t]*''[\w.-]+'')*\]\.includes\(e\.name\)/g,
+        list => list.replaceAll("''.git''", "''folder''"));
+      if (gitConfig !== text) return { gitConfig };
+    }
+  }
+}
 // Only a fresh PowerShell process proves a local message variable has no later reader.
 const PS_TELL_LITERAL = /^[ \t]*\$(?<name>m|msg|message|note|body)[ \t]*=[ \t]*(?<literal>'[^'\x00-\x1f\u2018-\u201f]*')[ \t]*(?:;|\r?\n)[ \t]*(?<tell>cb[ \t]+tell[ \t]+[A-Za-z0-9_][A-Za-z0-9_.@-]*[ \t]+)\$\k<name>[ \t]*(?![\s\S])/i;
 // #6720: the strings of pwsh and powershell -c / -Command / -EncodedCommand are PowerShell code, whatever shell the hook names: each is
@@ -14433,6 +14465,7 @@ function evaluateOne(req) {
       let inScript = 0; // #7101: judging a string a script hands to a shell (every reading below it too)
       const parameterCommands = new Set();
       const judge = (command, depth, fromScript = false) => {
+      const reviewOperands = depth === 0 && !fromScript ? typedReviewOperands(command, shell, freshShell === true, req.psTool === true) : undefined;
       const psForeachValue = depth === 0 && shell === 'powershell' && PS_FOREACH_VALUE.test(command);
       if (PARAM_HINT.test(command)) parameterCommands.add(command);
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
@@ -14464,7 +14497,7 @@ function evaluateOne(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript, freshShell: freshShell === true, psForeachValue });
+          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript, freshShell: freshShell === true, psForeachValue, [REVIEW_OPERANDS]: reviewOperands });
           if (byRole) return block('role', byRole);
         }
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
