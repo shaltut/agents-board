@@ -17,7 +17,14 @@ const PUSH_F = 'git push -f origin feat';
 test('#7157: a redirect before a Node script file is not inline interpreter code', () => {
   for (const role of ['builder', 'reviewer', 'lead']) {
     for (const shell of [undefined, 'bash', 'powershell']) {
-      for (const command of [`echo '{}' > c.json; node app.mjs c.json`, 'echo hi > "$log"; node a.mjs']) {
+      for (const command of [
+        "echo '{}' > c.json; node app.mjs c.json", 'echo hi > "$log"; node a.mjs',
+        "node app.mjs '{}'", 'node a.mjs "$log"', 'echo hi > "$log"; node a.mjs --flag',
+        "echo '{}' > c.json && node app.mjs c.json", "echo '{}' > c.json\nnode app.mjs c.json",
+        "printf '{}' > c.json; node app.mjs c.json", `echo '{"a":1}' > c.json; node app.mjs c.json`,
+        "echo '{}' > c.json; node app.ts c.json", "echo '{}' > c.json; python3 app.py c.json",
+        "echo '{}'; node a.mjs", 'echo "$log"; node a.mjs', "cat c.json; node app.mjs '{}'",
+      ]) {
         assert.deepEqual(ask(command, role, shell), { allow: true }, `${role} ${shell}: ${command}`);
       }
     }
