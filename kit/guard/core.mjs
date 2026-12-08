@@ -4740,6 +4740,10 @@ function envChangesSeat(seg) {
   for (let i = 0; i < w.length; i++) {
     // #5116: a backtick glued before it opens a substitution (x=`env -i claude`)
     if (!/^(?:\S*[\\/\x60])?env(?:\.exe)?$/i.test(w[i])) continue;
+    // #7100: after grep (and only its flags, with at most x=1 words before it) env is the pattern and what follows are file names: nothing runs
+    let g = i - 1;
+    while (g >= 0 && w[g].startsWith('-')) g--;
+    if (g >= 0 && g < i && /^(?:\S*[\\/])?[ef]?grep(?:\.exe)?$/i.test(w[g]) && w.slice(0, g).every((x) => /^[A-Za-z_]\w*=/.test(x))) continue;
     let splits = 0;
     for (let j = i + 1; j < w.length; j++) {
       const x = w[j];
