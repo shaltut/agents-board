@@ -7744,33 +7744,55 @@ const TARGET_VAR = /\$\{?([A-Za-z_]\w*)/g;
 const FILL_VAR = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
 // #7159: a bash nameref (declare -n r=p, typeset -n, local -n, also declare -n r; r=p) makes $r stand for $p. The first assignment to r
 // binds it to the variable p names; a later one sets p. So $r fills with p's literal (a chain too, a few links), is unsafe where p is, and
-// is bound where p is (boundVars). The declaration is found by its -n flag among the flags, whatever else it bundles (-nr, -g -n).
-const NAMEREF_DECL = /(?:^|[\s;&|({])(?:declare|typeset|local)[ \t]+((?:-[A-Za-z]+[ \t]+)+)((?:[A-Za-z_]\w*(?:=[^\s;&|()]*)?[ \t]*)+)/g;
-function namerefNames(text) {
-  const names = new Set();
-  if (!/(?:declare|typeset|local)[ \t]+-/.test(text)) return names;
+// is bound where p is (boundVars). The declaration is found by its -n flag among the flags, whatever else it bundles (-nr, -g -n, --), and its
+// items are read as the shell reads them (quotes dropped: declare -n "r=p"). A declaration this cannot read (an item that is no name, or a value
+// that is no name), and a chain that is still a nameref after 8 links, leave the name unsafe: a write through it is refused where a fenced path
+// is named (PR 690 review, R2).
+const NAMEREF_DECL = /(?:^|[\s;&|({])(?:declare|typeset|local)[ \t]+((?:--?[A-Za-z]*[ \t]+)+)([^;&|()\n]*)/g;
+const NAMEREF_ITEM = /"[^"]*"|'[^']*'|\S+/g;
+function namerefDecls(text) {
+  const decls = [];
+  if (!/(?:declare|typeset|local)[ \t]+-/.test(text)) return decls;
   for (const m of text.matchAll(NAMEREF_DECL)) {
-    if (!/-[A-Za-z]*n/.test(m[1])) continue;
-    for (const item of m[2].split(/[ \t]+/)) if (item) names.add(item.split('=')[0]);
+    if (!/(?:^|\s)-[A-Za-z]*n/.test(m[1])) continue;
+    const items = [];
+    for (const raw of m[2].match(NAMEREF_ITEM) ?? []) {
+      const item = raw.replace(/^(["'])(.*)\1$/s, '$2');
+      const eq = item.indexOf('=');
+      items.push({ name: eq < 0 ? item : item.slice(0, eq), value: eq < 0 ? null : item.slice(eq + 1) });
+    }
+    decls.push({ from: m.index, to: m.index + m[0].length, items });
   }
-  return names;
+  return decls;
 }
+const LAST_LINK = 8;
 function literalAssignments(text) {
   const vars = new Map(), unsafe = new Set(), refs = new Map();
-  const nameref = namerefNames(text);
-  const last = (name) => { for (let k = 0; k < 4 && refs.has(name); k++) name = refs.get(name); return name; };
+  const decls = namerefDecls(text), nameref = new Set();
+  for (const d of decls) {
+    for (const { name, value } of d.items) {
+      if (!/^[A-Za-z_]\w*$/.test(name)) { const id = /^[A-Za-z_]\w*/.exec(name)?.[0]; if (id) { nameref.add(id); unsafe.add(id); } continue; }
+      nameref.add(name);
+      // bound by the declaration: the value names a variable
+      if (value !== null) { if (/^[A-Za-z_]\w*$/.test(value)) refs.set(name, value); else unsafe.add(name); }
+    }
+  }
+  const inDecl = (at) => decls.some((d) => at >= d.from && at < d.to);
+  const last = (name) => { for (let k = 0; k < LAST_LINK && refs.has(name); k++) name = refs.get(name); return refs.has(name) ? null : name; };
   VAR_SET.lastIndex = 0;
   for (const m of text.matchAll(VAR_SET)) {
     // a value cut short by a $ or a quote (f=$d/x) is not a literal: it is read once $d is filled in, on the next pass
     if (!/^(?:[\s;&|)]|$)/.test(text.slice(m.index + m[0].length, m.index + m[0].length + 1))) continue;
     const value = m[2].replace(/^(['"])([^]*)\1$/, '$2');
     if (nameref.has(m[1])) {
+      if (inDecl(m.index)) continue; // the declaration's own binding, taken above
       if (!refs.has(m[1])) {
         // binding: the value names a variable
-        if (/^[A-Za-z_]\w*$/.test(value)) refs.set(m[1], value); else { vars.delete(m[1]); unsafe.add(m[1]); }
+        if (/^[A-Za-z_]\w*$/.test(value)) { refs.set(m[1], value); unsafe.delete(m[1]); } else { vars.delete(m[1]); unsafe.add(m[1]); }
       } else {
         // assigning through the nameref sets the variable it names
         const target = last(m[1]);
+        if (target === null) { unsafe.add(m[1]); continue; }
         if (/[$`]/.test(value)) { vars.delete(target); unsafe.add(target); } else { unsafe.delete(target); vars.set(target, value); }
       }
       continue;
@@ -7780,7 +7802,8 @@ function literalAssignments(text) {
   }
   for (const r of refs.keys()) {
     const target = last(r);
-    if (vars.has(target)) vars.set(r, vars.get(target));
+    if (target === null) unsafe.add(r);
+    else if (vars.has(target)) vars.set(r, vars.get(target));
     else if (unsafe.has(target)) unsafe.add(r);
   }
   return { vars, unsafe, refs };

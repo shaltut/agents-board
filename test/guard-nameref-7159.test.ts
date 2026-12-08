@@ -21,6 +21,10 @@ test('#7159: a write through a nameref reaches the fenced file the variable it n
       `declare -n r=p; p=${f}; tee $r < k`, `declare -n r=p; p=${f}; cp k $r`, `declare -n r=p; p=${f}; sed -i s/a/b/ $r`, `p=${f}; declare -n r=p; echo x > $r`,
       `f() { local -n r=p; p=${f}; echo x > $r; }; f`, `declare -n r; r=p; p=${f}; echo x > $r`, `declare -n a=b; declare -n b=p; p=${f}; echo x > $a`,
       `declare -nr r=p; p=${f}; echo x > $r`, `declare -g -n r=p; p=${f}; echo x > $r`, `declare -n r=p q=z; p=${f}; echo x > $r`,
+      // R2 at ff89dadb: a declaration spelled with --, a quoted item, the target set in the same declaration, a chain of 6 and of 10 links
+      `declare -n -- r=p; p=${f}; echo x > $r`, `declare -n "r=p"; p=${f}; echo x > $r`, `declare -n 'r=p'; p=${f}; echo x > $r`, `declare -n r=p p=${f}; echo x > $r`,
+      `declare -n a=b b=c c=d d=e e=f f=p; p=${f}; echo x > $a`, `declare -n a=b b=c c=d d=e e=f f=g g=h h=i i=j j=p; p=${f}; echo x > $a`,
+      `declare -n "r" ; r=p; p=${f}; echo x > $r`, `declare -n r='p'; p=${f}; echo x > $r`,
       // assigning through the nameref sets what it names
       `declare -n r=p; r=${f}; echo x > $p`, `declare -n r=p; r=${f}; echo x > $r`,
     ]);
