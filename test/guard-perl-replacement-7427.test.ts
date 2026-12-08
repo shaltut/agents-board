@@ -11,6 +11,7 @@ for (const freshShell of [false, true]) {
       "perl -pi -e 's/old/fixture_callback()/e' sample.txt",
       "perl -pi -e 's#old#fixture_callback()#ge' sample.txt",
       "perl -pi -e 's/old/${\\ fixture_callback()}/' sample.txt",
+      "perl -pi -e 's/old/${ fixture_callback() }/' sample.txt",
     ]) assert.equal(allows(command), false, command);
   });
 
