@@ -88,6 +88,55 @@ test('#7198: a file written another way (cp, mv, ln, cat > g, >|, &>>, a decoder
   assert.deepEqual(open, []);
 });
 
+// R2's FAIL on b72a0377: the run target is computed (a variable, a glob, a loop), or the file is written by a command with an output option
+test('#7198: a computed run target after a write, or a name an earlier statement mentions, is refused', () => {
+  const heredoc = `cat > /tmp/f <<'E'\n${MERGE}\nE`;
+  const rows = [
+    `${heredoc}\nn=/tmp/f; sh ${D}n`,
+    `${heredoc}\nsh /tmp/*`,
+    `${heredoc}\nsh /tmp/?`,
+    `${heredoc}\nfor x in /tmp/f; do sh ${D}x; done`,
+    `${heredoc}\nsh "${D}(echo /tmp/f)"`,
+    `${heredoc}\ncd /tmp; sh ./f*`,
+    `echo '${MERGE}' > /tmp/f; n=/tmp/f; bash ${D}{n}`,
+    `echo '${MERGE}' > /tmp/f; source ${D}n`,
+    `echo '${MERGE}' > /tmp/f; ${D}n`,
+    `sort /tmp/f -o /tmp/g; sh /tmp/g`,
+    `sort /tmp/f --output=/tmp/g; sh /tmp/g`,
+    `x=/tmp/g; sort /tmp/f -o ${D}x; sh /tmp/g`, // a file written under a name the shell fills in
+    `echo '${MERGE}' > "${D}HOME/f"; sh /home/u/f`,
+    `python3 -c "open('g','w').write('${MERGE}')"; sh g`, // an earlier statement that can write it mentions the name
+    `awk 'BEGIN{print "${MERGE}" > "g"}'; sh g`,
+    `tr a b < /tmp/f > /tmp/g; bash /tmp/g`,
+    `cp /tmp/a /tmp/b; sh ${D}x`,
+    `python3 gen.py out.sh; sh out.sh`, // a script's arguments may be files it writes
+    `bash make.sh /tmp/g; sh /tmp/g`,
+    `printf '%s' '${MERGE}' | base64 > /tmp/g; sh /tmp/g`,
+  ];
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of rows) { const v = run(c, role); if (v.allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 80)}`); }
+  assert.deepEqual(open, []);
+});
+
+test('#7198: running files nothing in the command writes or mentions stays allowed', () => {
+  const rows = [
+    `chmod +x build.sh && ./build.sh`,
+    `sh a.sh; sh a.sh`,
+    `cat g.sh; sh g.sh`,
+    `grep x g.sh; bash g.sh`,
+    `git pull; sh build.sh`,
+    `cp /tmp/a /tmp/b; bash -c 'echo hi'`,
+    `cp /tmp/a /tmp/b; sh other.sh`,
+    `echo done > /tmp/log; sh deploy.sh`,
+    `ls > /tmp/list.txt; node run.js`,
+    `make > /tmp/out.log 2>&1; bash scripts/check.sh`,
+    `echo hi > /tmp/f; n=/tmp/f; cat ${D}n`, // a computed word, but no shell runs it
+  ];
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of rows) { const v = run(c, role); if (!v.allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 80)} -> ${v.reason?.slice(0, 60)}`); }
+  assert.deepEqual(open, []);
+});
+
 test('#7198: the same writers with nothing running the file stay allowed', () => {
   const rows = [
     `cp /tmp/a.md /tmp/g.md; ls /tmp/g.md`,
