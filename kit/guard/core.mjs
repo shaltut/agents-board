@@ -9833,11 +9833,11 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   }
   if (renamed) return renamed;
   if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
-  return leadOnlyRules(command, role, shell);
+  return leadOnlyRules(command, role, shell, psForeachValue);
 }
 // The gh and az rules of a role that may not merge: only the lead merges, and a read-only seat changes nothing on GitHub.
 // #7149: checkRole holds a typed command to them, and the text of each script it reads before a run too
-function leadOnlyRules(command, role, shell) {
+function leadOnlyRules(command, role, shell, psForeachValue = false) {
   if (can(role, 'merge')) return null;
   const green = mergeGreenRun(command, psForeachValue); // #6681
   if (green) return green;
