@@ -43,7 +43,21 @@ for (const [label, prose] of [
 for (const role of ['lead', 'builder']) {
   const rows = [
     ['collecting board output', "$o += cb move 1 next 'Lead: the outage makes cb job log fail for every job.' 2>&1"],
+    ['collecting the first output line', "$o += cb move 1 next 'Lead: the outage makes cb job log fail for every job.' 2>&1 | Select-Object -First 1"],
+    ['assigning the first output line', "$o = cb move 1 next 'Lead: the outage makes cb job log fail.' | Select-Object -First 1"],
     ['folder exclusion and separate output in a literal here-string', "$js = @'\nif (['node_modules','dist','.git'].includes(e.name)) continue;\nfs.writeFileSync(OUT + '/x.json', JSON.stringify(res));\n'@"],
+    ['folder set in literal script text', "$js = @'\nconst skip=new Set(['node_modules','.git','dist']);\nfs.writeFileSync(out,JSON.stringify([...idx]));\n'@;"],
+    ['saving a directory-filtering script through WriteAllText', `$js = @'
+if(e.isDirectory()){if(['node_modules','dist','.git'].includes(e.name))continue;}
+fs.writeFileSync(OUT+'/x.json',JSON.stringify(res));
+'@
+[IO.File]::WriteAllText("a.js",$js); node a.js`],
+    ['saving a folder-list script through Set-Content', `$js = @'
+const d=['node_modules','dist','.git'];
+fs.writeFileSync(OUT+'/x.json',JSON.stringify(res));
+'@
+Set-Content a.js $js
+node a.js`],
     ['remote settings read', String.raw`ssh h 'zsh -lc "export PATH=\$HOME/.local/bin:\$PATH; grep -c NAME ~/.claude/settings.json"' 2>&1`],
     ['remote redirect to a list file', `ssh h 'bash -lc "cd ~/x && grep a/ list.txt > l3.txt; node a.mjs ~/.claude-board/guard/core.mjs < l3.txt"'`],
   ];
