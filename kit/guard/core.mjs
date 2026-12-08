@@ -273,7 +273,7 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
     // no match from here: a later ^ on this line (after \r) only reaches some of the same <<, so none matches either
     if (!found) { s = nl + 1; continue; }
     out += text.slice(pos, s);
-    const kept = fn(text.slice(s, found.end), line, found.id, (o) => bash.starts[s + o] === 1);
+    const kept = fn(text.slice(s, found.end), line, found.id, (o) => bash.starts[s + o] === 1, found.at - s); // the last: the header's offset in the line
     const base = out.length - s;
     docs.push({ at: base + found.at, header: found.header, nl: base + nl, end: out.length + kept.length, lost: bash.unsure });
     out += kept;
@@ -9976,12 +9976,20 @@ const GLUE_CODE_FLAG = /(?:^|\s)(?:-[A-Za-z]*c|-command|--command|eval|-exec|-ex
 // A PowerShell command (ps) has no backslash escape, and its backtick escapes the next character instead of starting a
 // substitution. No here-document body is masked: the guard reads every body as code (a body with reveal-shaped text is refused even
 // when it only writes a file: the accepted false block, #5132 round ten)
-function maskLiteral(text, ps = false) {
+function maskLiteral(text, ps = false, ansi = false) {
   if (!/['\\`]/.test(text)) return text;
   const out = text.split(''), stack = ['c'];
   for (let i = 0; i < text.length; i++) {
     if (out[i] === GLUE_MASK) continue;
     const c = text[i], top = stack[stack.length - 1];
+    if (top === 'a') { // ansi: bash's $'...', where a backslash escapes the next character, a quote too
+      if (c === "'") stack.pop();
+      else {
+        out[i] = GLUE_MASK;
+        if (c === '\\' && i + 1 < text.length) out[++i] = GLUE_MASK;
+      }
+      continue;
+    }
     if (top === 's' || top === 'k') {
       if (c === "'") stack.pop();
       else if (top === 's') out[i] = GLUE_MASK;
@@ -10001,7 +10009,7 @@ function maskLiteral(text, ps = false) {
       } else if (c === '`') stack.push('`');
       continue;
     }
-    if (c === "'") stack.push(GLUE_CODE_FLAG.test(text.slice(Math.max(0, i - 24), i)) ? 'k' : 's');
+    if (c === "'") stack.push(ansi && text[i - 1] === '$' ? 'a' : GLUE_CODE_FLAG.test(text.slice(Math.max(0, i - 24), i)) ? 'k' : 's');
     else if (c === '"') stack.push('d');
     else if (c === '(') stack.push('(');
     else if (c === ')' && top === '(') stack.pop();
@@ -10034,6 +10042,125 @@ const PARAM_MARK = '\x07';
 const PARAM_NAMES = new Set(['parameter-built']);
 const PARAM_NEIGHBOR = /[\w.$`-]/;
 const METHOD_AFTER = /\.(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\(/y;
+// #7192, the lead's ruling: a program word built with a command substitution (bas"$(echo h)", $(echo bash), `echo git`) names a
+// program the guard cannot know without running the substitution, so it is refused for a role without merge rights, whatever the
+// program is handed. The one form allowed is $(command -v X) or $(which X) with X a literal word: it is read as X and judged so.
+// The name is the program word's last path part ("$(git rev-parse --show-toplevel)/scripts/x.sh" names x.sh). Each substitution's
+// body is checked too, a few levels down; one nested deeper is refused
+const SUB_BUILT = 'a program name built with a command substitution: the guard cannot know the program without running it. Write the name out, or use $(command -v NAME) or $(which NAME) with the name written out';
+const SUB_WHICH = /\$\([ \t]*(?:command[ \t]+-v|which)[ \t]+([\w.+-]+)[ \t]*\)|\x60[ \t]*(?:command[ \t]+-v|which)[ \t]+([\w.+-]+)[ \t]*\x60/g;
+const SUB_DEPTH = 6;
+// No line of a heredoc's body is a command of the line it is on. A body with a quoted delimiter (<<'EOF', <<"EOF", <<\EOF) is
+// text bash expands nothing in, so it is blanked for this scan, lengths kept: what a shell is fed (bash <<'EOF') is judged as
+// that shell's input on its own. The heredocs are main's parser's (replaceHeredocs places only quoted delimiters, and knows
+// quotes, comments and escapes); a body with an unquoted delimiter is never blanked, as bash runs its substitutions. Two vetoes
+// can only refuse more: a header line that pipes on to anything but a reader (cat <<'EOF' | bash), or one holding $((
+const SUB_HEREDOC_READER = /^[ \t]*(?:[A-Za-z_]\w*=\S*[ \t]+)*(?:cat|tee|python[\d.]*|node|deno|bun|ruby|perl|psql|sqlite3|mysql|jq|gh|git|cb|printf|echo)(?![\w.-])/;
+const SUB_READER_AT = new RegExp(SUB_HEREDOC_READER.source.slice(1), 'y'); // the same, at a position
+const pipedToReaders = (line) => !line.includes('$((') && [...line.matchAll(/(?<!\|)\|(?!\|)&?/g)].every((m) => {
+  SUB_READER_AT.lastIndex = m.index + m[0].length;
+  return SUB_READER_AT.test(line);
+});
+// and the heredoc's own command, found with main's map of where commands start (isStart: quotes and separators read as bash
+// reads them), must be a reader: bash <<'EOF', bash -c '..; cat' <<'EOF' and python3 x && bash <<'EOF' keep their bodies
+// at: the header's own offset, as main's parser placed it (a later '<<EOF' in quotes on the line is no header)
+function readerHeredoc(line, at, isStart) {
+  let k = at - 1;
+  while (k >= 0 && !isStart(k)) k--;
+  if (k < 0) return false;
+  SUB_READER_AT.lastIndex = k;
+  return SUB_READER_AT.test(line);
+}
+const heredocBodiesBlanked = (text) => (text.includes('<<') ? replaceHeredocs(text, (all, line, id, isStart, at) =>
+  (all.startsWith(line) && all.endsWith(id) && pipedToReaders(line) && readerHeredoc(line, at, isStart)
+    ? line + all.slice(line.length, all.length - id.length).replace(/[^\n]/g, ' ') + id : all)) : text);
+// a redirect may stand before the program (2>/dev/null $(x) -c ..., > out $(x)): it and its separate target are skipped too
+const SUB_REDIRECT = /^(?:\d*|&)[<>]/;
+const beforeBuilt = (x, k, w) => beforeProgram(x, k, w) || SUB_REDIRECT.test(x) || (k > 0 && /^(?:\d*|&)[<>]+[&|]?$/.test(w[k - 1]));
+function substitutionBuildsCommand(source, depth = 0) {
+  const text = heredocBodiesBlanked(source.replace(SUB_WHICH, (_, a, b) => a ?? b));
+  if (!text.includes('$(') && !text.includes('\x60')) return false;
+  if (depth >= SUB_DEPTH) return true;
+  const data = dataBodyBlanked(text);
+  // an ANSI-C string ($'it\'s') is read both ways, plain quotes and bash's, and either reading that finds a built program counts
+  if (builtWith(text, maskLiteral(data), depth) || (text.includes("$'") && builtWith(text, maskLiteral(data, false, true), depth))) return true;
+  // a quote in an unquoted heredoc body is a character (it's): read once more with those blanked, so none opens a string
+  // past the end line and hides what runs after it
+  const plain = unquotedBodyQuotesBlanked(text);
+  return plain !== null && builtWith(plain, maskLiteral(dataBodyBlanked(plain)), depth);
+}
+// The bodies of heredocs with an unquoted delimiter (cat <<EOF), found line by line, with their quote characters blanked,
+// lengths kept; null when there is none. Only an extra reading: a line taken wrongly for a body can only refuse more
+const SUB_OPEN_HEREDOC = /(?<!<)<<(-?)[ \t]*([A-Za-z_]\w*)(?![\w'"])/g;
+function unquotedBodyQuotesBlanked(text) {
+  if (!text.includes('<<')) return null;
+  const lines = text.split('\n'), open = [];
+  let changed = false;
+  for (let k = 0; k < lines.length; k++) {
+    if (open.length > 0) {
+      const [dash, id] = open[0];
+      if ((dash ? lines[k].replace(/^\t+/, '') : lines[k]).replace(/\r$/, '') === id) open.shift();
+      else if (/['"]/.test(lines[k])) [lines[k], changed] = [lines[k].replace(/['"]/g, ' '), true];
+      continue;
+    }
+    for (const m of lines[k].matchAll(SUB_OPEN_HEREDOC)) open.push([m[1], m[2]]);
+  }
+  return changed ? lines.join('\n') : null;
+}
+function builtWith(text, read, depth, cut = -1) {
+  // a ) inside a backtick span closes no $( ) ("$(echo `echo )`; date)"): the spans are blanked for the pairing, lengths kept
+  const { closeParen, closeBrace } = substitutionEnds(read.replace(/\x60[^\x60]*\x60/g, (m) => '\x60' + ' '.repeat(m.length - 2) + '\x60'));
+  let marked = '', from = 0, unsure = -1;
+  const bodies = [];
+  for (let i = 0; i < read.length;) {
+    let end = -1, body = 0;
+    // cut: the substitution whose closer is unsure runs to the end of the text, one word, in this reading; its double quotes
+    // are kept, so a "$( )" still closes (an odd count leaves a quote open, which refuses)
+    if (i === cut) {
+      marked += text.slice(from, i) + PARAM_MARK + text.slice(i).replace(/[^"]/g, '');
+      from = i = read.length;
+      break;
+    }
+    // a ${ } is one word to the scan: a plain one is left out (v), one holding a substitution counts as one (${x:-$(...)})
+    if (read[i] === '$' && read[i + 1] === '{' && closeBrace.has(i)) {
+      end = closeBrace.get(i);
+      const held = /\$\(|\x60/.test(read.slice(i + 2, end - 1));
+      marked += text.slice(from, i) + (held ? PARAM_MARK : 'v');
+      from = i = end;
+      continue;
+    }
+    if (read[i] === '$' && read[i + 1] === '(') [end, body] = [closeParen.get(i) ?? -1, 2];
+    else if (read[i] === '\x60') {
+      const j = read.indexOf('\x60', i + 1);
+      [end, body] = [j < 0 ? -1 : j + 1, 1];
+    }
+    if (end < 0) {
+      i++;
+      continue;
+    }
+    // a << left in a body is a heredoc whose ) or backtick the pairing cannot see ("$(cat <<E\n)\nE\necho x)y", as main's glue rule)
+    if (unsure < 0 && read.slice(i + body, end - 1).includes('<<')) unsure = i;
+    bodies.push(text.slice(i + body, end - 1));
+    marked += text.slice(from, i) + PARAM_MARK;
+    from = i = end;
+  }
+  if (!from) return false;
+  // PowerShell's "$(...)".Replace('a','b') is a method call on a string, never a program: a ( right after a word is no bash program either
+  marked = (marked + text.slice(from)).replace(/\x07(?=["']?(?:\.[A-Za-z_]\w*)+\()/g, 'v');
+  // A redirect's target is no program (>$(f) ls), and eval's words are code, which the eval rules judge (eval "$(ssh-agent -s)")
+  let words = null, evalAt = -1; // where eval stands in the segment, found once per segment
+  const built = scanCommands(marked, PARAM_NAMES, () => true, runnerArg, (w, _names, i) => {
+    const word = w[i];
+    if (!word.includes(PARAM_MARK) || ASSIGNMENT.test(word) || /^\d*[<>]/.test(word)) return false;
+    if (w !== words) [words, evalAt] = [w, w.findIndex((x) => cmdName(x) === 'eval')];
+    if (evalAt >= 0 && evalAt < i) return false;
+    // a name with a space or tab is no program a shell finds: a quoted -c string (pwsh -c "Write-Host $(x)") is code, read as such
+    const last = word.slice(word.lastIndexOf('/') + 1);
+    return last.includes(PARAM_MARK) && !/[ \t]/.test(last) && (isProgram(w, i) || w.slice(0, i).every(beforeBuilt));
+  });
+  // the cut reading judges only the words: its bodies were judged in the plain one
+  return built || (cut < 0 && (bodies.some((b) => substitutionBuildsCommand(b, depth + 1)) || (unsure >= 0 && builtWith(text, read, depth, unsure))));
+}
 function parameterBuildsCommand(source) {
   // Recognize a quoted redirect filename while its variable still has its original spelling.
   const text = dotTargets(source);
@@ -11673,6 +11800,8 @@ function readings(text, shell, smart = shell === 'powershell') {
   if (shell !== 'bash' && PS_LAUNCHER.test(text)) read.push(...read.map(psLaunched).filter((r, i) => r !== read[i]));
   // #7173: and with each [Diagnostics.Process]::Start of plain strings spelled as the program it starts (psDotnetStarted)
   if (shell !== 'bash' && PS_DOTNET_HEAD.test(text)) read.push(...read.map(psDotnetStarted).filter((r, i) => r !== read[i]));
+  // #7192: and with $(command -v X) and $(which X) read as X, the program they name
+  if (/command[ \t]+-v|which/.test(text)) read.push(...read.map((r) => r.replace(SUB_WHICH, (_, a, b) => a ?? b)).filter((r, i) => r !== read[i]));
   // #6675: and with PowerShell's braced variables read out, beside, never instead: once as PowerShell pairs quotes, and once with every
   // ${...} read out wherever it stands (R2: a quote psBraced reads otherwise, a curly one or one inside $( ), must not hide a pair).
   // Only where the line may be PowerShell (smart: evaluate() under powershell or no shell named; R2: under bash they refused must-pass
@@ -12931,9 +13060,11 @@ function evaluateOne(req) {
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
-      const parameterCommands = new Set();
+      const parameterCommands = new Set(), substitutionCommands = new Set(), shellPayloads = new Set();
       const judge = (command, depth, fromScript = false) => {
       if (shell !== 'powershell' && PARAM_HINT.test(command)) parameterCommands.add(command);
+      // #7192: the typed line and what a shell is handed (not PowerShell's code strings: "$(x)" there is no program word)
+      if (shell !== 'powershell' && (depth === 0 || shellPayloads.has(command)) && /\$\(|\x60/.test(command)) substitutionCommands.add(command);
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
       const spellings = readings(command, shell, shell !== 'bash').flatMap((r) => unredirected(r)); // #4776, #4803
@@ -12998,6 +13129,7 @@ function evaluateOne(req) {
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
       for (const payload of fed) {
         if (--budget.left < 0) return block('input', FED_TOO_DEEP);
+        shellPayloads.add(payload);
         const why = judge(payload, depth + 1);
         if (why) return why;
       }
@@ -13032,6 +13164,10 @@ function evaluateOne(req) {
       for (const text of parameterCommands) {
         const joined = text.replace(/\\\r?\n/g, '');
         if (parameterBuildsCommand(text) || (joined !== text && parameterBuildsCommand(joined))) return block('role', GLUE_NAME_BUILT);
+      }
+      if (role && !can(role, 'merge')) for (const text of substitutionCommands) {
+        const joined = text.replace(/\\\r?\n/g, '');
+        if (substitutionBuildsCommand(text) || (joined !== text && substitutionBuildsCommand(joined))) return block('role', SUB_BUILT);
       }
       return { allow: true };
     }
