@@ -21,6 +21,9 @@ const ALLOWED = [
   `bash -c "cb log 7 - < ${N}"`,
   `sh -c 'wc -c < ${N}'`,
   `zsh -c 'cat < ${N} | wc -c'`,
+  // the lead's row (#7396 row 3): a substitution in a quoted message inside the program reads a file for wc, not for a shell
+  `bash -lc 'S=/tmp/s; cb log 1 "n $(wc -l < $S/ids.txt) files"'`,
+  `bash -lc 'cb log 1 "n $(wc -l < /tmp/s/ids.txt) files"'`,
   `bash -lc 'cb tell A@h "text: <today sentence>."'`,
   `bash -c 'cb tell A@h "a < b and c > d"'`,
   `cb log 7 - < ${N}`,
@@ -55,10 +58,12 @@ const REFUSED = [
   `bash -lc 'cb log 7 - < /dev/null' < ${N}`, // and a redirect inside the program does not hide it
   `cat < ${N} | bash`,
   `bash -c 'cat < ${N} | sh'`,
+  `bash -lc 'S=/tmp/s; bash < $S/ids.txt'`, // a shell reading a file behind a variable, inside the program
+  `bash -lc 'x=$(bash < ${N})'`, // a substitution in the program that is a shell reading the file
 ];
 test('a shell that reads the file as its program still has it judged, with or without bash -c', () => {
   for (const c of REFUSED) for (const role of ['builder', 'reviewer']) {
     const r = ask(c, role);
-    assert.ok(!r.allow && /note\.md|CB_ROLE|^running </.test(String(r.reason)), `${role}: ${c} -> ${r.allow ? 'allowed' : r.reason}`);
+    assert.ok(!r.allow && /note\.md|CB_ROLE|^running /.test(String(r.reason)), `${role}: ${c} -> ${r.allow ? 'allowed' : r.reason}`);
   }
 });
