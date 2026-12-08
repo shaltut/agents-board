@@ -2186,6 +2186,12 @@ const beforeProgram = (x, k, w) => ASSIGNMENT.test(x) || SHELL_KEYWORD.has(x) ||
 const isProgram = (w, i) => i >= FILLED_REACH || /(?:^|=)\$$/.test(w[i - 1] ?? '') || w.slice(0, i).every(beforeProgram);
 // in a seat, a program and its first argument both filled in may be git push, and the guard can read neither
 const bothFilled = (word, first) => `${word.slice(0, 40)} ${first.slice(0, 40)}: the command and its first argument are both filled in by the shell, so the guard cannot tell it is not a git push: write the command's own name`;
+// In a PowerShell foreach over literal strings, a body made solely of these operands builds a value.
+const PS_VARIABLE = String.raw`\$[A-Za-z_]\w*`;
+const PS_STATUS_STRING = String.raw`"(?:[\w .:=/-]|${PS_VARIABLE}(?!\w)|\$\(${PS_VARIABLE}(?:\.\w+)+\))*"`;
+const PS_STATUS_TERM = `(?:${PS_STATUS_STRING}|${PS_VARIABLE})`;
+const PS_LITERAL_LIST = String.raw`'[\w ./:-]*'(?:[ \t]*,[ \t]*'[\w ./:-]*')*`;
+const PS_FOREACH_VALUE = new RegExp(String.raw`^[ \t]*foreach[ \t]*\([ \t]*${PS_VARIABLE}[ \t]+in[ \t]+${PS_LITERAL_LIST}[ \t]*\)[ \t]*\{[ \t]*${PS_STATUS_STRING}(?:[ \t]*\+[ \t]*${PS_STATUS_TERM})*[ \t]*\}[ \t]*$`, 'i');
 // #6933: $ast=[Parser]::ParseInput($t,[ref]$tok) is PowerShell's $ast = [Parser]::ParseInput(...), read so (blanks put around
 // the =). To bash the ( glued to that word is a syntax error and nothing runs, so either reading is safe there. Only with the
 // ( glued: $G=[x]::y $p stays a filled command
@@ -6706,7 +6712,11 @@ function onlyScriptFiles(text) {
       continue;
     }
     const head = DATA_PROGRAM.exec(segment);
-    if (!head) return false;
+    if (!head) {
+      // Plain words in a non-interpreter step supply no script text. Other guard rules still check the step.
+      if (SCRIPT_LANG.test(segment) || !/^[\w./~:=-]+(?:[ \t]+[\w./~:=-]+)*$/.test(segment)) return false;
+      continue;
+    }
     FILE_OPERAND.lastIndex = head[0].length;
     while (FILE_OPERAND.lastIndex < segment.length) {
       if (!FILE_OPERAND.test(segment)) return false;
@@ -9546,15 +9556,15 @@ const aliasMerge = (whole) => {
   const filled = /[$@{(%]/.test(t);
   return (file || CB_WORD.test(t)) && (/merge-green/i.test(t) || filled) && (/--go\b/i.test(t) || filled);
 };
-function mergeGreenRun(command) {
+function mergeGreenRun(command, psForeachValue) {
   const text = String(command ?? '');
   // #7266: with message text taken out (an alias word or a seat address's @ there is prose), as a shell makes no alias from it;
   // but a line that also makes one outside its messages is read whole, as the message may be run as code (R2 on 9aef8f5a)
   const prose = text.includes('cb') ? stripMessages(text) : text;
   if (aliasMerge(ALIAS_MAKE.test(prose) || ALIAS_FILE.test(prose) ? text : prose)) return MERGE_GREEN;
-  return mergeGreenWords(spacedStaticAssign(text), CB_NAMES);
+  return mergeGreenWords(spacedStaticAssign(text), CB_NAMES, psForeachValue);
 }
-function mergeGreenWords(command, names) {
+function mergeGreenWords(command, names, psForeachValue) {
   // (a PowerShell escape inside a word is the word without it; R2: a ( that starts a word is a PowerShell grouping
   // expression the words split off as its own command: a filled word @G is left in its place, which is no program; round 2:
   // round 3: every brace outside a ${name} may be a placeholder xargs -I, find -exec or parallel fills in ({}, {x}, {1}), a
@@ -9582,7 +9592,7 @@ function mergeGreenWords(command, names) {
       }
     }
     return appended ? MERGE_GREEN : null;
-  }, runnerArg, (w, name, i) => names.has(name[i]) || filledCb(w, i));
+  }, runnerArg, (w, name, i) => names.has(name[i]) || (!psForeachValue && filledCb(w, i)));
 }
 
 // #4964: the board's Pi extension is loaded only by the command line cb squad up starts a seat with, so a Pi a seat starts
@@ -10485,7 +10495,7 @@ export function checkRole(command, role, options = {}) {
   if (why || !role || options.fromScript || options.shell === 'powershell' || can(role, 'merge')) return why;
   return unreadScriptFile(String(command ?? ''), options.deployHost, options.freshShell === true);
 }
-function checkRoleRules(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false } = {}) {
+function checkRoleRules(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false, psForeachValue = false } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -10574,7 +10584,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
     if (/^git-[\w.-]+$/.test(cmdName(w[i]))) return null; // a dashed name that is not the program git runs
     const filled = filledGit(w, i); // #4815: a command the shell fills in, read as git
     const j = filled < 0 ? gitSub(w, i) : filled;
-    if (filled >= 0 && filledPart(w[j] ?? '')) return both && isProgram(w, i) ? bothFilled(w[i], w[j]) : null;
+    if (filled >= 0 && filledPart(w[j] ?? '')) return both && !psForeachValue && isProgram(w, i) ? bothFilled(w[i], w[j]) : null;
     const why = gitHides(w, i, j, role, command) // #4638: aliases, push and commit plumbing, a read-only role's git ci
       ?? (w[j] === 'push' ? pushRules(w, j) : null);
     return why && filled >= 0 ? why + filledNote(w[i]) : why;
@@ -10624,13 +10634,13 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   const copied = COPY_WRITE.test(command) ? scanCommands(unbrace(command), COPY_READERS, (w, i) => copiedByReader(w, i, programVars), runnerArg) : null;
   if (copied) return copied;
   if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
-  return leadOnlyRules(command, role, shell);
+  return leadOnlyRules(command, role, shell, psForeachValue);
 }
 // The gh and az rules of a role that may not merge: only the lead merges, and a read-only seat changes nothing on GitHub.
 // #7149: checkRole holds a typed command to them, and the text of each script it reads before a run too
-function leadOnlyRules(command, role, shell) {
+function leadOnlyRules(command, role, shell, psForeachValue = false) {
   if (can(role, 'merge')) return null;
-  const green = mergeGreenRun(command); // #6681
+  const green = mergeGreenRun(command, psForeachValue); // #6681
   if (green) return green;
   const readOnly = readOnlySeat(role);
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
@@ -13891,6 +13901,7 @@ function evaluateOne(req) {
       let inScript = 0; // #7101: judging a string a script hands to a shell (every reading below it too)
       const parameterCommands = new Set();
       const judge = (command, depth, fromScript = false) => {
+      const psForeachValue = depth === 0 && shell === 'powershell' && PS_FOREACH_VALUE.test(command);
       if (PARAM_HINT.test(command)) parameterCommands.add(command);
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
@@ -13921,7 +13932,7 @@ function evaluateOne(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript, freshShell: freshShell === true });
+          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript, freshShell: freshShell === true, psForeachValue });
           if (byRole) return block('role', byRole);
         }
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
