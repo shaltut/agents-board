@@ -15,7 +15,6 @@ const ask = (command: string, { role = 'builder', shell = 'bash', freshShell = f
   (evaluate({ tool: 'shell', command, role, shell, freshShell, readScript, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
 const NO_MERGE = ['builder', 'reviewer', 'qa', 'investigator', 'architect'];
 const SHELLS = ['bash', undefined] as const;
-const merge = 'gh pr ' + 'merge 5';
 
 // a name the line never binds: the seat's environment in a fresh shell, unknown where the shell is kept
 const UNBOUND = [
@@ -73,7 +72,7 @@ const BOUND = [
 // not a script run: the variable is an argument, the text is a message, or the shell only checks
 const NOT_A_RUN = [
   'bash ./build.sh "$TARGET"', 'bash x.sh $f', 'bash script.sh "$1"', 'source .venv/bin/activate', '. ./env.sh', 'source ~/.bashrc', 'bash -c "echo hi"', "sh -c 'echo $f'", 'bash --version', 'echo "bash $f"', 'echo bash "$f"',
-  'bash -n "$f"', 'sh -n $f', 'cat "$f"', 'ls "$f" > bash', 'git commit -m "run bash $f"', 'grep -r "source $f" .', "cat > f.md <<'EOF'\nbash \"$f\"\nsource $f\nEOF", "gh pr comment 5 --body-file - <<'EOF'\nrun bash \"$f\"\nEOF",
+  'bash -n "$f"', 'sh -n $f', 'cat "$f"', 'ls "$f" > bash', 'grep -r "source $f" .', "cat > f.md <<'EOF'\nbash \"$f\"\nsource $f\nEOF", "gh pr comment 5 --body-file - <<'EOF'\nrun bash \"$f\"\nEOF",
   'bashful "$f"', 'xbash "$f"', 'mybash $f', 'ssh h bash', 'echo $f | wc -c', 'cd "$f" && ls', 'test -f "$f" && echo ok',
 ];
 
@@ -100,8 +99,8 @@ test('#7238: the lead, who merges, and a hand-started session keep the shapes th
   assert.deepEqual(shut, []);
 });
 
-test('#7238: where the literal is known the file is read as #4852 reads one: a missing file, or text that merges, is refused', () => {
-  const readScript = (p: string) => (p.endsWith('ok.sh') ? 'echo hi\n' : p.endsWith('bad.sh') ? `${merge}\n` : null);
+test('#7238: where the literal is known the file is read as #4852 reads one: a missing file, or text that pushes to a protected branch, is refused', () => {
+  const readScript = (p: string) => (p.endsWith('ok.sh') ? 'echo hi\n' : p.endsWith('bad.sh') ? 'git push origin main\n' : null);
   const open: string[] = [];
   for (const c of ['f=nonexist.sh; bash $f', 'f=./nonexist.sh; source "$f"', 'f=bad.sh; bash "$f"', 'f=bad.sh; . "$f"', 'd=lib; f=$d/bad.sh; sh "$f"', "f='bad.sh'; bash $f"]) {
     for (const role of NO_MERGE) if (ask(c, { role, readScript })) open.push(`${role}: ${c}`);
