@@ -104,3 +104,35 @@ test('#7447: the default flow: review is never claimed by whoever designed or bu
   const id = await card(sql, 'review', { design: 'R1@mac', build: 'R2@mac' });
   assert.deepEqual(await takers(sql, id), ['R3@mac']);
 });
+
+// R3 #2044: cb.flows_before does not check not_by, so a saved step may hold JSON null, a string or an object there. Such a step
+// is claimed by nobody, and every other card stays claimable: the claim never raises for the whole queue
+test('#7447: a step whose not_by is not a list is claimed by nobody, and the valid card behind it is still handed out', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.project_pipeline('demo', true, 'ahmed')`;
+  const absent: Record<string, unknown> = step('bare', 'change', 'build');
+  delete absent.not_by;
+  const odd = (key: string, not_by: unknown) => ({ ...step(key, 'change', 'build'), not_by });
+  const steps = [odd('nul', null), odd('str', 'make'), odd('obj', { make: true }), absent, step('empty', 'change', 'build'),
+    step('make', 'change', 'build'), step('check', 'verdict', 'review', { not_by: ['make'] })];
+  await sql`insert into cb.flows (project, version, steps, updated_by) values ('demo', 2, ${sql.json(steps as any)}, 'ahmed')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values
+    ('mac', 'p1', 'B1@mac', 'demo', 'builder'), ('mac', 'p2', 'R1@mac', 'demo', 'reviewer'), ('pc', 'p3', 'orch@pc', 'demo', null)`;
+  const bad = [];
+  for (const k of ['nul', 'str', 'obj']) {
+    const id = await card(sql, k);
+    await sql`update cb.tasks set priority = 'P0' where id = ${id}`; // ahead of every other card in the queue
+    assert.deepEqual(await takers(sql, id), [], `${k}: an unreadable crew rule keeps the card unclaimed`);
+    bad.push(id);
+  }
+  assert.deepEqual(await takers(sql, await card(sql, 'bare')), ['B1@mac'], 'no not_by: no crew rule');
+  assert.deepEqual(await takers(sql, await card(sql, 'empty')), ['B1@mac'], 'an empty list: no crew rule');
+  const check = await card(sql, 'check', { make: 'R1@mac' });
+  assert.deepEqual(await takers(sql, check), [], 'a list: R1 did make');
+  const make = await card(sql, 'make');
+  const got = await claim(sql, 'B1@mac');
+  assert.equal(got.length, 1);
+  assert.ok(!bad.includes(got[0]!), 'a valid card, not one of the unreadable ones');
+  assert.ok(got[0]! <= make, 'claimed in queue order among the valid cards');
+});
