@@ -169,6 +169,13 @@ test('#7374: compare whole scripts for five roles without printing their content
     }`);
   const base = side('scripts-base', false), head = side('scripts-head', true);
   const list = corpusFile('script-paths.txt', 'sample scripts/first.sh\nsample scripts/second.sh\n');
+  for (const [before, after] of [[BASE, base], [base, BASE]]) {
+    const missingReader = run('--scripts', list, '--base', before, '--head', after, '--json');
+    assert.equal(missingReader.status, 3);
+    const incomplete = JSON.parse(missingReader.stdout);
+    assert.equal(incomplete.incomplete, true);
+    assert.equal(incomplete.errors, 10);
+  }
   for (const source of [dir, list]) {
     const r = run('--scripts', source, '--base', base, '--head', head, '--json');
     assert.equal(r.status, 1, r.stderr);
