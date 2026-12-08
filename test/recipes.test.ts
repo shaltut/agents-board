@@ -338,12 +338,13 @@ test('boardHello: a board older than the runner keeps runner.json and the 3-argu
   const HELLO_NOW = ['runner', 'log_url', 'recipes', 'slots', 'db_lanes', 'setting_refused', 'caps'];
   const fake = (row: object | undefined, fail: { read?: string; hello?: string[] } = {}) => {
     const calls: { fn: string; args: Record<string, unknown> }[] = [];
-    const takes = new Set(fail.hello ?? HELLO_NOW);
+    const takes = new Set(fail.hello ?? [...HELLO_NOW, 'receipt']);
     const board = async (fn: string, args: Record<string, unknown>) => {
       calls.push({ fn, args });
       if (fn === 'runner_settings' && fail.read) throw Object.assign(new Error('x'), { code: fail.read });
       if (fn === 'runner_hello' && Object.keys(args).some((k) => !takes.has(k))) throw Object.assign(new Error('x'), { code: '42883' });
-      return fn === 'runner_hello' ? 3 : row ?? null;
+      if (fn === 'runner_hello') return args.receipt ? { ended: 3, started_at: '2026-01-01T10:00:00Z' } : 3;
+      return row ?? null;
     };
     return { board, calls };
   };
@@ -354,7 +355,7 @@ test('boardHello: a board older than the runner keeps runner.json and the 3-argu
   let r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
   assert.deepEqual([r.cfg.slots, r.cfg.dbLanes, r.ended, r.fromBoard], [12, 2, 3, true]);
   const sent = f.calls[1]!.args;
-  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'localmerge', 'fresh', 'train', 'review']]);
+  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'localmerge', 'fresh', 'train', 'review', 'ref']]);
   assert.equal(f.calls.length, 2, 'one hello on a board that takes it');
   // a setting runner.json cannot take (9 lanes on a file with one shared stack): runner.json's counts, and the reason
   // in the hello for the page
@@ -372,12 +373,15 @@ test('boardHello: a board older than the runner keeps runner.json and the 3-argu
   assert.match(said[0]!, /board is older than this runner.*4 slots and 2 DB lane/);
   // the read there but the hello still the old one (undefined function): the same
   const OLD = 'log_url,recipes,runner';
+  f = fake({ slots_set: 12 }, { hello: HELLO_NOW });
+  r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
+  assert.deepEqual([r.cfg.slots, r.ended, r.fromBoard, r.started], [12, 3, true, null]);
   for (const hello of [['runner', 'log_url', 'recipes'], HELLO_NOW.filter((p) => p !== 'caps')]) { // 3 parameters; before caps (#6388)
     said.length = 0;
     f = fake({ slots_set: 12, lanes_set: null }, { hello });
     r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
     assert.deepEqual([r.cfg, r.ended, r.fromBoard], [file, 3, false], hello.join(','));
-    assert.deepEqual(helloArgs(f), [[...HELLO_NOW].sort().join(','), OLD], 'today\'s hello refused, then the old one taken');
+    assert.deepEqual(helloArgs(f), [[...HELLO_NOW, 'receipt'].sort().join(','), [...HELLO_NOW].sort().join(','), OLD]);
     assert.match(said.join('\n'), /board is older than this runner.*4 slots and 2 DB lane/);
   }
   // anything else still stops the start

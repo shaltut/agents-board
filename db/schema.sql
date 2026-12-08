@@ -8170,6 +8170,7 @@ drop function if exists cb.jobs_ended cascade;
 drop function if exists cb.job_cancel cascade;
 drop function if exists cb.job_cancel_many cascade;
 drop function if exists cb.job_supersede cascade;
+drop function if exists cb.runner_hello(text, text, jsonb, int, int, text, jsonb, boolean) cascade;
 drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
@@ -8803,7 +8804,7 @@ begin
   if jsonb_typeof(coalesce(recipes, '[]'::jsonb)) is distinct from 'array' then raise exception 'recipes must be a list'; end if;
   insert into cb.runners (name, log_url, started_at, last_seen, slots, db_lanes, setting_refused, caps)
   values (runner, log_url, now(), now(), slots, db_lanes, left(setting_refused, 300), coalesce(case when jsonb_typeof(runner_hello.caps) = 'array' then array(select jsonb_array_elements_text(runner_hello.caps)) end, '{}'))
-  on conflict (name) do update set log_url = excluded.log_url, started_at = now(), last_seen = now(),
+  on conflict (name) do update set log_url = excluded.log_url, started_at = greatest(clock_timestamp(), cb.runners.started_at + interval '1 microsecond'), last_seen = now(),
     slots = excluded.slots, db_lanes = excluded.db_lanes, setting_refused = excluded.setting_refused, caps = excluded.caps,
     db_held_free_mb = null, db_held_min_mb = null, db_held_since = null, -- #6673: a new start reads its memory afresh
     docker_down_at = null, -- #6745: a fresh start asks Docker again before its first DB claim
@@ -8822,6 +8823,16 @@ begin
     perform cb._job_tell(j);
   end loop;
   return n;
+end $$;
+
+-- The upsert holds the row lock until this registration and its receipt commit together.
+create function cb.runner_hello(runner text, log_url text, recipes jsonb, slots int, db_lanes int,
+                                setting_refused text, caps jsonb, receipt boolean) returns jsonb language plpgsql as $$
+declare ended int;
+begin
+  ended := cb.runner_hello(runner, log_url, recipes, slots, db_lanes, setting_refused, caps);
+  if not receipt then return to_jsonb(ended); end if;
+  return (select jsonb_build_object('ended', ended, 'started_at', r.started_at) from cb.runners r where r.name = runner_hello.runner);
 end $$;
 
 -- #3902 review I1: a claim whose reply was lost (the connection died after job_claim committed) leaves a job running
@@ -10957,7 +10968,7 @@ drop function if exists cb.fault_file cascade;
 -- Ahmed's settings for a runner (#4527, #4710); null: no row yet. A board without this function is older than the
 -- runner, which then starts on runner.json's counts (cli/runner-board.ts).
 create function cb.runner_settings(name text) returns jsonb language sql stable as $$
-  select jsonb_build_object('slots_set', r.slots_set, 'lanes_set', r.lanes_set, 'stack_gap_set', r.stack_gap_set, 'started_at', r.started_at)
+  select jsonb_build_object('slots_set', r.slots_set, 'lanes_set', r.lanes_set, 'stack_gap_set', r.stack_gap_set)
     from cb.runners r where r.name = runner_settings.name
 $$;
 

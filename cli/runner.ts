@@ -121,7 +121,7 @@ if (api) {
 // (cli/runner-board.ts: a setting runner.json cannot take, or a board older than this runner, keeps runner.json's).
 const hello = await boardHello(board, NAME, `http://${cfg.log.host}:${cfg.log.port}`, configText, cfg, say);
 cfg = hello.cfg;
-const fromBoard = hello.fromBoard;
+const { fromBoard, started } = hello;
 // #6673: no DB-lane job starts while free memory is under this (runner.json minFreeMb; else 16 GB, or a quarter of the
 // machine's memory when that is less; 0: no check, as for a runner with no DB recipe). Read at each claim that could take a DB
 // job, and again in its stack turn
@@ -130,7 +130,7 @@ const MIN_FREE_MB = offersDb ? minFreeMbFor(cfg.minFreeMb, totalmem()) : 0;
 const memHeld = () => memoryHeld(freeMemoryMb(), MIN_FREE_MB);
 if (hello.ended) say(`${hello.ended} job(s) left running by the last run ended as runner restarted`);
 // #4710: this runner's DB test stacks start at least this many seconds apart (the board's stack_gap_set, else 30)
-const { stackGap, started } = await boardStartSettings(board, NAME, say);
+const { stackGap } = await boardStartSettings(board, NAME, say);
 let claiming = false, exiting = false, drainReported = false, reportingDrain = false;
 async function reportDrain(finished: boolean) {
   if (!started || (!finished && (reportingDrain || drainReported))) return;
