@@ -8827,6 +8827,7 @@ for (const name of GLUE_NAME_WORDS) {
 const GLUE_UNMODELLED_PAREN = /[\\#]|<<|\$\{|(?<![\w-])case(?![\w-])/;
 const GLUE_NAME_BUILT = 'a command or variable name built with a substitution the guard cannot read exactly: write the name out';
 const PARAMETER = /\$(?:\{|[A-Za-z_]\w*|[0-9@*?#!$-])/g;
+const PARAM_HINT = /\$[\w{@*?#!$^\\`-]/;
 const PARAM_MARK = '\x07';
 const PARAM_NAMES = new Set(['parameter-built']);
 const PARAM_NEIGHBOR = /[\w.$`-]/;
@@ -10892,7 +10893,7 @@ function evaluateOne(req) {
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
       const parameterCommands = new Set();
       const judge = (command, depth, fromScript = false) => {
-      if (shell !== 'powershell' && command.includes('$')) parameterCommands.add(command);
+      if (shell !== 'powershell' && PARAM_HINT.test(command)) parameterCommands.add(command);
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
       const spellings = readings(command, shell, shell !== 'bash').flatMap((r) => unredirected(r)); // #4776, #4803
