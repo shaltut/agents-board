@@ -9824,11 +9824,28 @@ const SQUAD_TRUST = 'cb squad trust writes the agents\' own config files to mark
 // #6731: the shell can also build the two words: a brace group or a glob that can spell one (cb squad {trust,x}, cb squad tru?t), a word
 // it fills in right after squad (cb squad $X), words xargs or parallel add from stdin (echo squad trust | xargs cb: the command is left
 // open unless its own first word is a plain subcommand other than squad), and a name made an alias of cb. As the merge rules close them.
-// couldSpell: can the word, read as a glob, be name? * is any run, ? and [..] one letter, a brace group (read as $BRACE_GROUP, unbrace) any
-// run too; one pass over the word per name (a table of the name's few letters, no backtracking)
-function couldSpell(word, name) {
-  const x = word.toLowerCase();
+// couldSpell: can the word, read as a glob, be name? * is any run, ? and [..] one letter. A word quoted whole is literal (raw holds its quotes,
+// #7180). A brace group (unbraceKeep: {a,b} keeps its alternatives, and a word with one group tries each; a letter range is one letter, a
+// number range digits; anything else, and a second group in a word, is any run: $BRACE_GROUP); one pass over the word per name (a table of
+// the name's few letters, no backtracking)
+function unbraceKeep(t) {
+  return !t.includes('{') ? t : replaceQuoted(t, (m, inner) => {
+    if (inner === undefined || !/,|\.\./.test(inner)) return inner ?? m;
+    if (/^\d+\.\.\d+(?:\.\.\d+)?$/.test(inner)) return '0';
+    if (/^[A-Za-z]\.\.[A-Za-z](?:\.\.\d+)?$/.test(inner)) return '?';
+    return /^[\w.-]{0,40}(?:,[\w.-]{0,40}){0,31}$/.test(inner) ? `\u0001${inner.replace(/,/g, '\u0002')}\u0001` : '$BRACE_GROUP';
+  }, BRACE_AT);
+}
+function couldSpell(word, name, raw = word) {
+  let x = word.toLowerCase();
   if (x === name) return true;
+  if (/^(?:'[^']*'|"[^"$`]*")$/.test(raw)) return false;
+  const g = x.indexOf('\u0001');
+  if (g >= 0) {
+    const e = x.indexOf('\u0001', g + 1);
+    if (x.indexOf('\u0001', e + 1) < 0) return x.slice(g + 1, e).split('\u0002').some((alt) => couldSpell(x.slice(0, g) + alt + x.slice(e + 1), name));
+    x = x.replace(/\u0001[^\u0001]*\u0001/g, '*');
+  }
   if (!/[*?[]|\$BRACE_GROUP/i.test(x)) return false;
   let at = new Uint8Array(name.length + 1);
   at[0] = 1;
@@ -9841,6 +9858,19 @@ function couldSpell(word, name) {
     at = to;
   }
   return at[name.length] === 1;
+}
+// an alias's value (name=value, or the bare word a Set-Alias or hash -p names) that runs cb: its first command word is cb, or a launcher
+// (time, env, a user switch ...) with a cb anywhere after it; an echo, a grep or an ls that only names cb runs nothing (#7180)
+// R1 on PR 742: a statement also starts after ( ) { } and a compound keyword or !: { cb, if true; then cb, ! cb, case a in a) cb, for i in 1; do cb
+const COMPOUND_WORDS = new Set(['!', 'if', 'then', 'else', 'elif', 'while', 'until', 'do', 'time', 'coproc']);
+function aliasRunsCb(arg) {
+  const eq = arg.indexOf('=');
+  return (eq >= 0 ? arg.slice(eq + 1) : arg).split(/[;&|\n(){}]+/).some((stmt) => {
+    const toks = stmt.trim().split(/\s+/).filter((t) => t && !ASSIGNMENT.test(t));
+    while (COMPOUND_WORDS.has(toks[0])) toks.shift();
+    const first = cmdName(toks[0] ?? '');
+    return CB_NAMES.has(first) || (LAUNCHERS.has(first) && toks.some((t) => CB_NAMES.has(cmdName(t))));
+  });
 }
 const CB_ALIASED = /(?:^|[\s=:'"\\/])cb(?:\.(?:exe|cmd|ps1|ts|mjs|js))?(?=$|[\s'";])/i;
 // R1 on PR 682: bash expands one brace word into several words (cb {squad,trust} runs cb squad trust), and an alternative may hold an
@@ -9877,10 +9907,11 @@ function squadTrustRun(command) {
   // R1: the names may be split by quotes or backslashes (sq''uad, sq\uad) or spelled by a glob (s?uad): read the text without them, and each word as a glob
   const flat = String(command ?? '').replace(/['"\\]/g, '');
   const named = /squad|trust|[$\x60]/i.test(flat) || flat.split(/[\s;&|()<>]+/).some((x) => /[*?[{]/.test(x) && ((x = unbrace(x)), couldSpell(x, 'squad') || couldSpell(x, 'trust')));
-  const text = unbrace(String(command ?? '').replace(/`(?=\w)/g, '')).replace(FEED_CB, (all, head, rest) => { const flat = all.replace(/['"]/g, ''); return /squad/i.test(flat) && /trust/i.test(flat) ? all : head + rest; });
+  // the feed exemption reads the text before the braces are kept (unbraceKeep drops the brace characters FEED_CB excludes from a literal feed)
+  const text = unbraceKeep(String(command ?? '').replace(/`(?=\w)/g, '').replace(FEED_CB, (all, head, rest) => { const flat = all.replace(/['"]/g, ''); return /squad/i.test(flat) && /trust/i.test(flat) ? all : head + rest; }));
   const run = scanCommands(text, CB_NAMES, (w, i) => {
     const words = w.slice(i + 1), squads = [], trusts = [];
-    words.forEach((x, j) => { if (couldSpell(x, 'squad')) squads.push(j); if (couldSpell(x, 'trust')) trusts.push(j); });
+    words.forEach((x, j) => { const raw = w.raw?.[i + 1 + j]; if (couldSpell(x, 'squad', raw)) squads.push(j); if (couldSpell(x, 'trust', raw)) trusts.push(j); });
     if (squads.some((j) => trusts.some((k) => k !== j))) return SQUAD_TRUST;
     // the word right after a literal squad is the subcommand: one the shell fills in can be trust
     if (words.some((x, j) => x.toLowerCase() === 'squad' && /^\$/.test(words[j + 1] ?? ''))) return SQUAD_TRUST;
@@ -9894,7 +9925,7 @@ function squadTrustRun(command) {
   if (!named) return null;
   return scanCommands(text, ALIAS_MAKERS, (w, i) => {
     const args = w.slice(i + 1, i + 1 + ARGS);
-    return args.some((x, k) => w.names[i + 1 + k] === 'cb' || CB_ALIASED.test(x)) ? `${SQUAD_TRUST}. ${w[i].slice(0, 20)} makes an alias for cb, which runs it under another name past the squad trust rule: run cb by its own name` : null;
+    return args.some(aliasRunsCb) ? `${SQUAD_TRUST}. ${w[i].slice(0, 20)} makes an alias for cb, which runs it under another name past the squad trust rule: run cb by its own name` : null;
   }, runnerArg, aliasMaker);
 }
 
