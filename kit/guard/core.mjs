@@ -1289,7 +1289,10 @@ const UNREADABLE_DELETE = { test: (text) => {
         if (!(producer && findFeeds(producer, cd, cwd))) return true;
         continue;
       }
-      if (operands.some((w) => unreadableTarget(w, cd) !== null)) return true;
+      if (operands.some((w) => unreadableTarget(w, cd) !== null)) {
+        console.trace('diagnostic: unreadable operand', JSON.stringify({text, operands, cd}));
+        return true;
+      }
       for (const w of operands) {
         const v = /^\$\{?(\w+)\}?$/.exec(w)?.[1];
         if (v !== undefined && loops.has(v) && loops.get(v).some((item) => !hasVar(item) && unreadableTarget(item, cd) !== null)) return true;
