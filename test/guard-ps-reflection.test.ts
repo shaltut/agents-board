@@ -1,0 +1,35 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const judge = (command: string, caps = 'none', shell = 'powershell') =>
+  evaluate({ tool: 'shell', role: 'reviewer', caps, shell, command });
+
+test('#7182: reflection invocation and computed source or type names need merge rights', () => {
+  const denied = [
+    "[string].GetMethod('ToString').Invoke($null, @())",
+    "$t.InvokeMember('Length', $flags, $null, $value, @())",
+    "($t.GetMethods() | Where-Object Name -eq 'Trim')[0].Invoke($value, @())",
+    "$value.psobject.Methods['Trim'].Invoke()",
+    "Add-Type -TypeDefinition ('class ' + 'Example {}')",
+    'Add-Type -MemberDefinition $source -Name Example',
+    'Add-Type -Path sample.cs',
+    "[Activator]::CreateInstance([type]::GetType('System.' + 'String'))",
+    "[type]::GetType($name)",
+    "[type]('System.' + 'String')",
+    'New-Object -TypeName $name',
+  ];
+  assert.deepEqual(denied.filter(command => judge(command).allow), []);
+});
+
+test('#7182: literal operands, reflection inspection and ordinary messages stay allowed', () => {
+  for (const command of [
+    "[string].GetMethods()", "[type]::GetType('System.String')",
+    "[Activator]::CreateInstance([System.Text.StringBuilder])",
+    "Add-Type -TypeDefinition 'public class Example {}'",
+    'New-Object System.Text.StringBuilder',
+    "Write-Output 'Add-Type -TypeDefinition $source'",
+  ]) assert.equal(judge(command).allow, true, command);
+  assert.equal(judge('Add-Type -TypeDefinition $source', 'merge').allow, true);
+  assert.equal(judge("echo 'Add-Type -TypeDefinition $source'", 'none', 'bash').allow, true);
+});
