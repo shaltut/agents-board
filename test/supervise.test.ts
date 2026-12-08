@@ -1,4 +1,6 @@
 import { test, after, afterEach } from 'node:test';
+import { dismissedMenu, refusalNotice, rewriteMenu } from './fixtures/codex-rewrite-menu.ts';
+import { runCb } from './cb-run.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
@@ -1507,6 +1509,42 @@ test('#4969: a key revoked mid-tick ends cb supervise; a proxy 401 without x-cb-
 });
 
 // ---- #5008: Codex provider refusal detection and lead notification (never resent, rephrased, switched or closed) ----
+test('#7186: a done seat on the refusal menu is reported once to the lead and in sessions', async (t) => {
+  process.env.CB_MCP_GATE_OK = 'codex';
+  t.after(() => { delete process.env.CB_MCP_GATE_OK; });
+  const { sql, sup } = await setup();
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder', { agent: 'codex', model: 'gpt-6.1-sol' });
+  const held = await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' });
+  let screen = rewriteMenu;
+  const h = fakeHerdr({ status: 'done', read: (pane) => onPane('w1:p9', screen)(pane) });
+  h.live.set('orch-macbook', 'w1:p1');
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  const d = deps(sup, h.run);
+  const first = await tick(d);
+  const second = await tick(d);
+  const notices = await tells(sql);
+  assert.equal(notices.length, 1, [...first, ...second].join('\n'));
+  assert.match(notices[0].summary, /refusal.*menu/i);
+  assert.ok(notices[0].summary.includes(`#${held}`));
+  const sessions = () => {
+    const r = runCb(['sessions', 'sv'], {});
+    assert.equal(r.code, 0, r.err);
+    return r.out;
+  };
+  assert.match(sessions(), /sv-B1@macbook[^\n]*stuck \(provider refusal menu\)/);
+  for (screen of ['', refusalNotice, 'Refreshing…']) {
+    await tick(d);
+    assert.match(sessions(), /sv-B1@macbook[^\n]*stuck \(provider refusal menu\)/);
+  }
+  screen = dismissedMenu;
+  await tick(d);
+  assert.doesNotMatch(sessions(), /sv-B1@macbook[^\n]*stuck/);
+  assert.equal((await tells(sql)).length, 1);
+  assert.deepEqual(prompts(h.calls), []);
+  assert.deepEqual(exits(h.calls), []);
+});
+
 test('#5008: a Codex seat stuck on a provider refusal is logged once, tells the lead with its held card, and never resends, switches or closes', async () => {
   const { sql, sup } = await setup();
   await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, fallback: [HAIKU] } } })}, 'ahmed')`;
