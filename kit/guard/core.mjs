@@ -9817,21 +9817,31 @@ function scriptLiterals(text) {
 const SCRIPT_ANY_SET = /(?<![\w$.\/-])([A-Za-z_]\w*)=((?:'[^'\n]*'|"[^"$`\\\n]*"|[^\s;&|()<>$`\\'"])+)/g;
 const SCRIPT_USE = /\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g;
 const SCRIPT_PROGRAM_VALUES = 8;
-const SCRIPT_PROGRAMS_MANY = `a variable this script sets to more than ${SCRIPT_PROGRAM_VALUES} different gh, az or cb commands, and runs: each can be a merge, more than the guard reads out: name the commands where they run`;
+const SCRIPT_PROGRAMS_MANY = `a variable this script sets to gh, az or cb commands, and runs, takes more than ${SCRIPT_PROGRAM_VALUES} values or reads out past 8 times the script: each can be a merge, more than the guard reads out: name the commands where they run`;
 function scriptProgramReadings(text) {
   if (!text.includes('$')) return [];
+  // per name: at most SCRIPT_PROGRAM_VALUES + 1 distinct values (the last only marks too many), and the longest (R3: a lookup in a
+  // list that grew with each set was quadratic)
   const values = new Map();
   for (const m of text.matchAll(SCRIPT_ANY_SET)) {
     const value = m[2].replace(/'([^']*)'|"([^"]*)"/g, '$1$2');
     const name = cmdName(value.trim().split(/[ \t]+/)[0] ?? '');
     if (!GH.has(name) && !AZ.has(name) && !CB_NAMES.has(name)) continue;
-    if (!values.has(m[1])) values.set(m[1], []);
+    if (!values.has(m[1])) values.set(m[1], Object.assign([], { longest: 0 }));
     const list = values.get(m[1]);
-    if (!list.includes(value)) list.push(value);
+    if (list.length > SCRIPT_PROGRAM_VALUES || list.includes(value)) continue;
+    list.push(value);
+    list.longest = Math.max(list.longest, value.length);
   }
   if (values.size === 0) return [];
-  let most = 0;
-  for (const m of text.matchAll(SCRIPT_USE)) { const l = values.get(m[1] ?? m[2]); if (l) most = Math.max(most, l.length); }
+  // R3: each use copies a value in, so what the readings would add is counted before any is made: past 8 times the script, refused
+  let most = 0, room = 8 * text.length + 4000;
+  for (const m of text.matchAll(SCRIPT_USE)) {
+    const l = values.get(m[1] ?? m[2]);
+    if (!l) continue;
+    most = Math.max(most, l.length);
+    if ((room -= l.longest) < 0) return null;
+  }
   if (most > SCRIPT_PROGRAM_VALUES) return null;
   const out = [];
   for (let k = 0; k < most; k++) out.push(text.replace(SCRIPT_USE, (all, braced, bare) => { const l = values.get(braced ?? bare); return l ? l[Math.min(k, l.length - 1)] : all; }));
