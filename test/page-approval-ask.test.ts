@@ -1,4 +1,4 @@
-// #6997 (Ahmed, Q4294: option A, buttons only): cb page ask <card> [--version N] opens a question the BOARD words, about one stored
+// #6997 (Ahmed, Q4294: option A, buttons only): cb page ask <card> [N] opens a question the BOARD words, about one stored
 // version of the card's page; Ahmed's picked "Approve" (dashboard or Telegram: both are cb-web as ahmed) stamps exactly that version
 // through the code the Pages button uses (cb._page_stamp). A seat can never reach the stamp: not by answering, not by --as ahmed, not by
 // changing a delivered question. A typed answer stamps nothing.
@@ -135,7 +135,7 @@ test('#6997: the stamp is reached through no seat or web call; page_approve keep
   for (const f of [web, ops]) assert.ok(!f.includes('_page_stamp'));
   assert.ok(!web.includes('page_ask_approval'), 'not a web call');
   assert.match(ops, /\bpage_ask_approval\b/);
-  assert.match(JSON.stringify(help('page')), /cb page ask <task> \[--version <N>\]/);
+  assert.match(JSON.stringify(help('page')), /cb page ask <task> \[<N>\]/);
 });
 
 test('#6997: a card that later reaches a pipeline approval step has the board\'s own question there: an open page question is withdrawn, not answered by mistake', async () => {
