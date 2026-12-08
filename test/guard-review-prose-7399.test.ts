@@ -17,6 +17,18 @@ test('#7399: a quoted PR comment body documents the trust command', () => {
   assert.equal(result.allow, true, result.reason);
 });
 
+for (const [label, prose] of [
+  ['semicolon', 'Review: the read uses ~/.profile; the write is elsewhere.'],
+  ['two lines', 'Review: write summary.txt; keep the summary.\n- cat ~/.profile is a read.'],
+  ['pipeline', 'Review: tee summary.txt | cat; reading ~/.profile stays allowed.'],
+  ['two paths', 'Review: sed -n 1p ~/.bashrc; cat ~/.profile'],
+]) {
+  test(`#7399: path in a literal PR body, ${label}`, () => {
+    const result = judge("M='" + prose + "'; gh pr comment 1 --body \"$M\"");
+    assert.equal(result.allow, true, result.reason);
+  });
+}
+
 for (const role of ['lead', 'builder']) {
   const rows = [
     ['collecting board output', "$o += cb move 1 next 'Lead: the outage makes cb job log fail for every job.' 2>&1"],
