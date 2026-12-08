@@ -12088,6 +12088,7 @@ function unwrapLaunchers(command) {
         break;
       }
       if (n === 0 && /^-(?:exec|execdir|ok|okdir)$/.test(word)) { pos += w[0].length; seen = found = true; break; } // after the \; of an earlier -exec
+      if (name === 'command' && /^[ \t]+-[pvV]*[vV]/.test(command.slice(pos + w[0].length, pos + w[0].length + 8))) break; // command -v pi prints where a name is: a lookup, no launcher
       if (UNWRAP_LAUNCHERS.has(name)) { seen = found = true; pos += w[0].length; needFile = name === 'flock'; continue; }
       if (!seen) break;
       if (/^[\x22\x27\x60\x24]/.test(word)) { // a plain quoted word right after an option is its value (env -S 'cmd'); any other is not read

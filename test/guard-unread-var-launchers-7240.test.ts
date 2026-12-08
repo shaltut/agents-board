@@ -43,6 +43,8 @@ test('#7240: literal code, a script and a launcher that starts no shell stay all
     'stdbuf -oL echo "$s"', 'nice -n 5 make test', 'env X=1 node server.js', 'find . -name "$s" -print', 'find . -exec echo "$s" \\;',
     'find . -name sh -exec grep -l "$s" {} +', 'parallel echo "$s" ::: a',
     'python3 -c"print(1)"', "python3 -c'print(1)'", 'node -e"console.log(1)"', 'bash -c"echo hi"',
+    // command -v only prints where a name is: a lookup, never a launcher (the lead and R1 on PR 720: guard-pi's command -v pi)
+    'command -v pi', 'command -v pi >/dev/null && echo ok', 'nohup command -v pi', 'timeout 5 command -v pi',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // freshShell: an unbound name is the seat's environment, as at a command position (#6946). (find's own . reads as a source here, as on
   // main: `find . -exec sh -c "$s"` stays refused when s is unbound or set; the exemption is its own PR, a loosening)
