@@ -4723,6 +4723,8 @@ const hiddenInstaller = (s) => [...s.matchAll(INSTALLER_DIR)].some((m) => !m[1] 
 const JS_RUNNER = /(?<![\w.\\/-])(?:node|nodejs|bun|deno|tsx|ts-node)(?:\.exe)?(?![\w.\\/-])/i;
 function installerRuns(s) {
   if (JS_RUNNER.test(s)) return true;
+  // Semicolons between quoted sed print addresses separate ranges, not shell commands.
+  if (bashOnly) s = s.replace(/^([ \t]*sed[ \t]+-n[ \t]+)'\d+(?:,\d+)?p(?:;\d+(?:,\d+)?p)+'(?=[ \t])/, '$1P');
   for (const seg of s.match(SEGMENTS) ?? []) {
     if (!INSTALLER.test(seg)) continue;
     const first = seg.trim().split(/[ \t]+/)[0] ?? '';
