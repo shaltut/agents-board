@@ -390,8 +390,8 @@ function prestartPane(l: Launch, pane: string, args: string[] | undefined, run: 
   const marker = (state: string) => `printf 'cb-seat-%s:%s\\n' ${state} ${nonce}`;
   let lineToRun = args ? prestartLine(shell as 'pwsh' | 'posix', l.board, [l.agent, l.machine, pane, nonce, ...args]) : marker('ready');
   if (shell === 'posix') {
-    // The agent inherits the remote pane shell's settings. Its parent herdr and sibling services keep theirs.
-    lineToRun = `if [ ! -e /proc/$$/oom_score_adj ] || { printf '500\\n' > /proc/$$/oom_score_adj && renice -n 5 -p $$ >/dev/null; }; then ${lineToRun}; else ${marker('refused')}; fi`;
+    // The agent inherits the target pane's OOM adjustment. The relay resets its own at startup.
+    lineToRun = `if [ ! -e /proc/$$/oom_score_adj ] || builtin printf '500\\n' > /proc/$$/oom_score_adj; then ${lineToRun}; else ${marker('refused')}; fi`;
   }
   herdr(['pane', 'run', pane, lineToRun]);
   const r = herdr(['pane', 'wait-output', pane, '--regex', `cb-seat-(?:ready|refused):${nonce}[^\\r\\n]*`, '--timeout', '30000'], 40_000);
