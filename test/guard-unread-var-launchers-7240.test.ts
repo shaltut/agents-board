@@ -34,18 +34,19 @@ test('#7240: an unread variable run as code behind a launcher, or glued to the c
   assert.deepEqual(open, []);
 });
 
-test('#7240: literal code, a script, a set variable and a launcher that starts no shell stay allowed', () => {
+// (a variable set to one quoted string behind a launcher is not read as that text, as on main for nice, env, time: it stays refused, which is
+// never looser; reading it is a loosening for its own PR)
+test('#7240: literal code, a script and a launcher that starts no shell stay allowed', () => {
   const shut: string[] = [];
   for (const c of [
     'timeout 5 bash -c "echo hi"', "timeout 5 node -e 'console.log(1)'", 'timeout 5 bash ./build.sh "$TARGET"', 'timeout 5 echo bash -c "$s"', 'timeout 5 grep sh -c "$s" f',
     'stdbuf -oL echo "$s"', 'nice -n 5 make test', 'env X=1 node server.js', 'find . -name "$s" -print', 'find . -exec echo "$s" \\;',
-    'find . -name sh -exec grep -l "$s" {} +', 'parallel echo "$s" ::: a', "s='console.log(1)'; timeout 5 node -e \"$s\"", "s='echo hi'; stdbuf -oL sh -c \"$s\"",
+    'find . -name sh -exec grep -l "$s" {} +', 'parallel echo "$s" ::: a',
     'python3 -c"print(1)"', "python3 -c'print(1)'", 'node -e"console.log(1)"', 'bash -c"echo hi"',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
-  // find's own . (its start folder) is no source command: a variable set to one string behind find -exec reads as that text (R1 on PR 720)
-  for (const c of [`s='ls'; find . -exec bash -c "$s" \\;`, `s='ls'; find . -type f -exec sh -c "$s" {} +`]) for (const shell of SHELLS) if (!ask(c, 'builder', shell)) shut.push(`builder/${shell ?? 'unnamed'}: ${c}`);
-  // freshShell: an unbound name is the seat's environment, as at a command position (#6946)
-  for (const c of ['timeout 5 bash -c "$SCRIPT"', 'find /tmp -exec sh -c "$CMD" \\;', 'find . -exec sh -c "$CMD" \\;', 'python3 -c"$PY_SNIPPET"']) if (!ask(c, 'builder', 'bash', true)) shut.push(`fresh: ${c}`);
+  // freshShell: an unbound name is the seat's environment, as at a command position (#6946). (find's own . reads as a source here, as on
+  // main: `find . -exec sh -c "$s"` stays refused when s is unbound or set; the exemption is its own PR, a loosening)
+  for (const c of ['timeout 5 bash -c "$SCRIPT"', 'find /tmp -exec sh -c "$CMD" \\;', 'python3 -c"$PY_SNIPPET"']) if (!ask(c, 'builder', 'bash', true)) shut.push(`fresh: ${c}`);
   // a real source of a file can set any name: an unbound name after it is not the environment's own
   // (a . after if, while, until, !, elif, a backtick or a launcher is a source too: R1 on PR 720)
   for (const c of ['. ./env.sh; bash -c "$S"', 'X=1 . ./env.sh; timeout 5 bash -c "$S"', 'true && . ./env.sh; sh -c "$S"', 'if true; then . ./e.sh; fi; bash -c "$S"',
