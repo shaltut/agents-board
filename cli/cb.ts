@@ -729,7 +729,8 @@ async function run(): Promise<unknown> {
       const out = open.map((r: any) => {
         const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${relayHead(r)}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
           ` · ${r.queued} in next · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
-          (r.stuck ? `  ⚠ stuck (${r.stuck === 'quota' ? quotaWords(r.quota_until) : r.stuck})` : '') +
+          // #6721: every cause (an older board sends only the first)
+          (r.stuck ? `  ⚠ stuck (${(r.stuck_all ?? [r.stuck]).map((c: string) => c === 'quota' ? quotaWords(r.quota_until) : c).join('; ')})` : '') +
           (!r.live && r.doing.length && idle(r) > 60 ? '  ⚠ holds work, gone quiet' : '');
         const drift = modelDrift(r); // #4786
         const u = r.unreachable; // #4860

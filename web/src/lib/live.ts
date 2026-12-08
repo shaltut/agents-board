@@ -20,6 +20,7 @@ export function useLive(): 'live' | 'reconnecting' {
     es.addEventListener('hello', () => setState('live'))
     es.addEventListener('change', (e) => r.change((e as MessageEvent).data)) // data: the table that changed
     es.addEventListener('queue', () => r.change('jobs')) // a job queued, started, moved or ended (#4527): the Runners page
+    es.addEventListener('view', () => r.change('supervisor_view')) // #6903: what the supervisor shows for a project changed
     es.onerror = () => setState('reconnecting')
     es.onopen = () => { setState('live'); r.change('listen') } // what changed while disconnected: everything
     return () => { r.stop(); document.removeEventListener('visibilitychange', onVisible); es.close() }
