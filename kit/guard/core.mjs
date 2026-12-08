@@ -9315,7 +9315,7 @@ const WHOLE = (text) => text;
 // are skipped, a quote opened inside a body is closed inside it, a body ends where its parentheses balance); each body is judged
 // again at most to 8 levels, and the text read in all is capped at 8 times the command: linear
 const SUBSTITUTION_DEPTH = 8;
-function substitutionBodies(text, ps = false) {
+function substitutionBodies(text, ps = false, quotedOnly = false) {
   const bodies = [];
   let quote = '';
   for (let i = 0; i < text.length; i++) {
@@ -9336,7 +9336,7 @@ function substitutionBodies(text, ps = false) {
     if (c === '$' && text[i + 1] === '(' && quote !== "'") {
       const { end, cased } = bodyEnd(text, i + 1, ps);
       // a case arm's ) closes nothing: a body that holds a case runs to the end of the text, judged as the rest of the line
-      bodies.push(text.slice(i + 2, cased ? text.length : end));
+      if (!quotedOnly || quote === '"') bodies.push(text.slice(i + 2, cased ? text.length : end));
       i = cased ? text.length : end;
     } else if (c === '`' && !ps && quote !== "'") {
       const j = text.indexOf('`', i + 1);
@@ -13596,6 +13596,7 @@ const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Cr
 // #6935: and bash's eval. Not a path segment (src/eval/x)
 const TRAP_WORD = /(?<![\w.$/\\-])trap(?![\w./\\-])/g;
 const PS_CARRIER = /(?<![\w.$/\\-])(?:iex|invoke-expression|eval)(?![\w./\\-])/gi;
+const PS_EXPRESSION_NAME = /\b(?:iex|invoke-expression)\b/i;
 // the call operators: & anywhere outside quotes but in && and a redirect (>&, &>, <&: R2 round 6: return & $args[0], ($x in & ..)); a . only
 // where a command starts (also after ) return throw exit in), as jq -s . $HOME/x has a . that is an argument
 const PS_CALL_OP = String.raw`(?:(?<![&<>])&(?![&>])|\.(?<=(?:^|[;\r\n({|&=)]|(?<![\w-])(?:return|throw|exit|in))[ \t]*\.))`;
@@ -14644,6 +14645,12 @@ function evaluateOne(req) {
       }
       const fed = fedPayloads(command, Boolean(role)); // #5253: no role, the dangerous-command rules only
       if (fed === null) return block('input', FED_UNREADABLE);
+      // PowerShell evaluates these bodies before passing the surrounding string to its recipient.
+      if (role && shell === 'powershell' && command.includes('$(') && PS_EXPRESSION_NAME.test(command)) {
+        for (const body of substitutionBodies(command, true, true)) {
+          if (PS_EXPRESSION_NAME.test(body)) fed.push(body);
+        }
+      }
       const filters = filterPayloads(command);
       if (filters === null) return block('input', FILTER_UNREAD);
       for (const payload of filters) fed.push(payload);
