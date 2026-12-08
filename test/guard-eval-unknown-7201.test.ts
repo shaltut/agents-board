@@ -1,6 +1,7 @@
 // #7201, the lead's ruling: eval's arguments that are not literal text are code the guard cannot read, refused for a role
-// without merge rights, as iex is. A command substitution or a backtick is never resolved: eval $(echo bash) -c "..." and
-// eval "$(ssh-agent -s)" alike. A variable stays with #6935, which puts in one the command sets to a quoted string, as for iex.
+// without merge rights, as iex is. A command substitution or a backtick is never resolved (eval $(echo bash) -c "..."), except
+// two idioms written exactly: eval "$(ssh-agent -s)" and eval "$(direnv hook bash|zsh)", with or without --. A variable stays
+// with #6935, which puts in one the command sets to a quoted string, as for iex.
 // Pure: every string is only asked of the guard.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,8 +17,9 @@ test('#7201: eval of anything but literal text is refused for a role that cannot
     // the card's row and its spellings
     'eval $(echo bash) -c "echo hi"', 'eval `echo bash` -c "echo hi"', 'eval $(printf gh) pr view 5', 'eval "$(echo bash) -c hi"',
     'eval "$(cat cmd.txt)"', 'eval "`cat cmd.txt`"', 'eval echo "$(date)"',
-    // common idioms, which were allowed before the ruling (the lead still runs them)
-    'eval "$(ssh-agent -s)"', 'eval $(ssh-agent -s)', 'eval "$(direnv hook bash)"', 'eval -- "$(direnv hook bash)"',
+    // near the two idioms the ruling keeps, but not them
+    'eval $(ssh-agent -s)', 'eval "$(ssh-agent -s -a /tmp/x)"', 'eval "$(direnv hook fish)"', 'eval "$(ssh-agent -s)$(echo bash)"',
+    'eval "$(ssh-agent -s)" "$(echo bash)"', 'eval "$(direnv hook bash)" `echo x`', 'eval "$(ssh-agent  -s)"', 'eval "$(ssh-agent -s)"x',
     // variables the command does not set to one quoted string (#6935's rule)
     'eval "$x"', 'eval $x', 'eval ${x}', 'eval "echo $HOME"', 'x=$(cat f); eval "$x"',
     // where eval stands
@@ -31,6 +33,9 @@ test('#7201: eval of literal text, and eval as a word, stay allowed', () => {
   const shut: string[] = [];
   for (const c of [
     "eval 'echo hi'", 'eval echo hi', "eval $'echo hi'", 'eval "echo hi"', "s='ls -la'; eval $s", 's="git status"; eval "$s"',
+    // the two idioms the ruling keeps, exactly as written
+    'eval "$(ssh-agent -s)"', 'eval "$(direnv hook bash)"', 'eval "$(direnv hook zsh)"', 'eval -- "$(direnv hook bash)"', 'eval -- "$(ssh-agent -s)"',
+    'eval "$(ssh-agent -s)" && ssh-add', 'cd app; eval "$(direnv hook zsh)"',
     'git log --grep "use eval here"', 'echo "do not eval $(date)"', 'grep -rn "eval" src', 'printf "%s\\n" eval',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // the lead may run eval of a substitution
