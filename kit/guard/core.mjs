@@ -13814,7 +13814,7 @@ function evaluateOne(req) {
       }
       // #6629: the strings a script that can start a process may hand to a shell. They are read a few levels down already, so a
       // string is judged without reading its own strings again
-      if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(command)) return block('role', REFLECTION_REASON);
+      if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(stripMessages(command))) return block('role', REFLECTION_REASON);
       if (fromScript) return null;
       const scripted = scriptPayloads(command, shell);
       if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
