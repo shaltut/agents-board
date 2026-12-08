@@ -44,6 +44,10 @@ test('#7224: Windows file associations and console hosts require the same capabi
     assert.equal(sh(host + ' /?', 'custom', 'merge').allow, true, host);
   }
   assert.equal(sh('wmic process list brief', 'builder').allow, true);
+  for (const command of [
+    `python -c "print(open('sample.js').read())"`,
+    `node -e "require('./sample.js')"`,
+  ]) assert.equal(sh(command, 'builder').allow, true, command);
 });
 
 test('parseCaps: a comma list of known words, none for no capability; anything else is unreadable', () => {
