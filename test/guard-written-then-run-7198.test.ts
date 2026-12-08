@@ -335,7 +335,7 @@ test('#7198: the verdict names what the written file holds', () => {
 
 test('#7198: a file nothing in the command runs stays text, merge words and all', () => {
   const open: string[] = [];
-  const nothing = ['ls', 'cat FILE', 'wc -l FILE', 'rm FILE', 'grep x FILE', 'head -5 FILE', 'git add FILE', 'cp FILE /tmp/g.md', 'gh pr comment 5 --body-file FILE', 'sh /tmp/other.sh', 'bash -c "echo hi"', 'echo done'];
+  const nothing = ['ls', 'cat FILE', 'wc -l FILE', 'rm FILE', 'grep x FILE', 'head -5 FILE', 'git add FILE', 'cp FILE /tmp/g.md', 'gh pr comment 5 --body-file FILE', 'echo done'] // a shell or any other program after the write may load it: #7209;
   for (const file of ['/tmp/r.md', 'r.txt']) {
     for (const [wn, w] of Object.entries(writers(file, `use ${MERGE} when green`))) {
       if (NOT_TEXT_YET.test(wn)) continue;
