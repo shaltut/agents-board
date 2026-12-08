@@ -56,6 +56,10 @@ test('#7192: a program word built with a command substitution is refused for a r
     'cat <<EOF | tee notes.txt\n$(date) started\nEOF', 'cat <<EOF || true\n$(date) started\nEOF',
     // a ) in an unquoted heredoc inside $( ) closes nothing: the substitution goes on to the next line (#4802's fence row)
     '"$(cat <<E\n)\nE\necho bash)" -c "echo hi"', '$(cat <<E\n)\nE\necho bash) -c "echo hi"',
+    // a quote in an unquoted heredoc body is a character, opening no string past the end line; a later quoted <<WORD on the
+    // header line is no heredoc and does not speak for the real one (R1 on 71554818)
+    "cat <<EOF\nit's\nEOF\n$(echo bash) -c \"echo hi\"", 'cat <<EOF\na"\nEOF\necho "x"; $(echo bash) -c "echo hi"',
+    "bash <<'EOF'; echo '<<EOF'\n$(echo bash) -c \"echo hi\"\nEOF",
   ]) for (const role of ['builder', 'reviewer', 'qa']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(open, []);
 });
