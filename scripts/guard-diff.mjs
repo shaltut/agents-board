@@ -140,11 +140,12 @@ function scriptFiles(source) {
   return [...new Set(files)];
 }
 
-function judgeCommand(core, request) {
+function judgeCommand(core, request, requireReader = false) {
   const start = process.cpuUsage();
   let answer = 'error', reason = 'evaluation failed';
   try {
     const readScript = core.scriptReader?.(request.cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync }) ?? null;
+    if (requireReader && typeof readScript !== 'function') throw new Error('whole-script comparison requires a script reader');
     const result = core.evaluate({ tool: 'shell', freshShell: true, ...request, readScript });
     if (typeof result.allow === 'boolean' && !(result.kind === 'input' && /^guard error \(/.test(result.reason))) {
       answer = result.allow ? 'allow' : 'refuse';
@@ -166,7 +167,7 @@ async function compareScripts() {
   for (const file of files) for (const role of ['builder', 'reviewer', 'architect', 'qa', 'lead']) {
     const request = { command: "bash '" + file.replaceAll("'", "'\\''") + "'", cwd: dirname(file), role, shell: 'bash',
       protectedBranches: ['main', 'master'], hosts: [] };
-    const before = judgeCommand(a.mod, request), after = judgeCommand(b.mod, request);
+    const before = judgeCommand(a.mod, request, true), after = judgeCommand(b.mod, request, true);
     report.asks++;
     const error = before.answer === 'error' || after.answer === 'error';
     if (error) report.errors++;
