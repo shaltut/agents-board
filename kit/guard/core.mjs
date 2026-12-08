@@ -8831,7 +8831,9 @@ const PARAM_MARK = '\x07';
 const PARAM_NAMES = new Set(['parameter-built']);
 const PARAM_NEIGHBOR = /[\w.$`-]/;
 const METHOD_AFTER = /\.(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\(/y;
-function parameterBuildsCommand(text) {
+function parameterBuildsCommand(source) {
+  // Recognize a quoted redirect filename while its variable still has its original spelling.
+  const text = dotTargets(source);
   const read = maskLiteral(dataBodyBlanked(text));
   const closeBrace = read.includes('${') ? substitutionEnds(read).closeBrace : null;
   let marked = '', from = 0;
