@@ -43,3 +43,54 @@ test('#7404: a field a script fills in, handed to a shell, stays refused in a fr
     for (const role of ['builder', 'reviewer']) if (ask(run(t), role, 'bash', true).allow) open.push(`${role}: ${t}`);
   assert.deepEqual(open, []);
 });
+
+// the rest of #7404's neutral rows: a { } of an awk program, a Go template, or JS text in a Python string is no format field
+// of the script (a field is read as a filled word only where the command calls a format), and \{{ }} is a literal brace
+test('#7404: braces that are no format field are text, not a filled program word', () => {
+  const rows = [
+    `python - <<'EOF'\np='a.mjs'\ns=open(p).read()\ns=s.replace(a,'''const own=Array.from({length:40},(_,i)=>E?\`Line ${D}{String.fromCharCode(97+i%26)} of it.\`:\`b ${D}{i}\`);''')\nopen(p,'w').write(s)\nEOF\nnode a.mjs`,
+    `python - <<'EOF'\ns = s.replace(a, '''const own = \`line ${D}{String.fromCharCode(97 + i % 26)} of x\`;''')\nEOF`,
+    `x=${D}(ps | awk '{print ${D}3}'); node f.mjs | tail -2`,
+    `python add.py && echo added\ndocker images --format '{{.Repository}}:{{.Tag}}' | head`,
+    `X=true node "${D}T" --conditions=development scripts/count.ts /w/a.pdf 2>&1 | tail -3`,
+  ];
+  const open: string[] = [];
+  for (const role of ['builder', 'lead']) for (const c of rows) if (!ask(c, role, 'bash', true).allow) open.push(`${role}: ${c.slice(0, 70)}`);
+  assert.deepEqual(open, []);
+});
+
+test('#7404: a format field that is the program word stays refused', () => {
+  const Q = "'";
+  const rows = [
+    `python3 -c ${Q}import os; os.system("git push {} origin feat".format("-f"))${Q}`,
+    `python3 -c ${Q}import os; os.system("{} push -f origin feat".format("git"))${Q}`,
+    `python3 -c ${Q}import os; os.system("%s push -f origin feat" % "git")${Q}`,
+  ];
+  const allowed: string[] = [];
+  for (const role of ['builder', 'reviewer']) for (const fresh of [false, true]) for (const c of rows) if (ask(c, role, 'bash', fresh).allow) allowed.push(`${role} fresh ${fresh}: ${c}`);
+  assert.deepEqual(allowed, []);
+});
+
+// R2 on 815: a script that sets its own environment may run the name it set ($G): no allowance for any name then
+test('#7404: a script that sets its environment and runs a name it set stays refused in a fresh shell', () => {
+  const rows = [
+    `node -e "process.env.G='sh'; require('child_process').execSync('${D}G a')"`,
+    `perl -e '${D}ENV{G}="sh"; system(q{${D}G a})'`,
+    `python3 -c "import os; os.environ['G']='sh'; os.system('${D}G a')"`,
+    `ruby -e "ENV['G']='sh'; system('${D}G a')"`,
+    `node -e "require('child_process').execSync('${D}G a', {env: {G: 'sh'}})"`,
+    `python3 -c "import os; os.putenv('G','sh'); os.system('${D}G a')"`,
+    `node <<'EOF'\nprocess.env.G = 'sh';\nrequire('child_process').execSync('${D}G a');\nEOF`,
+  ];
+  const allowed: string[] = [];
+  for (const role of ['builder', 'reviewer']) for (const c of rows) if (ask(c, role, 'bash', true).allow) allowed.push(`${role}: ${c}`);
+  assert.deepEqual(allowed, []);
+});
+
+// a perl program in a PowerShell here-string that is written, not run: its \${1} is perl's own backreference, not a filled name
+test('#7404: a perl backreference in a written PowerShell here-string is text', () => {
+  const c = `${D}s = @'\nperl -pi -e "s#^(  A: .*\\n)#\\${D}{1}  B: '30'\\n#" ${D}CM\n'@\nSet-Content a.sh ${D}s`;
+  const shut: string[] = [];
+  for (const role of ['builder', 'lead']) if (!ask(c, role, 'powershell', true).allow) shut.push(role);
+  assert.deepEqual(shut, []);
+});
