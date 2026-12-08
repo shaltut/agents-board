@@ -15,6 +15,13 @@ import { installGuard, checkWiring, hookPath } from '../kit/guard/install.mjs';
 import { PAIRS, cpuNow, machineBudget, loadReference, loadBudget, bestRun, withinBudget, GROWTH_BOUND, textLength, sized, MIN_STEPS, steps, clockStep, MAX_REPEATS, bestWindow, grownLike, excused, withinBudgetOrGrowth } from './guard-timing.ts';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+test('#7207: piping a board notification to Out-Null preserves its literal message boundary', () => {
+  const message = "cb tell lead 'meeting notes'";
+  assert.ok(!stripMessages(message).includes('meeting notes'));
+  assert.ok(!stripMessages(message + ' | Out-Null').includes('meeting notes'));
+  assert.ok(stripMessages(message + ' | unknown-reader').includes('meeting notes'));
+});
+
 test('#6985: leading quote and escape marks before a root target are ignored', () => {
   for (const prefix of ["''", '""', "''".repeat(4), '\\', "''\\"]) {
     assert.equal(rootTargetAt('x ' + prefix + '/', 2), true);
