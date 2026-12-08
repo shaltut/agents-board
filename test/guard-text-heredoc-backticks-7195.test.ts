@@ -61,6 +61,8 @@ test('#7195: what the shell runs stays judged: interpreters, unquoted delimiters
     `${doc(`cat > /tmp/review.md <<'EOF'`)}\necho ${D}(declare -n r=${D}t)`, // a substitution after the body
     `${doc(`cat > /tmp/review.md <<'EOF'`)}\necho ${BT}declare -n r=${D}t${BT}`,
     doc(`cat > ${D}(declare -n r=${D}t).md <<'EOF'`), // a substitution in the header
+    `${doc(`cat > /tmp/review.md <<'EOF'`, `${BT}gh pr merge 5${BT}`)}\nsh /tmp/review.md`, // the file is run afterwards (#7198)
+    `${doc(`cat > /tmp/review.md <<'EOF'`)}\nsh /tmp/review.md`,
   ];
   for (const role of ROLES) for (const c of rows) { const v = run(c, role, 'bash'); if (v.allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 40)} ... ${JSON.stringify(c).slice(-50)}`); }
   assert.deepEqual(open, []);
