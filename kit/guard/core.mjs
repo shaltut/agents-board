@@ -7148,6 +7148,47 @@ const AWK_PROGRAM = /\b[gm]?awk\b(?:\s+-F\S*|\s+-v\s+\S+)*\s+'([^']*)'/g;
 const SEARCH_PATTERN = /\b(?:grep|egrep|fgrep|rg)\b(?:\s+-[\w.=:-]+)*(?:\s+-e)?\s+(?:'([^']*)'|"((?:[^"\\]|\\.)*)")/g;
 const SCRIPT_OPERAND = /\b(?:node(?:js)?|deno|bun|python[\d.]*|ruby|perl|php|lua)\b((?:\s+-[^\s"'$]+)*)\s+"((?:[\w.\/~@+:{}-]|\$(?=[A-Za-z_{]))+)"/g;
 // only in a fresh shell (the installed guard refuses these in a kept one); a PowerShell here-string with a perl edit is the one kept-shell exception (the lead's ruling)
+// (5) the lead's root rule, fresh shell only: of a line that calls its interpreters plainly (first word of a simple command, only assignments before it,
+// flags known by name, a script file or its own -c -e -r -p value), the code is that value alone; every other quoted word is a shell word, as it is without
+// the interpreter. Anything else in the line (a launcher, a heredoc, a substitution, a process substitution, an unknown flag, a name like NODE_OPTIONS or
+// PERL5OPT, no script file) keeps the reading of main for the whole line
+const QUOTED_LITERAL = new RegExp(QUOTED, 'g');
+const INTERPRETER_WORD = /^(?:node(?:js)?|deno|bun|python[\d.]*|ruby|perl|php|lua)(?:\.exe)?$/;
+const SHAPE_PLAIN = new Set(['cat', 'cp', 'mv', 'rm', 'ls', 'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'head', 'tail', 'wc', 'mkdir', 'touch', 'cd', 'test', '[', 'git', 'gh', 'jq', 'sort', 'uniq', 'tee', 'diff', 'stat', 'chmod', 'ln', 'pwd', 'tr', 'cut', 'true', 'false', 'sleep', 'date', 'mktemp', 'readlink', 'dirname', 'basename', 'cmp', 'realpath', 'export', 'unset', 'readonly']);
+const RISKY_NAME = /^(?:\w*OPT\w*|\w*OPTIONS|NODE_\w*|PYTHON\w*|PERL\w*|RUBY\w*|DENO_\w*|BUN_\w*|PHP\w*|LUA\w*|LD_\w*|DYLD_\w*|BASH_ENV|ENV|PATH|IFS|GIT_\w*|\w*STARTUP|\w*PRELOAD)=/i;
+const CODE_FLAG = /^(?:-[cerpE]|--eval|--print|--command)$/;
+const QUIET_FLAG = /^(?:--check|--test|--no-warnings|--conditions=[\w.-]+|--experimental-[\w-]+|--max-old-space-size=\d+|--enable-source-maps|-u|-B|-O|-q|-v|-w)$/;
+const SHAPE_SCRIPT = /^"?[\w.\/~@+:${}-]+"?$/;
+const SCRIPT_FILE_EXT = /\.(?:m?js|cjs|ts|py|rb|pl|php|lua)"?$/;
+function asShellWords(text) {
+  if (/<<|<\(|>\(|\$\(|\x60/.test(text) || !SCRIPT_LANG.test(text)) return text;
+  let out = '', last = 0;
+  for (const m of text.matchAll(SEGMENT)) {
+    const seg = m[0], toks = [...seg.matchAll(WORD)].map((t) => t[0]);
+    let i = 0;
+    while (i < toks.length && /^[A-Za-z_]\w*=/.test(toks[i])) if (RISKY_NAME.test(toks[i++])) return text;
+    if (i === toks.length) continue; // only assignments
+    const kept = new Set(Array.from({ length: i }, (_, k) => k)); // (an assignment's own value stays as it is)
+    if (INTERPRETER_WORD.test(toks[i])) {
+      let ran = false;
+      for (let j = i + 1; j < toks.length && !ran; j++) {
+        const t = toks[j];
+        if (CODE_FLAG.test(t)) { if (toks[j + 1] !== undefined && !toks[j + 1].startsWith('-')) kept.add(++j); ran = true; }
+        else if (QUIET_FLAG.test(t)) continue;
+        else if (t.startsWith('-') || !SHAPE_SCRIPT.test(t) || (/^(?:deno|bun)/.test(toks[i]) && !SCRIPT_FILE_EXT.test(t))) return text;
+        else ran = true; // the script file: a shell word, not code
+      }
+      if (!ran) return text; // no script file and no code of its own: it reads its program from standard input
+    } else if (!SHAPE_PLAIN.has(toks[i])) {
+      if (SCRIPT_LANG.test(seg.replace(/[\x22\x27\\]/g, ''))) return text; // a launcher or the like holding an interpreter: not read here
+      continue;
+    }
+    let k = 0;
+    out += text.slice(last, m.index) + seg.replace(WORD, (w) => (kept.has(k++) ? w : w.replace(QUOTED_LITERAL, (q) => q.replaceAll('$', NO_NAME))));
+    last = m.index + seg.length;
+  }
+  return out + text.slice(last);
+}
 function shapeText(text, fresh, ps) {
   if (!(fresh || ps)) return text;
   // {{ and }} are literal braces in a format, so a Go template's {{.Repository}} holds no field (same length, so no position moves)
@@ -7171,7 +7212,7 @@ function shapeText(text, fresh, ps) {
   }
   out = out.replace(SEARCH_PATTERN, (m, single, double) => { const body = single ?? double; return body !== undefined && body.includes('$') ? inPlace(m, body, (b) => b.replaceAll('$', NO_NAME)) : m; });
   out = out.replace(SCRIPT_OPERAND, (m, opts, word) => (!word.includes('$') || /(?:^|\s)-(?:\w*[ceErp]\w*|-eval|-print)(?=\s|$)/.test(opts) ? m : m.replace(word, () => word.replaceAll('$', NO_NAME))));
-  return out;
+  return asShellWords(out);
 }
 const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
 function emitArgList(list, executables, out) {
@@ -14578,7 +14619,7 @@ function evaluateFunsub(req) {
     if (!out.allow || req?.tool !== 'shell' || typeof command !== 'string') return out;
     const bare = unwrapLaunchers(command);
     if (bare === command) return out;
-    const inner = evaluateOne({ ...req, command: bare });
+    const inner = evaluateOne({ ...req, command: bare, launcherless: true }); // (#7404: a line that had a launcher is not read by the plain-call rule)
     return inner.allow ? out : { ...inner, reason: `${inner.reason} (read without the launcher before the program)` };
   };
   if (!first.allow || typeof command !== 'string' || !funsubGate(command)) return unwrapped(first);
@@ -14697,7 +14738,7 @@ function evaluateOne(req) {
       // string is judged without reading its own strings again
       if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(stripMessages(command))) return block('role', REFLECTION_REASON);
       if (fromScript) return null;
-      const scripted = scriptPayloads(shapeText(command, freshShell === true, shell === 'powershell'), shell); // #7404: the text shapes of the card are read with their $ as a plain character
+      const scripted = scriptPayloads(depth === 0 && !req.launcherless ? shapeText(command, freshShell === true, shell === 'powershell') : command, shell); // #7404: the text shapes of the card are read with their $ as a plain character, in the typed line only (a string a shell was handed, and the reading of a line without its launchers, keep the reading of main)
       if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
       // #7077: a JS template's field that is the program word of the string (it starts it) is the script's own program, as

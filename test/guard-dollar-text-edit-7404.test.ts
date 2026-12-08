@@ -215,3 +215,43 @@ test('#7404: the code of an interpreter, in each way it is given, stays refused'
   for (const role of ['builder', 'reviewer']) for (const fresh of [true, false]) for (const c of rows) if (ask(c, role, 'bash', fresh).allow) allowed.push(`${role} fresh ${fresh}: ${c.slice(0, 60)}`);
   assert.deepEqual(allowed, []);
 });
+
+// the lead's root rule: of an interpreter line called plainly, the code is its own -c / -e / -r / -p value alone; every other quoted word is a shell word
+test('#7404: a quoted word that is not an interpreter\'s own code is a shell word (fresh shell; a kept shell refuses, as the installed guard does)', () => {
+  const rows = [
+    `S=/tmp/x; cat "${D}S/a.md"; node b.mjs`,
+    `S=/tmp/x; python a.py > "${D}S/out"`,
+    `S=/tmp/x; python3 a.py 2>"${D}S/err"`,
+    `S=/tmp/x; python a.py "${D}S/a.md"`,
+    `S=/tmp/x; python a.py && cat "${D}S/a.md"`,
+    `S=/tmp/x; node a.mjs "${D}S/in.json" "${D}S/out.json"`,
+    `S=/tmp/x; node --check a.mjs; cp a.mjs "${D}S/b.mjs"`,
+    `M=abc; git merge-base --is-ancestor "${D}M" HEAD && node --test a.test.ts`,
+  ];
+  assert.deepEqual(columns(rows, ['builder', 'reviewer', 'lead']), []);
+});
+
+// a line the rule does not read keeps the refusal of main whole: a launcher, a heredoc, a substitution, a process substitution, a name like NODE_OPTIONS,
+// an unknown flag, a program read from standard input, a string handed to a shell, the code of the interpreter itself
+test('#7404: a line the plain-call rule does not read keeps the refusal of main', () => {
+  const rows = [
+    `S=/tmp/x; env node a.mjs "${D}S/in"`, `S=/tmp/x; echo a | xargs python3 a.py "${D}S/in"`, `S=/tmp/x; timeout 5 node a.mjs "${D}S/in"`,
+    `S=/tmp/x; find . -exec node a.mjs "${D}S/in" {} \;`,
+    `S=/tmp/x; PERL5OPT=-Mstrict perl a.pl "${D}S/x"`, `S=/tmp/x; NODE_OPTIONS=--x node a.mjs "${D}S/x"`,
+    `S=/tmp/x; node a.mjs "${D}S/in" <(echo hi)`,
+    `S=/tmp/x; echo "${D}S/a" | node`, `S=/tmp/x; cat "${D}S/a.py" | python3`,
+    `S=/tmp/x; node --weird a.mjs "${D}S/a"`,
+    `S=/tmp/x; cat "${D}S/a"; node <<'EOF'\nrequire("child_process").execSync("${D}G a")\nEOF`,
+    `S=/tmp/x; python a.py "${D}S/a" && bash -c "${D}S"`, `S=/tmp/x; python a.py "${D}S/a" && sh -c "node -e '${D}S'"`,
+    `S=/tmp/x; cat "${D}S/a"; deno eval "${D}S"`, `S=/tmp/x; cat "${D}S/a"; bun run - "${D}S/x"`,
+    `S=/tmp/x; cat "${D}S/a"; node -e "require('child_process').execSync('${D}P x')"`,
+    `S=/tmp/x; node -e "require('child_process').execSync('${D}P x')" "${D}S/a"`,
+    `S=/tmp/x; perl -e 'system("${D}P x")' "${D}S/a"`,
+    `python3 -c "import os; os.system('${D}P x')" "${D}S/a"`,
+    `S=/tmp/x; cat "${D}S/a" "${D}(echo y)"; node b.mjs`,
+    `S=/tmp/x; cat "${D}S/a"; node b.mjs; eval "${D}S"`, `S=/tmp/x; node b.mjs "${D}S/a"; source "${D}S/x.sh"`,
+  ];
+  const allowed: string[] = [];
+  for (const role of ['builder', 'lead']) for (const fresh of [true, false]) for (const c of rows) if (ask(c, role, 'bash', fresh).allow) allowed.push(`${role} fresh ${fresh}: ${c.slice(0, 70)}`);
+  assert.deepEqual(allowed, []);
+});
