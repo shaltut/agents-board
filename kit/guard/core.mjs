@@ -1602,15 +1602,29 @@ const MAN_GLUED = /^(?:-[A-Za-z]*?[PHB]|--(?:pa|pag|page|pager|ht|htm|html|br|br
 const APT_NAMES = new Set(['apt', 'apt-get', 'apt-cache', 'apt-mark', 'apt-config', 'apt-file', 'aptitude']);
 const APT_OPT = /^-[A-Za-z]*o$|^--option$/;
 const APT_GLUED = /^(?:-[A-Za-z]*?o|--option=)(?=[\s\S])/;
+// #6980: variables a program runs through a shell, set in front of it (also after env): man's pager and browser, git's pager,
+// and systemctl's pager (#7028). less runs every LESSOPEN and LESSCLOSE as a command line; a leading | or || (and a
+// - after it) only says how it reads the result, so the command starts after them.
+const ENV_COMMAND = /^(?:MANPAGER|PAGER|BROWSER|GIT_PAGER|SYSTEMD_PAGER)=/i;
+const LESS_COMMAND = /^(?:LESSOPEN|LESSCLOSE)=\s*\|{0,2}-?\s*/i;
 const APT_KEY = /^[^=]*=/; // the Key= before an apt option's value
 // where the command starts inside word i when it is the value of a man or apt option that runs one (the option written on to it, or
 // the word after it), else -1
+const EXPORTER = new Set(['export', 'declare', 'typeset', 'local', 'readonly']);
 function optionCutter(w, name) {
-  const man = [], apt = []; // man[k]: a word before k names man
-  let m = false, a = false;
-  for (const n of name) { man.push(m); apt.push(a); m ||= n === 'man'; a ||= APT_NAMES.has(n); }
+  const man = [], apt = [], lead = []; // man[k]: a word before k names man; lead[k]: only assignments and env come before k
+  let m = false, a = false, l = true, exporting = false;
+  for (let k = 0; k < name.length; k++) {
+    man.push(m); apt.push(a); lead.push(l);
+    m ||= name[k] === 'man'; a ||= APT_NAMES.has(name[k]);
+    if (EXPORTER.has(name[k])) exporting = true;
+    // export, declare, typeset, local and readonly, with every option word after them (-r -x, --), set the variable (#6980)
+    l &&= ASSIGNMENT.test(w[k]) || name[k] === 'env' || EXPORTER.has(name[k]) || (exporting && w[k].startsWith('-'))
+      || (k > 0 && name[0] === 'env' && (w[k].startsWith('-') || /^(?:-u|-C|--unset|--chdir)$/.test(w[k - 1])));
+  }
   return (i) => {
     const x = w[i];
+    if (lead[i]) { const e = ENV_COMMAND.exec(x) ?? LESS_COMMAND.exec(x); if (e) return e[0].length; } // #6980 #7028
     if (man[i]) {
       const g = MAN_GLUED.exec(x);
       if (g) return g[0].length;
@@ -1623,6 +1637,48 @@ function optionCutter(w, name) {
     }
     return -1;
   };
+}
+// export / declare -x / typeset -x NAME= in this segment. Flags and other assignments may sit between the verb and the name.
+function segmentExports(w, name, re) {
+  for (let k = 0; k < name.length; k++) {
+    const n = name[k];
+    let j = k + 1;
+    if (n === 'declare' || n === 'typeset') {
+      if (!/^-[A-Za-z]*x/.test(w[j] ?? '')) continue;
+      j++;
+    } else if (n !== 'export') continue;
+    for (; j < w.length; j++) {
+      if (re.test(w[j])) return true;
+      if (w[j].startsWith('-') || ASSIGNMENT.test(w[j])) continue;
+      break;
+    }
+  }
+  return false;
+}
+// an APT_CONFIG export in an earlier segment of this command, then apt. One linear pass, no walk into quoted text.
+function aptConfigFromExport(command) {
+  const text = dotTargets(stripMessages(String(command ?? ''))).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
+  let set = false;
+  for (const m of text.matchAll(SEGMENT)) {
+    const w = (m[0].match(WORD) ?? []).map(unquote);
+    const name = w.map((x) => cmdName(x));
+    if (set && name.some((n) => APT_NAMES.has(n))) return true;
+    if (segmentExports(w, name, /^APT_CONFIG=/i)) set = true;
+  }
+  return false;
+}
+// -c / --config-file, or -o / --option whose key is Dir:: (Dir::Etc, or any Dir subkey): apt reads that config
+function aptOptionHidesConfig(w, i) {
+  for (let k = i + 1; k < w.length; k++) {
+    const x = w[k];
+    if (/^(?:-[A-Za-z]*c$|-c.|--config-file(?:=|$))/.test(x)) return true;
+    const glued = /^(?:-[A-Za-z]*o|--option=)([\s\S]*)$/.exec(x);
+    let val = null;
+    if (glued && glued[1] !== '') val = glued[1];
+    else if (/^(?:-[A-Za-z]*o|--option)$/.test(x)) { val = w[++k] ?? ''; }
+    if (val != null && /^Dir::/i.test(val.split('=')[0])) return true;
+  }
+  return false;
 }
 const PRINTERS = new Set(['echo', 'printf', 'write-host', 'write-output']);
 // #6375 review: whether no $( ) and no backtick in the whole text can expand: each stands inside '...', read as bash and
@@ -10450,6 +10506,13 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
 // #7149: checkRole holds a typed command to them, and the text of each script it reads before a run too
 function leadOnlyRules(command, role, shell) {
   if (can(role, 'merge')) return null;
+  // #6980: apt reads hook commands from a config file named by -c, APT_CONFIG, or -o Dir:: (Dir::Etc and any Dir subkey)
+  const aptFromExport = aptConfigFromExport(command);
+  const apt = scanCommands(unbrace(command), APT_NAMES, (w, i) => {
+    const named = aptFromExport || w.slice(0, i).some((x) => /^APT_CONFIG=/i.test(x)) || aptOptionHidesConfig(w, i);
+    return named ? `apt with a config file (-c, --config-file, APT_CONFIG, -o Dir::) can run any command from its hooks, which the guard cannot read: ${LEAD_MERGES}` : null;
+  }, runnerArg);
+  if (apt) return apt;
   const green = mergeGreenRun(command); // #6681
   if (green) return green;
   const readOnly = readOnlySeat(role);
