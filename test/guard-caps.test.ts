@@ -50,6 +50,19 @@ test('#7224: Windows file associations and console hosts require the same capabi
   ]) assert.equal(sh(command, 'builder').allow, true, command);
 });
 
+test('#7224: Bash reports can search for JS suffixes and run a local JS program', () => {
+  for (const body of [
+    String.raw`grep -lE "['\"/]($PAT)(\.js|\.tsx?)?['\"]" tests/*.test.ts`,
+    String.raw`git grep -lE "($PAT)(\.js)?['\"]" "$ref" -- 'src/**/*.test.ts'`,
+    'node ./tools/report.js',
+    ...(process.platform === 'win32' ? [] : ['./tools/report.js']),
+  ]) {
+    const result = evaluate({ tool: 'shell', command: 'bash report.sh', shell: 'bash', role: 'builder',
+      readScript: (path: string) => path === 'report.sh' ? body + '\n' : null });
+    assert.equal(result.allow, true, body + ': ' + result.reason);
+  }
+});
+
 test('parseCaps: a comma list of known words, none for no capability; anything else is unreadable', () => {
   assert.deepEqual(parseCaps('build,write'), ['build', 'write']);
   assert.deepEqual(parseCaps(' review , qa '), ['review', 'qa']);
