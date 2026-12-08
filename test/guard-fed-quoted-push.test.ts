@@ -1,6 +1,7 @@
 // #6353: a force push written inside the text of a message command that a quoted head (eval '..', bash -c '..', a group or subshell)
 // hands to a shell through a pipe is read as code by the role push rules, as it is when the message command stands bare before the
 // pipe. Pure: every string is only asked of the guard, none is run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -55,12 +56,12 @@ test('#6353: the refusal says it is a force push, and a read-only role is refuse
 
 test('#6353: a long fed quoted head is judged in time', () => {
   const body = `git commit -m "${'a; '.repeat(2000)}git push -f origin feat/x"`;
-  const t = process.hrtime.bigint();
+  const t = cpuNow();
   const a = ask(`eval '${body}' | sh`);
   const b = ask(`bash -c '${body}' | sh`);
   assert.equal(a.allow, false);
   assert.equal(b.allow, false);
-  assert.ok(Number(process.hrtime.bigint() - t) / 1e9 < 5, 'under 5 s');
+  assert.ok(cpuNow() - t < 5000, 'under 5 s');
 });
 
 // round 2: the pipe's group is carried by what it holds, not by one spelling of its closer
@@ -103,9 +104,9 @@ test('#6353 round 2: the same groups not piped to a shell, or piped with nothing
 
 test('#6353 round 2: the group forms are judged in time', () => {
   const body = `git commit -m "${'a; '.repeat(1500)}git push -f origin feat/x"`;
-  const t = process.hrtime.bigint();
+  const t = cpuNow();
   for (const wrap of GROUPS.slice(0, 8)) assert.equal(ask(wrap(body)).allow, false);
-  assert.ok(Number(process.hrtime.bigint() - t) / 1e9 < 8, 'under 8 s');
+  assert.ok(cpuNow() - t < 8000, 'under 8 s');
 });
 
 // round 3: a leading ! (pipeline negation) before the group or the head does not hide it

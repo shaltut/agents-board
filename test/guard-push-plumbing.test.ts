@@ -1,3 +1,4 @@
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ROLES, READ_ONLY_ROLES, evaluate } from '../kit/guard/core.mjs';
@@ -86,9 +87,9 @@ test('#7014: a grep pattern or a cb message that names the exec-path folder is d
 // #7014 review: each word named grep restarted a scan to the end of its segment. One pass stays under 2 s.
 test('#7014: a long run of grep words is judged in linear time', () => {
   const command = 'echo /usr/lib/git-core; ' + 'grep '.repeat(32000);
-  const from = performance.now();
+  const from = cpuNow();
   ask(command);
-  const ms = performance.now() - from;
+  const ms = cpuNow() - from;
   assert.ok(ms < 2000, `${Math.round(ms)} ms for 32000 grep words`);
 });
 
