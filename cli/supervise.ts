@@ -262,6 +262,14 @@ async function safeToCloseOf(state: State, herdrStatus: Record<string, string>, 
 const READ_LINES = 40, TAIL_LINES = 15;
 export const paneTail = (text: string) => text.split(/\r?\n/).filter((l) => l.trim()).slice(-TAIL_LINES).join('\n');
 
+function readSeatTail(run: Runner, machine: string | null, pane: string, returning?: AgentAdapter) {
+  const format = returning?.returnScreenText ? 'ansi' : 'text';
+  const r = run(machine, ['pane', 'read', pane, '--source', 'recent-unwrapped', '--lines', String(READ_LINES), '--format', format], 15_000);
+  if (r.status !== 0) throw new Error((r.error?.message || r.stderr || 'herdr failed').trim().slice(0, 200));
+  const screen = r.stdout ?? '';
+  return paneTail(returning?.returnScreenText?.(screen) ?? screen);
+}
+
 /** #4787, #5008: reads the screen of each seat that is not working and asks its agent's adapter whether it is stuck on
  *  a provider refusal (readStatus -> 'refused') or stopped by its quota (detectQuotaStop -> 'quota'; a rate limit the
  *  CLI retries is no stop). Each stop is put on the board once, until the seat acts there again, binds anew or is
@@ -280,9 +288,7 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
     try {
       const a = getAdapter(s.agent ?? 'claude');
       if (!pane) throw new Error('herdr lists it with no pane');
-      const r = d.run(m, ['pane', 'read', pane, '--source', 'recent-unwrapped', '--lines', String(READ_LINES), '--format', 'text'], 15_000);
-      if (r.status !== 0) throw new Error((r.error?.message || r.stderr || 'herdr failed').trim().slice(0, 200));
-      const tail = paneTail(r.stdout ?? '');
+      const tail = readSeatTail(d.run, m, pane, s.backup?.due ? a : undefined);
       tails?.set(s.actor, tail);
       const seatHandle = { ...seatOf(state, s.actor, a.kind, pane, s.machine), herdr: m, herdrName: hn };
       const herdrAgent = { agent_status: got.status };
@@ -450,7 +456,7 @@ async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], re
       const c = await closeOne(d, state, l.name, log, undefined, false, r);
       out.push(c.line);
       if (!c.gone) continue;
-    } else if (r.phase !== 'closing' && r.phase !== 'starting') continue;
+    } else if (!r.phase) continue;
     if (await launch('start', l, r) && await returnStep(d, project, r, 'finish'))
       out.push(`returned ${l.name} to its primary ${runsOn(l)}`);
   }
@@ -585,9 +591,8 @@ async function closeOne(d: Deps, state: State, name: string, log: Log, switching
     try { adapter = getAdapter(s.agent ?? 'claude'); } catch (e) { await unmark(); return { line: `skip closing ${name}: ${msg(e)}` }; }
     const seat = seatOf(state, name, adapter.kind, pane, s.machine);
     if (returning) {
-      const read = run(m, ['pane', 'read', pane, '--source', 'recent-unwrapped', '--lines', String(READ_LINES), '--format', 'text'], 15_000);
-      const tail = paneTail(read.stdout ?? '');
-      const ready = read.status === 0 && !!status && emptyInputPrompt(tail)
+      const tail = readSeatTail(run, m, pane, adapter);
+      const ready = !!status && emptyInputPrompt(tail)
         && (await adapter.readStatus(seat, { agent_status: status }, tail)).safeToClose && !adapter.detectQuotaStop(seat, { agent_status: status }, tail);
       if (!await returnStep(d, state.project, returning, 'close', ready)) return { line: `skip returning ${name}: the prompt or owner settings changed` };
       marked = true;

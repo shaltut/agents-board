@@ -9520,7 +9520,8 @@ begin
   if step = 'close' then
     if r.phase not in ('claimed','closing') then return false; end if;
     update cb.sessions x set closing_at = now() where x.actor = actor and x.pane = pane and x.project = p;
-  elsif step = 'start' and (r.phase not in ('closing','starting') or s.pane is distinct from r.pane
+  -- The supervisor confirms absence before start. A claimed pane can disappear before close is recorded.
+  elsif step = 'start' and (r.phase not in ('claimed','closing','starting') or s.pane is distinct from r.pane
       or s.agent is distinct from b.agent or s.model is distinct from b.model) then return false;
   elsif step = 'finish' then
     if r.phase <> 'starting' then return false; end if;
