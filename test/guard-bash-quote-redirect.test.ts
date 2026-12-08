@@ -31,6 +31,20 @@ test('#7365: a nested Bash here-string has a target and its substitution is stil
   assert.equal(ask(report('head -1 <<EOF\nitem\nEOF\n'), 'bash').allow, false);
 });
 
+test('#7365: a here-string inside a computed filename leaves the redirect unplaced', () => {
+  for (const body of [
+    'echo x > $(tr a b <<< alpha)',
+    'echo x >> "$(sed s/a/b/ <<< alpha)"',
+    'cat < "$(rev <<< alpha)"',
+    'echo x 2> "$(head -1 <<< "$label")"',
+    'cat <<< "$(echo x > "$(rev <<< alpha)")"',
+  ]) {
+    const got = ask(body, 'bash');
+    assert.equal(got.allow, false, body);
+    assert.match(got.reason ?? '', /cannot find where a redirect's target ends/, body);
+  }
+});
+
 test('#7046: bash keeps an escaped quote, so a closed redirect after eval is not unended', () => {
   for (const got of [ask(SHAPE, 'bash'), typed(SHAPE, 'bash')]) {
     assert.equal(got.allow, true, got.reason);
