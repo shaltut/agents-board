@@ -8467,7 +8467,9 @@ function fillArrays(text) {
     const keyed = words.some((w) => /^\[[^\]]*\]=/.test(w));
     const items = words.map((w) => w.replace(/^\[[^\]]*\]=/, '').replace(/'([^']*)'|"([^"]*)"/g, '$1$2'));
     const was = add && arrays.get(name);
-    arrays.set(name, was ? { items: was.items.concat(items), keyed: was.keyed || keyed } : { items, keyed });
+    if (!was) { arrays.set(name, { items, keyed }); continue; }
+    for (const item of items) was.items.push(item); // in place: a copy per += is quadratic (R3)
+    was.keyed ||= keyed;
   }
   if (arrays.size === 0) return text;
   return text.replace(ARRAY_USE, (all, name, key, braced, bare) => {
