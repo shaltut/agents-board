@@ -8123,17 +8123,71 @@ const BOUND_VAR = /(?:^|[\s;&|(])(?:(?:for|select)[ \t]+([A-Za-z_]\w*)|printf[ \
 const READ_SEG = /(?:^|[\s;&|(])(?:read|mapfile|readarray)(?=[ \t])([^;&|\n]*)/g;
 const TARGET_VAR = /\$\{?([A-Za-z_]\w*)/g;
 const FILL_VAR = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+// #7159: a bash nameref (declare -n r=p, typeset -n, local -n, also declare -n r; r=p) makes $r stand for $p. The first assignment to r
+// binds it to the variable p names; a later one sets p. So $r fills with p's literal (a chain too, a few links), is unsafe where p is, and
+// is bound where p is (boundVars). The declaration is found by its -n flag among the flags, whatever else it bundles (-nr, -g -n, --), and its
+// items are read as the shell reads them (quotes dropped: declare -n "r=p"). A declaration this cannot read (an item that is no name, or a value
+// that is no name), and a chain that is still a nameref after 8 links, leave the name unsafe: a write through it is refused where a fenced path
+// is named (PR 690 review, R2).
+const NAMEREF_DECL = /(?:^|[\s;&|({])(?:declare|typeset|local)[ \t]+((?:--?[A-Za-z]*[ \t]+)+)([^;&|()\n]*)/g;
+const NAMEREF_ITEM = /(?:"[^"]*"|'[^']*'|[^\s"'])+/g;
+function namerefDecls(text) {
+  const decls = [];
+  if (!/(?:declare|typeset|local)[ \t]+-/.test(text)) return decls;
+  for (const m of text.matchAll(NAMEREF_DECL)) {
+    if (!/(?:^|\s)-[A-Za-z]*n/.test(m[1])) continue;
+    const items = [];
+    for (const raw of m[2].match(NAMEREF_ITEM) ?? []) {
+      const item = raw.replace(/["']/g, ''); // quote removal, wherever the quotes stand ("r"=p, r="p")
+      const eq = item.indexOf('=');
+      items.push({ name: eq < 0 ? item : item.slice(0, eq), value: eq < 0 ? null : item.slice(eq + 1) });
+    }
+    decls.push({ from: m.index, to: m.index + m[0].length, items });
+  }
+  return decls;
+}
+const LAST_LINK = 8;
 function literalAssignments(text) {
-  const vars = new Map(), unsafe = new Set();
+  const vars = new Map(), unsafe = new Set(), refs = new Map();
+  const decls = namerefDecls(text), nameref = new Set();
+  for (const d of decls) {
+    for (const { name, value } of d.items) {
+      if (!/^[A-Za-z_]\w*$/.test(name)) { const id = /^[A-Za-z_]\w*/.exec(name)?.[0]; if (id) { nameref.add(id); unsafe.add(id); } continue; }
+      nameref.add(name);
+      // bound by the declaration: the value names a variable
+      if (value !== null) { if (/^[A-Za-z_]\w*$/.test(value)) refs.set(name, value); else unsafe.add(name); }
+    }
+  }
+  const inDecl = (at) => decls.some((d) => at >= d.from && at < d.to);
+  const last = (name) => { for (let k = 0; k < LAST_LINK && refs.has(name); k++) name = refs.get(name); return refs.has(name) ? null : name; };
   VAR_SET.lastIndex = 0;
   for (const m of text.matchAll(VAR_SET)) {
     // a value cut short by a $ or a quote (f=$d/x) is not a literal: it is read once $d is filled in, on the next pass
     if (!/^(?:[\s;&|)]|$)/.test(text.slice(m.index + m[0].length, m.index + m[0].length + 1))) continue;
     const value = m[2].replace(/^(['"])([^]*)\1$/, '$2');
+    if (nameref.has(m[1])) {
+      if (inDecl(m.index)) continue; // the declaration's own binding, taken above
+      if (!refs.has(m[1])) {
+        // binding: the value names a variable
+        if (/^[A-Za-z_]\w*$/.test(value)) { refs.set(m[1], value); unsafe.delete(m[1]); } else { vars.delete(m[1]); unsafe.add(m[1]); }
+      } else {
+        // assigning through the nameref sets the variable it names
+        const target = last(m[1]);
+        if (target === null) { unsafe.add(m[1]); continue; }
+        if (/[$`]/.test(value)) { vars.delete(target); unsafe.add(target); } else { unsafe.delete(target); vars.set(target, value); }
+      }
+      continue;
+    }
     if (/[$`]/.test(value)) { vars.delete(m[1]); unsafe.add(m[1]); }
     else { unsafe.delete(m[1]); vars.set(m[1], value); }
   }
-  return { vars, unsafe };
+  for (const r of refs.keys()) {
+    const target = last(r);
+    if (target === null) unsafe.add(r);
+    else if (vars.has(target)) vars.set(r, vars.get(target));
+    else if (unsafe.has(target)) unsafe.add(r);
+  }
+  return { vars, unsafe, refs };
 }
 function fillVars(text) {
   let out = text;
@@ -8161,6 +8215,11 @@ function boundVars(text) {
   READ_SEG.lastIndex = 0;
   // read's options take values (-d '', -p x, -u 3): every bare name after it counts, which fails closed
   for (const m of text.matchAll(READ_SEG)) for (const w of m[1].match(/(?<![\w$-])[A-Za-z_]\w*/g) ?? []) names.add(w);
+  // #7159: a nameref to a bound variable is bound
+  if (names.size) {
+    const { refs } = literalAssignments(text);
+    for (const [r, t] of refs) { let n = t; for (let k = 0; k < 4 && refs.has(n); k++) n = refs.get(n); if (names.has(n)) names.add(r); }
+  }
   return names;
 }
 // a write target the command fills from a non-literal (boundVars), while a fenced path is named: the redirect or tee
@@ -9466,6 +9525,7 @@ for (const name of GLUE_NAME_WORDS) {
   GLUE_MAX = Math.max(GLUE_MAX, name.length);
   for (let k = 1; k <= name.length; k++) GLUE_PREFIXES.add(name.slice(0, k));
 }
+const GLUE_TAIL_NAMES = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'cmd', 'wsl', 'gh', 'git', 'az']);
 const GLUE_UNMODELLED_PAREN = /[\\#]|<<|\$\{|(?<![\w-])case(?![\w-])/;
 const GLUE_NAME_BUILT = 'a command or variable name built with a substitution the guard cannot read exactly: write the name out';
 const PARAMETER = /\$(?:\{|[A-Za-z_]\w*|[0-9@*?#!$-])/g;
@@ -9567,7 +9627,10 @@ function dropGlued(text, ps = false) {
     const before = text[from - 1], after = text[to];
     const left = from === removedTo || (before !== undefined && GLUE_EDGE.test(before));
     const right = after !== undefined && (GLUE_EDGE.test(after) || after === '$' || after === '`');
-    if (left && right) {
+    // #7184: one glued to the end of a shell's or a guarded tool's name (bash"$(true)", gh$(x)) is read as printing nothing too:
+    // then that program runs with the words after it
+    const tail = left && !right && GLUE_TAIL_NAMES.has(glueWordBefore(text, from, ranges).toLowerCase());
+    if ((left && right) || tail) {
       out += text.slice(last, from);
       last = to;
       removedTo = to;
@@ -11250,6 +11313,27 @@ const SH_BARE_NAME = /(?<![\w$.:{\\/-])[A-Za-z_]\w{0,199}(?![\w.:\\/-])/g;
 const SH_VAR_HINT = /\$\{?[A-Za-z_@*?#!$0-9-]|<\(/; // (every carrier above reads a variable, or is a source of a <( ))
 const SH_SHELL = /(?<![\w.$\/\\-])(?:ba|z|da|k|mk)?sh(?:\.exe)?(?![\w.\/\\-])|(?<!\|)(\|)(?!\|)/g;
 const SH_SOURCE = /(?<![\w.$\/\\-])(?:source|\.)[ \t]+(?=<\()/g;
+// #7230: the same for an interpreter's code word (node -e, python3 -c, perl -e, ruby -e, bun --eval), and for a shell or an
+// interpreter xargs starts. Every word of the interpreter's statement is looked at
+// (an option's value may stand before the code flag), so a flag after a script's name counts too: it can only refuse more
+const SH_INTERP = /(?<![\w.$\/\\-])(node(?:js)?|bun|python[\d.]*|py|perl|ruby)(?:\.exe)?(?![\w.\/\\-])/g;
+const INTERP_CODE_FLAG = { node: /^(?:-e|-p|-pe|--eval|--print)$/, perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, python: /^-[A-Za-z]*c$/ };
+const interpCodeFlag = (name) => INTERP_CODE_FLAG[/^(?:node|bun)/.test(name) ? 'node' : /^py/.test(name) ? 'python' : name];
+// xargs, after x=1 words, with its options (and the values of those that take one) before the program it starts
+const XARGS_VALUED = new Set(['-a', '-E', '-d', '-I', '-i', '-L', '-l', '-n', '-P', '-s']);
+function afterXargs(u, i) {
+  let s = i - 1;
+  while (s >= 0 && i - s < 512 && !/[;&|(\r\n`]/.test(u[s])) s--;
+  const words = u.slice(s + 1, i).trim().split(/[ \t]+/);
+  let k = 0;
+  while (k < words.length && /^[A-Za-z_]\w*=/.test(words[k])) k++;
+  if (words[k++] !== 'xargs') return false;
+  for (; k < words.length; k++) {
+    if (!words[k].startsWith('-')) return false;
+    if (XARGS_VALUED.has(words[k])) k++;
+  }
+  return k === words.length;
+}
 // the inside of source <( ) that prints one double-quoted variable and nothing else: echo "$s", printf '%s\n' "$s", printf %s "${s}"
 // the inside of source <( ) that prints one single-quoted text: echo 'unset X', printf '%s\n' 'unset X'
 const SH_PRINTS_LIT = /^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s(?:\\n)?))[ \t]+'([^']{0,65536})'[ \t]*$/;
@@ -11319,6 +11403,57 @@ function psLiteral(t, start, end) {
   if (!here && t[end - 1] !== q) return null; // never closed
   if (q === '"' && /[$`\\]/.test(body)) return null; // (a backslash is bash's escape: no plain string to either shell)
   return here ? body : body.split(q + q).join(q);
+}
+const REFLECTION_HINT = /invoke|add-type|new-object|createinstance|gettype|\btype\s*\]|compileassemblyfrom|provider|csharpscript/i;
+const COMPILER_TYPE = /\b(?:csharpcodeprovider|vbcodeprovider|codedomprovider|csharpscript)\b/i;
+const REFLECTION_REASON = 'PowerShell reflection invocation, source compilation or a computed type name needs merge rights: use a direct call, a literal type name or Add-Type -AssemblyName';
+// Keep literal operands distinct from computed ones. Quoted member and command names are names only after their operator.
+function psReflection(text) {
+  const plain = text.includes('\x60') ? text.replace(PS_ESCAPE, psPlain) : text;
+  if (!REFLECTION_HINT.test(plain)) return false;
+  return withUncommented(text).some(psReflectionIn);
+}
+function psReflectionIn(text) {
+  const parts = [];
+  let end = 0;
+  for (const [at, next] of psSpans(text)) {
+    parts.push(text.slice(end, at).replace(/[\x01\x02]/g, '?').replace(PS_ESCAPE, psPlain));
+    const literal = psLiteral(text, at, next);
+    if (literal === null && text.slice(at, next).includes('$(') && REFLECTION_HINT.test(text.slice(at, next).replace(PS_ESCAPE, psPlain))) return true;
+    let before = at - 1;
+    while (before >= 0 && /\s/.test(text[before])) before--;
+    const named = literal !== null && /^[\w.\\-]+$/.test(literal) && /[.&:]/.test(text[before] ?? '');
+    // A compiler type is not an allowed literal type operand, even when its full name is known.
+    parts.push(named ? literal : literal === null || COMPILER_TYPE.test(literal) ? '\x02' : '\x01');
+    end = next;
+  }
+  parts.push(text.slice(end).replace(/[\x01\x02]/g, '?').replace(PS_ESCAPE, psPlain));
+  const code = parts.join('');
+  if (/\.\s*(?:invokemember|createinstance)\s*\(|(?:\.|::)\s*compileassemblyfrom\w*\s*\(/i.test(code)) return true;
+  if (COMPILER_TYPE.test(code)) {
+    for (const type of code.matchAll(/\[\s*([\w.]+)(?=\s*[,\]])/g)) {
+      if (COMPILER_TYPE.test(type[1])) return true;
+    }
+  }
+  if (/\.\s*invoke\s*\(/i.test(code) && /\.\s*(?:get(?:declared|runtime)?(?:method|member)s?\s*\(|psobject\s*\.\s*methods\b)/i.test(code)) return true;
+  // GetType() without a name inspects an existing object. A literal type token also suffices for Activator.
+  if (/(?:\.|::)\s*gettype\s*\((?!\s*(?:\)|\x01\s*[,)]))/i.test(code)) return true;
+  if (/::\s*createinstance\s*\((?!\s*(?:\[[\w.]+\]\s*[,)]|\x01\s*,\s*\x01\s*[,)]))/i.test(code)) return true;
+  if (/\[\s*(?:system\.)?type\s*\]\s*(?:[$\x02]|\((?!\s*\x01\s*\)))/i.test(code)) return true;
+  // Remove only casts whose entire left operand is a quoted literal before looking for a computed cast.
+  if (/-as\s*\[\s*(?:system\.)?type\s*\]/i.test(code.replace(/(^|[;=({|\n])[ \t]*\x01\s*-as\s*\[\s*(?:system\.)?type\s*\]/gi, '$1'))) return true;
+  // Even a literal source compiles arbitrary code. Only an explicit assembly-name load avoids compiling source.
+  const cmdlet = /(?:^|[;&|=({\r\n]|\.\s|\breturn\s)[ \t]*(?:[\w.]+\\)?(add-type|new-object)\b/gi;
+  const assembly = /[ \t]+-assemblyname(?:[ \t]+|:)(?:\x01|[\w.-]+)[ \t]*(?=$|[\r\n;|)}])/iy;
+  // Brackets belong to a literal generic or array type. A following parenthesis starts constructor arguments.
+  const typeName = /[ \t]+(?:-(?:typename|comobject)(?:[ \t]+|:))?(?:\x01|[\w.]+(?:\[[\w.,[\]]*\])?)(?=$|[\s;|()}])/iy;
+  for (const match of code.matchAll(cmdlet)) {
+    const operand = match[1].toLowerCase() === 'add-type' ? assembly : typeName;
+    operand.lastIndex = match.index + match[0].length;
+    const argument = operand.exec(code);
+    if (!argument || (operand === typeName && COMPILER_TYPE.test(argument[0]))) return true;
+  }
+  return false;
 }
 // a text psCodeStrings returned -> where its Creates stood, so its own reading of that text still knows them (one evaluate)
 const createdIn = new Map();
@@ -11458,7 +11593,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     if (remotePipe) {
       const start = m.index + 1;
       if (!sshReadsStdin(t.slice(start, stmtEnd(start)))) continue;
-    } else if (!atCommand(unmasked, m.index)) continue; // (sh as an argument runs nothing)
+    } else if (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index)) continue; // (sh as an argument runs nothing)
     let head = m.index;
     if (remotePipe) {
       head++;
@@ -11494,6 +11629,23 @@ function psCodeStrings(text, freshShell = false, bash = true) {
         break;
       }
       k = e;
+    }
+  }
+  for (const m of unmasked.matchAll(SH_INTERP)) { // #7230: node -e "$s", python3 -c $s, xargs perl -e "$s"
+    if (inBody[m.index] || (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index))) continue;
+    const flag = interpCodeFlag(m[1]), end = stmtEnd(m.index + m[0].length);
+    let carried = false;
+    for (let k = m.index + m[0].length; k < end;) {
+      while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
+      if (k >= end) break;
+      const e = wordAt(k);
+      if (e === k) { k++; continue; } // (a < > ( ) is no word)
+      const w = t.slice(k, e);
+      k = e;
+      if (!flag.test(w)) continue;
+      if (!carried) { carriers.push([m.index, m.index + m[0].length]); carried = true; } // (an interpreter with a code word only)
+      while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
+      if (!(t[k] === '$' && t[k + 1] === "'")) refsIn(k, wordAt(k), true);
     }
   }
   const shellRefs = new Set(refs.slice(shellAt).map((r) => r[0]));
@@ -11905,6 +12057,7 @@ function evaluateOne(req) {
       }
       // #6629: the strings a script that can start a process may hand to a shell. They are read a few levels down already, so a
       // string is judged without reading its own strings again
+      if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(command)) return block('role', REFLECTION_REASON);
       if (fromScript) return null;
       const scripted = scriptPayloads(command, shell);
       if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
