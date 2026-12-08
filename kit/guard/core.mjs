@@ -11036,7 +11036,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
       // other languages quote their own way, so only a shell's script is held to this
-      if (shellScript(p, text) && read.some(unplacedRedirect)) return `running ${p.slice(0, 120)}: ${UNPLACED}`;
+      if (shellScript(p, text) && read.some((r) => unplacedRedirect(r, bodyShell))) return `running ${p.slice(0, 120)}: ${UNPLACED}`;
       // the scripts it runs, as read without them, so a CRLF script's calls count once; with a CR alone (PowerShell ends
       // a line there) as written too
       const named = /\r(?!\n)/.test(text) ? read : read.slice(-1);
@@ -13091,7 +13091,8 @@ const CASE_WORD = /(?<![\w.-])case(?![\w.-])/y; // case.txt and my.case are name
 // where the redirect target at i ends, read as one shell word: quotes, $( ), ${ }, <( ), >( ) and backticks nest. -1: it
 // does not close. -2: a substitution holds what this count cannot follow (case, a comment, a heredoc). powershell: the
 // backtick is the escape and a backslash is plain. One pass
-function wordEnd(text, i, powershell) {
+function wordEnd(text, i, powershell, hereString = false) {
+  const quotedInput = hereString && !powershell && text[i] === '"';
   const open = []; // what each open quote or bracket waits for
   if ((text[i] === '<' || text[i] === '>') && text[i + 1] === '(') { open.push(')'); i += 2; }
   for (; i < text.length; i++) {
@@ -13110,6 +13111,8 @@ function wordEnd(text, i, powershell) {
     if (c === "'") { open.push("'"); continue; }
     if (want === ')') {
       CASE_WORD.lastIndex = i;
+      // Only the substitution supplying stdin gets this reading. A computed filename still fails closed.
+      if (c === '<' && quotedInput && open.length === 2 && open[0] === '"' && text.startsWith('<<<', i) && text[i + 3] !== '<') { i += 2; continue; }
       if ((c === '#' && /[\s;&|()]/.test(text[i - 1])) || (c === '<' && text[i + 1] === '<') || CASE_WORD.test(text)) return -2;
       if (c === ')') open.pop(); else if (c === '(') open.push(')');
       continue;
@@ -13165,7 +13168,7 @@ function pipelines(text, lost) {
 // here-string, is read the same way inside, a few deep. At a target that does not end the reading stops and says so
 // (lost.found); lost.quoted: that happened further inside; lost.handed: there, and a shell gets that string. A target that
 // does not close under bash's count is read with PowerShell's, switching at most once, so it stays linear
-function shellUnredirected(text, left, depth = 0, lost = {}) {
+function shellUnredirected(text, left, depth = 0, lost = {}, bashInput = false) {
   const next = new RegExp(SHELL_NEXT, 'g'), pipe = pipelines(text, lost);
   let out = '', done = 0, powershell = false, plain = 0;
   const within = (piece) => {
@@ -13185,7 +13188,7 @@ function shellUnredirected(text, left, depth = 0, lost = {}) {
         if (inner.lost) pipe.hold(m.index, end);
       }
     } else if (!match.startsWith('\\')) {
-      let to = wordEnd(text, end, powershell);
+      let to = wordEnd(text, end, powershell, bashInput && match.includes('<<<'));
       if (to === -1 && !powershell) { powershell = true; to = wordEnd(text, end, true); }
       if (to < 0) {
         lost.found = true;
@@ -13222,11 +13225,11 @@ function headersLast(line) {
 }
 // a redirect whose target does not end: the command behind it cannot be found. A heredoc body counts only where its
 // command line names a shell, and comments never do
-function unplacedRedirect(text) {
+function unplacedRedirect(text, shell) {
   if (!/[<>]/.test(text)) return false;
   const lost = {};
   const own = blankComments(replaceHeredocs(stripMessages(text), (all, line, id) => (namesShell(line) ? all : `${line}\n${id}`)));
-  shellUnredirected(own, () => ' ', 0, lost);
+  shellUnredirected(own, () => ' ', 0, lost, shell === 'bash');
   return lost.found === true || lost.handed === true;
 }
 // a shell's script by its #! line, or with none by its name: .sh and the like, or no extension at all
@@ -14771,7 +14774,7 @@ function evaluateOne(req) {
         }
       }
       if (shell !== 'bash' && psLaunchUnread(command)) return block('input', PS_LAUNCH_UNREAD); // #7170
-      if (readings(command, shell).some(unplacedRedirect)) return block('input', UNPLACED); // #7046: same as a script, bash does not also drop \"
+      if (readings(command, shell).some((r) => unplacedRedirect(r, shell))) return block('input', UNPLACED); // #7046: same as a script, bash does not also drop \"
       // #4852: a body the command writes to a file it runs, or pipes to a shell, is judged as the commands it is
       const wrote = writtenAndRun(command);
       // the role rules bind a seat only: a hand-started session (no role) keeps the dangerous-command rules alone
