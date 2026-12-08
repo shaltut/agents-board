@@ -8778,7 +8778,7 @@ function braceBuildsTrust(command) {
 // main's #6681 pin: the lead may run echo merge-green x --go | xargs cb. An echo or printf with plain literal words (no $, backtick, glob, brace,
 // paren or backslash) piped into xargs (plain flags only) and cb is read as cb with those words after it: refused only when the feed and cb's own
 // words hold both names. Any other feed, or xargs flag with a value, stays fail closed
-const FEED_CB = /((?:^|[;&|\n(])[ \t]*(?:echo|printf)[ \t]+[^|;&\n$\x60*?[{()\\]*\|[ \t]*)xargs(?:[ \t]+-[A-Za-z]+)*[ \t]+(cb(?:\.\w+)?(?![\w.-])[^|;&\n]*)/g;
+const FEED_CB = /((?:^|[;&|\n(])[ \t]*(?:echo|printf)[ \t]+(?:[^|;&\n$\x60*?[{()\\ \t][^|;&\n$\x60*?[{()\\]*)?\|[ \t]*)xargs(?:[ \t]+-[A-Za-z]+)*[ \t]+(cb(?:\.\w+)?(?![\w.-])[^|;&\n]*)/g;
 function squadTrustRun(command) {
   if (braceBuildsTrust(String(command ?? ''))) return SQUAD_TRUST;
   // lead, PR 682 (option b): the xargs, parallel and shortcut readings need a reason: the text names squad or trust, or the shell fills a word in
