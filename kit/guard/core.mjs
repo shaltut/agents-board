@@ -6653,7 +6653,10 @@ function scriptCalls(command, base = '', deployHost, depth = 0, missingTestRepo 
       const args = w.slice(i + 1);
       const kind = INTERP_OF(n);
       const file = interpMode(SESSION_INTERP[kind], args, kind === 'node');
-      if (typeof file === 'number') add(args[file], n, { interpreter: true });
+      if (typeof file === 'number') {
+        // calledIn also scans with redirects removed. The raw redirect itself is not a script path.
+        if (!/^\d*[<>]/.test(raw[i + 1 + file])) add(args[file], n, { interpreter: true });
+      }
       else if (file?.testArgs) {
         if (missingTestRepo) throw new Error('this seat has no CB_SEAT_REPO launch marker for local Node tests. Relaunch the seat with cb squad up or run the check through cb run.');
         for (const arg of file.testArgs) {
@@ -9185,6 +9188,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       // as bash nonexist.sh). That is not "nothing to judge": the script the command will run was not read. A device
       // (/dev/null on the same line) is not a script.
       if (typeof text !== 'string') {
+        if (interpreter) return `running ${p.slice(0, 120)}: the guard cannot read the interpreter entry. Run the build or write first, then run the interpreter as a separate command so the guard can read the file.`;
         // a device, or a feed's numeric argument (tail -n 5 ok.sh | sh): not a script. Anything else the command
         // runs and the reader cannot open is the script that will run, unread (#4852)
         if (/^(?:\/dev\/|\/proc\/)/.test(p) || /^(?:nul|\$null)$/i.test(p) || /^[+-]?\d+$/.test(p)) continue;
