@@ -50,6 +50,39 @@ function cleanEnv(extra: Record<string, string> = {}) {
 }
 type Out = { decision?: string; reason?: string };
 
+test('#7009: an argument cannot supply the program text for a shell', () => {
+  const allowed = (command: string, script?: string, shell = 'bash') =>
+    evaluate({ tool: 'shell', shell, role: 'builder', command, readScript: () => script ?? null }).allow;
+  assert.equal(allowed('source ./helper.sh', 'helper() { sh -c "$1"; }'), false);
+  assert.equal(allowed('source $HOME/.venv/bin/activate'), true);
+  assert.equal(allowed('. $HOME/env.ps1', undefined, 'powershell'), true);
+  assert.equal(allowed('source ./helper.sh', 'note() { echo "$1"; }\nDIR=/tmp\nssh example.invalid "ls $DIR"'), true);
+  const saved = 'note() { label="$1"; }\nnote hello\ncopy="$label"\n';
+  for (const sink of ['sh -c "printf $label"', 'ssh example.invalid "printf $label"', 'ssh example.invalid "printf $copy"'])
+    assert.equal(allowed('source ./helper.sh', saved + sink), false, sink);
+  assert.equal(allowed('helper() { bash -lc "$@"; }'), false);
+  assert.equal(allowed('function Show-Note { pwsh -Command $args }', undefined, 'powershell'), false);
+  assert.equal(allowed('helper() { printf "%s" "$1"; }'), true);
+  assert.equal(allowed('sh -c \'printf "%s" "$1"\' _ hello'), true);
+});
+
+test('#7009: helpers with runtime input require a fixed program', () => {
+  const allowed = (body: string) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder',
+    command: `helper() { ${body}; }` }).allow;
+  for (const body of [
+    'local note=hello; sh -c "$note"',
+    'printf "%s" "$note" | sh',
+    'sh <<< "$note"',
+    'printf "%s" "$note" | xargs sh -c',
+    'xargs -I{} sh -c : _ {} <<< "$note"',
+    'ssh example.invalid printf "$note"',
+    'python3 -c "print(\'$note\')"',
+  ]) assert.equal(allowed(body), false, body);
+  assert.equal(allowed('printf "%s" "$note" | wc -c'), true);
+  assert.equal(evaluate({ tool: 'shell', shell: 'powershell', role: 'builder',
+    command: 'function Get-Note { param($note) pwsh -Command $note }' }).allow, false);
+});
+
 test('#7049: literal printer output is checked when consumed as program text', () => {
   const marker = 'bash marker.sh';
   const checkText = (command: string) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command,
@@ -2810,6 +2843,14 @@ test('#4707 review M1: a lead ssh variable is known only from a plain assignment
   // the deploy script itself, which the lead runs
   const deploy = readFileSync(join(import.meta.dirname, '..', 'deploy', 'copy-to-vps.sh'), 'utf8');
   mustAllow(['bash deploy/copy-to-vps.sh', 'VPS=vps2 bash deploy/copy-to-vps.sh --final'], 'lead', { readScript: () => deploy });
+  for (const script of [deploy.replace('say "checking', 'for item in ok; do :; done\nsay "checking'),
+    deploy + '\nssh "$VPS" "test -d $DIR"\n']) {
+    mustAllow(['bash deploy/copy-to-vps.sh'], 'lead', { readScript: () => script });
+  }
+  const checkInput = 'label=$1\nsh -c "printf $label"\n';
+  for (const script of [deploy.replace('\nREMOTE\n', '\n' + checkInput + 'REMOTE\n'), deploy + checkInput]) {
+    mustBlock(['bash deploy/copy-to-vps.sh'], 'lead', { readScript: () => script });
+  }
 });
 
 test('#4707 review: the new reads stay fast on long commands', () => {
