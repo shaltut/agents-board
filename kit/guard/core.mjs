@@ -10724,7 +10724,51 @@ function interpreterAlias(value) {
   }
   return null;
 }
-export function innerCommands(text) {
+// #7181: where the hook names bash, a line that is only text is not also read as PowerShell, whose "\" is a whole string
+// (M="\"pwsh -c 'gh pr merge 5'\"" is one bash string, text). Only text: that second reading also refuses, by luck, what bash does run
+// ($( ) or a backtick inside double quotes, the single quotes around it being plain characters there; an eval of a stored value; a
+// program name built from an expansion), so a line that holds any of those, a comment, a here-document, $'...' or a parenthesis, or a
+// command word that is not a plain message or print command, keeps both readings. Every quote pairs the bash way (a backslash outside
+// single quotes skips the next character). One pass
+const TEXT_ONLY_COMMANDS = new Set(['echo', 'printf', 'cb', 'gh', 'git', 'tail', 'head', 'cat', 'tee', 'wc', 'grep', 'export', 'declare', 'local', 'readonly', 'true', ':']);
+function bashTextOnly(text) {
+  if (!text.includes('\\"')) return false;
+  let outside = '';
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === '\\') { outside += '\u0001'; i += 2; continue; }
+    if (c === "'") {
+      const j = text.indexOf("'", i + 1);
+      if (j < 0) return false;
+      outside += '\u0001';
+      i = j + 1;
+      continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      for (; j < text.length && text[j] !== '"'; j++) {
+        if (text[j] === '\\') j++;
+        else if (text[j] === '\x60' || (text[j] === '$' && text[j + 1] === '(')) return false;
+      }
+      if (j >= text.length) return false;
+      outside += '\u0001';
+      i = j + 1;
+      continue;
+    }
+    if (c === '#' || c === '\x60' || c === '(' || c === ')' || c === '<' || c === '>' && text[i + 1] === '(' || (c === '$' && /['"(]/.test(text[i + 1] ?? ''))) return false;
+    outside += c;
+    i++;
+  }
+  for (const statement of outside.split(/[;&|\n]+/)) {
+    const words = statement.split(/[ \t\r]+/).filter(Boolean);
+    let k = 0;
+    while (k < words.length && /^[A-Za-z_]\w*=/.test(words[k])) k++;
+    if (k < words.length && !TEXT_ONLY_COMMANDS.has(words[k])) return false;
+  }
+  return true;
+}
+// shell: the hook's own word for the line (see bashTextOnly); where it names PowerShell or nothing, both readings stay (#6951)
+export function innerCommands(text, shell) {
   const found = new Set(), done = new Set(), judged = new Set();
   let room = 8 * text.length + 4000; // all the putting in place of one command: it keeps the work linear
   // true while reading a string whose later words could not be put in place: a split command word met deeper is refused
@@ -10901,7 +10945,7 @@ export function innerCommands(text) {
     }
   };
   read(text, false, 0);
-  read(text, true, 0);
+  if (!(shell === 'bash' && bashTextOnly(text))) read(text, true, 0);
   return [...found];
 }
 
@@ -13335,7 +13379,7 @@ function evaluateOne(req) {
         }
         // the strings of the line as written too: reading names out can change how its quotes pair
         // each distinct text once: a reading that changed nothing is the text again, and its strings need no second walk
-        const inner = [...new Set([...new Set([written, ...readOut])].flatMap((r) => innerCommands(stripMessages(r))))];
+        const inner = [...new Set([...new Set([written, ...readOut])].flatMap((r) => innerCommands(stripMessages(r), shell)))];
         if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
         // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
         for (const text of [...new Set([written, ...readOut, bareCommands(shown), ...(splicedShown === null ? [] : [bareCommands(splicedShown)]), ...inner])].flatMap(withUncommented)) {
