@@ -18,6 +18,9 @@ test('#6940: escaped message text after a quoted path follows the named shell', 
 test('#6940: a PowerShell foreach body can build a status string', () => {
   const command = `foreach ($f in 'a.txt','b.txt') { "$f errors=$($e.Count) " + $f }`;
   assert.deepEqual(ask(command, 'powershell'), { allow: true });
+  assert.equal(ask(command).allow, false);
+  assert.equal(ask(command + '; & $program $verb', 'powershell').allow, false);
+  assert.equal(ask(command.replace('$e.Count', 'gh pr merge 5'), 'powershell').allow, false);
 });
 
 test('#6961: where the line is PowerShell, a backslash before $( in a double-quoted message does not hide the subexpression', () => {
