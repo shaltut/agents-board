@@ -41,6 +41,16 @@ test('#7196: every substitution is still code, and a variable that can run is re
     `M="$(date); ${M}"; source <(echo "$M")`, `M="$(date); ${M}"; gh pr comment 5 --body "$M"; eval "$M"`, `set -a; M="$(date); ${M}"; bash script.sh`,
     `M="$(date); ${M}"; printenv M | bash`, `M="$(date); ${M}"; echo "$M"; echo "$M" | sh`, `export M="$(date); ${M}"; bash script.sh`,
     `M="$(date) it's $(${M})"; gh pr comment 5 --body "$M"`,
+    // R1 on PR 699: a printed string that is written and run, or captured and run (the text after the substitution is code there)
+    `echo "$(true)'x'; ${M}" > x.sh; bash x.sh`, `echo "$(true)'x'; ${M}" > x.sh && sh x.sh`, `echo "$(true)'x'; ${M}" | tee x.sh; bash x.sh`,
+    `{ echo "$(true)'x'; ${M}"; } > x.sh; bash x.sh`, `eval "$(echo "$(true)'x'; ${M}")"`, `bash -c "$(echo "$(true) x; ${M}")"`,
+    `f() { echo "$(true)'x'; ${M}"; }; bash -c "$(f)"`, `function f { echo "$(true) x; ${M}"; }; eval "$(f)"`,
+    // a variable reached without its name (a prefix listing), or by a program that runs an exported one as code, or leaked out of an eval
+    `MSG="$(true)'x'; ${M}"; for v in \${!MS*}; do \${!v}; done`, `MSG="$(true) x; ${M}"; gh pr comment 5 --body "$MSG"; for v in \${!MS*}; do \${!v}; done`,
+    `GIT_EDITOR="$(true)'x'; ${M}"; git commit`, `LESSOPEN="|$(true)'x'; ${M} %s"; less f`, `PAGER="$(true)'x'; ${M}"; git log`,
+    `GIT_EDITOR="$(true)'x'; ${M}"; gh pr comment 5 --body "$GIT_EDITOR"; git commit`, `PAGER="$(true) x; ${M}"; cb log 1 "$PAGER"; git log`,
+    `M="$(true) x; ${M}"; echo hi`, `M="$(true)'x'; ${M}"; true`,
+    `eval 'M="$(true) x; ${M}"; cb log 1 "$M"'; eval "$M"`,
   ];
   const wrong: string[] = [];
   for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) for (const c of refused) {
