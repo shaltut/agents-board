@@ -81,6 +81,7 @@ test('#7450: GitHub reads cannot select a helper program on a capability-free se
       assert.equal(sh(command, 'watcher', 'none').allow, false, command);
     }
     assert.equal(sh(`gh search code '${name}'`, 'watcher', 'none').allow, true);
+    assert.equal(sh(`gh search code '${name}=cat'`, 'watcher', 'none').allow, true);
   }
   assert.equal(sh('GH_PAGER=cat gh pr view 1', 'reviewer').allow, true);
 });
