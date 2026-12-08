@@ -135,6 +135,8 @@ test('#7420: runJob: origin answers but the first fetch fails: tried again in pl
     renameSync(held, obj);
     const r = await p;
     assert.equal(r?.state, 'passed', `${r?.summary}\n${logOf(id)}`);
+    // (until() gives up quietly: the retry must really have happened, not the object come back before the first fetch)
+    assert.match(logOf(id), /fetch failed, trying again/);
     assert.ok(existsSync(marker), 'the slot and its install were kept');
   } finally { if (existsSync(held)) renameSync(held, obj); }
 });
