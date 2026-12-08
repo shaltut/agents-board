@@ -103,11 +103,19 @@ for (const s of SHIMS) {
   });
 }
 
-test('the bound can be made shorter by CB_GUARD_BOUND_MS but never longer than 8 s', (t) => {
-  const s = SHIMS[0]!;
+test('a short hook keeps its eight-second judge cap even with a larger environment value', (t) => {
+  const s = SHIMS.find(s => s.name === 'agy')!;
   const r = run(folder(t, s.file), s, { CB_SYN: 'loop', CB_GUARD_BOUND_MS: '600000' });
   assert.match(JSON.stringify(answer(r)), /did not answer within 8000 ms/);
   assert.ok(r.ms < 15_000, `took ${r.ms} ms`);
+});
+
+test('#5300: a longer installed hook reserves ten seconds and refuses a judge past its cap', (t) => {
+  const s = SHIMS.find(s => s.name === 'codex')!;
+  const r = run(folder(t, s.file), s, { CB_SYN: 'loop', CB_GUARD_BOUND_MS: '600000' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(s.blocked(answer(r)), r.stdout);
+  assert.match(r.stdout, /did not answer within 20000 ms/);
 });
 
 test('a core.mjs with no runGuarded (an older copy) is judged in this process, as before', (t) => {
