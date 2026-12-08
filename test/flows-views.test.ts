@@ -25,12 +25,12 @@ const SQUAD = {
            builder: { count: 3, model: 'sonnet', machine: 'macbook' }, owner: { model: 'opus', machine: 'macbook' } },
   areas: ['claims'], supervise: true,
 };
-async function setup() {
+async function setup(steps: unknown[] = FLOW) {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('sv')`;
   await sql`select cb.project_pipeline('sv', true, 'ahmed')`;
   await sql`select cb.squad_set('sv', ${sql.json(SQUAD)}, 'ahmed')`;
-  await sql`insert into cb.flows (project, version, steps, updated_by) values ('sv', 2, ${sql.json(FLOW as any)}, 'ahmed')`;
+  await sql`insert into cb.flows (project, version, steps, updated_by) values ('sv', 2, ${sql.json(steps as any)}, 'ahmed')`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('macbook', 'p1', 'sv-B1@macbook', 'sv', 'builder')`;
   const sup = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-supervisor/test' } }); clients.push(sup);
   return { sql, sup };
@@ -68,8 +68,10 @@ test('#7447: a step under its own key is named by its label, and who takes it by
   assert.deepEqual(await words(await card(sql, 'check')), ['Check', 'a reviewer']);
   assert.deepEqual(await words(await card(sql, 'ship')), ['Ship', 'the lead']);
   assert.deepEqual(await words(await card(sql, 'verify')), ['Verify', 'QA']);
-  // the six built-in keys keep their words, whatever their label
-  assert.equal((await sql`select cb._step_words('sv', 'build') as w`)[0].w, 'Building');
+  // a project with no saved flow keeps the six stages' words
+  await sql`select cb.ensure_project('plain')`;
+  assert.equal((await sql`select cb._step_words('plain', 'build') as w`)[0].w, 'Building');
+  assert.equal((await sql`select cb._step_words('plain', 'approval') as w`)[0].w, 'Waiting for your approval');
   assert.equal((await sql`select cb._step_words('sv', null) as w`)[0].w, 'Not staged');
 });
 
@@ -104,4 +106,43 @@ test('#7447: cb tick knows a merge step under its own key, so a merged PR there 
   await sql`update cb.tasks set links = ${sql.json({ pr: 'https://github.com/o/r/pull/3' })} where id in (${ship}, ${make})`;
   const prs = (await sql`select cb.tick('sv') as t`)[0].t.prs;
   assert.deepEqual(prs.filter((r: any) => [ship, make].includes(Number(r.id))).map((r: any) => [Number(r.id), r.stage_kind]), [[ship, 'merge'], [make, 'change']]);
+});
+
+// R3 #2075: saved flows that pair keys and capabilities other than the usual ones
+test('#7447: a linked PR keeps its grace for the holder of a change step whose capability is not build', async () => {
+  const { sql } = await setup([step('make', 'change', 'review', 'Make it'), step('ship', 'merge', 'merge', 'Ship')]);
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('macbook', 'p2', 'sv-R1@macbook', 'sv', 'reviewer')`;
+  const id = await card(sql, 'make', { assignee: 'sv-R1@macbook', status: 'in_progress' });
+  await sql`update cb.tasks set links = ${sql.json({ pr: 'https://github.com/o/r/pull/3' })} where id = ${id}`;
+  // quiet 100 minutes: past the release time (90), inside the PR grace (24 h)
+  await sql`update cb.tasks set updated_at = now() - interval '100 minutes' where id = ${id}`;
+  await sql`update cb.sessions set started_at = now() - interval '100 minutes', last_seen = now()`;
+  await sql`update cb.events set at = now() - interval '100 minutes' where not (data ? 'nudge')`;
+  assert.equal((await sql`select cb.stage_stalls_due() as n`)[0].n, 1, 'a nudge, not a release');
+  assert.equal((await sql`select assignee from cb.tasks where id = ${id}`)[0].assignee, 'sv-R1@macbook');
+  const [m] = await sql`select summary from cb.events where task_id = ${id} and kind = 'message' and data ? 'stall'`;
+  assert.match(m.summary, /has PR #3 linked, with no update for 1h 4\dm at Make it\./);
+});
+
+test('#7447: a saved flow that reuses a built-in key is named by its own label, in cb show and in the digest', async () => {
+  const { sql } = await setup([step('make', 'change', 'build', 'Make it'),
+    step('approval', 'check', 'qa', 'Acceptance', { not_by: ['make'], on_fail: 'make' })]);
+  const id = await card(sql, 'approval');
+  assert.equal((await sql`select stage_words from cb.task_words(${id})`)[0].stage_words, 'Acceptance');
+  assert.deepEqual((await sql`select cb.next_step(${String(id)}) as r`)[0].r.takes_it, 'QA');
+  const lines: string[] = (await sql`select cb.digest('sv', now() - interval '1 day', false) as d`)[0].d;
+  assert.equal(lines[0], 'Stages: Make it 0 · Acceptance 1');
+  assert.ok(!lines.some((l) => /wait for Ahmed/.test(l)), lines.join('\n'));
+});
+
+test('#7447: a step with no capability is taken by nobody: cb pass says so, and no seat may claim it', async () => {
+  const { sql } = await setup([step('make', 'change', 'build', 'Make it'), step('note', 'check', null, 'Note')]);
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc', 'p9', 'orch@pc', 'sv', null)`;
+  const id = await card(sql, 'note');
+  assert.equal((await sql`select cb.next_step(${String(id)}) as r`)[0].r.takes_it, 'nobody (its step names no capability)');
+  assert.deepEqual((await sql`select s.actor from cb.sessions s, cb.tasks t where t.id = ${id} and cb._claimable_role(t, s.actor)`).length, 0);
+  // an unstaged card still goes to the lead or a session without a role
+  const [{ id: plain }] = await sql`select cb.task_add(project => 'sv', title => 'p', type => 'feature', status => 'next', actor => 'orch@pc') as id`;
+  await sql`update cb.tasks set stage = null where id = ${plain}`;
+  assert.equal((await sql`select cb.next_step(${String(plain)}) as r`)[0].r.takes_it, 'the lead or a session without a role');
 });
