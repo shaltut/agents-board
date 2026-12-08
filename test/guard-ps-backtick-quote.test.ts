@@ -2,6 +2,7 @@
 // there. Read as bash, such a quote paired with the next one and hid the statements between (a merge, a seat-variable
 // change). Where the line is PowerShell or no shell is named it is also judged with them spelled as plain characters.
 // Pure: every string is only asked of the guard, none is run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -71,7 +72,7 @@ test('#6968: a single-quoted string keeps its backtick plain: the quote after it
 
 test('#6968: a long line of escaped quotes is read in linear time', () => {
   const line = `echo ${`${T}' ${T}" 'a' "b" `.repeat(20000)}`;
-  const t = Date.now();
+  const t = cpuNow();
   ask(line, 'powershell');
-  assert.ok(Date.now() - t < 4000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 4000, `took ${cpuNow() - t} ms`);
 });

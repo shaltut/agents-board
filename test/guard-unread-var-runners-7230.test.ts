@@ -42,6 +42,8 @@ test('#7230: literal code, a script, and a set variable stay allowed', () => {
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // freshShell: an unbound name is the seat's environment, as for bash -c "$s" (#6946)
   for (const c of ['node -e "$SCRIPT"', 'python3 -c "$PY_SNIPPET"', 'source "$VENV/bin/activate"', 'bash "$f"']) if (!ask(c, 'builder', 'bash', true)) shut.push(`fresh: ${c}`);
-  for (const c of ['for f in tests/*.sh; do bash "$f" > "$f.out"; done', 'f=x.sh; bash $f > out.log', 'source "$f"']) for (const fresh of [false, true]) if (!ask(c, 'builder', 'bash', fresh)) shut.push(`script file, fresh ${fresh}: ${c}`);
+  for (const c of ['for f in tests/*.sh; do bash "$f" > "$f.out"; done', 'f=x.sh; bash $f > out.log']) for (const fresh of [false, true]) if (!ask(c, 'builder', 'bash', fresh)) shut.push(`script file, fresh ${fresh}: ${c}`);
+  // #7238: an unbound name as the script file is the seat's environment in a fresh shell only; where the shell is kept it may have been set earlier, unseen
+  if (!ask('source "$f"', 'builder', 'bash', true)) shut.push('script file, fresh true: source "$f"');
   assert.deepEqual(shut, []);
 });

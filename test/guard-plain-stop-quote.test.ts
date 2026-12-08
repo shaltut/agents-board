@@ -2,6 +2,7 @@
 // commands of their own: cb log 1 --% 'x<LF>gh pr merge 5<LF>#' is two commands. The message reader took the quote as open and blanked the text,
 // so the gh merge, az completion, merge-green and seat-variable rules never saw the second line (the push, secret and at rules did). A command that
 // holds a stop-parsing word is now read as written, its quotes not trusted. Pure: every string is only asked of the guard.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -40,7 +41,7 @@ test('#6937: a command with no stop-parsing word, and a percent sign in a messag
 });
 
 test('#6937: long runs after a stop-parsing word are judged in time', () => {
-  const t = Date.now();
+  const t = cpuNow();
   for (const c of ["cb log 1 --% '" + 'x\n'.repeat(50000), "cb log 1 --% '" + "a'b ".repeat(30000), 'cb log 1 ' + '--% '.repeat(30000) + "'x"]) for (const shell of ['powershell', 'bash']) ask(c, 'builder', shell);
-  assert.ok(Date.now() - t < 10000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 10000, `took ${cpuNow() - t} ms`);
 });

@@ -1,6 +1,7 @@
 // #6629: a script body (a heredoc or a -c / -e string) that can start a process hands its strings to a shell
 // (os.system("git push -f origin feat")). Those strings are judged as typed commands by every rule. Pure: each string is only
 // asked of the guard, never run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -13,6 +14,29 @@ const misjudged = (allowed: string[], refused: string[], roles: string[], shell?
   ...refused.filter((c) => ask(c, role, shell).allow).map((c) => `${role} must refuse: ${c}`),
 ]);
 const PUSH_F = 'git push -f origin feat';
+
+test('#7157: a quoted command passed to a script still gets the role check', () => {
+  const result = ask("node file.mjs 'gh pr merge 5'", 'builder', 'bash');
+  assert.equal(result.allow, false);
+  assert.match(result.reason ?? '', /merge/i);
+});
+
+test('#7157: a redirect before a Node script file is not inline interpreter code', () => {
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const shell of [undefined, 'bash', 'powershell']) {
+      for (const command of [
+        "echo '{}' > c.json; node app.mjs c.json", 'echo hi > "$log"; node a.mjs',
+        "node app.mjs '{}'", 'node a.mjs "$log"', 'echo hi > "$log"; node a.mjs --flag',
+        "echo '{}' > c.json && node app.mjs c.json", "echo '{}' > c.json\nnode app.mjs c.json",
+        "printf '{}' > c.json; node app.mjs c.json", `echo '{"a":1}' > c.json; node app.mjs c.json`,
+        "echo '{}' > c.json; node app.ts c.json", "echo '{}' > c.json; python3 app.py c.json",
+        "echo '{}'; node a.mjs", 'echo "$log"; node a.mjs', "cat c.json; node app.mjs '{}'",
+      ]) {
+        assert.deepEqual(ask(command, role, shell), { allow: true }, `${role} ${shell}: ${command}`);
+      }
+    }
+  }
+});
 
 test('#6629: exec and spawn judge the actual executable independently of argv zero', () => {
   const args = PUSH_F.split(' ').map((s) => JSON.stringify(s)).join(', ');
@@ -148,15 +172,15 @@ test('#6629: in PowerShell too (its own quoting of the -c string)', () => {
 test('#6629: a long script is read whole in bounded time; one with more quoted strings than the guard judges is refused', () => {
   const many = Array.from({ length: 3000 }, (_, i) => `x${i} = "s ${i}"`).join('\n');
   const long = (end: string) => `python3 - <<${Q}E${Q}\nimport os\n${many}\n${end}\nE`;
-  let t = performance.now();
+  let t = cpuNow();
   assert.equal(ask(long(`os.system("${PUSH_F}")`)).allow, false, 'the push at the end of 3000 strings');
   assert.equal(ask(long('os.system("git status")')).allow, true, 'plain strings are judged together');
-  assert.ok(performance.now() - t < 10000, 'in bounded time');
+  assert.ok(cpuNow() - t < 10000, 'in bounded time');
   // each string holds a quote, so each would be judged alone: past the limit the script is refused, not passed
   const quoted = Array.from({ length: 600 }, (_, i) => `x${i} = "it${Q}s ${i}"`).join('\n');
-  t = performance.now();
+  t = cpuNow();
   const r = ask(`python3 - <<${Q}E${Q}\nimport os\n${quoted}\nE`);
   assert.equal(r.allow, false);
   assert.match(r.reason ?? '', /holds more strings than the guard reads/);
-  assert.ok(performance.now() - t < 10000, 'in bounded time');
+  assert.ok(cpuNow() - t < 10000, 'in bounded time');
 });

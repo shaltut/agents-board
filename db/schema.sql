@@ -456,6 +456,7 @@ create index if not exists questions_status on cb.questions (status);
 -- ===========================================================================
 
 drop function if exists cb.set_actor cascade;
+drop function if exists cb._reserved_actor cascade;
 drop function if exists cb.not_ahmed cascade;
 drop function if exists cb.dashboard_only cascade;
 drop function if exists cb.ahmed_like cascade;
@@ -602,11 +603,23 @@ begin
   end if;
 end $$;
 
+-- #7314: the names the board writes under itself. A caller that NAMES one (--as, the actor argument) must be that part of the board: 'board'
+-- is never a client's (the board's own SQL sets cb.actor itself and passes no name), 'runner' and 'supervisor' only from their own connections
+-- (cb-runner%, cb-supervisor%). A deterrent like cb-web: a direct connection chooses its own name; through the worker API the server sets it from
+-- the key's kind. 'github' and 'relay' stay open until the poller and the relay have connection names of their own (step 2 of #7314).
+create function cb._reserved_actor(a text) returns void language plpgsql as $$
+begin
+  if a = 'board' or (a = 'runner' and not cb._is_runner()) or (a = 'supervisor' and not cb._is_supervisor()) then
+    raise exception '% is the board''s own name: write as yourself (cb iam shows your name)', a;
+  end if;
+end $$;
+
 -- Effective actor for this transaction; triggers read it back from cb.actor.
 create function cb.set_actor(actor text) returns text language plpgsql as $$
 #variable_conflict use_variable
 declare a text := coalesce(nullif(trim(actor), ''), nullif(current_setting('cb.actor', true), ''), 'unknown');
 begin
+  if nullif(trim(actor), '') is not null then perform cb._reserved_actor(a); end if;
   perform cb.not_ahmed(a);
   perform set_config('cb.actor', a, true);
   return a;
@@ -1556,6 +1569,7 @@ declare qid bigint := cb.norm_id(regexp_replace(trim(coalesce(id, '')), '^[qQ]',
 begin
   select * into q from cb.questions x where x.id = qid for update;
   if q.id is null then raise exception 'question Q% not found', qid; end if;
+  perform cb._approval_owned(qid); -- #7313: as cb.reask
   if a <> q.asked_by then raise exception 'Q% was asked by %: only its asker adds pictures to it', qid, q.asked_by; end if;
   if q.status not in ('open', 'dormant', 'sent_back') then
     raise exception 'Q% is already %: pictures go on a question still waiting for its answer, so ask a new one', qid, q.status;
@@ -1585,13 +1599,14 @@ $$;
 -- guest's there once it has checked the question is theirs): the told answer moves to answer_history and the question
 -- is answered again, delivered as a change. The same answer again changes nothing. ruled_by (M12): "Already ruled" (#553): the answer is that live memory entry, so the asking
 -- session gets the rule itself; questions.ruled_by keeps the link for the weekly metric. A typed answer clears it.
-create function cb.answer(id text, answer text default null, actor text default 'ahmed', ruled_by text default null)
+create function cb.answer(id text, answer text default null, actor text default 'ahmed', ruled_by text default null, picked boolean default false)
 returns void language plpgsql as $$
 #variable_conflict use_variable
 -- no cb.memories row type: it is created further down
 declare qid bigint := cb.norm_id(id); cur text; a text; par bigint; qp text; rid bigint; rst text; rp text; stale boolean; asker text; prev text; appr bigint;
 begin
   a := cb.set_actor(actor);
+  picked := coalesce(picked, false) and current_setting('application_name') = 'cb-web'; -- #6997: only the dashboard's path (Ahmed's, or Telegram's) reports a button press
   select q.status, q.parent_id, q.project, q.asked_by, q.answered_by, q.approval_for into cur, par, qp, asker, prev, appr from cb.questions q where q.id = qid for update;
   if cur is null then raise exception 'question Q% not found', qid; end if;
   -- a design approval is Ahmed's, from the dashboard (squad pipeline, #3598)
@@ -1618,12 +1633,13 @@ begin
     if not cb.ahmed_like(a) and a is distinct from prev then
       raise exception 'Q% was answered by %: only they or Ahmed can change it', qid, coalesce(prev, 'someone else');
     end if;
-    if exists (select 1 from cb.questions q where q.id = qid and q.answer = trim(answer)) then return; end if;
+    if exists (select 1 from cb.questions q where q.id = qid and q.answer = trim(answer) and q.answer_picked = coalesce(picked, false)) then return; end if;
     update cb.questions q set status = 'answered',
            answer_history = coalesce(q.answer_history, '[]') || jsonb_build_array(jsonb_build_object('answer', q.answer,
              'answered_by', q.answered_by, 'answered_at', q.answered_at, 'delivered_at', q.delivered_at,
              'delivered_to', q.delivered_to, 'changed_at', now(), 'changed_by', a)),
-           answer = trim(answer), answered_at = now(), answered_by = a, ruled_by = rid, delivered_at = null, delivered_to = null
+           answer = trim(answer), answered_at = now(), answered_by = a, ruled_by = rid, delivered_at = null, delivered_to = null,
+           answer_picked = coalesce(picked, false)
      where q.id = qid;
     perform cb._followups_route(qid);
     perform cb._approval_answered(qid);
@@ -1635,7 +1651,7 @@ begin
   if cur = 'answered' and cb.ahmed_like(prev) and not cb.ahmed_like(a) then
     raise exception 'Q% was answered by Ahmed: only he can change it', qid;
   end if;
-  update cb.questions q set status = 'answered', answer = trim(answer), answered_at = now(), answered_by = a, ruled_by = rid where q.id = qid;
+  update cb.questions q set status = 'answered', answer = trim(answer), answered_at = now(), answered_by = a, ruled_by = rid, answer_picked = coalesce(picked, false) where q.id = qid;
   perform cb._followups_route(qid);  -- first answer or a change: the follow-ups follow it
   perform cb._approval_answered(qid);
 end $$;
@@ -1851,6 +1867,7 @@ declare qid bigint := cb.norm_id(regexp_replace(trim(coalesce(id, '')), '^[qQ]',
 begin
   select * into q from cb.questions x where x.id = qid for update;
   if q.id is null then raise exception 'question Q% not found', qid; end if;
+  perform cb._approval_owned(qid); -- #7313: the board's approval question has fixed words; its page is changed with cb page set
   if not cb._is_dashboard() and a <> q.asked_by then
     raise exception 'only Q%''s asker (%) or Ahmed can rewrite it', qid, q.asked_by;
   end if;
@@ -4859,6 +4876,10 @@ drop function if exists cb.page_set cascade;
 drop function if exists cb.page_get cascade;
 drop function if exists cb._page_approved cascade;
 drop function if exists cb.page_approve cascade;
+drop function if exists cb._page_stamp cascade;
+drop function if exists cb._owner_write cascade;
+drop function if exists cb._page_unstamp cascade;
+drop function if exists cb.page_ask_approval cascade;
 drop function if exists cb.page_list cascade;
 drop function if exists cb.stage_set cascade;
 drop function if exists cb._stage_move cascade;
@@ -4869,6 +4890,7 @@ drop function if exists cb.stage_pass cascade;
 drop function if exists cb.stage_fail cascade;
 drop function if exists cb._approval_answered cascade;
 drop function if exists cb._approval_guard cascade;
+drop function if exists cb._approval_owned cascade;
 drop function if exists cb._claimable cascade;
 drop function if exists cb._agent cascade;
 drop function if exists cb._squad_lacks cascade;
@@ -5011,6 +5033,10 @@ alter table cb.tasks add column if not exists repos text[];
 
 alter table cb.questions add column if not exists approval_for bigint references cb.tasks(id) on delete set null;
 alter table cb.questions add column if not exists page_version int;
+-- #6997: an approval question the board opened for a card's page (cb page ask), not at a pipeline approval step: its answer stamps page_version
+alter table cb.questions add column if not exists page_ask boolean not null default false;
+-- #6997: the answer came from an option button (the dashboard and Telegram send picked = true for it), not from typed text; read only on cb-web
+alter table cb.questions add column if not exists answer_picked boolean not null default false;
 
 -- A card's page (task_id) or an area's page (area): one current body, older ones in page_versions.
 create table if not exists cb.pages (
@@ -5203,6 +5229,92 @@ begin
                    from cb.page_versions x where x.page_id = pg.id));
 end $$;
 
+-- #6997 (R4): the owner writes an approval or takes it back: Ahmed himself (cb._is_owner: the dashboard connection AND the actor ahmed), named by the
+-- caller AND by the transaction's actor (cb.set_actor), so another signed-in admin on cb-web, or a seat that calls the function directly, is refused.
+-- The database user is shared by every seat, so a grant could not tell them apart: the check is in the function.
+create function cb._owner_write(a text) returns void language plpgsql as $$
+begin
+  if coalesce(cb._is_owner(a) and cb._is_owner(current_setting('cb.actor', true)), false) is not true then -- a missing name is null, and not null skips the refusal
+    raise exception 'only Ahmed approves a design, from the board (acting as %)', coalesce(nullif(current_setting('cb.actor', true), ''), a, 'no one');
+  end if;
+end $$;
+
+-- #6997: the one place an approval is written: the Pages button (cb.page_approve, owner only) and an owner's picked Approve on a page question
+-- (cb._approval_answered, reached only through cb.answer, which refuses every answer to an approval question but Ahmed's from cb-web). Internal:
+-- in no web or worker list, so a seat has no way in.
+create function cb._page_stamp(pg cb.pages, v int, a text, question bigint default null) returns void language plpgsql as $$
+begin
+  perform cb._owner_write(a); -- R4: any connection can call a function, so the write itself checks, not only its callers
+  update cb.page_versions pv set approved_by = a, approved_at = now(), approved_q = question where pv.page_id = pg.id and pv.version = v;
+  if pg.task_id is not null then
+    update cb.tasks x set approved_version = v where x.id = pg.task_id;
+  else
+    update cb.pages g set approved_version = v where g.id = pg.id;
+  end if;
+  insert into cb.events (actor, project, task_id, kind, summary)
+  values (a, pg.project, pg.task_id, 'note', format('%s v%s approved%s', coalesce(pg.area || ' page', 'page'), v,
+          case when question is not null then format(' (Q%s)', question) else '' end));
+end $$;
+
+-- #6997: Ahmed changed his answer to a page question from Approve to something else: the approval that question wrote is taken back, and only
+-- that one (a version approved on the Pages button, or by another question, stays)
+create function cb._page_unstamp(task bigint, v int, question bigint, a text) returns void language plpgsql as $$
+declare pg cb.pages%rowtype; n int;
+begin
+  perform cb._owner_write(a); -- R4: as cb._page_stamp
+  select * into pg from cb.pages g where g.task_id = task;
+  if pg.id is null then return; end if;
+  update cb.page_versions pv set approved_by = null, approved_at = null, approved_q = null where pv.page_id = pg.id and pv.version = v and pv.approved_q = question;
+  get diagnostics n = row_count;
+  if n = 0 then return; end if;
+  update cb.tasks x set approved_version = null where x.id = task and x.approved_version = v;
+  insert into cb.events (actor, project, task_id, kind, summary)
+  values (a, pg.project, task, 'note', format('page v%s approval taken back (Q%s answered again)', v, question));
+end $$;
+
+-- #6997: ask Ahmed to approve one stored version of a card's page, in a project that has no pipeline approval step for it. Any seat of the card's
+-- project may ask; the BOARD words the question (title, the two buttons and the body of that version are fixed here, as cb.tasks_open_approval
+-- fixes them), so the asker chooses only the card and the version. The answer is Ahmed's alone: cb.answer refuses any other on a question with
+-- approval_for (his dashboard, which Telegram also uses). The same ask again is the same question; another version replaces the open one.
+create function cb.page_ask_approval(task text, version int default null, actor text default null) returns bigint language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); tid bigint := cb.norm_id(task); t cb.tasks%rowtype; pg cb.pages%rowtype; v int; prev cb.questions%rowtype;
+        pv cb.page_versions%rowtype; qid bigint; saved text := current_setting('cb.actor', true);
+begin
+  select * into t from cb.tasks x where x.id = tid;
+  if not found then raise exception 'no card #%: cb search finds it', tid; end if;
+  if not cb._is_owner(a) and cb.session_project_of(a) is distinct from t.project then
+    raise exception 'a seat of % asks for approval of its card''s page (% is a seat of %)', t.project, a, coalesce(cb.session_project_of(a), 'no project');
+  end if;
+  select * into pg from cb.pages g where g.task_id = tid;
+  if pg.id is null then raise exception '#% has no page: write it first: cb page set % -f <file>', tid, tid; end if;
+  v := coalesce(version, pg.version);
+  select * into pv from cb.page_versions x where x.page_id = pg.id and x.version = v;
+  if not found then raise exception 'the page has no v%: it is at v%', v, pg.version; end if;
+  if cb._pipeline(t.project) and cb._flow_step(t.project, t.stage) ->> 'kind' = 'approve' and t.status not in ('done', 'cancelled') then
+    select max(q.id) into qid from cb.questions q where q.approval_for = tid and q.status <> 'withdrawn' and not q.page_ask;
+    raise exception '#% waits for your approval: answer %, which also sends it to build', tid, coalesce('Q' || qid, 'its approval question');
+  end if;
+  if t.approved_version = v then raise exception 'v% of #% is already approved', v, tid; end if;
+  -- R4: two first asks at once both saw no open question and opened two. One lock per card, only here: cb.answer locks the question row
+  -- and then writes the card, so a lock on the card row taken here, before the question row, would deadlock with it
+  perform pg_advisory_xact_lock(hashtext('cb.page_ask:' || tid));
+  -- one open page question per card: the same version again is it, another version replaces it
+  select * into prev from cb.questions q where q.approval_for = tid and q.page_ask and q.status in ('open', 'answered') order by q.id desc limit 1 for update;
+  if found then
+    if prev.page_version = v then return prev.id; end if;
+    update cb.questions q set status = 'withdrawn' where q.id = prev.id;
+  end if;
+  perform set_config('cb.actor', 'board', true); -- #7314: the board's name is borrowed here, not passed (set_actor refuses a client's 'board'); put back below
+  qid := cb.ask(t.project, format('Approve the design of #%s "%s", v%s?', tid, t.title, v),
+                jsonb_build_array(jsonb_build_object('label', 'Approve', 'description', format('approve v%s of the page', v)),
+                                  jsonb_build_object('label', 'Changes needed', 'description', 'say what to change')),
+                task_id => tid::text, context => pv.body || E'\n\nv' || v || ', written by ' || pv.updated_by || '; asked by ' || a);
+  perform set_config('cb.actor', coalesce(saved, ''), true);
+  update cb.questions q set approval_for = tid, page_version = v, page_ask = true where q.id = qid;
+  return qid;
+end $$;
+
 -- Ahmed approves one version of a page from the Pages page (#6858): it marks the version and never moves a stage. A card
 -- waiting at the approval stage is approved by answering its question, which also sends it to build. question: the Q in
 -- which he approved it (a plain cb ask), shown with the approval.
@@ -5237,15 +5349,7 @@ begin
     if qs is null then raise exception 'no question Q%', question; end if;
     if qs not in ('answered', 'delivered') then raise exception 'Q% is not answered (%): approve once you have answered it', question, qs; end if;
   end if;
-  update cb.page_versions pv set approved_by = a, approved_at = now(), approved_q = question where pv.page_id = pg.id and pv.version = v;
-  if pg.task_id is not null then
-    update cb.tasks x set approved_version = v where x.id = pg.task_id;
-  else
-    update cb.pages g set approved_version = v where g.id = pg.id;
-  end if;
-  insert into cb.events (actor, project, task_id, kind, summary)
-  values (a, pg.project, pg.task_id, 'note', format('%s v%s approved%s', coalesce(pg.area || ' page', 'page'), v,
-          case when question is not null then format(' (Q%s)', question) else '' end));
+  perform cb._page_stamp(pg, v, a, question);
   return v;
 end $$;
 
@@ -5372,13 +5476,15 @@ begin
      (select 1 from cb.questions q where q.approval_for = new.id and q.status = 'open') then
     return null;
   end if;
+  update cb.questions q set status = 'withdrawn' where q.approval_for = new.id and q.page_ask and q.status in ('open', 'sent_back', 'dormant'); -- #6997
   select * into pg from cb.pages g where g.task_id = new.id;
   -- #4559: a card already in flight can still reach approval while the project wraps up.
   perform set_config('cb.ask_internal', 'on', true);
+  perform set_config('cb.actor', 'board', true); -- #7314: the name is no argument: a client's 'board' is refused
   qid := cb.ask(new.project, format('Approve %s for #%s "%s"?', case when pg.id is null then new.stage else 'the design' end, new.id, new.title),
                 jsonb_build_array(jsonb_build_object('label', 'Approve', 'description', 'advance the card'),
                                   jsonb_build_object('label', 'Changes needed', 'description', 'send it back with your note')),
-                task_id => new.id::text, context => coalesce(pg.body || E'\n\nv' || pg.version || ', written by ' || pg.updated_by, new.body), actor => 'board');
+                task_id => new.id::text, context => coalesce(pg.body || E'\n\nv' || pg.version || ', written by ' || pg.updated_by, new.body));
   perform set_config('cb.ask_internal', '', true);
   perform set_config('cb.actor', coalesce(saved_actor, ''), true);
   update cb.questions q set approval_for = new.id, page_version = pg.version where q.id = qid;
@@ -5741,6 +5847,18 @@ begin
   return nxt;
 end $$;
 
+-- #7313: a live approval question (approval_for set) is Ahmed's alone to rewrite, add a picture to, withdraw, reassign or send back, whatever its
+-- asker's name says ('board' is no reserved name). Ahmed himself: cb._is_owner (the dashboard AND the actor ahmed: another signed-in admin is on
+-- cb-web too, under their own name). The board's own transition: cb.stage_ok, set by the designer's cb fail. Every path that changes such a
+-- question calls this one check: cb.reask, cb.question_image_add (so reask_post), and cb._approval_guard (withdraw, question_assign, send_back).
+create function cb._approval_owned(qid bigint) returns void language plpgsql as $$
+begin
+  if not cb._is_owner(current_setting('cb.actor', true)) and current_setting('cb.stage_ok', true) is distinct from 'on'
+     and exists (select 1 from cb.questions q where q.id = qid and q.approval_for is not null and q.status in ('open', 'answered', 'dormant', 'sent_back')) then
+    raise exception 'Q% is the board''s approval question: only Ahmed changes it, on the board', qid;
+  end if;
+end $$;
+
 -- An approval question is never withdrawn, sent back or reassigned on its own: the card would wait with no live question.
 -- Only cb.stage_fail (the designer taking the card back) gets through, with cb.stage_ok on.
 create function cb._approval_guard(qid bigint) returns void language plpgsql as $$
@@ -5753,20 +5871,21 @@ begin
   if tid is not null and current_setting('cb.stage_ok', true) is distinct from 'on' then
     raise exception 'Q% is the approval for #%: the designer takes it back with cb fail % "<why>"', qid, tid, tid;
   end if;
+  perform cb._approval_owned(qid); -- #7313
 end $$;
 
 -- Ahmed answered an approval question (first answer or a change). Still at approval: Approve sends the card to build,
 -- Changes needed back to its designer. Moved on already: a note for the digest, the card is left alone.
 create function cb._approval_answered(qid bigint) returns void language plpgsql as $$
 #variable_conflict use_variable
-declare q cb.questions%rowtype; t cb.tasks%rowtype; picked text[]; latest bigint; st jsonb; nxt text;
+declare q cb.questions%rowtype; t cb.tasks%rowtype; picked text[]; latest bigint; st jsonb; nxt text; pg cb.pages%rowtype; pq bigint;
 begin
   select * into q from cb.questions x where x.id = qid;
   if q.approval_for is null then return; end if;
   select * into t from cb.tasks x where x.id = q.approval_for for update;
   if not found then return; end if;
   -- only the card's current approval question moves it: an older one, corrected later, is history
-  select max(x.id) into latest from cb.questions x where x.approval_for = t.id and x.status <> 'withdrawn';
+  select max(x.id) into latest from cb.questions x where x.approval_for = t.id and x.status <> 'withdrawn' and not x.page_ask;
   st := cb._flow_step(t.project, t.stage);
   if st ->> 'kind' = 'approve' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project) and qid = latest then
     picked := cb._picked(q.options, q.answer, false);
@@ -5786,6 +5905,30 @@ begin
       nxt := coalesce(st ->> 'on_fail', cb._flow_kind_first(t.project, 'page'));
       if nxt is null then raise exception 'approval step % needs an on_fail target', t.stage; end if;
       perform cb._stage_move(t.id, nxt, t.crew ->> nxt, q.answer);
+    end if;
+  elsif q.page_ask then
+    -- #6997: a page question: only the Approve BUTTON stamps the version it was asked about (typed text, even exactly "Approve", stamps nothing: answer_picked);
+    -- any other answer takes back what this question stamped before
+    select * into pg from cb.pages g where g.task_id = t.id;
+    if pg.id is not null and q.page_version is not null then
+      if q.answer_picked and 'Approve' = any (cb._picked(q.options, q.answer, false)) then
+        -- R4: only the card's current page question stamps. A withdrawn one, or one a newer ask for another version has outlived, writes nothing
+        select max(x.id) into pq from cb.questions x where x.approval_for = t.id and x.page_ask and x.status <> 'withdrawn';
+        if q.status = 'withdrawn' or q.id is distinct from pq then
+          insert into cb.events (actor, project, task_id, kind, summary, data)
+          values (coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), t.project, t.id, 'note',
+                  format('v%s of the page is not approved: Q%s is no longer the current approval question for #%s%s', q.page_version, q.id, t.id,
+                         coalesce(': answer Q' || pq, '')), '{"digest": true}');
+        elsif not exists (select 1 from cb.page_versions pv where pv.page_id = pg.id and pv.version = q.page_version and pv.approved_at is not null and pv.approved_q = q.id) then
+          perform cb._page_stamp(pg, q.page_version, coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), q.id);
+        end if;
+      else
+        perform cb._page_unstamp(t.id, q.page_version, q.id, coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'));
+        insert into cb.events (actor, project, task_id, kind, summary, data)
+        values (coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), t.project, t.id, 'note',
+                format('v%s of the page is not approved: the answer was "%s"%s', q.page_version, left(q.answer, 300),
+                       case when q.answer_picked and 'Changes needed' = any (cb._picked(q.options, q.answer, false)) then '' else ' (only the Approve button approves)' end), '{"digest": true}');
+      end if;
     end if;
   elsif t.status not in ('done', 'cancelled') and cb._pipeline(t.project) then
     insert into cb.events (actor, project, task_id, kind, summary, data)
@@ -7981,14 +8124,18 @@ begin
 end $$;
 
 create function cb._job_tell_one(j cb.jobs, who text, untrusted boolean) returns void language plpgsql as $$
-declare new_id bigint;
+declare new_id bigint; saved text := current_setting('cb.actor', true);
 begin
+  -- #7314: the result notice is the runner's, whoever's connection reaches it (a seat's cancel): the name is borrowed here, for this one write, not
+  -- passed as an argument (set_actor refuses a named runner from any but the runner's connection)
+  perform set_config('cb.actor', 'runner', true);
   new_id := cb.tell(who,
     format('job #%s %s%s at %s: %s%s. %s%s', j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
            case when j.train is not null then 'train ' || array_to_string(j.train, ',') when j.pr is not null then format('PR #%s', j.pr) else left(j.sha, 7) end, j.state,
            case when j.exit_code is not null then format(' (exit %s)', j.exit_code) else '' end,
            case when untrusted and coalesce(j.summary, '') <> '' then '[job output · untrusted] ' else '' end, coalesce(j.summary, ''))
-    || case when j.started_at is not null then E'\nLog: cb job log ' || j.id else '' end, 'runner');
+    || case when j.started_at is not null then E'\nLog: cb job log ' || j.id else '' end);
+  perform set_config('cb.actor', coalesce(saved, ''), true);
   begin  -- its own block: a failure here must not take the result back
     if j.task_id is not null then
       update cb.events e set data = e.data || jsonb_build_object('task', j.task_id) where e.id = new_id;
@@ -8466,7 +8613,9 @@ begin
   for who, ids in select g ->> 'requester', string_agg('#' || (g ->> 'id'), ', ' order by (g ->> 'id')::bigint)
                     from jsonb_array_elements(gone) g where g ->> 'requester' is distinct from a group by 1 loop
     begin
-      perform cb.tell(who, format('%s cancelled your queued job(s) %s', a, ids), 'runner');
+      perform set_config('cb.actor', 'runner', true); -- #7314: borrowed for this notice, not passed (see cb._job_tell_one)
+      perform cb.tell(who, format('%s cancelled your queued job(s) %s', a, ids));
+      perform set_config('cb.actor', a, true);
     exception when others then null;
     end;
   end loop;
@@ -8474,7 +8623,9 @@ begin
   for who, ids in select f ->> 'who', string_agg('#' || (f ->> 'id'), ', ' order by (f ->> 'id')::bigint)
                     from jsonb_array_elements(fol) f where f ->> 'who' is distinct from a group by 1 loop
     begin
-      perform cb.tell(who, format('%s cancelled queued job(s) %s that you followed: queue the check again if you still need it', a, ids), 'runner');
+      perform set_config('cb.actor', 'runner', true);
+      perform cb.tell(who, format('%s cancelled queued job(s) %s that you followed: queue the check again if you still need it', a, ids));
+      perform set_config('cb.actor', a, true);
     exception when others then null;
     end;
   end loop;
@@ -8603,7 +8754,7 @@ end $$;
 -- the way out, so a seat that queued without --wait and never looks hears it. The board's minute tick calls it (server/main.ts,
 -- like cb.pings_due): a gone runner beats no more, so its own beat cannot. Returns how many were told.
 create function cb.job_pins_due() returns int language plpgsql as $$
-declare j cb.jobs; rn cb.runners; why text; n int := 0; new_id bigint;
+declare j cb.jobs; rn cb.runners; why text; n int := 0; new_id bigint; saved text := current_setting('cb.actor', true);
 begin
   for j in select * from cb.jobs x where x.state = 'queued' and x.pin is not null and x.pin_told_at is null
                                      and x.created_at < now() - interval '90 seconds' order by x.id for update skip locked loop
@@ -8615,10 +8766,12 @@ begin
     update cb.jobs x set pin_told_at = now() where x.id = j.id;
     n := n + 1;
     begin  -- best effort, as cb._job_tell_one: an unknown requester must not stop the others
+      perform set_config('cb.actor', 'runner', true); -- #7314: the board's tick runs on the dashboard's connection: borrowed, not passed
       new_id := cb.tell(j.requester, format('job #%s %s%s at %s pinned to %s, still queued: %s, so no runner takes it. Move it and keep its place: cb job move %s --unpin (any runner that offers it takes it), or cb job move %s --runner <a live runner from cb jobs>',
         j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
         case when j.train is not null then 'train ' || array_to_string(j.train, ',') when j.pr is not null then format('PR #%s', j.pr) else left(j.sha, 7) end,
-        j.pin, why, j.id, j.id), 'runner');
+        j.pin, why, j.id, j.id));
+      perform set_config('cb.actor', coalesce(saved, ''), true);
       if j.task_id is not null then update cb.events e set data = e.data || jsonb_build_object('task', j.task_id) where e.id = new_id; end if;
     exception when others then null;
     end;
@@ -8812,7 +8965,8 @@ end $$;
 -- bound to the project, as job_cancel always had it). Runner-wide state (pause, drain, slots) is Ahmed's alone: the
 -- runner serves every project. Deterrents like the rest.
 -- exactly ahmed from the dashboard: not cb.ahmed_like, which takes any name holding the word
-create function cb._is_owner(a text) returns boolean language sql stable as $$ select cb._is_dashboard() and a = 'ahmed' $$;
+-- never null (#6997, R4): a missing name made 'a = ahmed' null on a dashboard connection, and 'if not null' skips a plpgsql refusal
+create function cb._is_owner(a text) returns boolean language sql stable as $$ select coalesce(cb._is_dashboard() and a = 'ahmed', false) $$;
 create function cb._queue_manager(a text, proj text) returns boolean language sql stable as $$
   select cb._is_owner(a) or cb._is_lead(a, proj)
 $$;

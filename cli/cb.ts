@@ -977,8 +977,17 @@ async function run(): Promise<unknown> {
     }
     case 'page': {
       const sub = args[0];
+      if (sub === 'ask') { // #6997: the board words an approval question for one stored version; only Ahmed's picked Approve approves it
+        // the version is a plain second argument, not an option: a new value option would need the guard's pinned list changed (guard-merge-green)
+        const v = args[2] ?? null;
+        if (o.area || args.length < 2 || args.length > 3 || (v !== null && !/^[1-9]\d{0,8}$/.test(v))) throw new Error('usage: cb page ask <task> [<N>]  e.g. cb page ask 42  or  cb page ask 42 2');
+        const task = args[1].replace('#', '');
+        await guard(task);
+        const qid = Number(await call('page_ask_approval', { task, version: v === null ? null : Number(v), actor }));
+        return { out: `Q${qid} asks Ahmed to approve${v ? ` v${v} of` : ''} #${task}'s page: his picked Approve (dashboard or Telegram) approves it; a typed answer does not`, json: { question: qid, task: Number(task), version: v === null ? null : Number(v) } };
+      }
       if ((sub !== 'show' && sub !== 'set') || (o.area ? args.length !== 1 : args.length !== 2))
-        throw new Error('usage: cb page show <task> [--approved]  |  cb page set <task> -f <file|->  (an area page: --area <name> [--project p] instead of <task>)');
+        throw new Error('usage: cb page show <task> [--approved]  |  cb page set <task> -f <file|->  |  cb page ask <task> [<N>]  (an area page: --area <name> [--project p] instead of <task>)');
       const target = o.area ? { area: o.area, project: o.project ?? sessionProject ?? null } : { task: args[1].replace('#', '') };
       if (o.area && !target.project) throw new Error('an area page needs a project: --project <name>');
       if (sub === 'set') {

@@ -3,6 +3,7 @@
 // (cat $(echo .env), cat "$(printf .e)nv") are refused on main. Where the line is not bash, it is now also judged with PowerShell's literal
 // expressions folded: 'a'+'b' joined, ('x') and $('x') unwrapped, and a $('x') inside a double-quoted string put in its place. Only quoted
 // literals fold: a variable or a call (Join-Path) is no value the guard knows, as $f is not for bash. From R2's PR 547 review. Pure.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -34,10 +35,10 @@ test('#6947: ordinary expressions pass, and bash reads quotes and + as it always
 });
 
 test('#6947: long runs of quoted pieces, groups and substitutions are folded in linear time', () => {
-  const started = Date.now();
+  const started = cpuNow();
   for (const c of [`Get-Content ${`(${lit('a')}+`.repeat(20000)}`, `"${`$(${lit('a')})`.repeat(20000)}`, `${lit('a')}+`.repeat(30000), `"$(${Q}`.repeat(30000), `$(`.repeat(30000),
     // PR 557 review (R2): a double quote, then $('"') many times with no closing quote: each " inside the single-quoted piece restarted a scan
     `cb log 1 "${`$(${Q}"${Q})`.repeat(50000)}`, `Get-Content "${`$(${Q}"${Q})`.repeat(50000)}`])
     ask(c, 'powershell');
-  assert.ok(Date.now() - started < 6000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 6000, `took ${cpuNow() - started} ms`);
 });
