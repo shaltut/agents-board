@@ -9099,7 +9099,10 @@ function psUnticked(command, shell) {
   // a command that names neither gh nor az (quotes and escapes taken out) holds nothing the second scan reads
   return text === command || !/gh|az/i.test(text.replace(/[\x22\x27\\^]/g, '')) ? null : text;
 }
-export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, inheritedSource = false } = {}) {
+export function checkRole(command, role, options = {}) {
+  return checkRoleReading(command, role, options, false);
+}
+function checkRoleReading(command, role, { readScript = null, hosts = [], deployHost, shell, cwd }, inheritedSource) {
   if (!role) return null;
   if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -11652,7 +11655,7 @@ function evaluateOne(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, inheritedSource });
+          const byRole = checkRoleReading(text, role, { readScript, hosts, deployHost, shell, cwd }, inheritedSource);
           if (byRole) return block('role', byRole);
         }
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
