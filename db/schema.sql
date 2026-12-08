@@ -6735,16 +6735,17 @@ begin
       when 'build' then format('cb pass %s "<summary>" --pr <url> --repo %s', t.id, h.repo)
       when 'review' then format('cb pass %s "<verdict>" --repo %s or cb fail %s "<what is wrong>" --repo %s', t.id, h.repo, t.id, h.repo) end
     from cb._held_parts() h where h.task_id = t.id and h.assignee = a and cb._pipeline(t.project) order by h.repo limit 1),
-  case when not cb._pipeline(t.project) then format('cb done %s "<summary>"', t.id) else case t.stage
-    when 'design' then format('cb page set %s -f page.md, %sthen cb pass %s "<summary>"', t.id,
+  -- #7447: by the kind of the card's step in its project's flow, so a step under its own key gets its own command
+  case when not cb._pipeline(t.project) then format('cb done %s "<summary>"', t.id) else case cb._flow_step(t.project, t.stage) ->> 'kind'
+    when 'page' then format('cb page set %s -f page.md, %sthen cb pass %s "<summary>"', t.id,
       case when t.repos is null and cb._multi_repo(t.project) then format('cb edit %s --repo <repo,repo>, ', t.id) else '' end, t.id)
-    when 'build' then format('cb pass %s "<summary>" --pr <url>', t.id)
-    when 'review' then format('cb pass %s "<verdict>" or cb fail %s "<what is wrong>"', t.id, t.id)
+    when 'change' then format('cb pass %s "<summary>" --pr <url>', t.id)
+    when 'verdict' then format('cb pass %s "<verdict>" or cb fail %s "<what is wrong>"', t.id, t.id)
     when 'merge' then case when exists (select 1 from cb.task_parts p where p.task_id = t.id)
       then format('merge each repo''s PR in the design''s order, then cb pass %s "<what merged>" --repo <repo> --commit <sha>', t.id)
       else format('merge it, then cb pass %s "<what merged>" --commit <sha>', t.id) end
-    when 'qa' then format('cb pass %s "<checked on dev>" or cb fail %s "<what fails>"', t.id, t.id)
-    when 'approval' then format('waiting for Ahmed (Q%s)',
+    when 'check' then format('cb pass %s "<checked on dev>" or cb fail %s "<what fails>"', t.id, t.id)
+    when 'approve' then format('waiting for Ahmed (Q%s)',
       (select max(q.id) from cb.questions q where q.approval_for = t.id and q.status in ('open', 'answered')))
     else format('cb done %s "<summary>"', t.id) end end));
 end
