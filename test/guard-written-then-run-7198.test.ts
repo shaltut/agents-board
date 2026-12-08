@@ -255,6 +255,27 @@ test('#7198: a [ test or a { group in front of a write under a computed name is 
   }
 });
 
+test('#7198: a program that runs a computed name and writes a file in the same statement does not run its own output (main #7230 rows)', () => {
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of [
+    'for f in tests/*.sh; do bash "$f" > "$f.out"; done',
+    'for f in tests/*.sh; do bash "$f" "$f.out"; done',
+    'f=x.sh; bash $f > out.log',
+    'f=x.sh; bash $f >> out.log 2>&1',
+    'f=x.sh; bash $f 2>&1 | tee out.log',
+    'for f in tests/*.sh; do bash "$f" > "$f.out" 2>&1; done; ls tests',
+  ]) { const v = run(c, role); if (!v.allow) open.push(`${role}: ${c} -> ${v.reason?.slice(0, 60)}`); }
+  assert.deepEqual(open, []);
+  // another statement that writes a file a computed operand may name is still a write that runs: the verdict reads its body
+  for (const role of ROLES) for (const c of [
+    `cat > r.sh <<'EOF'\n${MERGE}\nEOF\nf=x.sh; bash $f > out.log`,
+    `f=x.sh; bash $f > out.log; cat > r.sh <<'EOF'\n${MERGE}\nEOF\nbash $f`,
+    `echo ${MERGE} > r.sh; f=x.sh; bash $f > out.log`,
+    'for f in tests/*.sh; do cat x > "$f.out"; bash "$f"; done',
+    'f=x.sh; cat y > "$f.out"; bash r.sh',
+  ]) assert.equal(run(c, role).allow, false, `${role}: ${c}`);
+});
+
 test('#7198: the verdict names what the written file holds', () => {
   const v = run(`cat > /tmp/r.md <<'EOF'\n${MERGE}\nEOF\nsh /tmp/r.md`, 'builder');
   assert.equal(v.allow, false);

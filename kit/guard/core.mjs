@@ -12223,12 +12223,15 @@ function writtenBodies(command) {
   const written = new Map(); // base name of the file -> { bodies, unread }
   const arrays = new Map(); // the same list of texts, one array
   const shared = (a) => { const k = a.join('\0'); if (!arrays.has(k)) { a.id = arrays.size; arrays.set(k, a); } return arrays.get(k); };
-  let wild = false; // a file written under a name the shell fills in
-  const note = (file) => {
-    if (COMPUTED.test(file)) wild = true;
+  const wildAt = new Set(); // the statements that write a file under a name the shell fills in (-1: a heredoc header)
+  // at: the statement that writes it, so a program that runs in that same statement (bash $f > out.log) is not taken for running its own output
+  const note = (file, at) => {
+    if (COMPUTED.test(file)) wildAt.add(at);
     const key = baseName(file);
-    if (!written.has(key)) written.set(key, { bodies: new Set(), unread: false });
-    return written.get(key);
+    if (!written.has(key)) written.set(key, { bodies: new Set(), unread: false, stmts: new Set() });
+    const e = written.get(key);
+    e.stmts.add(at);
+    return e;
   };
   const headers = new Set();
   for (const d of docs) {
@@ -12236,21 +12239,21 @@ function writtenBodies(command) {
       if (!s.includes('<<')) continue;
       headers.add(s);
       const w = statementWrites(s, true);
-      for (const f of w.files) { const e = note(f); if (w.texts) e.bodies.add(d.body); else e.unread = true; }
+      for (const f of w.files) { const e = note(f, -1); if (w.texts) e.bodies.add(d.body); else e.unread = true; }
     }
   }
   const statements = cutAt(outside, ';&\n').filter((s) => s.trim()); // a run of ; or blank lines is no statement (#4834: 600 KB of them)
-  for (const s of statements) {
-    if (headers.has(s)) continue;
+  statements.forEach((s, at) => {
+    if (headers.has(s)) return;
     const w = statementWrites(s, false);
     const arr = w.texts && shared(w.texts); // the one array of texts of the statement, added once to each file (files x words would be quadratic)
-    for (const f of w.files) { const e = note(f); if (arr) e.bodies.add(arr); else e.unread = true; }
-  }
+    for (const f of w.files) { const e = note(f, at); if (arr) e.bodies.add(arr); else e.unread = true; }
+  });
   // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
   // statement mentions). A computed operand (a $, a backtick, a glob, a brace) may name any file written, so each one is run; a literal
   // operand an earlier statement that can change a file mentions is a file written a way the guard cannot read
   const operandsOf = statements.map((s) => cutAt(s, '|').flatMap((st) => runnerOperands(wordsOf(st))));
-  let computedRun = false, anyRunnerOperand = false;
+  const computedAt = new Set(), runnerAt = new Set(); // the statements with a computed runner operand, and with any runner operand
   const named = new Set();
   const mentionedAt = new Map(); // base name -> the first statement that mentions it and could write it
   statements.forEach((s, j) => {
@@ -12269,15 +12272,15 @@ function writtenBodies(command) {
     for (const ops of lists) {
       allLangs.add(ops.lang);
       for (const operand of ops) {
-        anyRunnerOperand = true;
-        if (/[$\x60*?[{~]/.test(operand)) { computedRun = true; continue; }
+        runnerAt.add(j);
+        if (/[$\x60*?[{~]/.test(operand)) { computedAt.add(j); continue; }
         const key = baseName(unquote(operand));
-        if (!written.has(key) && mentionedAt.has(key) && mentionedAt.get(key) < j) written.set(key, { bodies: new Set(), unread: true });
+        if (!written.has(key) && mentionedAt.has(key) && mentionedAt.get(key) < j) written.set(key, { bodies: new Set(), unread: true, stmts: new Set() });
         if (written.has(key)) { named.add(key); langsOf(key).add(ops.lang); } // a file a runner names, or reads by default (make reads Makefile)
       }
     }
   });
-  if (!written.size && !wild) return none;
+  if (!written.size && !wildAt.size) return none;
   const runs = new Set(named);
   for (const [at, s0] of statements.entries()) {
     let runner = null;
@@ -12295,7 +12298,12 @@ function writtenBodies(command) {
       }
     }
   }
-  if (computedRun) for (const key of written.keys()) { runs.add(key); for (const l of allLangs) langsOf(key).add(l); }
+  // a computed operand may name any file written; its own statement's output is no file it runs (#7230: bash "$f" > "$f.out", f=x.sh; bash $f > out.log)
+  for (const [key, e] of written) {
+    if (![...computedAt].some((j) => !e.stmts.has(j) || e.stmts.size > 1)) continue;
+    runs.add(key);
+    for (const l of allLangs) langsOf(key).add(l);
+  }
   const bodies = new Map(), unread = [], expanded = new Set();
   for (const key of runs) {
     const e = written.get(key);
@@ -12309,7 +12317,7 @@ function writtenBodies(command) {
       }
     }
   }
-  if (wild && anyRunnerOperand) unread.push('a computed file name');
+  if ([...wildAt].some((w) => [...runnerAt].some((r) => r !== w))) unread.push('a computed file name'); // a runner in another statement may run it
   return bodies.size > WRITTEN_MAX ? null : { bodies: [...bodies.values()], unread };
 }
 // a body run by a shell is a command line; one an interpreter reads is judged as the heredoc fed to that interpreter (where its strings that start a process are read)
