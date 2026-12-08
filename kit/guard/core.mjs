@@ -5842,8 +5842,28 @@ function fedLines(seg, decode = false) {
 }
 // #4849: the texts a command hands to shells on their stdin, each to be judged as a typed command: one per fed segment (what
 // fedLines reads). null: a printf whose output is too long to work out, which refuses
-const FED_UNREADABLE = 'a printf (or a here-string) fed into a shell makes text the guard cannot work out, so it cannot see the command the shell would run: write the command out, or run it without the pipe';
+const FED_UNREADABLE = 'text fed into a shell (a printf or a here-string too long to work out, a command substitution in it, or a stage that decodes or fetches it: base64 -d, gzip -dc, xxd -r, openssl, curl) is text the guard cannot work out, so it cannot see the command the shell would run: write the command out, or run it without the pipe';
 const FED_TOO_DEEP = 'commands fed into shells, themselves fed into shells, nested deeper than the guard reads: write the command out';
+// #5253: a stage that feeds a shell makes text the guard cannot work out when it decodes or fetches it. Always: those that only decode or fetch;
+// by option: base64 -d, gzip -dc, xxd -r, unzip -p, tar -O, which are ordinary data tools without them. The command word is found past wrappers
+// and their options (sudo, env A=1, time, nice -n 5, a ( or {); a word later in the stage is an argument
+const FED_SOURCE_ALWAYS = new Set(['uudecode', 'rev', 'zcat', 'gzcat', 'bzcat', 'xzcat', 'lzcat', 'zstdcat', 'gunzip', 'bunzip2', 'unxz', 'unzstd', 'unlzma', 'openssl', 'curl', 'wget', 'nc', 'ncat', 'netcat', 'socat', 'telnet']);
+const DECODE_FLAG = /^(?:-[a-zA-Z]*d[a-zA-Z]*|--decode|--decompress|--uncompress)$/;
+const FED_SOURCE_FLAG = {
+  base64: /^(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)$/, base32: DECODE_FLAG, basenc: DECODE_FLAG, gzip: DECODE_FLAG, bzip2: DECODE_FLAG, xz: DECODE_FLAG, lzma: DECODE_FLAG, zstd: DECODE_FLAG, lz4: DECODE_FLAG,
+  xxd: /^-[a-zA-Z]*r[a-zA-Z]*$/, unzip: /^-[a-zA-Z]*p[a-zA-Z]*$/, tar: /^(?:-[a-zA-Z]*O[a-zA-Z]*|--to-stdout|[a-zA-Z]*[xt][a-zA-Z]*O[a-zA-Z]*)$/,
+};
+const FED_WRAPPERS = new Set(['time', 'command', 'builtin', 'exec', 'env', 'nice', 'nohup', 'sudo', 'doas', 'setsid', 'timeout', 'stdbuf', 'ionice']);
+function feedsUnread(seg) {
+  const w = seg.match(GIT_TOKEN) ?? [];
+  let i = 0;
+  while (i < w.length && i < 40 && (FED_WRAPPERS.has(cmdName(w[i])) || /^[({!]+$/.test(w[i]) || /^[A-Za-z_]\w*=/.test(w[i]) || /^-|^\d/.test(w[i]))) i++;
+  const name = cmdName((w[i] ?? '').replace(/^[({]+/, ''));
+  if (FED_SOURCE_ALWAYS.has(name)) return true;
+  const flag = FED_SOURCE_FLAG[name];
+  return flag !== undefined && w.slice(i + 1, i + 24).some((a) => flag.test(a));
+}
+const SUBSTITUTES_TEXT = /\$\(|\x60/;
 const TEXT_FILTERS = new Set(['awk', 'gawk', 'mawk', 'nawk', 'sed']);
 const FILTER_UNREAD = 'awk or sed may run a shell command the guard cannot read: write the literal command out';
 const AWK_ARGS = { val: 'Fv', code: 'ef', lval: ['--assign', '--field-separator'], lcode: ['--source', '--file'] };
@@ -6035,12 +6055,15 @@ function fedPayloadsOf(typed) {
   const out = [];
   for (const [k, m] of segments.entries()) {
     if (!fed(k)) continue;
+    if (feedsUnread(m[0])) return null; // #5253
+    // (a substitution in what an echo, printf or here-string hands over, however it is quoted but in single quotes, is code the guard cannot read)
+    if (SUBSTITUTES_TEXT.test(m[0].replace(/'[^']*'/g, '')) && (m[0].includes('<<<') || (m[0].match(GIT_TOKEN) ?? []).some((x) => FEED_PRINTERS.has(cmdName(x))))) return null;
     // printf always decodes its format and %b arguments, which is the decoding reading exactly: the plain one adds only a second
     // full-size copy of a long payload to judge
     const printf = PRINTF_STAGE.test(m[0]);
     for (const decode of printf ? [true] : [false, true]) {
       const text = fedLines(m[0], decode);
-      if (text === null) return null;
+      if (text === null || (text && SUBSTITUTES_TEXT.test(text))) return null; // #5253: a substitution's output is code the guard cannot read
       const payload = text && sameLinesOnce(text);
       if (payload && payload !== m[0] && !out.includes(payload)) out.push(payload);
     }
