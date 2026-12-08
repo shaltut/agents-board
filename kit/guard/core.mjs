@@ -2985,6 +2985,7 @@ const RUN_ANY = new RegExp(String.raw`(?<![\w.$-])["']?(${RUNS_NAMES})["']?\+?=`
 // a whole assignment in quotes ('GIT_EDITOR=...'): found at its name (one anchored match each), the value read to the next quote of
 // the same kind within MAX_QUOTED_VALUE characters, so no opener scans to the end of the text (PR 373 round two: quadratic)
 const RUN_QUOTED_AT = new RegExp(String.raw`(["'])(${RUNS_NAMES})\+?=`, 'gi');
+const RUN_SET_AT = new RegExp(String.raw`(?<![\w.$-])(["']?)(${RUNS_NAMES})(["']?)\+?=`, 'gi');
 const MAX_QUOTED_VALUE = 2000;
 const PS_RUN_SET = new RegExp(String.raw`\$\{?env:(${RUNS_NAMES})\}?[ \t]*=[ \t]*` + RUN_VALUE + String.raw`|\b(?:Set-Item|New-Item|Set-Content|si|ni|sc)[ \t]+(?:-Path[ \t]+)?env:(${RUNS_NAMES})[ \t]+(?:-Value[ \t]+)?` + RUN_VALUE, 'gi');
 const runValue = (v) => unquote(v).replace(/\\([ \t"'])/g, '$1'); // (a backslash before a blank or quote only: a Windows path keeps its own)
@@ -3008,8 +3009,57 @@ function lastingRunValues(command) {
     // (a stand-in with a $, which valueRuns refuses as one the shell fills in)
     add(m[2], end < 0 ? `$QUOTED_VALUE_TOO_LONG_FOR_THE_GUARD_TO_READ(${window.slice(0, 40)})` : window.slice(0, end));
   }
+  // #5297: and the whole assignment word, read as bash reads it (to its first blank outside quotes; runValue removes the quotes
+  // piece by piece), not to the next quote of its kind: an escaped inner quote or glued pieces ("GIT_EDITOR=true \"\"; ..." or
+  // 'GIT_EDITOR='x' y') carry the rest of the value. Read from the text before unhide, which drops "" and '' pairs and so
+  // changes where a quoted piece ends; judged beside the reading above, never instead of it
+  const plain = stripMessages(raw);
+  const budget = { left: MAX_SETTER_READ };
+  for (const m of plain.matchAll(RUN_QUOTED_AT)) add(m[2], setterWord(plain, m.index + m[0].length, m[1], budget));
+  // and a value quoted after the = (GIT_EDITOR="sh -c \"...\""): unhide drops the closing "" there, so RUN_ANY loses its end (R2)
+  // (a quote open before the name and not closed before the = is a whole-quoted word: read above, with that quote open)
+  for (const m of plain.matchAll(RUN_SET_AT)) if (!m[1] || m[3]) add(m[2], setterWord(plain, m.index + m[0].length, '', budget));
   for (const m of text.matchAll(PS_RUN_SET)) add(m[1] ?? m[3], m[2] ?? m[4]);
+  // #5297: GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n / GIT_CONFIG_PARAMETERS set anywhere in the command, in any of those spellings:
+  // a key git runs (core.editor, core.sshCommand, core.pager, ...) is judged with its value, as the prefix form is; a key the
+  // shell fills in cannot be read
+  if (/GIT_CONFIG_/i.test(plain)) {
+    const set = [];
+    for (const m of plain.matchAll(CONFIG_SET_AT)) {
+      const word = setterWord(plain, m.index + m[0].length, m[1] && !m[3] ? m[1] : '', budget);
+      set.push(`${m[2].toUpperCase()}=${word.startsWith('$QUOTED_VALUE') ? word : runValue(word)}`);
+    }
+    for (const [key, value] of configEnvPairs(set)) {
+      if (NON_LITERAL.test(key)) add('GIT_CONFIG_KEY', '$KEY_THE_SHELL_FILLS_IN');
+      else if (keyRuns(key, value, false)) add(key, value === '' ? '$UNREAD_GIT_CONFIG_VALUE' : value);
+    }
+  }
   return [...seen.values()];
+}
+const CONFIG_SET_AT = /(?<![\w.$-])(["']?)(GIT_CONFIG_(?:KEY_\d+|VALUE_\d+|PARAMETERS))(["']?)=/gi;
+// the raw text of a shell word from `from`, with the quote `open` already open there, to its first blank or operator outside
+// quotes: one pass of at most MAX_QUOTED_VALUE characters. A word that does not end in reach (or a quote left open) is not
+// judged past it, so it is a stand-in with a $, which valueRuns refuses as a value the shell fills in. `budget.left` is shared by
+// every word of one command (MAX_SETTER_READ): setters glued into one long word would each read up to MAX_QUOTED_VALUE of it
+// again, and a command past the budget is refused the same way
+const MAX_SETTER_READ = 64 * MAX_QUOTED_VALUE;
+function setterWord(text, from, open, budget) {
+  let q = open || null, at = -1; // at: where the quote still open opened, when the word itself opened it
+  const end = Math.min(text.length, from + MAX_QUOTED_VALUE, from + Math.max(0, budget.left));
+  for (let i = from; i < end; i++) {
+    const c = text[i];
+    if (q === "'") { if (c === "'") q = null; continue; }
+    if (q === '"') { if (c === '\\') i++; else if (c === '"') q = null; continue; }
+    if (c === '\\') { i++; continue; }
+    if (c === "'" || c === '"') { q = c; at = i; continue; }
+    if (/[\s;&|()<>]/.test(c)) { budget.left -= i - from; return (open || '') + text.slice(from, i); }
+  }
+  budget.left -= end - from;
+  if (end === text.length && !q) return (open || '') + text.slice(from, end);
+  // the text ends inside a quote the word opened: run as it is, an unclosed quote is a syntax error and nothing runs; inside an
+  // outer quote (echo 'export GIT_EDITOR="vim -n"' >> notes.txt, or a bash -c script) that quote is where the word ends (R2)
+  if (end === text.length && at >= from) return (open || '') + text.slice(from, at);
+  return `$QUOTED_VALUE_TOO_LONG_FOR_THE_GUARD_TO_READ(${text.slice(from, from + 40)})`;
 }
 function lastingRunsEnv(command, role) {
   const values = lastingRunValues(command);
