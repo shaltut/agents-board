@@ -2250,7 +2250,8 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         // or printf: there the whole word is read)
         let at = parts === null && kind === 'expands' && i > 0 && !(redefines ??= REDEFINES_PRINT.test(cmd)) ? runs.search(/\$\(| \$ /) : -1;
         if (at > 0 && /\S/.test(runs[at - 1])) at = Math.max(runs.lastIndexOf(' ', at - 1), runs.lastIndexOf('\t', at - 1)) + 1;
-        if (at > 0) runs = `_ ${runs.slice(at)}`;
+        // #7400: a substitution that starts the string ("$(date) main x" >> log) is an argument too: what it prints is printed, never run
+        if (at >= 0) runs = `_ ${runs.slice(at)}`;
         // #7196: the text around a substitution is no command line: a string that is only printed, or one stored by a statement of assignments
         // alone to a variable the rest of the command never names (so its text is no message's argument that stripMessages left, no
         // command, no export, no child's environment), is read for its substitutions alone (the same walk as #7187's, from the word as written)
