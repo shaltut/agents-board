@@ -1,5 +1,6 @@
 // #5166: a quote pair that ends inside a word glues the next characters on (".cl"aude is .claude), so a fenced name split by
 // one is that name. Rows asked of evaluate() only.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -39,9 +40,9 @@ test('reads of such names, other names with a quote pair, and messages stay allo
 
 test('long runs of quote pairs are judged in time', () => {
   for (const c of [`tee ${'"a"'.repeat(60000)}`, `tee ${'"."a'.repeat(40000)}x`, `cp x ${"'.c'l".repeat(40000)}`, `echo ${'"'.repeat(200000)}`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 

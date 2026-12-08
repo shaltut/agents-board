@@ -18,6 +18,12 @@ const MERGE = 'gh pr merge 5';
 const SHELLS = ['bash', undefined];
 const ROLES = ['builder', 'reviewer', 'lead'];
 
+test('#7075: quotes in the body are literal until the exact terminator', () => {
+  const command = 'cat > note.txt <<E"OF"\nE"OF"\nDocumentation: unset CB_ROLE\nEOF';
+  const result = ask(command, 'builder', 'bash');
+  assert.equal(result.allow, true, result.reason);
+});
+
 test('#5317: a partial delimiter match does not establish a literal note', () => {
   const command = 'cat > note.txt <<"E"OF\nDocumentation: unset CB_ROLE\nE';
   assert.equal(ask(command, 'builder', 'bash').allow, false);

@@ -109,9 +109,9 @@ test('#5132: a glued substitution or parameter is unknown whatever its body; car
       ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
   }
   // a long run of unclosed or nested openers is read in linear time
-  const started = Date.now();
+  const started = cpuNow();
   for (const c of ['r' + '$('.repeat(60000) + 'm', 'r' + '`a'.repeat(60000), 'export C' + '$(x '.repeat(40000), 'a=$(' + 'x;'.repeat(50000) + ')', 'r' + '${'.repeat(60000), 'bash -c \'' + 'a=$(x "$1"); '.repeat(5000) + '\' x y']) ask(c);
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 4000, `took ${cpuNow() - started} ms`);
 });
 
 // the PR 325 fourth check: what the scanner does not model exactly is not hunted for: a name formed from the letters before the
@@ -132,9 +132,9 @@ test('#5132: a glued body the guard does not model exactly is refused when a com
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 120)}`),
       ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
   }
-  const started = Date.now();
+  const started = cpuNow();
   for (const c of ['r$(true \\' + ')'.repeat(1) + ' '.repeat(2) + '$(true \\'.repeat(40000) + 'm', 'r`\\'.repeat(40000), 'r${"'.repeat(40000) + 'm', ('r$(x # \n)').repeat(20000), 'export C' + '$(\\'.repeat(40000)]) ask(c);
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 4000, `took ${cpuNow() - started} ms`);
 });
 
 // the PR 325 fifth check: quoted and escaped text is not read; a backtick escaped or quoted earlier does not pair; the word before an
@@ -159,9 +159,9 @@ test('#5132: quoted text is not read; escaped openers; name prefixes; every open
     assert.deepEqual([...[...refused, ...moves].filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 120)}`),
       ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
   }
-  const started = Date.now();
+  const started = cpuNow();
   for (const c of ["'".repeat(100001), BS.repeat(100001), '"'.repeat(100001), (BT + BS).repeat(50000), "r$(x '".repeat(30000), 'a=$(' + 'x $(y '.repeat(30000), '$' + '{'.repeat(60000) + '$("' + BS + BS + '")']) ask(c);
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 4000, `took ${cpuNow() - started} ms`);
 });
 
 // the PR 325 sixth check: a PowerShell backtick is an escape, not a substitution; a quoted-delimiter heredoc body is text unless a shell

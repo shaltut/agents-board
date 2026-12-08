@@ -1,3 +1,4 @@
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import { slowGrowth } from './guard-timing.ts';
 import assert from 'node:assert/strict';
@@ -72,9 +73,9 @@ test('#5165: set -- splicing adds a reading and is capped', () => {
   ];
   const allowed = ['set -- a b c; echo "$@"', 'set -- x y; echo $1 $2', 'set -e; echo hi', 'set -- a; set -- "$@" b; echo "$@"', 'set -- a b c d e f g h; echo $@ $@ $@'];
   for (const role of ['builder', 'lead']) {
-    const started = Date.now();
+    const started = cpuNow();
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 80)}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
-    assert.ok(Date.now() - started < 8000, `took ${Date.now() - started} ms`);
+    assert.ok(cpuNow() - started < 8000, `took ${cpuNow() - started} ms`);
   }
   // growth: many words, many segments naming them (k and 2k times the size)
   const cases: [string, (k: number) => string][] = [
