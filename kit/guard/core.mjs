@@ -915,18 +915,56 @@ function substitutionsOf(q) {
 // a payload fed to another shell and check() or stripMessages() called alone read as before
 let stripShell = null;
 let psToolStrings = false;
-let psScript = false; // #7455: the script file being read is PowerShell text (a PowerShell tool ran it, no bash named) that runs no text
-let psTypedRuns = false; // #7455: the typed PowerShell command runs text
-// text that runs text: iex, Invoke-Expression, a script block or pipeline made from a string, a shell given a command (-c, -Command, /c, a pipe
-// into it), ssh, wsl, Start-Process and its aliases, Process.Start, Invoke-Item, Invoke-Command, & or . on a variable, a string or a ( ) group,
-// and a file that writes a file and calls a file. A string such a text builds may be what it runs, so the string rules of #7455 are not applied
-// to it (it is read exactly as before them)
-const PS_RUNS_NAMES = /(?<![$\w.-])(?:iex|invoke-expression|invoke-item|ii|invoke-command|icm|start-process|saps|start-job|ssh|wsl)(?![\w-])|(?<![$\w.-])(?:bash|sh|zsh|pwsh|powershell|cmd)(?:\.exe)?[ \t]+[-/$"'@(]|invokescript|expandstring|newscriptblock|createpipeline|createnestedpipeline|createrunspace|::create\b|process\]::start|\|[ \t]*&?[ \t]*(?:bash|sh|zsh|pwsh|powershell|cmd)\b|(?:^|[^&])&[ \t]*[$"'(@]|(?:^|[\n;{(|])[ \t]*\.[ \t]+[$"'(@]/i;
-const PS_WRITES = /(?<![$\w.-])(?:set-content|add-content|out-file|new-item|tee-object|copy-item|move-item|export-\w+)(?![\w-])|\[io\.file\]::\w*write|>>?[ \t]*(?!\$null\b|&)[^\s=]/i;
-const PS_CALLS = /(?:^|[\n;{(|&])[ \t]*(?:\.{1,2}[\\/]|[\w~:\\/.-]*\.(?:ps1|cmd|bat|sh|py|exe)\b)/i;
-const psRunsText = (t) => PS_RUNS_NAMES.test(t) || (PS_WRITES.test(t) && PS_CALLS.test(t));
-// the string rules of #7455 may read this text: a PowerShell tool's typed line that runs no text, or such a file
-const psValueReading = () => psToolStrings && stripShell === 'powershell' && (scriptText ? psScript : !psTypedRuns);
+let psTypedRuns = true; // #7455: the typed PowerShell command is not made only of harmless commands (psSafeLine)
+// #7455: a typed PowerShell line whose every command is a harmless one (a short list) may read its double-quoted strings as values: a string
+// with two $( ) is no command and its first argument. Any other command (a shell, an interpreter, Start-Process, a COM or process object, a
+// file written and then loaded, & or . on anything) may hand the string it is given to something that runs it, so the line is read as before.
+// The line is read as code only: a string's text is dropped, the text of each $( ) in it stays, as a statement of its own.
+const PS_SAFE_COMMAND = /^(?:write-\w+|select-object|foreach-object|where-object|sort-object|measure-object|group-object|get-\w+|convertto-\w+|convertfrom-\w+|format-\w+|out-host|out-string|out-null|test-path|join-path|split-path|%|\?|select|where|sort|echo)$/i;
+const PS_KEYWORD = /^(?:if|elseif|else|foreach|for|while|do|until|switch|default|throw|return|param|try|catch|finally|break|continue|in)$/i;
+const PS_SAFE_METHOD = /^(?:ToString|Trim|TrimStart|TrimEnd|Replace|Substring|Split|Contains|StartsWith|EndsWith|ToUpper|ToLower|ToUniversalTime|ToLocalTime|IndexOf|PadLeft|PadRight)$/i;
+function psCodeText(t) {
+  let out = '', k = 0, depth = 0;
+  const str = () => {
+    while (k < t.length) {
+      const c = t[k];
+      if (c === '`') k += 2;
+      else if (c === '"') { k++; return; }
+      else if (c === '$' && t[k + 1] === '(') { k += 2; out += ' ; ( '; code(true); out += ' ) ; '; }
+      else k++;
+    }
+  };
+  const code = (inGroup) => {
+    if (++depth > 16) throw new RangeError('deep');
+    let parens = 0;
+    while (k < t.length) {
+      const c = t[k];
+      if (c === "'") { const e = t.indexOf("'", k + 1); k = e < 0 ? t.length : e + 1; out += ' _ '; }
+      else if (c === '"') { k++; str(); out += ' _ '; }
+      else if (c === '`') { k += 2; out += ' '; }
+      else if (inGroup && c === ')' && parens === 0) { k++; depth--; return; }
+      else { if (c === '(') parens++; else if (c === ')') parens--; out += c; k++; }
+    }
+    depth--;
+  };
+  try { code(false); } catch { return null; }
+  return out;
+}
+function psSafeLine(command) {
+  const code = psCodeText(command);
+  if (code === null || /::|(?<![&>])&(?![&\d])|<\(/.test(code)) return false;
+  for (const m of code.matchAll(/\.([A-Za-z_]\w*)[ \t]*\(/g)) if (!PS_SAFE_METHOD.test(m[1])) return false;
+  for (let stmt of code.split(/[;\n|{}()]|&&|\|\|/)) {
+    for (let n = 0; n < 4; n++) stmt = stmt.replace(/^\s*\$[^\s=]+\s*(?:[-+*\/%]|\?\?)?=\s*/, '');
+    const first = stmt.trim().split(/\s+/)[0];
+    if (!first || first === '_' || first[0] === '$' || /^-?[\d.]+$/.test(first) || /^-[a-z]+$/i.test(first) || PS_KEYWORD.test(first) || PS_SAFE_COMMAND.test(first)) continue;
+    return false;
+  }
+  return true;
+}
+// the string rules of #7455 may read this text: the typed line of a PowerShell tool that is made only of harmless commands (a script file is
+// read as before: what a file may do with a string it builds is #7461)
+const psValueReading = () => psToolStrings && stripShell === 'powershell' && !scriptText && !psTypedRuns;
 // A PowerShell here-string (pwsh 7.6, by its parser): @' or @" that starts a word (a blank before the @) and ends its line
 // (blanks allowed), up to the first line starting with ' then @ (" then @), at its very start. Where it ends, the
 // position after its @; -1 to read the text as before. Fail closed: the first line that starts, after any blanks, with
@@ -2253,8 +2291,6 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     const w = plain.slice();
     if (grouped.size) w.grouped = grouped; // #6928 (only then: most segments have none)
     w.raw = raw; // #6972: the words as written, where a backslash is a path separator and unquote has dropped it
-    // #7455: a PowerShell statement that opens with a variable is an expression (a method call, a value), not a command, unless & is before it
-    if (psValueReading() && raw[0]?.[0] === '$') w.psExpression = !/(?:^|[^&])&[ \t]*$/.test(text.slice(Math.max(0, active[k].index - 16), active[k].index));
     if (!found) {
       found = [];
       for (let i = 0; i < w.length; i++) if (isHit(w, name, i)) found.push(i);
@@ -10217,7 +10253,7 @@ function mergeGreenWords(command, names, psForeachValue) {
       }
     }
     return appended ? MERGE_GREEN : null;
-  }, runnerArg, (w, name, i) => names.has(name[i]) || (!psForeachValue && !(i === 0 && w.psExpression) && filledCb(w, i)));
+  }, runnerArg, (w, name, i) => names.has(name[i]) || (!psForeachValue && filledCb(w, i)));
 }
 
 // #4964: the board's Pi extension is loaded only by the command line cb squad up starts a seat with, so a Pi a seat starts
@@ -11231,7 +11267,6 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       // text even when the hook names no shell (or names another): \" stays an escaped quote there
       const bodyShell = pending[i].shell === 'bash' || /^#![^\n]*[/ \t]bash(?=\s|$)/.test(text) ? 'bash' : shell;
       const read = readings(text, bodyShell);
-      psScript = psToolStrings && stripShell === 'powershell' && bodyShell === 'powershell' && !psRunsText(text);
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       {
         const why = scriptTextWhy(text, role, hostList, vps, protectedBranches, bodyShell);
@@ -11245,7 +11280,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       const named = /\r(?!\n)/.test(text) ? read : read.slice(-1);
       for (const t of named) pending.push(...calledIn(t, cwd, vps));
     }
-    } finally { scriptText = false; psScript = false; }
+    } finally { scriptText = false; }
   }
   const secret = secretRead(String(command ?? ''), shell);
   if (secret) return secret;
@@ -14460,7 +14495,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
   const once = (r) => {
     bashOnly = r?.shell === 'bash';
     psToolStrings = ps;
-    psTypedRuns = ps && psRunsText(r.command);
+    psTypedRuns = !(ps && psSafeLine(r.command));
     nameCache = new Map();
     unquoteCache = new Map();
     stripLong = new Map();

@@ -48,37 +48,33 @@ test('#7455: what the subexpressions run, and a string that is run, stay refused
   }
 });
 
-// the reported form: a .ps1 file that a PowerShell tool runs (the seat's own script, read before it runs), judged for every seat role
+
+// The rule is for the typed line, and only when every command on it is a harmless one (Write-*, Select-Object, ForEach-Object, Get-* ...):
+// a string of two parts that any other command is given may be what that command runs. A .ps1 file is read as it was before (#7461).
 const askFile = (body: string, role: string, command = '& .\\Run-Check.ps1 -DryRun | Select-Object -First 8') => evaluate({
   tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, role, command, protectedBranches: ['main'], cwd: 'C:\\w', readScript: () => body,
 } as never) as { allow: boolean; reason?: string };
-const script = [
-  'param([switch]$DryRun)',
-  'function Add-Suffix($s) { $s.Trim() }',
-  '$r = [pscustomobject]@{ x = 1; y = 2; reason = "" }',
-  '$m = "a: $($r.x) $($r.y)"',
-  '$r.reason = "b: $($r.x) $($r.y)"',
-  'function Show($items) { $items | ForEach-Object { Write-Host $_ } }',
-  'Show @("a ($($c.x))", "b $($c.y) $($c.z)")',
-  'if ($n -gt 1) { throw "a $x b ($($p -join \', \')). C d." }',
-  'switch ($k) { default { $w = \'A\'; $m = "b \'$($c.x)\'" } }',
-  '$o.Add($part, \'file\', $q.n)',
-  '$x = Add-Suffix $c.a',
-  'Write-Host ("{0} {1}" -f $c.a, (Add-Suffix $c.b))',
-].join('\n');
 const roles3 = ['builder', 'reviewer', 'qa'];
+const two = '$m = "$($a) $($b)"\n';
 
-test('#7455: a PowerShell script file with those shapes runs for every seat role', () => {
-  const refusals = roles3.flatMap((role) => {
-    const r = askFile(script, role);
-    return r.allow ? [] : [role + ': ' + r.reason];
-  });
+test('#7455: harmless commands only: the string stays a value', () => {
+  const free = [
+    'Get-Date | ForEach-Object { "$($_.Day) $($_.Month)" }',
+    `${two}Write-Output $m | Select-Object -First 1`,
+    '$r = Get-Item a.log\n$m = "a: $($r.Name) $($r.Length)"\nWrite-Host $m 2>&1',
+    'if ($n -gt 1) { throw "a $x b ($($p -join \', \')). C d." }',
+    '$m = "x $($a.Trim()) $($b.Replace(\'a\', \'b\'))"',
+  ];
+  const refusals = roles3.flatMap((role) => free.flatMap((command, i) => {
+    const r = ask(command, role);
+    return r.allow ? [] : [role + ' row ' + (i + 1) + ': ' + r.reason];
+  }));
   assert.deepEqual(refusals, []);
 });
 
-// A file that runs text (iex, a script block made from a string, a pipe into a shell, & or . on a variable or a string) is read as before: the
-// string it builds may be what it runs. So is a real merge. These are refused whole, typed and in a file, for every seat role.
+// Every row below hands (or may hand) the string to something that runs it. Refused typed and as a file, as before.
 const runs = [
+  // a string that is run
   '$m = "$($a) $($b)"\niex $m',
   '$m = "$($a) $($b)"\nInvoke-Expression $m',
   '$m = "$($a) $($b)"\n& $m',
@@ -93,32 +89,54 @@ const runs = [
   '$f = { param($s) $s }\n$F = \'gh\'\n& $f $a $b',
   '$f = { param($s) $s }\nNew-Item variable:f -Value gh\n& $f $a $b',
   '$f = { param($s) $s }\n& $f $c.a',
-  // what a string of two parts reaches when it is handed to a runner: shells with -c, -Command, /c or -EncodedCommand, ssh, Start-Process and its
-  // aliases, Process.Start, runspace pipelines, Invoke-Item, and a file written and then called in the same file
-  '$m = "$($a) $($b)"\npwsh -c $m',
-  '$m = "$($a) $($b)"\npowershell -Command $m',
-  '$m = "$($a) $($b)"\ncmd /c $m',
-  '$m = "$($a) $($b)"\nbash -c $m',
-  '$m = "$($a) $($b)"\npwsh -EncodedCommand $m',
-  '$m = "$($a) $($b)"\nssh h $m',
-  '$m = "$($a) $($b)"\nwsl $m',
-  '$m = "$($a) $($b)"\nStart-Process pwsh -ArgumentList \'-c\', $m',
-  '$m = "$($a) $($b)"\nStart-Process $a -ArgumentList $b',
-  '$m = "$($a) $($b)"\nsaps $a $b',
-  '$m = "$($a) $($b)"\n[Diagnostics.Process]::Start($a, $b)',
-  '$m = "$($a) $($b)"\n[System.Diagnostics.Process]::Start($m)',
-  '$m = "$($a) $($b)"\n$rs = [runspacefactory]::CreateRunspace()\n$rs.Open()\n$rs.CreatePipeline($m).Invoke()',
-  '$m = "$($a) $($b)"\n[runspace]::DefaultRunspace.CreateNestedPipeline($m, $false).Invoke()',
-  '$m = "$($a) $($b)"\nSet-Content t.ps1 $m\n.\\t.ps1',
-  '$m = "$($a) $($b)"\n$m | Out-File t.cmd\ncmd /c t.cmd',
-  '$m = "$($a) $($b)"\nInvoke-Item $m',
-  script + '\ncb merge-green --go',
-  script + '\n& $cmd $arg',
-  script + '\n$m = "a $(cb merge-green --go) $($r.y)"',
+  // a shell, ssh, a launcher, a process object
+  two + 'pwsh -c $m',
+  two + 'powershell -Command $m',
+  two + 'cmd /c $m',
+  two + 'bash -c $m',
+  two + 'pwsh -EncodedCommand $m',
+  two + 'ssh h $m',
+  two + 'wsl $m',
+  two + 'Start-Process pwsh -ArgumentList \'-c\', $m',
+  two + 'Start-Process $a -ArgumentList $b',
+  two + 'saps $a $b',
+  two + 'start $m',
+  two + '[Diagnostics.Process]::Start($a, $b)',
+  two + '[System.Diagnostics.Process]::Start($m)',
+  two + '$rs = [runspacefactory]::CreateRunspace()\n$rs.Open()\n$rs.CreatePipeline($m).Invoke()',
+  two + '[runspace]::DefaultRunspace.CreateNestedPipeline($m, $false).Invoke()',
+  two + 'Set-Content t.ps1 $m\n.\\t.ps1',
+  two + '$m | Out-File t.cmd\ncmd /c t.cmd',
+  two + 'Invoke-Item $m',
+  // an interpreter, a script host, COM, a process object, compiled code, a module written then loaded, a git alias
+  two + 'node -e $m',
+  two + 'python -c $m',
+  two + 'perl -e $m',
+  two + 'cscript //E:jscript $m',
+  two + 'mshta $m',
+  two + 'rundll32 $m',
+  two + '(New-Object -ComObject WScript.Shell).Run($m)',
+  two + '(New-Object -ComObject WScript.Shell).Exec($m)',
+  two + '$p = New-Object Diagnostics.Process\n$p.StartInfo.FileName = $a\n$p.StartInfo.Arguments = $b\n$p.Start()',
+  two + '$p = [Diagnostics.Process]::new()\n$p.StartInfo.FileName = $a\n$p.Start()',
+  two + 'Add-Type -TypeDefinition "class Q { public static void R(string a, string b) { System.Diagnostics.Process.Start(a, b); } }"\n[Q]::R($a, $b)',
+  two + 'Set-Content t.psm1 $m\nImport-Module ./t.psm1',
+  two + 'git -c "alias.x=!$m" x',
+  // other programs with the string, and a real merge
+  two + 'foo $m',
+  two + 'cb log 1 $m',
+  'cb log 1 "$($a) $($b)"',
+  'foo "$($a) $($b)"',
+  'cb merge-green --go',
+  '& $cmd $arg',
+  '$m = "a $(cb merge-green --go) $($r.y)"',
 ];
 
-test('#7455: a file that runs text, or merges, stays refused for every seat role', () => {
+test('#7455: a command that is not harmless keeps the line refused, typed and in a file, for every seat role', () => {
   for (const role of roles3) {
-    for (const body of runs) assert.equal(askFile(body, role).allow, false, role + ' ' + body.split('\n').slice(-2).join(' ; '));
+    for (const body of runs) {
+      assert.equal(ask(body, role).allow, false, 'typed ' + role + ' ' + body.split('\n').slice(-2).join(' ; '));
+      assert.equal(askFile(body, role).allow, false, 'file ' + role + ' ' + body.split('\n').slice(-2).join(' ; '));
+    }
   }
 });
