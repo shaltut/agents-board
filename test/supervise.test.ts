@@ -1331,6 +1331,43 @@ test('#7332: staggered failures on one machine are one outage; a tick where all 
   assert.match(again[0]!, /sv-B2@macbook/);
 });
 
+// R4 on PR 785: the quota check runs once per project but a machine is one outage: failures and good checks are read across all projects of the tick
+test('#7332: a seat of one project that cannot be read and a seat of another that can, on one machine, are one outage and no recovery', async () => {
+  const { sql, sup } = await setup(['sv', 'two']);
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder'); await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' });
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('macbook', 'two-B1@macbook', 'two-B1@macbook', 'two', 'builder')`;
+  await card(sql, { assignee: 'two-B1@macbook', status: 'in_progress', project: 'two' });
+  const bad = new Set<string>(['w1:p9']);
+  const h = fakeHerdr({ read: (pane) => (bad.has(pane) ? { status: 1, stdout: '', stderr: 'Connection timed out' } : { status: 0, stdout: '> ', stderr: '' }) });
+  h.live.set('orch-macbook', 'w1:p1'); h.live.set('sv-b1-macbook', 'w1:p9'); h.live.set('two-b1-macbook', 'w1:p12');
+  const d = deps(sup, h.run);
+  const lines = (out: string[]) => out.filter((l) => /not checked for a quota stop|cannot check|checked for a quota stop again/.test(l));
+  const first = lines(await tick(d));
+  assert.equal(first.length, 1, first.join('\n'));
+  assert.match(first[0]!, /^macbook: sv-B1@macbook not checked for a quota stop/);
+  assert.deepEqual(lines(await tick(d)), [], 'the other project\'s good check does not end the outage');
+  bad.clear();
+  assert.deepEqual(lines(await tick(d)), ['macbook: seats checked for a quota stop again']);
+});
+
+test('#7332: a seat that fails, is not checked while the machine recovers, and fails again is told in the next outage', async () => {
+  const { sql, sup } = await stopSetup();
+  await session(sql, 'sv-B2@macbook', 'builder'); await card(sql, { assignee: 'sv-B2@macbook', status: 'in_progress' });
+  const bad = new Set<string>(['w1:p9']);
+  const h = fakeHerdr({ read: (pane) => (bad.has(pane) ? { status: 1, stdout: '', stderr: 'Connection timed out' } : { status: 0, stdout: '> ', stderr: '' }) });
+  h.live.set('orch-macbook', 'w1:p1'); h.live.set('sv-b1-macbook', 'w1:p9'); h.live.set('sv-b2-macbook', 'w1:p10');
+  const d = deps(sup, h.run);
+  const lines = (out: string[]) => out.filter((l) => /not checked for a quota stop|cannot check|checked for a quota stop again/.test(l));
+  assert.equal(lines(await tick(d)).length, 1);
+  h.live.delete('sv-b1-macbook'); // B1 is not listed by herdr during the recovery tick: not checked at all
+  assert.deepEqual(lines(await tick(d)), ['macbook: seats checked for a quota stop again']);
+  h.live.set('sv-b1-macbook', 'w1:p9'); // back, and failing again
+  const again = lines(await tick(d));
+  assert.equal(again.length, 1, 'a new outage names it again');
+  assert.match(again[0]!, /sv-B1@macbook/);
+});
+
 test('#7332: more than three seats on a machine are counted, not listed', async () => {
   const { sql, sup } = await stopSetup();
   for (const n of ['B2', 'B3', 'B4', 'B5']) { await session(sql, `sv-${n}@macbook`, 'builder'); await card(sql, { assignee: `sv-${n}@macbook`, status: 'in_progress' }); }

@@ -151,13 +151,14 @@ export async function tick(d: Deps): Promise<string[]> {
     }
   }
 
+  const unreadTick = newUnreadTick(); // #7332: what the quota checks of every project of this tick could not read, and what they could
   for (const state of states) {
     d.signal?.throwIfAborted();
     try {
       // before act: a start can take minutes. The switches it returns are carried out by act; tails carries the screens
       // read so safeToCloseOf passes them to adapter.readStatus (#5008: a refused seat is not safe to close)
       const tails = new Map<string, string>();
-      const switches = await quotaStops(d, state, { status: herdrStatus, pane: herdrPane, down: herdrDown, agents: herdrAgents }, sightedBefore, startsLeft, out, tails);
+      const switches = await quotaStops(d, state, { status: herdrStatus, pane: herdrPane, down: herdrDown, agents: herdrAgents }, sightedBefore, startsLeft, out, unreadTick, tails);
       if (!state.supervised && !state.winding_down) continue; // nothing below is for a squad the supervisor does not run
       const asRun = onBackups(state); // #4787: a seat on a backup is started, restored and restarted on it
       const safeToClose = await safeToCloseOf(state, herdrStatus, tails);
@@ -206,6 +207,7 @@ export async function tick(d: Deps): Promise<string[]> {
       out.push(`${state.project}: tick failed: ${msg(e)}`);
     }
   }
+  reportUnread(memory, unreadTick, out);
   // #4806: one supervisor serves every squad with supervise on: it names them at its first tick and when they change
   const names = states.filter((s) => s.supervised || s.winding_down).map((s) => s.winding_down ? `${s.project} (winding down)` : s.project);
   const actsOn = `acts on: ${names.join(', ') || 'no project (no squad has supervise on)'}`;
@@ -241,6 +243,30 @@ async function safeToCloseOf(state: State, herdrStatus: Record<string, string>, 
 const READ_LINES = 40, TAIL_LINES = 15;
 export const paneTail = (text: string) => text.split(/\r?\n/).filter((l) => l.trim()).slice(-TAIL_LINES).join('\n');
 
+// #7332: a machine that cannot be reached fails every one of its seats at once, in every project that has seats there. One line per machine and
+// outage (the seats named, or counted past three, and the first reason), one when a check there works again and none fails. The checks of all
+// projects of a tick are read before the machine's state changes. unreadTold holds `machine <label>` while an outage is told, and the seats told in it
+// (toldSeats) go with it, so a seat that was not checked while the machine recovered is told again in the next outage.
+type UnreadTick = { unread: Map<string, { seats: string[]; why: string }>; failing: Set<string>; checked: Set<string> };
+const newUnreadTick = (): UnreadTick => ({ unread: new Map(), failing: new Set(), checked: new Set() });
+const toldSeats = new WeakMap<Memory, Map<string, Set<string>>>();
+function reportUnread(memory: Memory, q: UnreadTick, out: string[]) {
+  const told = toldSeats.get(memory) ?? toldSeats.set(memory, new Map()).get(memory)!;
+  for (const [where, u] of q.unread) {
+    const seats = told.get(where) ?? told.set(where, new Set()).get(where)!;
+    for (const a of u.seats) seats.add(a);
+    if (memory.unreadTold.has(`machine ${where}`)) continue; // seats that start failing during an outage told already are part of it
+    memory.unreadTold.add(`machine ${where}`);
+    out.push(`${where}: ${u.seats.length <= 3 ? u.seats.join(', ') : `${u.seats.length} seats`} not checked for a quota stop (${u.why}); trying again next tick`);
+  }
+  for (const where of q.checked) {
+    if (q.failing.has(where) || !memory.unreadTold.delete(`machine ${where}`)) continue;
+    for (const a of told.get(where) ?? []) memory.unreadTold.delete(a);
+    told.delete(where);
+    out.push(`${where}: seats checked for a quota stop again`);
+  }
+}
+
 /** #4787, #5008: reads the screen of each seat that is not working and asks its agent's adapter whether it is stuck on
  *  a provider refusal (readStatus -> 'refused') or stopped by its quota (detectQuotaStop -> 'quota'; a rate limit the
  *  CLI retries is no stop). Each stop is put on the board once, until the seat acts there again, binds anew or is
@@ -250,12 +276,10 @@ export const paneTail = (text: string) => text.split(/\r?\n/).filter((l) => l.tr
  *  same pane, with the stop standing on the board (nothing done there in between), make a switch, at most SWITCHES and
  *  no more than the tick has starts for; with no backup left that is said once instead. No pane text reaches the board. */
 async function quotaStops(d: Deps, state: State, herdr: { status: Record<string, string>; pane: Record<string, string>; down: Set<string>; agents?: Map<string | null, any[]> },
-  sightedBefore: Memory['sighted'], room: number, out: string[], tails?: Map<string, string>) {
+  sightedBefore: Memory['sighted'], room: number, out: string[], q: UnreadTick, tails?: Map<string, string>) {
   const switches: Switch[] = [];
   const seen = seenIn(state, herdr);
-  // #7332: a machine that cannot be reached fails every one of its seats at once: one line per machine and outage (the seats named, or counted
-  // past three, and the first reason), one when a check there works again. unreadTold holds `machine <label>` while an outage is told
-  const unread = new Map<string, { seats: string[]; why: string }>(), failing = new Set<string>(), checked = new Set<string>();
+  const { unread, failing, checked } = q;
   for (const s of quotaChecks(state, herdr.status, herdr.down, (x) => seen(x)?.status)) {
     d.signal?.throwIfAborted();
     const m = herdrLabel(state, s, machine()) ?? null, got = seen(s)!, hn = got.name, pane = got.pane;
@@ -341,12 +365,6 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
       at.seats.push(s.actor);
     }
   }
-  for (const [where, u] of unread) {
-    if (d.memory.unreadTold.has(`machine ${where}`)) continue; // seats that start failing during an outage told already are part of it
-    d.memory.unreadTold.add(`machine ${where}`);
-    out.push(`${where}: ${u.seats.length <= 3 ? u.seats.join(', ') : `${u.seats.length} seats`} not checked for a quota stop (${u.why}); trying again next tick`);
-  }
-  for (const where of checked) if (!failing.has(where) && d.memory.unreadTold.delete(`machine ${where}`)) out.push(`${where}: seats checked for a quota stop again`);
   return switches;
 }
 /** #6689: what herdr shows for each session, on its own machine's herdr: the agent of its generated name, else the agent of
