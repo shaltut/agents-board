@@ -79,6 +79,9 @@ test('#7204: COM object creation needs merge rights regardless of the ProgID', (
 test('#7204: Visual Basic activation and launch methods and Marshal moniker binding need merge rights', () => {
   const methods = [
     "[Microsoft.VisualBasic.Interaction]::CreateObject('Example.Component')",
+    "[Microsoft.VisualBasic.Interaction]::GetObject('', 'Example.Component')",
+    "[Runtime.InteropServices.Marshal]::GetActiveObject('Example.Component')",
+    "[Microsoft.VisualBasic.Interaction]::CallByName($sample, 'Count', 2)",
     "[System.Runtime.InteropServices.Marshal]::BindToMoniker('example:sample')",
     "[Runtime.InteropServices.Marshal]::'BindToMoniker'('example:sample')",
     "[Microsoft.VisualBasic.Interaction]::Shell('')",
