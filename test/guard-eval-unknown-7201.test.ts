@@ -22,6 +22,12 @@ test('#7201: eval of anything but literal text is refused for a role that cannot
     'eval "$(ssh-agent -s)" "$(echo bash)"', 'eval "$(direnv hook bash)" `echo x`', 'eval "$(ssh-agent  -s)"', 'eval "$(ssh-agent -s)"x',
     // variables the command does not set to one quoted string (#6935's rule)
     'eval "$x"', 'eval $x', 'eval ${x}', 'eval "echo $HOME"', 'x=$(cat f); eval "$x"',
+    // R1 on 01a12115: a quoted ; ( or | before the substitution, and eval where the text did not find it
+    "eval 'true;' $(echo bash) -c hi", "eval '(true)' $(echo bash) -c hi", "eval 'a|b' $(echo bash) -c hi",
+    'X=1 eval $(echo bash) -c hi', '"eval" $(echo bash) -c hi', "'eval' $(echo bash) -c hi", 'e\\val $(echo bash) -c hi', 'ev""al $(echo bash) -c hi',
+    '\\eval $(echo bash) -c hi', 'if eval $(echo bash) -c hi; then :; fi', 'while eval $(echo bash) -c hi; do break; done',
+    'until eval $(echo bash) -c hi; do :; done', 'case x in x) eval $(echo bash) -c hi;; esac', 'coproc eval $(echo bash) -c hi',
+    'time -p eval $(echo bash) -c hi', 'command -p eval $(echo bash) -c hi',
     // where eval stands
     'command eval $(echo bash) -c hi', 'builtin eval $(echo bash) -c hi', 'if true; then eval $(echo bash) -c hi; fi', 'cd /tmp && eval $(echo gh) pr view 5',
     'echo "$(eval $(echo bash) -c hi)"', "bash -c 'eval $(echo bash) -c hi'", 'bash -c "eval \\$(echo bash) -c hi"', 'eval -- $(echo bash) -c hi',
