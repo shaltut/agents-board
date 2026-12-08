@@ -11979,7 +11979,7 @@ export function innerCommands(text, shell, programs = null) {
         else if (/^(?:-$|[-+].)/.test(x)) skip = SHELL_VALUE_OPTION.test(x);
         else {
           pending = false;
-          if (programs !== null && leads && !ps && programs.length < MAX_SPLIT_STRINGS && !NAMES_WORDS.test(x) && !(MOVES_WORDS.test(x) && i + 1 < words.length)) { programs.push(x); read(x, false, depth + 1); }
+          if (programs !== null && leads && !ps && !outerFills(words[i]) && programs.length < MAX_SPLIT_STRINGS && !NAMES_WORDS.test(x) && !(MOVES_WORDS.test(x) && i + 1 < words.length)) { programs.push(x); read(x, false, depth + 1); }
           program(x);
           judge(x, outerOff(words[i]), false, depth, NAMES_WORDS.test(x) || MOVES_WORDS.test(x) ? placed(x, words, i) : undefined);
         }
@@ -12076,6 +12076,21 @@ export function innerCommands(text, shell, programs = null) {
 // One pass over the words, and an inner command is a substring read at most SESSION_DEPTH times deeper: linear. Fail
 // closed: an unknown option to docker or kubectl -i, a docker run -i, or a nesting past the limit counts as a session.
 const SESSION_DEPTH = 4;
+// whether the outer shell fills something into a raw word (an unescaped $ or backtick outside single quotes): a -c program that
+// the outer shell fills in is not the text the inner shell runs (#7422)
+function outerFills(raw) {
+  let quote = '';
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (quote === "'") { if (c === "'") quote = ''; continue; }
+    if (c === '\\') { i++; continue; }
+    if (c === '$' && raw[i + 1] === "'" && !quote) { quote = "'"; i++; continue; }
+    if (c === '$' || c === '`') return true;
+    if (c === "'" && !quote) quote = "'";
+    else if (c === '"') quote = quote === '"' ? '' : '"';
+  }
+  return false;
+}
 const WRAPPER_WORDS = new Set(['env', 'sudo', 'nohup', 'exec', 'command', 'time', 'nice']);
 const POSIX_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'yash', 'fish', 'csh', 'tcsh']);
 const PYTHON = /^(?:python[\d.]*|py|pypy[\d.]*|ipython[\d.]*)$/;
