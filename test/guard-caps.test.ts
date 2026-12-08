@@ -37,6 +37,8 @@ test('#7224: Windows file associations and console hosts require the same capabi
       assert.equal(sh(command, 'custom', 'merge').allow, true, command);
     }
     assert.equal(sh('Get-Content ' + file, 'builder').allow, true, file);
+    const rename = 'mv -v build/{old,new}.' + ext;
+    assert.equal(sh(rename, 'builder').allow, true, rename);
   }
   assert.equal(sh('conhost mshta /?', 'builder').allow, false);
   for (const host of ['cmstp', 'regsvcs', 'regasm', 'odbcconf']) {
