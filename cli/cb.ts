@@ -739,7 +739,7 @@ async function run(): Promise<unknown> {
       const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable || r.stuck);
       const out = open.map((r: any) => {
         const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${relayHead(r)}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
-          ` · ${r.queued} queued · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
+          ` · ${r.queued} in next · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
           // #6721: every cause (an older board sends only the first)
           (r.stuck ? `  ⚠ stuck (${(r.stuck_all ?? [r.stuck]).map((c: string) => c === 'quota' ? quotaWords(r.quota_until) : c).join('; ')})` : '') +
           (!r.live && r.doing.length && idle(r) > 60 ? '  ⚠ holds work, gone quiet' : '');
