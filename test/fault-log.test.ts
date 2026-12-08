@@ -264,14 +264,40 @@ test('literals: a regex literal is no string, whatever quotes it holds; a divisi
     for (const s of literals(readFileSync(f, 'utf8'))) assert.ok(!/\bconst [A-Za-z_]+ = /.test(s), `${f}: a literal holds code: ${s.slice(0, 120)}`);
 });
 
+// #6716: the four shapes the PR 457 review found literals() reading wrong, each with a quote or backtick in its regex
+test('literals: a regex after the ) of if/while/for, after a comment, after export default; a / after i++ divides', () => {
+  const read = (src: string) => { assert.deepEqual(unterminated(src), [], JSON.stringify(src)); return literals(src); };
+  assert.deepEqual(read("if (x) /`/.test(s) && f('one');\ng('two')\n"), ['one', 'two']);
+  assert.deepEqual(read("while (x) /'/.test(s);\nfor (;;) /\"/.test(s);\nf('three')\n"), ['three']);
+  assert.deepEqual(read("n = i++ / 2 + '/'; m = j-- / 3 / 1; f('four')\n"), ['/', 'four']);
+  assert.deepEqual(read("function g() { return /* c */ /'/ }\nf('five')\n"), ['five']);
+  assert.deepEqual(read("function g() { return // c\n /'/ }\nf('six')\n"), ['six']);
+  assert.deepEqual(read("export default /'/\nf('seven')\n"), ['seven']);
+  // still divisions: ) of a call or a plain group, a name called if, a property named default
+  assert.deepEqual(read("a = f(x) / 2; b = (y) / 3; c = o.if / 4; d = o.default / 5; e('eight')\n"), ['eight']);
+  // R4 on PR 649: a property named if or default stays a property across a comment, and for await ( ) is a header
+  assert.deepEqual(read("const n = obj. /* comment */ default / f('kept') / 2;\n"), ['kept']);
+  assert.deepEqual(read("obj. /* comment */ if(x) / f('kept') / 2;\n"), ['kept']);
+  assert.deepEqual(read("obj.\n// comment\n default / f('kept') / 2;\n"), ['kept']);
+  assert.deepEqual(read("a?.default / f('kept') / 2; b = o?.\n if(x) / f('kept2') / 2;\n"), ['kept', 'kept2']);
+  assert.deepEqual(read("async function g() { for await (const x of xs) /'/.test(x); f('nine') }\n"), ['nine']);
+  assert.deepEqual(read("async function g() { for /* c */ await (const x of xs) /`/.test(x); f('ten') }\n"), ['ten']);
+  // R4's second round: a private name is a name (this.#default, #if), and i+++ / re / is i++ then a binary +, so a regex follows
+  assert.deepEqual(read("class C { #default = 1; m() { return this.#default / f('kept') / 2; } }\n"), ['kept']);
+  assert.deepEqual(read("class C { #if(x) { return 1 } m() { return this.#if(1) / f('kept') / 2; } }\n"), ['kept']);
+  assert.deepEqual(read("n = i+++ /'/.test(s); f('kept');\n"), ['kept']);
+  assert.deepEqual(read("n = i--- /'/.test(s); f('kept');\n"), ['kept']);
+  assert.deepEqual(read("n = a + +/'/.test(s); m = j-- / 3 / 1; f('kept')\n"), ['kept']);
+});
+
 // rv457's net: a / the scanner reads the wrong way (regex for division, or the reverse) leaves a quote string or a
 // template unterminated where the code has none, so a source with none left is read right, and one with any fails here
 test('no .ts or .mjs words source leaves a quote string or template unterminated; the shapes still mis-read are caught', () => {
   const bad = sourceFiles().filter((f) => !f.endsWith('.sql')).flatMap((f) => unterminated(readFileSync(f, 'utf8')).map((at) => `${f}:${at.line}: ${at.kind}`));
   assert.deepEqual(bad, [], 'a words source the scanner mis-reads: teach literals() its shape, then node kit/fault-line.mjs --words');
   assert.deepEqual(unterminated("a('one'); b(`two ${c('three')} four`);\nd(\"five\")\n"), [], 'well-formed code');
-  // the four shapes literals() still reads the wrong way, each with a quote in its regex: every one is caught
-  for (const src of ["if (x) /'/.test(s)\nf('a')\n", "n = i++ / 2 + '/'\nf('a')\n", "function g() { return /* c */ /'/ }\nf('a')\n", "export default /'/\n"])
+  // a shape literals() still reads the wrong way (a division after the } of an object literal), with a quote after it: caught
+  for (const src of ["n = {} / 2 + '/';\nf('a')\n"])
     assert.ok(unterminated(src).length > 0, `not caught: ${JSON.stringify(src)}`);
   assert.deepEqual(unterminated('x = `open ${y'), [{ line: 1, kind: 'template' }]);
   assert.deepEqual(unterminated("x = 1\ny = 'open\n"), [{ line: 2, kind: 'string' }]);

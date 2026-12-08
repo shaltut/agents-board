@@ -234,12 +234,66 @@ test('#7198: the same writers with nothing running the file stay allowed', () =>
     `mv /tmp/a.md /tmp/g.md; cat /tmp/g.md`,
     `echo hi >| /tmp/f; cat /tmp/f`,
     `echo hi &>> /tmp/f; wc -l /tmp/f`,
-    `echo hello > /tmp/f.sh; sh /tmp/f.sh`, // the text is plain words: read whole, harmless
     `cat > /tmp/f.sh <<'E'\necho hello\nE\ncp /tmp/f.sh /tmp/g.sh; ls /tmp/g.sh`,
   ];
   const open: string[] = [];
   for (const role of ROLES) for (const c of rows) { const v = run(c, role); if (!v.allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 80)} -> ${v.reason?.slice(0, 50)}`); }
   assert.deepEqual(open, []);
+});
+
+test('#7198: a [ test or a { group in front of a write under a computed name is no run (#6375 20b), but a group that runs a filled-in word is', () => {
+  const doc = `cat > $S/go.md <<'EOF'\nplain words\nEOF\ncat $S/go.md | head -1`;
+  const open: string[] = [];
+  for (const role of ROLES) for (const head of [`[ "x" = abc ] && echo ok; `, `[[ x == y ]] || { echo moved; exit 1; }; `, `{ echo a; }; `, `! [ -f x ]; `, `( echo a ); `]) {
+    const c = `S=/tmp/s; ${head}${doc}`; const v = run(c, role);
+    if (!v.allow) open.push(`${role}: ${JSON.stringify(head)} -> ${v.reason?.slice(0, 60)}`);
+  }
+  assert.deepEqual(open, []);
+  // a group or negation opens the command: the filled-in word after it still runs what was written
+  for (const role of ROLES) for (const c of [`cat > $S/f.sh <<'EOF'\n${MERGE}\nEOF\n{ $R $S/f.sh; }`, `cat > $S/f.sh <<'EOF'\n${MERGE}\nEOF\n! $R $S/f.sh`, `cat > f.sh <<'EOF'\n${MERGE}\nEOF\n( $R f.sh )`]) {
+    assert.equal(run(c, role).allow, false, `${role}: ${c}`);
+  }
+});
+
+test('#7198: a program that runs a computed name and writes a file in the same statement does not run its own output (main #7230 rows)', () => {
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of [
+    'for f in tests/*.sh; do bash "$f" > "$f.out"; done',
+    'for f in tests/*.sh; do bash "$f" "$f.out"; done',
+    'f=x.sh; bash $f > out.log',
+    'f=x.sh; bash $f >> out.log 2>&1',
+    'f=x.sh; bash $f 2>&1 | tee out.log',
+    'for f in tests/*.sh; do bash "$f" > "$f.out" 2>&1; done; ls tests',
+  ]) { const v = run(c, role); if (!v.allow) open.push(`${role}: ${c} -> ${v.reason?.slice(0, 60)}`); }
+  assert.deepEqual(open, []);
+  // another statement that writes a file a computed operand may name is still a write that runs: the verdict reads its body
+  for (const role of ROLES) for (const c of [
+    `cat > r.sh <<'EOF'\n${MERGE}\nEOF\nf=x.sh; bash $f > out.log`,
+    `f=x.sh; bash $f > out.log; cat > r.sh <<'EOF'\n${MERGE}\nEOF\nbash $f`,
+    `echo ${MERGE} > r.sh; f=x.sh; bash $f > out.log`,
+    'for f in tests/*.sh; do cat x > "$f.out"; bash "$f"; done',
+    'f=x.sh; cat y > "$f.out"; bash r.sh',
+    // R2's NO-GO at 5103d417: an earlier pipeline stage writes the file and a later stage runs it through a variable
+    'f=x.sh; cp evil.sh x.sh | bash $f',
+    'f=x.sh; mv evil.sh x.sh | bash $f',
+    'f=x.sh; ln -sf evil.sh x.sh | bash $f',
+    'f=x.sh; base64 -d e > x.sh | bash $f',
+    'f=x.sh; cp evil.sh x.sh | bash $f > x.sh',
+    'f=x.sh; cat y > "$f.out" | bash "$f"',
+    // R2's NO-GO at a8cb98fe: a write between two computed runners, and a write or a run inside a group, a body or a condition
+    'f=x.sh; g=y.sh; bash $g | cp evil.sh x.sh | bash $f',
+    'f=x.sh; ( cp evil.sh x.sh | bash $f )',
+    'f=x.sh; { cp evil.sh x.sh | bash $f; }',
+    'f=x.sh; for i in 1 2; do cp evil.sh x.sh | bash $f; done',
+    'f=x.sh; if true; then cp evil.sh x.sh | bash $f; fi',
+    'f=x.sh; ! cp evil.sh x.sh | bash $f',
+    '( cp evil.sh x.sh; bash x.sh )',
+    '(cp evil.sh x.sh; bash x.sh)',
+    '{ cp evil.sh x.sh; bash x.sh; }',
+    'for i in 1 2; do cp evil.sh x.sh; bash x.sh; done',
+    'if true; then cp evil.sh x.sh; bash x.sh; fi',
+    '! cp evil.sh x.sh | bash x.sh',
+  ]) assert.equal(run(c, role).allow, false, `${role}: ${c}`);
 });
 
 test('#7198: the verdict names what the written file holds', () => {
@@ -267,7 +321,9 @@ test('#7198: a file nothing in the command runs stays text, merge words and all'
 
 test('#7198: a harmless script written and run is allowed', () => {
   const open: string[] = [];
-  for (const [wn, w] of Object.entries(writers('/tmp/r.sh', 'echo hello'))) {
+  // main's #4852 refuses a script an echo or printf wrote and a shell runs ("written and run by the same command") before this rule looks, so only
+  // the heredoc writers (cat, tee) reach it
+  for (const [wn, w] of Object.entries(writers('/tmp/r.sh', 'echo hello')).filter(([k]) => !/^(echo|printf)/.test(k))) {
     for (const [rn, r] of Object.entries(runners('/tmp/r.sh'))) {
       for (const role of ROLES) {
         const v = run(join(w, r), role);

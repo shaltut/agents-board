@@ -1,5 +1,5 @@
 // #6841: cb run --low. A low job is claimed only when no normal job of the same project is queued.
-// Normal jobs keep first come, first served among themselves, and low ones do too. Another project's
+// Jobs with the same runner eligibility keep their queue order within each priority. Another project's
 // normal job does not hold this project's low one. cb jobs marks it, a retry keeps it, and the 3 h
 // same-check reuse does not grow a second job because of the flag.
 import { test, after } from 'node:test';
@@ -113,10 +113,21 @@ test('#6841: a normal job pinned to another runner keeps a low job of its projec
   const unrelated = idOf(runCb(['run', 'test', '--sha', 'ddddddd', '--json'], other));
   // the normal pinned to mac is why each low job waits: it counts ahead of them
   assert.equal(low.ahead, 1);
-  assert.equal(lowPc.ahead, 2);
+  assert.equal(lowPc.ahead, 1, 'only the blocking normal job is ahead of the pin');
   assert.equal(Number((await claimPc()).id), unrelated.id, 'another project\'s work still runs');
   assert.equal(await claimPc(), null, 'pc leaves the low jobs while demo\'s normal job waits for mac');
   assert.equal(Number((await mac`select cb.job_claim('mac', true) as j`)[0].j.id), normal.id);
-  assert.equal(Number((await claimPc()).id), low.id, 'once mac took the normal, the low jobs are eligible');
-  assert.equal(Number((await claimPc()).id), lowPc.id);
+  assert.equal(Number((await claimPc()).id), lowPc.id, 'once mac takes the normal, pc prefers its pinned low job');
+  assert.equal(Number((await claimPc()).id), low.id);
+});
+
+test('#7147: a pinned low job waits through the claim position of its last normal blocker', async () => {
+  const { runner } = await setup();
+  const earlier = idOf(runCb(['run', 'test', '--sha', 'ccccccc', '--json'], other));
+  const normal = idOf(runCb(['run', 'test', '--sha', 'aaaaaaa', '--json'], demo));
+  const low = idOf(runCb(['run', 'test', '--sha', 'bbbbbbb', '--low', '--runner', 'pc', '--json'], demo));
+  assert.equal(low.ahead, 2);
+  assert.equal(Number((await runner`select cb.job_claim('pc', true) as j`)[0].j.id), earlier.id);
+  assert.equal(Number((await runner`select cb.job_claim('pc', true) as j`)[0].j.id), normal.id);
+  assert.equal(Number((await runner`select cb.job_claim('pc', true) as j`)[0].j.id), low.id);
 });
