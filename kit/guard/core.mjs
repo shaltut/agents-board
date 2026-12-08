@@ -5646,6 +5646,8 @@ const OPENS_BLOCK = /^(?:if|while|until|for|select|case|function|\{)$|^\(|\(\)/;
 // nothing but assignments (after export and the like), run for certain in this shell, gives a value. A prefix
 // (X=1 cmd) leaves the shell's variable as it was. Any other writer, a condition, a pipe or a subshell makes the name
 // unknown; eval and source make every name unknown, and a nameref does so for the rest of the command. Linear.
+// #7238: the value a for loop over literal words (for f in tests/*.sh) gives its name: one of those words, a file the guard cannot read
+const LOOP_WORD = '\0loop';
 function varWrites(text) {
   const out = [];
   let nameref = false, compound = false, before = '';
@@ -5662,7 +5664,7 @@ function varWrites(text) {
     compound ||= statement.compound;
     nameref ||= statement.nameref;
     const unsure = compound || /&&|\|/.test(before) || /^(?:\|(?!\|)|&(?!&))/.test(after);
-    for (const { key, value } of statement.writes) out.push({ at: end, key, value: nameref || unsure ? undefined : value });
+    for (const { key, value } of statement.writes) out.push({ at: end, key, value: nameref || (unsure && value !== LOOP_WORD) ? undefined : value });
     before = after;
     at = Math.max(next, at + 1);
   }
@@ -5687,6 +5689,9 @@ function statementWrites(text) {
       const [, key, plus, value] = PLAIN_SET.exec(words[i]);
       set(key, plus ? undefined : unquote(value));
     }
+  } else if (unquote(words[first] ?? '').replace(/^[({]+/, '') === 'for' && /^[A-Za-z_]\w*$/.test(words[first + 1] ?? '') && words[first + 2] === 'in'
+    && words.slice(first + 3).every((word) => !/[$\x60]/.test(word.replace(/'[^']*'/g, '')))) {
+    set(words[first + 1], LOOP_WORD);
   } else {
     const printsInto = words.includes('-v');
     let writes = false;
@@ -7021,23 +7026,61 @@ const pathWord = (w) => w.replace(/["']/g, '');
 const scriptPath = (base, p) => !base || /^(?:[a-z]:|[\\/])/i.test(p) ? p : `${base}/${p}`;
 const FEEDS = new Set(['cat', 'get-content', 'gc', 'head', 'tail']);
 const TOO_MANY_SCRIPTS = 'shell script traversal exceeds the guard limit (32 files): split the command';
-function scriptCalls(command, base = '', deployHost, depth = 0) {
+// #7238: a script word with variables: its text when each name holds a literal the command set (f=x.sh; bash "$f", a few passes deep:
+// d=lib; f=$d/x.sh), LOOP_WORD when one is a for loop's name over literal words, null when the guard cannot know it ($1, $(..), a name the
+// command did not set to a literal, any other expansion). Single-quoted text is no reference. env(name): in a fresh shell, a name the line
+// never binds is the seat's inherited environment (#6946, the lead's ruling on #7238): allowed and unread, like a loop's name. Not inside a
+// value another name was set to (g=$f is a binding to something unread)
+const SCRIPT_REF = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+function fillScriptWord(word, raw, vars, env, depth = 0) {
+  const live = raw.replace(/'[^']*'/g, '');
+  if (!/[$\x60]/.test(live)) return word;
+  if (depth > 3 || /\x60|\$\(|\$\{(?![A-Za-z_]\w*\})|\$(?![A-Za-z_{])/.test(live)) return null;
+  let loop = false, unknown = false;
+  const text = word.replace(SCRIPT_REF, (all, braced, bare) => {
+    const name = braced ?? bare, value = vars.get(name);
+    if (value === LOOP_WORD) { loop = true; return all; }
+    if (value === undefined && depth === 0 && env(name)) { loop = true; return all; }
+    if (typeof value !== 'string' || value === UNKNOWN_HOST) { unknown = true; return all; }
+    const filled = fillScriptWord(value, value, vars, env, depth + 1);
+    if (filled === null) unknown = true;
+    else if (filled === LOOP_WORD) loop = true;
+    return filled ?? all;
+  });
+  return unknown ? null : loop ? LOOP_WORD : text;
+}
+const BLOCK_LEAD = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until']);
+function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
   if (depth > 8) throw new Error('shell commands nested deeper than the guard reads: split the command');
   const out = [];
-  const text = blankComments(stripMessages(String(command ?? '')));
+  // #7238: an unquoted ${f} is cut at its brace by the segment split: read as $f when no word character follows (the ${f}x kept cut stays unread)
+  const text = ((t) => (unread ? t.replace(/\$\{([A-Za-z_]\w*)\}(?!\w)/g, (_all, name) => `$${name}`) : t))(blankComments(stripMessages(String(command ?? ''))));
   const vars = new Map(deployHost === undefined ? [] : [['VPS', deployHost]]);
   const writes = varWrites(text);
-  let cwd = base, feed = [], lastEnd = 0, written = 0;
+  let cwd = base, feed = [], lastEnd = 0, written = 0, forgot = false, bareNames = null;
+  // #7238: a name no statement of the line binds in any way (no write, no bare word of its own, no ${n:=}), in a fresh shell, with no source or eval before
+  const environment = (name) => unread?.fresh === true && !forgot && !vars.has(name) && !SH_DEFAULT_SET.test(text)
+    && !(bareNames ??= new Set(text.match(SH_BARE_NAME) ?? [])).has(name);
   for (const m of text.matchAll(SEGMENT)) {
     const seg = m[0], piped = /^\|&?$/.test(text.slice(lastEnd, m.index));
     lastEnd = m.index + seg.length;
     if (!piped) feed = [];
-    while (written < writes.length && writes[written].at <= m.index) applyWrite(vars, writes[written++]);
+    while (written < writes.length && writes[written].at <= m.index) {
+      if (writes[written].key === '*') forgot = true;
+      applyWrite(vars, writes[written++]);
+    }
     let vps = vars.get('VPS'); // this command's: a VPS= prefix sets it for this one alone
     const raw = seg.match(WORD) ?? [], w = raw.map(pathWord);
     const prefix = (word) => { const set = /^VPS=([\s\S]*)$/.exec(word ?? ''); if (set) vps = sshValue('VPS', set[1], vps); };
-    const add = (p, via, checkOnly = false) => {
-      if (!p || /[$`*?]/.test(p)) return;
+    const add = (p, via, checkOnly = false, rawWord = p) => {
+      if (!p) return;
+      if (/[$\x60]/.test(p)) {
+        const filled = fillScriptWord(p, rawWord, vars, environment);
+        if (filled === null && !checkOnly) unread?.push(p); // #7238 (bash -n reads and runs nothing)
+        if (filled === null || filled === LOOP_WORD) return;
+        p = filled;
+      }
+      if (/[$\x60*?]/.test(p)) return;
       if (out.length >= 32) throw new Error(TOO_MANY_SCRIPTS);
       // #7046: bash file.sh is bash text whatever shell the hook named, including none.
       // PR 618 review: checkOnly marks a script a shell is given with -n (bash -n x.sh): read, never run
@@ -7047,7 +7090,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
     for (;;) {
       const n = cmdName(w[i] ?? '');
       if (ASSIGNMENT.test(w[i] ?? '')) prefix(w[i++]);
-      else if (SCRIPT_LEAD.has(n)) i++;
+      else if (SCRIPT_LEAD.has(n) || (unread && BLOCK_LEAD.has(n))) i++;
       else if (n === 'env') {
         for (i++; w[i] && (w[i].startsWith('-') || ASSIGNMENT.test(w[i])); i++) {
           const option = unquote(raw[i]), s = ENV_SPLIT.exec(option);
@@ -7071,7 +7114,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
       continue;
     }
     if (FEEDS.has(n)) { feed = a.filter((x) => !x.startsWith('-')).map((p) => ({ path: scriptPath(cwd, p), cwd, deployHost: vps })); continue; }
-    if (n === 'source' || n === '.' || n === 'call') { add(a[0]); continue; }
+    if (n === 'source' || n === '.' || n === 'call') { add(a[0], undefined, false, raw[i + 1]); continue; }
     if (SCRIPT_SHELLS.has(n)) {
       if (piped) { out.push(...feed); feed = []; }
       for (const r of seg.matchAll(/(?:^|\s)0?<[ \t]*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)) add(pathWord(r[1]), n);
@@ -7087,7 +7130,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
         if (/^[-+]O$|^[-+]o$|^--(?:rcfile|init-file)$/.test(a[j])) { j++; continue; }
         if (/^[-+]/.test(a[j])) { if (/^-[A-Za-z]*n[A-Za-z]*$/.test(a[j])) checkOnly = true; continue; }
         if (/^\d*[<>]/.test(a[j])) break;
-        add(a[j], n, checkOnly);
+        add(a[j], n, checkOnly, raw[i + 1 + j]);
         break;
       }
     } else if (n === 'pwsh' || n === 'powershell') {
@@ -7101,6 +7144,18 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
   return out;
 }
 export const scriptRuns = (command) => scriptCalls(command).map((call) => call.path);
+// #7238: a shell, source or . given a variable as its script runs a file the guard never read. The ruling: refused for a role that cannot
+// merge unless the same command binds the name to a literal (f=x.sh; bash "$f", read as any named script is) or to the words of a for loop
+// over literals (for f in tests/*.sh; do bash "$f"; done). A cheap look first, then one pass of scriptCalls; its limits (too many or too
+// deep) are left to the readScript walk, which reports them as it did
+const SCRIPT_RUN_HINT = /(?:^|[^\w.$\/\\-])(?:(?:ba|z|da|k|mk|a|fi)?sh|source|\.)(?:\.exe)?(?![\w.\/\\-])/;
+function unreadScriptFile(command, deployHost, freshShell) {
+  if (!/[$\x60]/.test(command) || !SCRIPT_RUN_HINT.test(command)) return null;
+  const unread = [];
+  unread.fresh = freshShell === true;
+  try { scriptCalls(command, '', deployHost, 0, unread); } catch { return null; }
+  return unread.length === 0 ? null : `running ${unread[0].slice(0, 120)}: a script named by a variable the command does not set to a literal path is one the guard cannot read before it runs. Set the variable to the file's path in the same command (f=x.sh; bash "$f"), loop over literal words (for f in tests/*.sh; do bash "$f"; done), or name the file`;
+}
 // as bash tells a binary from a script: a NUL byte before the first newline, and no #! line. A reader that cannot look
 // says text, so the limit still holds
 function binaryFile(f, fs) {
@@ -9815,7 +9870,14 @@ function nestedPowerShell(req) {
   return null;
 }
 // fromScript: command is a string a script may hand to a shell (#6629), not a line the seat typed
-export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false } = {}) {
+// #7238 comes last: a rule that names the command (cb merge-green --go, gh pr merge, a push) says so first, and a script the guard cannot read is
+// refused only when no other rule had a better reason. PowerShell's . $c is no bash source: its own rules read it
+export function checkRole(command, role, options = {}) {
+  const why = checkRoleRules(command, role, options);
+  if (why || !role || options.fromScript || options.shell === 'powershell' || can(role, 'merge')) return why;
+  return unreadScriptFile(String(command ?? ''), options.deployHost, options.freshShell === true);
+}
+function checkRoleRules(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -13064,7 +13126,7 @@ function evaluateOne(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript });
+          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript, freshShell: freshShell === true });
           if (byRole) return block('role', byRole);
         }
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
