@@ -7865,11 +7865,48 @@ function fillScriptWord(word, raw, vars, env, depth = 0) {
   return loopWords === null ? text : loopWords.map((w) => text.replaceAll(LOOP_MARK, w));
 }
 const BLOCK_LEAD = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until']);
+// #7398: the bodies of $( ) and backtick substitutions that stand inside double quotes. They run, but a message the guard drops as prose
+// (cb log, cb tell, echo) hides them: cb log 1 "n $(bash < f) files" ran a shell on a file nobody read. Single quotes and an escaped $
+// are literal; a body is read again by scriptCalls, which finds the ones inside it. One pass, at most 32 bodies
+function quotedSubstitutionBodies(text) {
+  const out = [];
+  let q = '';
+  for (let i = 0; i < text.length && out.length < 32; i++) {
+    const c = text[i];
+    if (c === '\\') { i++; continue; }
+    if (q === "'") { if (c === "'") q = ''; continue; }
+    if (c === "'" && q === '') { q = "'"; continue; }
+    if (c === '"') { q = q === '"' ? '' : '"'; continue; }
+    if (q !== '"') continue;
+    if (c === '$' && text[i + 1] === '(') {
+      let depth = 1, j = i + 2;
+      for (; j < text.length && depth > 0; j++) {
+        const d = text[j];
+        if (d === '\\') { j++; continue; }
+        if (d === '(') depth++; else if (d === ')') depth--;
+      }
+      out.push(text.slice(i + 2, depth === 0 ? j - 1 : j));
+      i = j - 1;
+    } else if (c === '`') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '`') j += text[j] === '\\' ? 2 : 1;
+      out.push(text.slice(i + 1, j));
+      i = j;
+    }
+  }
+  return out;
+}
 function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
   if (depth > 8) throw new Error('shell commands nested deeper than the guard reads: split the command');
   const out = [];
   // #7238: an unquoted ${f} is cut at its brace by the segment split: read as $f when no word character follows (the ${f}x kept cut stays unread)
   const text = ((t) => (unread ? t.replace(/\$\{([A-Za-z_]\w*)\}(?!\w)/g, (_all, name) => `$${name}`) : t))(blankComments(stripMessages(String(command ?? ''))));
+  // (a heredoc body is text a script or message holds: a quoted one is literal, and an unquoted one a shell reads is judged where it is read)
+  const noDocs = replaceHeredocs(String(command ?? ''), (_all, line, id) => `${line}\n${id}`);
+  for (const body of quotedSubstitutionBodies(blankComments(noDocs))) {
+    out.push(...scriptCalls(body, base, deployHost, depth + 1));
+    if (out.length > 32) throw new Error(TOO_MANY_SCRIPTS);
+  }
   const vars = new Map(deployHost === undefined ? [] : [['VPS', deployHost]]);
   const writes = varWrites(text);
   // #7396: a name written once in the whole text, by a literal that may not run (cd /w/a && S=/tmp/s; bash $S/run.sh): the script word is read both ways, with the
@@ -7956,7 +7993,9 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
     if (n === 'source' || n === '.' || n === 'call') { add(a[0], undefined, false, raw[i + 1]); continue; }
     if (SCRIPT_SHELLS.has(n)) {
       if (piped) { out.push(...feed); feed = []; }
-      for (const r of seg.matchAll(/(?:^|\s)0?<[ \t]*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)) add(pathWord(r[1]), n);
+      // #7390: only a redirect outside the quotes is the shell's own input. One inside the quoted program of -c belongs to the commands in it
+      // (the program is read below, as the commands it holds), and a < in a quoted message is text
+      for (const r of quotedBlank(seg).matchAll(/(?:^|\s)0?<[ \t]*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)) add(pathWord(r[1]), n);
       let checkOnly = false;
       for (let j = 0; j < a.length; j++) {
         if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a[j])) { // the code it is given may run a script too
@@ -13432,7 +13471,11 @@ function statementOf(seg) {
     if (isShell && words.slice(i + 1).some((a) => /^-[A-Za-z]*n[A-Za-z]*$/.test(a))) return out; // bash -n reads, runs nothing
     // the script is the first operand that looks like a path (an earlier word may be an option's value: -o pipefail), and
     // what follows it is its arguments. find -exec runs what it finds, so each name there counts
-    for (const m of words.slice(i + 1).join(' ').matchAll(PATH_TOKEN)) {
+    // #7390: with -c the program is the quoted argument, not a file: a path in it is for the commands in it (scriptCalls reads that program),
+    // so only the words outside the quotes name what the shell runs
+    const operands = isShell && words.slice(i + 1).some((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a))
+      ? words.slice(i + 1).join(' ').replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, ' ') : words.slice(i + 1).join(' ');
+    for (const m of operands.matchAll(PATH_TOKEN)) {
       const word = m[0];
       if (word.startsWith('-') || word.length > 400 || word === '/dev/stdin') continue;
       out.runs.push(word);
