@@ -29,14 +29,14 @@ const spawn = (cmd: string, args: string[], o: SpawnOptions) =>
 const clients: any[] = [];
 // #7314: a named runner or supervisor is refused from any connection but theirs, so the notices these tests fabricate come from such connections
 const asApp = (app: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: app } }); clients.push(c); return c; };
-const fromRunner = asApp('cb-runner/test'), fromSupervisor = asApp('cb-supervisor/test');
+const fromRunner = asApp('cb-runner/test'), fromSupervisor = asApp('cb-supervisor/test'), fromGithub = asApp('cb-github/test');
 after(async () => {
   await Promise.all(clients.map((c) => c.end()));
   await worker?.close();
   fs.rmSync(KEYS, { recursive: true, force: true });
 });
-async function db() {
-  const s = await freshDb(); clients.push(s);
+async function db(...seats: string[]) {
+  const s = await freshDb(...seats); clients.push(s);
   // freshDb wipes the keys too: each test's relays get a new one
   if (worker) onKey = worker.env((await s`select cb.key_issue('testbox', 'machine') as key`)[0]!.key, KEYS, 'machine');
   return s;
@@ -69,7 +69,7 @@ test('inbox: my answered questions and others\' changes to my tasks', async () =
   await sql`select cb.iam('macbook', 'w1:p3', 'W1')`;
   await sql`select cb.task_add(project => 'demo', title => 'T', status => 'in_progress', actor => 'W1')`;
   await sql`select cb.ask(project => 'demo', body => 'which?', task_id => '1', reply_to => ${sql.json({ machine: 'MacBook', pane: 'w1:p3' })}, actor => 'W1')`;
-  await sql`select cb.ask(project => 'demo', body => 'not mine', reply_to => ${sql.json({ machine: 'macbook', pane: 'w2:p1' })})`;
+  await sql`select cb.ask(project => 'demo', body => 'not mine', reply_to => ${sql.json({ machine: 'macbook', pane: 'w2:p1' })}, actor => 'ahmed')`;
   const [{ start }] = await sql`select coalesce(max(id), 0) as start from cb.events`;
   await sql`select cb.answer('1', 'A')`;
   await sql`select cb.answer('2', 'B')`;
@@ -123,7 +123,7 @@ test('#7329: the connection probe records what its own process connects to, and 
 });
 
 test('relay pushes an answer into its session and marks it delivered', { timeout: 90_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const waitFor = async (cond: () => boolean | Promise<boolean>, ms = 15_000) => {
     const deadline = Date.now() + ms;
     while (!(await cond()) && Date.now() < deadline) await wait(100);
@@ -338,7 +338,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
     assert.equal(pushes()[0]!.match(/^Message from runner: job #\d test/gm)?.length, 3, 'one line per job');
     assert.ok(await cleared(), 'the hold ends with the push');
     // a GitHub line and a teammate's memory change wait; a teammate's tell goes at once and takes both, in order
-    await sql`select cb.tell(${me}, '[GitHub · untrusted] widgets: 1 update', 'github')`;
+    await fromGithub`select cb.tell(${me}, '[GitHub · untrusted] widgets: 1 update', 'github')`;
     await sql`select cb.mem_add(project => 'demo', title => 'First held fact', kind => 'fact', actor => 'W5@pc')`;
     await wait(1500);
     assert.equal(inbox.got.length, 1, `low items wait: ${JSON.stringify(pushes().slice(1))}`);
@@ -734,7 +734,7 @@ test('the hold ends right after the push, before the bookkeeping; a bind to anot
 });
 
 test('a changed answer is pushed again as CHANGED, with the old one; the orchestrator copy says so too (#1346)', { timeout: 30_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const path = process.platform === 'win32' ? String.raw`\\.\pipe\cb-relay-chg-` + process.pid : join(tmpdir(), `cb-relay-chg-${process.pid}.sock`);
   const inbox = fakeInbox(path, 'tok');
   const pane = `p-relay-chg-${process.pid}`;
@@ -964,7 +964,7 @@ test('a session stays in its project: no pulling or messaging across, filing a t
 });
 
 test('sessions overview: who exists, what each is doing, live relay, questions', async () => {
-  const sql = await db();
+  const sql = await db('W6@macbook');
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
   await sql`select cb.task_add(project => 'board', title => 'seed2')`;
   await sql`select cb.iam('pc', 'w2:p2', 'orch', 'iris')`;
@@ -1233,7 +1233,7 @@ async function stopSeat(pane: string, relay?: ReturnType<typeof spawn>) {
 const watchdogFalses = (pane: string) => { try { return (fs.readFileSync(seatFiles(pane).log, 'utf8').match(/watchdog: agent not alive/g) ?? []).length; } catch { return 0; } };
 
 test('external seat relay starts without CLAUDE_CODE_MESSAGING_SOCKET in its own env and delivers via endpoint file', { timeout: 30_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-ext-${process.pid}`, path = sockPath('ext'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1294,7 +1294,7 @@ test('dead Claude socket stops heartbeating and exits cleanly on the second isAl
 });
 
 test('one transient isAlive false (the endpoint briefly names a missing socket) does not stop the relay', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-blip-${process.pid}`, path = sockPath('blip'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1322,7 +1322,7 @@ test('one transient isAlive false (the endpoint briefly names a missing socket) 
 });
 
 test('two concurrent seat relays on one machine share zero lock, bridge or endpoint files and never cross-deliver', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const panes = [`p-conc-a-${process.pid}`, `p-conc-b-${process.pid}`], paths = [sockPath('conc-a'), sockPath('conc-b')];
   panes.forEach(rmSeat);
   const boxes = paths.map((p) => fakeInbox(p, 'tok'));
@@ -1375,7 +1375,7 @@ test('a --child seeds a stale endpoint file from its env before it exits on a li
 });
 
 test('same pane, new Claude: the endpoint rewritten to a second live socket as the first dies leaves a relay serving the second', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-hand-${process.pid}`, first = sockPath('hand-a'), second = sockPath('hand-b'), f = seatFiles(pane);
   rmSeat(pane);
   const boxA = fakeInbox(first, 'tok'), boxB = fakeInbox(second, 'tok2');
@@ -1496,7 +1496,7 @@ test('a new agent session mid-hold gets the held notices once it binds under the
 // #3222 S1b: the relay reads through cb.inbox_ping, which a board older than this code does not have. It says what to
 // do in its log, and delivers once the board has it, with no restart.
 test('a relay on a board without cb.inbox_ping says to deploy the board first, and delivers once it has it', { timeout: 60_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-old-${process.pid}`, path = sockPath('old-board'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1577,7 +1577,7 @@ renameSync(out + '.tmp', out);
 // outlasted the 10 s this test gave the relay to come up
 const HOOK_RELAY_MS = process.platform === 'win32' ? 45_000 : 10_000;
 test('hooks/claude-endpoint.mjs starts the seat relay when none runs; it serves that seat', { timeout: HOOK_RELAY_MS + 30_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-hook-up-${process.pid}`, path = sockPath('hook-up'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1649,7 +1649,7 @@ test('F2 on POSIX: a --child whose env socket file has no listener does not writ
 });
 
 test('a nested session never takes the seat: its hook and launcher leave a live first session\'s endpoint, which keeps getting the board', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-nest-${process.pid}`, first = sockPath('nest-a'), nested = sockPath('nest-b'), f = seatFiles(pane);
   rmSeat(pane);
   const boxA = fakeInbox(first, 'tok'), boxB = fakeInbox(nested, 'tok2');

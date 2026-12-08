@@ -18,7 +18,7 @@ const { sql: serverSql } = await import('../server/db.ts');
 
 const clients: any[] = [];
 after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end()]));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db() { const s = await freshDb('W1@test', 'W9'); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
   return runCb(args, { CB_ACTOR: 'W1@test', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
