@@ -8,11 +8,14 @@ import { evaluate } from '../kit/guard/core.mjs';
 const run = (role: string, command: string) => evaluate({ tool: 'shell', role, command } as never);
 const ROLES = ['builder', 'lead', 'architect', 'reviewer'];
 
-test('a later command reading a previous argument keeps the message boundary visible', () => {
+test('ordinary message text stays allowed when the later command reads an argument or names history', () => {
   const message = "cb tell lead 'meeting notes'";
   assert.equal(run('builder', message).allow, true);
   assert.equal(run('builder', message + '; echo scheduled').allow, true);
-  assert.equal(run('builder', message + '; echo "$_"').allow, false);
+  assert.equal(run('builder', message + '; echo "$_"').allow, true);
+  assert.equal(run('builder', message + '; cat history.txt').allow, true);
+  assert.equal(evaluate({ role: 'builder', tool: 'shell', shell: 'powershell',
+    command: message + '; Get-Process | ForEach-Object { $_.Name }' }).allow, true);
 });
 
 test('a dropped body that a later statement reads back and runs is judged as commands', () => {
