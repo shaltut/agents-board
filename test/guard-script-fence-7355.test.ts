@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { machineBudget, sized, withinBudgetOrGrowth } from './guard-timing.ts';
 
 const ask = (command: string, body: string, shell = 'bash') => (evaluate({ tool: 'shell', command, role: 'builder', shell, protectedBranches: ['main'],
   readScript: () => `${body}\n` } as never) as { allow: boolean }).allow;
@@ -29,4 +30,12 @@ test('#7355: a script file that only reads a fenced path, names one in text, wri
     ['bash -n x.sh', `echo '{}' > ${S}`], ['sh -n x.sh', `cp a ${S}`],
   ]) if (!ask(command, body, shell)) shut.push(`${command}: ${body}`);
   assert.deepEqual(shut, []);
+});
+
+test('#7355: a long script that names a fenced path is held to the fence in linear time', () => {
+  // the fence's prefilter passes (a fenced name in the text), then every line is a pipeline with a redirect (200 KB against 50 KB)
+  const script = (kb: number) => `cat ${S}\n` + 'a | b > c\n'.repeat(kb * 100);
+  const run = (text: string) => sized((again: number) => evaluate({ tool: 'shell', command: 'bash x.sh' + ' '.repeat(again), role: 'builder', shell: 'bash',
+    protectedBranches: ['main'], readScript: () => text } as never), text);
+  withinBudgetOrGrowth('#7355 long script held to the fence', run(script(200)), run(script(50)), machineBudget());
 });
