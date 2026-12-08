@@ -470,6 +470,7 @@ function stripMessagesOnce(cmd, inner) {
   }, docs);
   const shifts = [];
   const out = stripMessageArgs(text, docs, inner, shifts);
+  if (out === cmd) return cmd;
   // #6276: a message command's output is not always text: git commit prints its subject line, which a shell it is piped to
   // (or eval, sh -c, source, xargs) runs. Then none of the text is dropped: it is read as the code it may be.
   return messageFed(out, strippedDocs(docs, shifts)) ? cmd : out;
@@ -1156,6 +1157,7 @@ function findRemovesRoot(segment) {
 // \; or a quoted ; ends an -exec, not the command. The text is read a second time with the separators inside quotes
 // blanked, so a shell string with a ; in it stays with its find
 const FIND_ROOT_DELETE = { test: (text) => {
+  if (!/find/i.test(text)) return false; // FIND_CALL requires this literal substring in a word.
   const marked = text.replace(/\\;|';'|";"/g, ` ${FIND_END} `);
   const joined = marked.replace(/"[^"]*"|'[^']*'/g, (quoted) => quoted.replace(/[;&|\n]/g, ' '));
   return (joined === marked ? [marked] : [marked, joined]).some((t) => SHELL_ESCAPES(t).split(/[;&|\n]/).some(findRemovesRoot));
@@ -1693,6 +1695,16 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 // what it prints runs: its quoted words are read as code, as they are where a message command stands bare before the pipe
 const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|script|source|(?:^|[\s;&|(){}])\.(?=\s|$)/i;
 let lastSegments, scriptGitSegments;
+let scriptParts;
+function scriptPart(read, text) {
+  if (!scriptText || !scriptParts || text.length > 2048) return read(text);
+  let cache = scriptParts.get(read);
+  if (!cache) { cache = new Map(); scriptParts.set(read, cache); }
+  if (cache.has(text)) return cache.get(text);
+  const result = read(text);
+  if (cache.size < 1024) cache.set(text, result);
+  return result;
+}
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false, checkedSegments) {
   const typed = dropEmptyTicks(dotTargets(stripMessages(String(cmd ?? ''), nested)));
   // Only runnerArg's double-quoted operand check uses quiet. Read before backticks become $.
@@ -5748,6 +5760,11 @@ function sshReadsStdin(segment) {
   }
   return host && !drop;
 }
+function runsStdin(segment) {
+  const names = (segment.replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
+  const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(segment) || sshReadsStdin(segment);
+  return shell && !SEARCHES.has(names[0]) && !runsOwnCode(segment.match(GIT_TOKEN) ?? []);
+}
 function stdinFed(raw, segments) {
   const runs = new Set();
   let lastPiped = 0, pending = false, end = 0;
@@ -5757,11 +5774,9 @@ function stdinFed(raw, segments) {
     if (!m[0].trim()) continue;
     const here = m[0].includes('<<<');
     if (!pending && !here) continue;
-    const names = (m[0].replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
     // script runs a shell on its input; further on in a stage the word is only a name (tee script)
     // (and source or . of the stdin device, which runs what it is given)
-    const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(m[0]) || sshReadsStdin(m[0]);
-    if (shell && !SEARCHES.has(names[0]) && !runsOwnCode(m[0].match(GIT_TOKEN) ?? [])) {
+    if (scriptPart(runsStdin, m[0])) {
       if (pending) lastPiped = k;
       if (here) runs.add(k);
     }
@@ -6369,7 +6384,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     if (fed(k)) {
       writes ??= varWrites(flat ? blankComments(stripped) : raw);
       while (written < writes.length && writes[written].at <= segment.index) applyWrite(vars, writes[written++]);
-      const text = fedLines(seg);
+      const text = scriptPart(fedLines, seg);
       if (text === null) return FRESH_ENV('a printf into a shell whose output is longer than the guard reads');
       const why = text && text !== seg ? followWith(text) : null;
       if (why) return why;
@@ -12187,10 +12202,11 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     stripLong = new Map();
     scriptWhyMemo = new Map();
     scriptGitSegments = new Map();
+    scriptParts = new Map();
     try {
       return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
     } finally {
-      lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = scriptGitSegments = null;
+      lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = scriptGitSegments = scriptParts = null;
       fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear();
     }
   };
