@@ -2151,6 +2151,25 @@ function scriptPart(read, text) {
   if (cache.size < 1024) cache.set(text, result);
   return result;
 }
+// #7455: word i of a PowerShell segment is a string that holds a value, not a command: the right side of an =, or the first word of a
+// statement with no call operator & before it (the words drop the &, so the text before the segment is read)
+const psValueWord = (w, i, text, at) => w[i - 1] === '=' || (i === 0 && !/(?:^|[^&])&[ \t]*$/.test(text.slice(Math.max(0, at - 16), at)));
+// (the text of that string with each $( ) read as a ( ) group, a plain word _ after its ) so the words past it are no argument of the command
+// inside it; null when it holds none)
+function psGroups(raw) {
+  let out = '', from = 1, any = false;
+  for (let k = 1; k < raw.length - 1; k++) {
+    if (raw[k] === '`') k++;
+    else if (raw[k] === '$' && raw[k + 1] === '(') {
+      const e = substEnd(raw, k + 2, 1);
+      out += raw.slice(from, k) + raw.slice(k + 1, e) + ' _ ';
+      from = e;
+      k = e - 1;
+      any = true;
+    }
+  }
+  return any ? out + raw.slice(from, -1) : null;
+}
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false, checkedSegments, hitCache) {
   const typed = dropEmptyTicks(dotTargets(stripMessages(String(cmd ?? ''), nested)));
   // Only runnerArg's double-quoted operand check uses quiet. Read before backticks become $.
@@ -2266,6 +2285,10 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         // command, no export, no child's environment), is read for its substitutions alone (the same walk as #7187's, from the word as written)
         // (not in a nested read: there the output of a print can be captured, and a variable can leave an eval)
         if (!nested && (kind === 'expands' ? (terminal ??= printsToTerminal(text) && !REDEFINES_PRINT.test(cmd) && onlyPrints(String(cmd))) : kind === true && storedText(raw, i, text, String(cmd)))) runs = wordSubstitutions(raw[i]) ?? runs;
+        // #7455: a whole double-quoted PowerShell string that is assigned, printed or starts a statement without & is a value: only the
+        // text of each $( ) is read, as a group of its own, so the words after one ) are no argument of the command inside the one before
+        if (psToolStrings && stripShell === 'powershell' && !scriptText && /^"(?:`[\s\S]|[^"`])*"$/.test(raw[i])
+          && (kind === 'expands' || (kind === true && psValueWord(w, i, text, active[k].index)))) runs = psGroups(raw[i]) ?? runs;
         const innerFed = piped[k] || fed || feeds(k);
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
         const missed = misses[innerFed ? 1 : 0];
