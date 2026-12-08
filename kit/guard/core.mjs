@@ -957,6 +957,9 @@ function psSafeLine(command) {
   for (let stmt of code.split(/[;\n|{}()]|&&|\|\|/)) {
     for (let n = 0; n < 4; n++) stmt = stmt.replace(/^\s*\$[^\s=]+\s*(?:[-+*\/%]|\?\?)?=\s*/, '');
     const first = stmt.trim().split(/\s+/)[0];
+    // % and ForEach-Object (and the filters) followed by a bare word call that member on each object, with the words after it as arguments
+    // (% InvokeScript "..."): safe only before a script block, which the split above has already cut off
+    if (/^(?:%|\?|foreach-object|where-object|foreach|where)$/i.test(first) && !/^(?:-(?:process|begin|end)\s*)*$/i.test(stmt.trim().slice(first.length).trim())) return false;
     if (!first || first === '_' || first[0] === '$' || /^-?[\d.]+$/.test(first) || /^-[a-z]+$/i.test(first) || PS_KEYWORD.test(first) || PS_SAFE_COMMAND.test(first)) continue;
     return false;
   }
@@ -14495,7 +14498,8 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
   const once = (r) => {
     bashOnly = r?.shell === 'bash';
     psToolStrings = ps;
-    psTypedRuns = !(ps && psSafeLine(r.command));
+    // (a fresh shell only: in a kept shell a function or alias made by an earlier command may stand behind a name on the list)
+    psTypedRuns = !(ps && r.freshShell === true && psSafeLine(r.command));
     nameCache = new Map();
     unquoteCache = new Map();
     stripLong = new Map();

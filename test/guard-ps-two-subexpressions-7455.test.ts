@@ -5,8 +5,8 @@ import { evaluate } from '../kit/guard/core.mjs';
 // #7455: a PowerShell double-quoted string that holds two $( ) is a value where it is assigned, printed or piped; the
 // words between the first $( ) and the second are not a command and its first argument. Every role is judged.
 const roles = ['builder', 'reviewer', 'architect', 'qa', 'lead'];
-const ask = (command: string, role: string) => evaluate({
-  tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, role, command,
+const ask = (command: string, role: string, freshShell = true) => evaluate({
+  tool: 'shell', shell: 'powershell', psTool: true, freshShell, role, command,
 });
 const D = '$';
 
@@ -122,6 +122,11 @@ const runs = [
   two + 'Add-Type -TypeDefinition "class Q { public static void R(string a, string b) { System.Diagnostics.Process.Start(a, b); } }"\n[Q]::R($a, $b)',
   two + 'Set-Content t.psm1 $m\nImport-Module ./t.psm1',
   two + 'git -c "alias.x=!$m" x',
+  // ForEach-Object and % call the member a bare word names, with the words after it as its arguments
+  '$ExecutionContext.InvokeCommand | % InvokeScript "$($a) $($b)"',
+  '$ExecutionContext.InvokeCommand | ForEach-Object InvokeScript "$($a) $($b)"',
+  '$ExecutionContext.InvokeCommand | ForEach-Object -MemberName InvokeScript -ArgumentList "$($a) $($b)"',
+  two + '$ExecutionContext.InvokeCommand | % InvokeScript $m',
   // other programs with the string, and a real merge
   two + 'foo $m',
   two + 'cb log 1 $m',
@@ -139,4 +144,18 @@ test('#7455: a command that is not harmless keeps the line refused, typed and in
       assert.equal(askFile(body, role).allow, false, 'file ' + role + ' ' + body.split('\n').slice(-2).join(' ; '));
     }
   }
+});
+
+// In a kept shell an earlier command may have made a function or alias behind a name on the list (function Get-X { pwsh -c "$args" }, or
+// Set-Alias Get-X node), so no name is harmless there: the line is read as before. The rule is for a fresh shell only.
+test('#7455: a kept shell reads the line as before', () => {
+  const lines = [
+    'Get-X "$($a) $($b)"',
+    '$m = "$($a) $($b)"\nWrite-Output $m',
+    'Get-Date | ForEach-Object { "$($_.Day) $($_.Month)" }',
+  ];
+  for (const role of roles3) {
+    for (const command of lines) assert.equal(ask(command, role, false).allow, false, 'kept ' + role + ' ' + command);
+  }
+  for (const role of roles3) assert.equal(ask(lines[0], role, true).allow, true, 'fresh ' + role);
 });
