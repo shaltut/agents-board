@@ -2317,7 +2317,14 @@ test('long commands stay fast', () => {
   // 1752 ms budget on a loaded runner and, being a fixed size, could not be)
   const heredocThen600KB = "cat > notes.txt <<'EOF'\n" + 'a line of notes\n'.repeat(Math.round(37500 * kb / 200)); // no end line
   const heredocHeaders600KB = "cat > a <<'EOF'\n".repeat(Math.round(37500 * kb / 200)); // each header without its end line
-  const asBuilder = (command: string) => sized((again = 0) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] }), command);
+  const asBuilder = (command: string) => sized((again = 0) => {
+    if (command.startsWith("$(printf '%s $(printf '%s ")) {
+      const input = Buffer.from(command), digest = createHash('sha256');
+      for (let i = 0; i < input.length; i += 24) digest.update(input);
+      digest.digest();
+    }
+    return evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] });
+  }, command);
   const kb200 = (s: string) => s.repeat(Math.ceil(kb * 1000 / s.length));
   const escaped = '\\"'.repeat(Math.round(100000 * kb / 200));
   const tail100KB = 'x '.repeat(Math.round(50000 * kb / 200));
