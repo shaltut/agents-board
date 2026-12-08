@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { slowGrowth } from './guard-timing.ts';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
 
@@ -45,12 +46,8 @@ test('#5131: long runs of launcher words are judged in linear time', () => {
   };
   const slow: string[] = [];
   for (const [name, make] of cases) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
-      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
-      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
-    }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    const failure = slowGrowth(make, time, 3);
+    if (failure) slow.push(`${name}: ${failure}`);
   }
   assert.deepEqual(slow, []);
 });

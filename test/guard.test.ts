@@ -2118,15 +2118,18 @@ test('#5227: the timing rows count CPU time: a wait passes, quadratic work fails
 
 test('#5227: the growth check passes linear work and fails quadratic work, and a case that does not shrink gets no pass', () => {
   const quadratic = (n: number) => () => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1; return x; };
-  // the smaller linear run is 450 ms, 29 steps of a 15.6 ms CPU clock (MIN_STEPS is 20); the quadratic pair is timed on the wall
-  // clock instead, where a 16-fold ratio has room for load (3000 is 5 ms of CPU: a step or less, so not measurable on that clock)
-  const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 400000; i++) x += (i ^ n) & 1; return x; };
+  // Model the Windows CPU clock for the window and rounding assertions on every runner.
+  let elapsed = 0;
+  const coarse = () => Math.floor(elapsed / 16) * 16;
+  steps.set(coarse, 16);
+  const spend = (ms: number) => () => elapsed += ms;
   const wall = () => performance.now();
   const text = (fn: () => number, n: number) => sized(fn, 'x'.repeat(n)); // the text the case stands for, by length
   const bad = grownLike(text(quadratic(12000), 12000), text(quadratic(3000), 3000), wall);
   assert.ok(bad.ratio > GROWTH_BOUND && !bad.fine, `quadratic growth must fail (ratio ${bad.ratio.toFixed(1)})`);
   // both linear proof rows are the median of PAIRS pairs, as the real rows are: one pair read 5.40 (the bound is 5) when its
   // full run met a load the windows did not see, 2 times in 325
+  const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 100000; i++) x += (i ^ n) & 1; return x; };
   const good = grownLike(text(linear(8000), 8000), text(linear(2000), 2000), cpuNow, PAIRS);
   assert.ok(good.measurable, `the smaller linear run took ${Math.round(good.small)} ms: under ${MIN_STEPS} steps of the CPU clock, so the proof is not measurable here`);
   assert.ok(good.fine, `linear growth must pass (ratio ${good.ratio.toFixed(1)})`);
@@ -2140,14 +2143,14 @@ test('#5227: the growth check passes linear work and fails quadratic work, and a
   assert.equal(unregistered.fine, false);
   assert.equal(grownLike(text(cheap(1), 4000), text(cheap(1), 1000)).shrunk, true);
   // a smaller run under 20 steps alone (about 110 ms here, 7 steps) is repeated back to back until the window is 20 steps, then divided
-  const lighter = (n: number) => () => { let x = 0; for (let i = 0; i < n * 100000; i++) x += (i ^ n) & 1; return x; };
-  const repeated = grownLike(text(lighter(8000), 8000), text(lighter(2000), 2000), cpuNow, PAIRS);
+  const repeated = grownLike(text(spend(448), 8000), text(spend(112), 2000), coarse, PAIRS);
   assert.ok(repeated.measurable, `a 110 ms run repeated is a measurement (small ${Math.round(repeated.small)} ms)`);
   assert.ok(repeated.fine, `linear growth must pass when repeated (ratio ${repeated.ratio.toFixed(1)})`);
   assert.ok(repeated.small > 50 && repeated.small < 250, `the per-run time is the window divided by its repeats (${Math.round(repeated.small)} ms)`);
   // a pair under MIN_STEPS steps is unmeasurable, even when its ratio reads linear
   // (even repeated to the cap: a run of a few microseconds never fills 20 steps in 16 repeats)
-  assert.equal(grownLike(text(linear(80), 80), text(linear(20), 20)).measurable, false, 'a few steps of the CPU clock is no measurement');
+  assert.equal(grownLike(text(spend(4), 80), text(spend(1), 20), coarse).measurable, false, 'a few steps of the CPU clock is no measurement');
+  steps.delete(coarse);
 });
 
 // #5227 (lead): a scan that grows a linear run by about a third read 5.7 in review; the real judge, on real work, still fails it.
