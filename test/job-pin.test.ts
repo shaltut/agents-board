@@ -373,3 +373,19 @@ test('#6712: a job another seat follows keeps its pin: job_pin refuses, naming t
   const [{ r: same2 }] = await session`select cb.job_pin(${j.id}, 'mac', 'B1@mac') as r`;
   assert.equal(same2.changed, false, 'the same pin changes nothing, followers or not');
 });
+
+// R4's NO-GO on PR 746 at df3ab92b: --fresh on a commit only forces a new run (#6802), so a runner without the fresh capability takes it when
+// queueing; job_pin applies the same rule, not one for a PR job
+test('#6712: a --fresh commit job moves to a runner that lacks the fresh capability, as queueing it there was allowed', async () => {
+  const { sql, add, session } = await setup();
+  const [{ r: job }] = await session`select cb.job_add('demo', 'test', 'abcdef9988', '{}'::jsonb, null, 'B1@mac', null, 'mac', null, true) as r`;
+  assert.equal((await sql`select fresh from cb.jobs where id = ${job.id}`)[0].fresh, false, 'stored fresh only for a PR job');
+  const [{ r }] = await session`select cb.job_pin(${job.id}, 'pc', 'B1@mac') as r`;
+  assert.equal(r.pin, 'pc');
+  const [{ r: un }] = await session`select cb.job_pin(${job.id}, null, 'B1@mac') as r`;
+  assert.equal(un.pin, null);
+  // a PR job with --fresh keeps the capability rule
+  const [{ r: pr }] = await session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, 'mac', 12, true) as r`.catch((e: any) => [{ r: { err: String(e.message) } }]);
+  assert.match(pr.err ?? '', /does not run --fresh yet/);
+  assert.ok(add);
+});

@@ -9059,7 +9059,7 @@ begin
     raise exception 'job #% is followed by %, who asked for this check on %: cb job cancel % and queue it again where you want it, or ask %',
       id, array_to_string(j.followers, ', '), coalesce(was, 'any runner'), id, j.followers[1];
   end if;
-  perform cb._need_runner(j.project, j.repo, j.recipe, j.params, runner, j.pr, fresh => j.fresh, train => j.train is not null);
+  perform cb._need_runner(j.project, j.repo, j.recipe, j.params, runner, j.pr, fresh => j.fresh and j.pr is not null, train => j.train is not null); -- as job_add: --fresh on a commit only forces a new run
   update cb.jobs x set pin = runner, pin_told_at = null where x.id = id;
   perform pg_notify('cb_jobs', id::text); -- the runners look at it now, not at their next tick
   return jsonb_build_object('id', j.id, 'pin', runner, 'was', was, 'changed', true);
