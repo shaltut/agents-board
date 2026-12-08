@@ -1829,6 +1829,8 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     }
     // the segment as written, for a rule that must see what the words drop (#6635: a ( before a word)
     w.seg = matches[k][0];
+    w.scanned = text; // #7311: and where this segment starts in the text the words came from (what the line did before it)
+    w.at = matches[k].index;
     for (let i = 0; i < w.length; i++) {
       if (!found[i]) continue;
       const hit = fn(w, i, raw);
@@ -6158,7 +6160,8 @@ function filterPayloads(command) {
         let script = program, literal = token !== undefined && /^(?:-[a-zA-Z]*e|--expression=)?'[^']*'$/.test(token), filled = false;
         if (token !== undefined && !literal) {
           if (SED_EXPANDS.test(token)) {
-            const filledToken = fillSedProgram(token, command.slice(0, Math.max(0, command.indexOf(raw[i]))));
+            // (the text before this sed's own segment: a nested or unplaced command has none, and its program stays unread)
+            const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at));
             if (filledToken === null) return FILTER_UNREAD;
             script = unquote(filledToken.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
             filled = true;
