@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const roles = ['builder', 'reviewer', 'architect', 'qa', 'lead'];
+const ask = (command: string, role: string) => evaluate({
+  tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, role, command,
+});
+
+const values = [
+  '"a $($x.Length)"',
+  `Get-Item a.log | ForEach-Object { "a.log $($_.LastWriteTime.ToUniversalTime().ToString('HH:mm:ss'))Z $($_.Length)" }`,
+  `foreach ($k in $map.Keys) { cb done $k "duplicate of #$($map[$k]) (the lead's card); cut at the same minute" }`,
+  `"#$c names Q1: $($x -match 'Q1')"`,
+  "ssh h \"du -sh /tmp 2>/dev/null | awk '{print `$1, `$2}' | sed 's#/tmp/##'\" 2>&1",
+  "herdr agent prompt qa \"Run: `$env:X='a'; cb relay --restart\"",
+];
+
+test('#7403: PowerShell string values retain their role checks', () => {
+  const refusals = roles.flatMap(role => values.flatMap((command, i) => {
+    const result = ask(command, role);
+    return result.allow ? [] : [role + ' row ' + (i + 1) + ': ' + result.reason];
+  }));
+  assert.deepEqual(refusals, []);
+});
+
+test('#7403: PowerShell command invocations still receive role checks', () => {
+  for (const role of roles.filter(role => role !== 'lead')) {
+    for (const command of ['& $a $b', '"value $(& $a $b)"', "iex '& $a $b'", "pwsh -Command '& $a $b'"])
+      assert.equal(ask(command, role).allow, false, role + ' ' + command);
+  }
+});
