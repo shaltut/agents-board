@@ -3009,24 +3009,44 @@ const PS_ALIAS_MAKERS = new Set(['set-alias', 'new-alias', 'sal', 'nal']);
 const MESSAGE_WORD = new RegExp(`^${MESSAGE_NAME}$`, 'i');
 const ALIAS_RUNS_CODE = new Set(['iex', 'invoke-expression', 'cmd', 'powershell', 'pwsh', 'bash', 'sh', 'wsl']);
 const ALIAS_RUNS_WHY = 'an alias of the string-running cmdlet or of a shell runs its arguments as code, which the guard reads as plain words: call the program by its own name';
+// The cmdlets' parameters and the common ones, full names (a prefix names one only when it fits no other) and the common ones'
+// short names: true takes a value. R3 on PR 732: a common parameter's value (-ErrorAction SilentlyContinue) is no positional word
+const ALIAS_PARAMS = new Map([['name', true], ['value', true], ['description', true], ['option', true], ['scope', true], ['passthru', false],
+  ['force', false], ['whatif', false], ['confirm', false], ['verbose', false], ['debug', false], ['erroraction', true], ['warningaction', true],
+  ['informationaction', true], ['progressaction', true], ['errorvariable', true], ['warningvariable', true], ['informationvariable', true],
+  ['outvariable', true], ['outbuffer', true], ['pipelinevariable', true]]);
+const ALIAS_PARAM_SHORT = new Map([['ea', 'erroraction'], ['wa', 'warningaction'], ['infa', 'informationaction'], ['proga', 'progressaction'],
+  ['ev', 'errorvariable'], ['wv', 'warningvariable'], ['iv', 'informationvariable'], ['ov', 'outvariable'], ['ob', 'outbuffer'],
+  ['pv', 'pipelinevariable'], ['vb', 'verbose'], ['db', 'debug'], ['wi', 'whatif'], ['cf', 'confirm']]);
+const aliasParam = (flag) => {
+  if (ALIAS_PARAMS.has(flag)) return flag;
+  if (ALIAS_PARAM_SHORT.has(flag)) return ALIAS_PARAM_SHORT.get(flag);
+  const fits = [...ALIAS_PARAMS.keys()].filter((p) => p.startsWith(flag));
+  return fits.length === 1 ? fits[0] : null; // (none, or more than one: PowerShell's binding is not known here)
+};
 function psAliasWhy(w, names, i) {
   if (!PS_ALIAS_MAKERS.has(names[i])) return null;
-  let name = null, value = null;
-  const positional = [], end = Math.min(w.length, i + 1 + ARGS);
+  let name = null, value = null, unsure = false;
+  const words = [], positional = [], end = Math.min(w.length, i + 1 + ARGS);
   for (let k = i + 1; k < end; k++) {
     const x = w[k].replace(/['"`]/g, '');
+    words.push(x);
     const p = /^-([A-Za-z]+)(?::(.*))?$/.exec(x);
     if (!p) { positional.push(x); continue; }
-    const flag = p[1].toLowerCase(), given = () => p[2] ?? w[++k]?.replace(/['"`]/g, '') ?? '';
-    if ('name'.startsWith(flag)) name = given();
-    else if ('value'.startsWith(flag)) value = given(); // (-v is also -Verbose: read as -Value, the stricter reading)
-    else if (flag.length > 1 && ['description', 'option', 'scope'].some((f) => f.startsWith(flag))) given();
+    const param = aliasParam(p[1].toLowerCase());
+    if (!param) { unsure = true; continue; }
+    if (!ALIAS_PARAMS.get(param)) continue;
+    const given = p[2] ?? w[++k]?.replace(/['"`]/g, '') ?? '';
+    if (p[2] === undefined) words.push(given);
+    if (param === 'name') name = given;
+    else if (param === 'value') value = given;
   }
-  name ??= positional.shift() ?? '';
-  value ??= positional.shift() ?? '';
-  const program = value.split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|com|bat|cmd)$/, '');
-  if (MESSAGE_WORD.test(name)) return MESSAGE_SHADOW;
-  return ALIAS_RUNS_CODE.has(program) ? ALIAS_RUNS_WHY : null;
+  // a binding the guard cannot follow: every word is read as the name and as the value (the stricter reading)
+  const asName = unsure ? words : [name ?? positional[0] ?? ''];
+  const asValue = unsure ? words : [value ?? positional[name === null ? 1 : 0] ?? ''];
+  const program = (v) => v.split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|com|bat|cmd)$/, '');
+  if (asName.some((n) => MESSAGE_WORD.test(n))) return MESSAGE_SHADOW;
+  return asValue.some((v) => ALIAS_RUNS_CODE.has(program(v))) ? ALIAS_RUNS_WHY : null;
 }
 // the scan's hit test for the makers, keeping the segment's names on its words for aliasedProgram
 // (a drive variable only when assigned: $x = $alias:g reads it)
