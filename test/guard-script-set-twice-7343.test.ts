@@ -57,3 +57,17 @@ test('#7343: a script of many such sets and uses is read in linear time', () => 
     protectedBranches: ['main'], readScript: () => text } as never), text);
   withinBudgetOrGrowth('#7343 script sets twice and uses', run(script(200)), run(script(50)), machineBudget());
 });
+
+test('#7343 (R3): many values for one name, and a long value used many times, are read in linear time and refused past the limit', () => {
+  const run = (text: string) => sized((again: number) => evaluate({ tool: 'shell', command: 'bash x.sh' + ' '.repeat(again), role: 'builder', shell: 'bash',
+    protectedBranches: ['main'], readScript: () => text } as never), text);
+  // one name set to ever more different gh commands, never used (each set was looked up among all the values kept so far)
+  const values = (kb: number) => { let s = ''; for (let k = 0; s.length < kb * 1000; k++) s += `T="gh ${k}"\n`; return s; };
+  withinBudgetOrGrowth('#7343 values of one name', run(values(200)), run(values(50)), machineBudget());
+  // a long value used as often as it is long: what is read out grows with the product (a gh read, so every line is judged)
+  const copies = (kb: number) => `T=node\nT="gh pr view ${'a'.repeat(kb * 50)}"\n` + `${V}\n`.repeat(kb * 50);
+  withinBudgetOrGrowth('#7343 long value used often', run(copies(200)), run(copies(50)), machineBudget());
+  assert.equal(ask(copies(2)), false); // what would be read out passes 8 times the script: refused
+  assert.equal(ask(`T=node\nT="gh pr"\n${V} view 1\n${V} view 2\n${V} view 3`), true);
+  assert.equal(ask(values(5)), true); // many values, none used: nothing is read out
+});
