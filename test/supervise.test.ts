@@ -1053,6 +1053,83 @@ test('#4787: the second check that sees the stop switches the seat to its backup
   assert.deepEqual([exits(quiet.calls), starts(quiet.calls).length], [[], 0], later.join('\n'));
 });
 
+test('#6865: a done Codex backup returns at its empty placeholder; a draft and dry-run leave its pane alone', async (t) => {
+  process.env.CB_MCP_GATE_OK = 'codex';
+  t.after(() => { delete process.env.CB_MCP_GATE_OK; });
+  const { sql, sup, h } = await switchSetup([{ agent: 'codex', model: 'gpt-6.1-sol' }]);
+  const [{ squad }] = await sql`select squad from cb.projects where slug = 'sv'`;
+  await call('seat_switch', { project: 'sv', actor: 'sv-B1@macbook', n: 1, planned: squad }, sup);
+  await sql`select cb.iam('macbook', ${h.live.get('sv-b1-macbook')!}, 'sv-B1@macbook', 'sv', 'builder', model => 'gpt-6.1-sol', agent => 'codex')`;
+  await sql`update cb.seat_backups set reset_at = now() - interval '1 minute' where project = 'sv' and actor = 'sv-B1@macbook'`;
+  let screen = dismissedMenu + ' about this draft';
+  const backup = fakeHerdr({ status: 'done', read: () => ({ status: 0, stdout: screen, stderr: '' }) });
+  for (const [name, pane] of h.live) backup.live.set(name, pane);
+  const run: Runner = (m, args, timeout) => {
+    const r = backup.run(m, args, timeout);
+    if (args[0] === 'pane' && args[1] === 'read' && args.includes('ansi') && placeholder)
+      return { ...r, stdout: screen.replace('› Ask Codex to do anything', '› \x1b[2mAsk Codex to do anything\x1b[0m') };
+    if (args[0] === 'agent' && args[1] === 'get' && r.status === 0)
+      return json({ agent: { pane_id: backup.live.get(args[2]!), agent_status: 'done' } });
+    return r;
+  };
+  let placeholder = false;
+  const returning = deps(sup, run);
+  await tick(returning);
+  screen = '› Draft release notes\n  >\ngpt-6.1-sol';
+  await tick(returning);
+  assert.equal(exits(backup.calls).length, 0, 'the quote marker continues a multiline draft');
+  assert.equal((await sql`select count(*)::int as n from cb.seat_returns`)[0].n, 0);
+  const footer = '  gpt-6.1-sol high · 95% left';
+  screen = '›\n  gpt-6.1-sol needs release notes before rollout\n' + footer;
+  await tick(returning);
+  assert.equal(exits(backup.calls).length, 0, 'a draft continuation can start with the model name');
+  assert.equal((await sql`select count(*)::int as n from cb.seat_returns`)[0].n, 0);
+  screen = dismissedMenu + '\n' + footer;
+  await tick(returning); // identical words typed into the input field
+  assert.equal(exits(backup.calls).length, 0);
+  placeholder = true;
+  await tick({ ...returning, dryRun: true });
+  assert.equal(exits(backup.calls).length, 0);
+  assert.equal((await sql`select count(*)::int as n from cb.seat_returns`)[0].n, 0);
+  // A new supervisor can resume after the close, including a pause set just before the start.
+  const interrupted = gate(sup, async (text, send, values) => {
+    if (text.includes('seat_return') && values.includes('start'))
+      await sql`select cb.supervisor_rule_set('sv', 'paused', 'true', 'ahmed')`;
+    return send();
+  });
+  const out = await tick({ ...returning, sql: interrupted });
+  assert.deepEqual(exits(backup.calls), ['sv-b1-macbook'], out.join('\n'));
+  assert.equal(starts(backup.calls).length, 0);
+  await sql`select cb.supervisor_rule_set('sv', 'paused', null, 'ahmed')`;
+  const recovered = await tick(deps(sup, run));
+  assert.ok(starts(backup.calls)[0]?.args.includes('sonnet'), recovered.join('\n'));
+  assert.equal(exits(backup.calls).length, 1);
+  assert.equal(await holder(sql), 'sv-B1@macbook');
+  await binds(sql, backup, 'sonnet');
+  await tick(returning);
+  assert.equal(starts(backup.calls).length, 1);
+  assert.equal((await sql`select phase from cb.seat_returns where actor = 'sv-B1@macbook'`)[0].phase, 'done');
+});
+
+test('#6865: the next sweep resumes a claim whose backup disappeared before the close', async () => {
+  const { sql, sup, h, d } = await switchSetup();
+  await tick(d); await tick(d);
+  await binds(sql, h, 'haiku');
+  const pane = h.live.get('sv-b1-macbook')!;
+  const [backup] = await sql`update cb.seat_backups set reset_at = now() - interval '1 minute'
+    where project = 'sv' and actor = 'sv-B1@macbook' returning reset_at::text as reset`;
+  assert.equal(await call('seat_return', { project: 'sv', actor: 'sv-B1@macbook', reset_at: backup.reset, step: 'claim', pane, idle: true }, sup), true);
+  h.live.delete('sv-b1-macbook');
+  h.calls.length = 0;
+  const out = await tick(deps(sup, h.run));
+  assert.ok(starts(h.calls)[0]?.args.includes('sonnet'), out.join('\n'));
+  assert.deepEqual(exits(h.calls), []);
+  await binds(sql, h, 'sonnet');
+  await tick(deps(sup, h.run));
+  assert.equal(starts(h.calls).length, 1);
+  assert.equal((await sql`select phase from cb.seat_returns where actor = 'sv-B1@macbook'`)[0].phase, 'done');
+});
+
 test('#4787: the switch off, or anything the seat does on the board between two checks, closes nothing', async () => {
   const off = await switchSetup([HAIKU], false);
   await tick(off.d); await tick(off.d); await tick(off.d);

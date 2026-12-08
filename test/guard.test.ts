@@ -3382,8 +3382,10 @@ test('#4949: the taker words in a quoted heredoc fed to a script interpreter are
     "deno <<'EOF'", "bun - <<'EOF'", "ruby <<'EOF'", "perl <<'EOF'", "cd /e/w/t1 && python3 -I - <<'EOF'", "cd 'a dir' && node <<'EOF'",
     'cd "/e/w/a dir" && python3 <<\'EOF\'', 'python3 -I - "$F" \'two words\' --check docs/a.md <<\'EOF\'', "python3 - $F/x.md <<'EOF'",
   ];
+  // #7077: ruby and perl run a backtick string as a shell command, here one whose program word is filled in at run time
+  const runsTicks = (header: string, line: string) => /^(?:ruby|perl) /.test(header) && /\x60\$\{/.test(line);
   const allowed = [
-    ...headers.flatMap((header) => prose.map((line) => `${header}\n${line}\nEOF`)),
+    ...headers.flatMap((header) => prose.filter((line) => !runsTicks(header, line)).map((line) => `${header}\n${line}\nEOF`)),
     ...prose.map((line) => `python3 - <<'EOF'\ns = 1\n${line}\nEOF\ngit status && node --test test/help.test.ts`),
     ...prose.map((line) => `python3 <<-'EOF'\n\t${line}\n\tEOF\ngit status`),
   ];
@@ -3420,6 +3422,9 @@ test('#4949: the taker words in a quoted heredoc fed to a script interpreter are
     "python3 <<'EOF'\nimport os\nos.system('unset $n')\nEOF", "node <<'EOF'\nunset $n\nEOF",
   ];
   assert.deepEqual(stays.filter((c) => kind(c).allow), [], 'let through');
+  const ticked = headers.flatMap((header) => prose.filter((line) => runsTicks(header, line)).map((line) => `${header}\n${line}\nEOF`));
+  assert.equal(ticked.length, 2);
+  assert.deepEqual(ticked.filter((c) => kind(c).allow), [], 'ruby or perl backticks let through');
   assert.deepEqual(allowed.filter((c) => !kind(c).allow), [], 'script text refused');
   // a script file the seat runs or sources is judged as before: the line that runs it may have renamed the interpreter
   const sourced = evaluate({ tool: 'shell', command: '. ./x.sh', role: 'builder', readScript: () => `python3 <<'EOF'\n${run}\nEOF` });

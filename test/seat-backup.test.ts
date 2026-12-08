@@ -34,6 +34,36 @@ const switchTo = async (sup: any, n: number, actor = B1, planned?: object) => (a
   coalesce(${planned ? JSON.stringify(planned) : null}::text::jsonb, (select pr.squad from cb.projects pr where pr.slug = 'sv'))) as r`)[0].r;
 const backups = async (sql: any) => (await sql`select count(*)::int as n from cb.seat_backups`)[0].n;
 
+test('a due quota return is claimed once, resumes its original pane, and rechecks owner controls', async () => {
+  const { sql, sup } = await setup();
+  await on(sql);
+  await sup`select cb.supervise_log('sv', 'quota', ${B1}, 'quota', 3600)`;
+  await switchTo(sup, 1);
+  assert.ok((await of(sup)).backup.reset_at, 'the primary quota reset survives the move');
+  await sql`select cb.iam('macbook', 'p1', ${B1}, 'sv', 'builder', model => 'haiku')`;
+  const setAge = async (hours: number) => (await sql`update cb.seat_backups set reset_at = now() - ${hours} * interval '1 hour'
+    where project = 'sv' and actor = ${B1} returning reset_at::text as at`)[0].at;
+  let at = await setAge(-1);
+  const step = async (op: string, idle = true, pane = 'p1') =>
+    (await sup`select cb.seat_return('sv', ${B1}, ${at}, ${op}, ${pane}, ${idle}) as ok`)[0].ok;
+  assert.equal(await step('claim'), false, 'too early');
+  at = await setAge(25);
+  assert.equal(await step('claim'), false, 'expired');
+  at = await setAge(1);
+  assert.equal(await step('claim', false), false, 'no confirmed idle prompt');
+  assert.equal(await step('start'), false, 'an unclaimed return cannot start');
+  assert.equal(await step('claim'), true);
+  assert.equal(await step('claim'), true, 'retry resumes the existing claim');
+  assert.equal(await step('close', true, 'replacement'), false);
+  assert.equal(await step('close', false), false, 'idle must still hold immediately before closing');
+  await sql`select cb.supervisor_rule_set('sv', 'paused', 'true', 'ahmed')`;
+  assert.equal(await step('close'), false);
+  await sql`select cb.supervisor_rule_set('sv', 'paused', null, 'ahmed')`;
+  assert.equal(await step('close'), true);
+  await sql`select cb.seat_backup_clear('sv', ${B1}, 'ahmed')`;
+  assert.equal(await step('start'), false, 'manual primary overrides a pending return');
+});
+
 test('the automatic backup switch is off until Ahmed turns it on from the dashboard', async () => {
   const { sql, sup, seat } = await setup();
   assert.equal((await state(sup)).auto_backup, false);
