@@ -292,14 +292,16 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
 const COMMENT_QUOTE = /["'`\u2018-\u201f]/;
 const ANSI_QUOTED = /\$'(?:\\[\s\S]|[^'\\])*'/y;
 const ANY_HEADER = /<<-?[ \t]*(["']?)\\?([A-Za-z_]\w*)\1/y;
-export function uncommented(text) {
+// #7357: every: every comment blanked, not only those that hold a quote (the script reading of the lead-only rules: a comment that says
+// source turned off the reading of an echo argument as its substitutions, REDEFINES_PRINT)
+export function uncommented(text, every = false) {
   if (!text.includes('#')) return text;
   let ends;
   const open = [], pending = [];
   let out = '', done = 0, i = 0, ansi = true, block = true;
   const comment = (to) => {
     const said = text.slice(i, to);
-    if (COMMENT_QUOTE.test(said)) { out += text.slice(done, i) + said.replace(/[^\r\n]/g, ' '); done = to; }
+    if (every || COMMENT_QUOTE.test(said)) { out += text.slice(done, i) + said.replace(/[^\r\n]/g, ' '); done = to; }
     i = to;
   };
   while (i < text.length) {
@@ -9944,11 +9946,13 @@ export const aboveProtected = (path) => typeof path === 'string' && path !== '' 
 // #7267: the answer for the same text and parameters, once an evaluate (checkRole reads a script once for each reading of the command that names it).
 // Keyed by every input, and by the module state the judgement reads: only an answer that came back is kept (a throw is asked again)
 let scriptWhyMemo = null;
-function scriptTextWhy(text, role, hostList, vps, protectedBranches, shell) {
-  if (scriptWhyMemo === null || text.length < STRIP_LONG_MIN) return scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell);
-  const key = JSON.stringify([role, hostList, vps, protectedBranches, shell, scriptText, fedWhole === true ? 1 : fedWhole ? 2 : 0, bashOnly, stripShell, seatCaps === null ? null : [...seatCaps], text]);
+// #7357: readAs, the shell whose quoting the text's readings follow: 'bash' for a shell's script file (a \" there is an escaped quote,
+// #7046), else none named, as before (a .ps1 file, a heredoc body: read both ways)
+function scriptTextWhy(text, role, hostList, vps, protectedBranches, shell, readAs) {
+  if (scriptWhyMemo === null || text.length < STRIP_LONG_MIN) return scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell, readAs);
+  const key = JSON.stringify([role, hostList, vps, protectedBranches, shell, readAs, scriptText, fedWhole === true ? 1 : fedWhole ? 2 : 0, bashOnly, stripShell, seatCaps === null ? null : [...seatCaps], text]);
   if (scriptWhyMemo.has(key)) return scriptWhyMemo.get(key);
-  const why = scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell);
+  const why = scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell, readAs);
   if (scriptWhyMemo.size < 8) scriptWhyMemo.set(key, why);
   return why;
 }
@@ -10024,7 +10028,47 @@ function scriptLiterals(text) {
     return s && at >= s.at ? s.value : all;
   });
 }
-function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) {
+// #7357: a one-line function whose body hands its arguments to a command (q() { cb "$@" 2>&1 | head -1; }: "$@" the body's only
+// positional parameter, last in its command but for redirects) is read, for the lead-only rules, at each call: q run x as cb run x,
+// and "$@" in the body as nothing. Left as written: a name defined twice, never called, or written anywhere but at a command position
+// (eval q, xargs q, f=q, "q"); a body with "$1" or the like, or words after "$@"; every function of a text that sources a file or evals
+// (what q is there is unseen). At most SCRIPT_FUNCTIONS functions, one pass of the text each
+const SCRIPT_FUNCTIONS = 8;
+const SCRIPT_FUNCTION = /^[ \t]*(?:function[ \t]+([A-Za-z_][\w-]*)[ \t]*(?:\(\)[ \t]*)?|([A-Za-z_][\w-]*)[ \t]*\(\)[ \t]*)\{(.*)\}[ \t]*;?[ \t]*$/gm;
+const SCRIPT_POSITIONAL = /\$(?:[0-9*#@]|\{[!#]?[0-9*#@])/g;
+const ARGS_LAST = /(?:^|[;&|({])[ \t]*([^;&|({]*?)[ \t]*(?:"\$@"|\$@)((?:[ \t]+\d*(?:>>?|<)&?[ \t]*[^\s;&|)}]+)*)[ \t]*(?=[;&|)}]|$)/;
+const SCRIPT_UNSEEN = /(?:^|[\n;&|({\x60])[ \t]*(?:(?:then|do|else|elif|if|while|until|!)[ \t]+)*(?:source|eval|\.)(?=[ \t])/;
+function scriptFunctionArgs(text) {
+  if (!text.includes('$@') || SCRIPT_UNSEEN.test(text)) return text;
+  const defs = new Map();
+  for (const m of text.matchAll(SCRIPT_FUNCTION)) {
+    const name = m[1] ?? m[2];
+    if (defs.has(name)) { defs.set(name, null); continue; }
+    const uses = m[3].match(SCRIPT_POSITIONAL) ?? [], last = ARGS_LAST.exec(m[3]);
+    defs.set(name, uses.length === 1 && uses[0] === '$@' && last && last[1] && !/^\$|["'\\]/.test(last[1]) ? { prefix: last[1], def: m[0] } : null);
+  }
+  let out = text, n = 0;
+  for (const [name, d] of defs) {
+    if (!d || ++n > SCRIPT_FUNCTIONS) continue;
+    const at = out.indexOf(d.def);
+    if (at < 0) continue; // (an earlier function's calls changed it: left as written)
+    const end = at + d.def.length, word = new RegExp(`(?<![\\w$./-])${name.replace(/-/g, '\\-')}(?![\\w./=-])`, 'g');
+    const rest = out.slice(0, at) + '\0'.repeat(d.def.length) + out.slice(end);
+    let calls = 0;
+    for (const m of rest.matchAll(word)) {
+      let k = m.index - 1;
+      while (k >= 0 && (rest[k] === ' ' || rest[k] === '\t')) k--;
+      const before = /[A-Za-z_]+$/.exec(rest.slice(Math.max(0, k - 15), k + 1))?.[0];
+      if (!(k < 0 || /[\n;&|({!\x60]/.test(rest[k]) || (before !== undefined && SCRIPT_LEADS.has(before)))) { calls = -1; break; }
+      calls++;
+    }
+    if (calls <= 0) continue;
+    const head = d.def.slice(0, d.def.indexOf('{') + 1);
+    out = out.slice(0, at).replace(word, d.prefix) + head + d.def.slice(head.length).replace(/"\$@"|\$@/, '') + out.slice(end).replace(word, d.prefix);
+  }
+  return out;
+}
+function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell, readAs) {
   const checked = new Set();
   const freshChecked = new Set();
   const freshLeaves = new Set();
@@ -10037,12 +10081,13 @@ function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) 
     if (!why && seatChecked.size < 1024) seatChecked.add(text);
     return why;
   };
-  for (const r of new Set(readings(text).flatMap((x) => unredirected(x)))) {
+  for (const r of new Set(readings(text, readAs).flatMap((x) => unredirected(x)))) {
     const inner = innerCommands(stripMessages(r));
     if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
     // #7149: the gh and az rules of a role that may not merge. #7341: with the script's set-once literals read in, and the quotes in
-    // its comments blanked (# RLEAD's kit: a quote bash never pairs, which these rules paired with the next one and lost the lines between)
-    const lead = role ? leadOnlyRules(uncommented(scriptLiterals(r)), role, shell) : null;
+    // its comments blanked (# RLEAD's kit: a quote bash never pairs, which these rules paired with the next one and lost the lines between).
+    // #7357: every comment blanked, and a "$@" wrapper's calls read as its command
+    const lead = role ? leadOnlyRules(uncommented(scriptFunctionArgs(scriptLiterals(r)), true), role, shell) : null;
     if (lead) return lead;
     for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
       // Joining lines and stripping redirects or comments can produce the same script reading.
@@ -10413,7 +10458,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       const read = readings(text, bodyShell);
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       {
-        const why = scriptTextWhy(text, role, hostList, vps, protectedBranches, bodyShell);
+        const why = scriptTextWhy(text, role, hostList, vps, protectedBranches, bodyShell, shellScript(p, text) ? 'bash' : undefined);
         if (why === TOO_MANY_STRINGS) return `running ${p.slice(0, 120)}: ${why}`;
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
