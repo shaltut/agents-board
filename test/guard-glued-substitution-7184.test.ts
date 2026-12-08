@@ -42,6 +42,9 @@ test('#7192: a program word built with a command substitution is refused for a r
     // a separator inside quotes or a process substitution starts no command (R1 on e6998e80)
     "bash -c 'true; source /dev/stdin; cat' <<'EOF'\n$(echo bash) -c \"echo hi\"\nEOF", "sh -c 'eval \"$(cat)\"; cat' <<'EOF'\n$(echo bash) -c \"echo hi\"\nEOF",
     "bash -c \"x;cat\" <<'EOF'\n$(echo bash) -c \"echo hi\"\nEOF", "bash --rcfile <(echo 'x; cat') <<'EOF'\n$(echo bash) -c \"echo hi\"\nEOF",
+    // a <<WORD that opens no heredoc: inside quotes, in a comment, behind a backslash (R1 on 30e2c068): the lines after it run
+    "bash -c 'true; cat <<EOF'\n$(echo bash) -c \"echo hi\"\nEOF", "echo x # <<EOF\n$(echo bash) -c \"echo hi\"\nEOF",
+    "echo \\<<EOF\n$(echo bash) -c \"echo hi\"\nEOF", "echo \"cat <<EOF\"\n$(echo bash) -c \"echo hi\"\nEOF",
   ]) for (const role of ['builder', 'reviewer', 'qa']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(open, []);
 });
