@@ -345,7 +345,7 @@ test('the runner queue lists the schedules, a project\'s only when one is named'
   await finish('failed');
   const [bug] = await bugs();
   const card = async () => (await sql`select cb.runner_queue('demo') as q`)[0].q.schedules[0].bug_id;
-  assert.equal(await card(), bug.id);
+  assert.equal(await card(), Number(bug.id));
   await sql`update cb.tasks set status = 'done' where id = ${bug.id}`;
   assert.equal(await card(), null);
 });
