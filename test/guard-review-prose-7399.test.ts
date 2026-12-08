@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const judge = (command: string) => evaluate({ tool: 'shell', role: 'builder', shell: 'bash', freshShell: true, command });
+const note = "M='Review: the guard reads ~/.profile now.\n- . ~/.profile is allowed'";
+
+for (const consumer of ['gh pr comment 1 --body', 'gh pr create --title', 'git commit -m', 'cb log 1']) {
+  test(`#7399: literal review prose passed to ${consumer}`, () => {
+    const result = judge(note + '; ' + consumer + ' "$M"');
+    assert.equal(result.allow, true, result.reason);
+  });
+}
+
+test('#7399: a quoted PR comment body documents the trust command', () => {
+  const result = judge("gh pr comment 1 --body-file - <<'EOF'\n- documented as refused: cb {squad,trust}\nEOF");
+  assert.equal(result.allow, true, result.reason);
+});
+
+for (const role of ['lead', 'builder']) {
+  const rows = [
+    ['collecting board output', "$o += cb move 1 next 'Lead: the outage makes cb job log fail for every job.' 2>&1"],
+    ['folder exclusion and separate output in a literal here-string', "$js = @'\nif (['node_modules','dist','.git'].includes(e.name)) continue;\nfs.writeFileSync(OUT + '/x.json', JSON.stringify(res));\n'@"],
+    ['remote settings read', String.raw`ssh h 'zsh -lc "export PATH=\$HOME/.local/bin:\$PATH; grep -c NAME ~/.claude/settings.json"' 2>&1`],
+    ['remote redirect to a list file', `ssh h 'bash -lc "cd ~/x && grep a/ list.txt > l3.txt; node a.mjs ~/.claude-board/guard/core.mjs < l3.txt"'`],
+  ];
+  for (const [label, command] of rows) {
+    test(`#7399: ${role}, PowerShell, ${label}`, () => {
+      const result = evaluate({ tool: 'shell', role, shell: 'powershell', psTool: true, freshShell: true, command });
+      assert.equal(result.allow, true, result.reason);
+    });
+  }
+}
