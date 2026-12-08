@@ -131,8 +131,7 @@ test('#6997: Changes needed notes the card and approves nothing; Ahmed changing 
 });
 
 test('#6997: the stamp is reached through no seat or web call; page_approve keeps its words; help says it', () => {
-  const root = new URL('..', import.meta.url).pathname;
-  const web = readFileSync(`${root}server/rpc.ts`, 'utf8'), ops = readFileSync(`${root}server/ops.ts`, 'utf8');
+  const web = readFileSync(new URL('../server/rpc.ts', import.meta.url), 'utf8'), ops = readFileSync(new URL('../server/ops.ts', import.meta.url), 'utf8'); // URLs, not .pathname: on Windows that is /C:/...
   for (const f of [web, ops]) assert.ok(!f.includes('_page_stamp'));
   assert.ok(!web.includes('page_ask_approval'), 'not a web call');
   assert.match(ops, /\bpage_ask_approval\b/);
@@ -269,6 +268,19 @@ test('#6997: cb._page_stamp and cb._page_unstamp refuse a seat connection and a 
     await assert.rejects(sql.begin(async (tx: any) => { await tx`select cb.set_actor('guest1')`; await stamp(tx, name); }), OWNER);
     await assert.rejects(sql.begin(async (tx: any) => { await tx`select cb.set_actor('guest1')`; await unstamp(tx, name); }), OWNER);
   }
+  assert.equal((await get(sql)).approved_version, null);
+  // a missing identity: no actor in the transaction, or no name from the caller (null made the combined test null, and a null test skips the refusal)
+  await assert.rejects(stamp(sql, null as any), OWNER);
+  await assert.rejects(unstamp(sql, null as any), OWNER);
+  await assert.rejects(stamp(seat, null as any), OWNER);
+  await assert.rejects(sql.begin(async (tx: any) => { await tx`select set_config('cb.actor', '', true)`; await stamp(tx, 'ahmed'); }), OWNER);
+  await assert.rejects(sql.begin(async (tx: any) => { await tx`select set_config('cb.actor', '', true)`; await unstamp(tx, 'ahmed'); }), OWNER);
+  // the cases that made the test NULL rather than false: (null AND true) and (true AND null) skip a plpgsql refusal
+  await assert.rejects(sql.begin(async (tx: any) => { await tx`select cb.set_actor('ahmed')`; await stamp(tx, null as any); }), OWNER);
+  await assert.rejects(sql.begin(async (tx: any) => { await tx`select cb.set_actor('ahmed')`; await unstamp(tx, null as any); }), OWNER);
+  const fresh = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-web' } }); clients.push(fresh); // cb.actor never set here: null
+  await assert.rejects(stamp(fresh, 'ahmed'), OWNER);
+  await assert.rejects(unstamp(fresh, 'ahmed'), OWNER);
   assert.equal((await get(sql)).approved_version, null);
   // the owner: the dashboard connection acting as ahmed
   await sql.begin(async (tx: any) => { await tx`select cb.set_actor('ahmed')`; await stamp(tx, 'ahmed'); });

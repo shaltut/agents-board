@@ -5221,7 +5221,7 @@ end $$;
 -- The database user is shared by every seat, so a grant could not tell them apart: the check is in the function.
 create function cb._owner_write(a text) returns void language plpgsql as $$
 begin
-  if not (cb._is_owner(a) and cb._is_owner(current_setting('cb.actor', true))) then
+  if coalesce(cb._is_owner(a) and cb._is_owner(current_setting('cb.actor', true)), false) is not true then -- a missing name is null, and not null skips the refusal
     raise exception 'only Ahmed approves a design, from the board (acting as %)', coalesce(nullif(current_setting('cb.actor', true), ''), a, 'no one');
   end if;
 end $$;
