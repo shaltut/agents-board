@@ -58,11 +58,14 @@ test('#5132: a command word with an empty substitution inside is the bare word',
     `r\`true\`m -rf ${T}`, `bash -c 'r\`true\`m -rf ${T}'`, `r$(true)m -rf ${T}`, `bash -c 'r$(:)m -rf ${T}'`, `r\`:\`m -rf ${T}`, `bash -c 'r\`echo\`m -rf ${T}'`,
     `sudo r$()m -rf ${T}`, `cp x ~/.claude/settings.json; c\`true\`p x ~/.claude/settings.json`,
   ];
-  const allowed = ['echo $(true)', 'ls $(pwd)', 'echo `date`', 'ls $(dirname x)/y', 'git log -1 `echo`', 'rm`echo -n` dist'];
+  const allowed = ['echo $(true)', 'ls $(pwd)', 'echo `date`', 'ls $(dirname x)/y', 'git log -1 `echo`'];
   for (const role of ['builder', 'lead']) {
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`),
       ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
   }
+  // #7192, the lead's ruling: a program word built with a substitution is an unknown program for a role that cannot merge
+  assert.equal(ask('rm`echo -n` dist', 'lead').allow, true);
+  assert.equal(ask('rm`echo -n` dist', 'builder').allow, false);
 });
 
 // the PR 325 check: running out of room refuses, more ways a word goes into a variable, and any glued substitution
