@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { slowGrowth } from './guard-timing.ts';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
 
@@ -58,8 +59,6 @@ test('#6640: many unknown launcher options are refused, not read without end, an
     // review of PR 518 (R2): unknown options over a run of launchers (41 s at 4,000 before one count for the whole command)
     (k: number) => 'caffeinate -x a '.repeat(2000 * k) + 'echo at', (k: number) => 'rlwrap -Z a '.repeat(2000 * k) + 'ls',
     (k: number) => 'unshare -x a -y b -z c -v d '.repeat(500 * k) + 'ls']) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) { t1 = Math.min(t1, time(make(1) + ' ')); t2 = Math.min(t2, time(make(2) + ' ')); }
-    assert.ok(t2 < 300 || t2 / Math.max(t1, 20) <= 3.2, `${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    assert.equal(slowGrowth(make, time, 2), null);
   }
 });
