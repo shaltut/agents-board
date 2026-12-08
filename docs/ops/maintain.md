@@ -620,6 +620,25 @@ dc exec db psql -U cb -d claude_board -c "delete from cb.settings where key = 'g
 
 The next poll (within 3 minutes) uses it; case does not matter. Failed CI runs are never marked, whoever pushed.
 
+## The GitHub watcher seat (#6871)
+
+A watch can name one session, its watcher, that gets the per-poll summary in place of the lead and links PRs that name no card
+(design page #6855, section 3.4). The watcher is a role of the library with no capabilities: it reads and reports, and with no
+`move` or `ask` it moves no card and its `cb ask` is one message to its project's lead. The board ships no such row (the library
+is data, not a fixed set), and `prompts/library/watcher.md` is a text to paste, never one of the seeds: `prompts/roles/` is the only
+folder the board reads (`cb.role_text_import`, `/api/role-text-seeds`, the audit).
+
+Set it up once, as Ahmed:
+
+1. Roles page, **Add a role**: name `watcher`, no capability ticked ("none: reads and reports"), scope `project`, a seat letter (say `W`), a default model (`sonnet` is enough for triage). Save.
+2. Roles page, **Role texts every project shares**: open `watcher`, paste the whole of `prompts/library/watcher.md`, save.
+3. Project settings, **Squad**: add one `watcher` seat on a machine, and start the squad. The seat's name is its letter, a number and the machine (`cb sessions` lists it).
+4. Project settings, **GitHub**, on the watch: pick that session as **Watcher** (or `cb github add <owner/repo> --watcher <session>`). The watch's projects are the ones its `cb github link` may point a PR at.
+
+What the guard holds for a role with no capabilities: no edit tool, no commit, push or merge, no `gh api` write method. A `gh pr comment` or `gh pr review` is not stopped by a missing capability (reviewers write them), so "no GitHub writes" is in the role text only; a guard rule for it is a separate card.
+
+Check: `cb github` names the watcher of each watch; a PR that names no card gets `cb github link <owner/repo> <pr> <card>` from that seat only.
+
 ## Secrets
 
 All in `deploy/.env` (mode 600). After changing one: `dc up -d` (recreates what changed).
