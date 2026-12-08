@@ -9809,6 +9809,34 @@ function scriptLiterals(text) {
     return s && at >= s.at ? s.value : all;
   });
 }
+// #7343: and beside that reading, one where each variable the script sets anywhere (a second set, in a block or function, after && or
+// ||, with local or export) to a literal whose first word is gh, az or cb is read as that value where it is used: T=node, T=gh, then
+// $T pr merge 5 runs gh when the second set holds, as the same lines typed are read. Reading k gives every such name its k-th value
+// (or its last), so the count of readings is the most values one name has, never one per set; past SCRIPT_PROGRAM_VALUES the
+// script is refused. Only adds readings: it can refuse more, never less
+const SCRIPT_ANY_SET = /(?<![\w$.\/-])([A-Za-z_]\w*)=((?:'[^'\n]*'|"[^"$`\\\n]*"|[^\s;&|()<>$`\\'"])+)/g;
+const SCRIPT_USE = /\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g;
+const SCRIPT_PROGRAM_VALUES = 8;
+const SCRIPT_PROGRAMS_MANY = `a variable this script sets to more than ${SCRIPT_PROGRAM_VALUES} different gh, az or cb commands, and runs: each can be a merge, more than the guard reads out: name the commands where they run`;
+function scriptProgramReadings(text) {
+  if (!text.includes('$')) return [];
+  const values = new Map();
+  for (const m of text.matchAll(SCRIPT_ANY_SET)) {
+    const value = m[2].replace(/'([^']*)'|"([^"]*)"/g, '$1$2');
+    const name = cmdName(value.trim().split(/[ \t]+/)[0] ?? '');
+    if (!GH.has(name) && !AZ.has(name) && !CB_NAMES.has(name)) continue;
+    if (!values.has(m[1])) values.set(m[1], []);
+    const list = values.get(m[1]);
+    if (!list.includes(value)) list.push(value);
+  }
+  if (values.size === 0) return [];
+  let most = 0;
+  for (const m of text.matchAll(SCRIPT_USE)) { const l = values.get(m[1] ?? m[2]); if (l) most = Math.max(most, l.length); }
+  if (most > SCRIPT_PROGRAM_VALUES) return null;
+  const out = [];
+  for (let k = 0; k < most; k++) out.push(text.replace(SCRIPT_USE, (all, braced, bare) => { const l = values.get(braced ?? bare); return l ? l[Math.min(k, l.length - 1)] : all; }));
+  return out;
+}
 function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) {
   const checked = new Set();
   const freshChecked = new Set();
@@ -9827,8 +9855,14 @@ function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) 
     if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
     // #7149: the gh and az rules of a role that may not merge. #7341: with the script's set-once literals read in, and the quotes in
     // its comments blanked (# RLEAD's kit: a quote bash never pairs, which these rules paired with the next one and lost the lines between)
-    const lead = role ? leadOnlyRules(uncommented(scriptLiterals(r)), role, shell) : null;
+    const plain = role ? uncommented(scriptLiterals(r)) : r;
+    const lead = role ? leadOnlyRules(plain, role, shell) : null;
     if (lead) return lead;
+    if (role && !can(role, 'merge')) { // #7343: and with each gh, az or cb value of a variable it sets read in
+      const more = scriptProgramReadings(plain);
+      if (more === null) return SCRIPT_PROGRAMS_MANY;
+      for (const t of more) { const why = leadOnlyRules(t, role, shell); if (why) return why; }
+    }
     for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
       // Joining lines and stripping redirects or comments can produce the same script reading.
       if (checked.has(t)) continue;
