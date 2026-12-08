@@ -8607,8 +8607,51 @@ function literalAssignments(text) {
   }
   return { vars, unsafe, refs };
 }
+// #7288: an array the command sets once, to literal words, before any use of it (a=(x y), declare -a, local -a, [k]=v items),
+// is its words where it is expanded: ${a[@]}, ${a[*]} and a key that is no plain index as all of them, ${a[i]} as the i-th,
+// $a as the first. Any other array (set twice or appended to, a value with $, a backtick, a backslash or a paren, set by
+// read, mapfile or a loop, or used before it is set) is left as it was (the lead's ruling on R3's review): a known limit.
+// Three linear passes: the assignments, the first use of each name, one replace. Each use adds its words to the text the fence
+// scans, so n items used m times would add n*m (R3 on ec20d4e8): past MAX_ARRAY_FILL characters added, the command is refused
+// (the lead's ruling; no ordinary line comes near it)
+const MAX_ARRAY_FILL = 64 * 1024;
+const ARRAY_FILL = `a bash array (#7288): the arrays this command sets expand to more than ${MAX_ARRAY_FILL} characters where they are used, more than the guard reads: split the command, or name the files in it`;
+const ARRAY_SET = /(?:^|[\s;&|(])(?:(?:declare|local|typeset|readonly|export)[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)(\+?)=\(([^()]*)\)/g;
+const ARRAY_ASSIGN = /(?:^|[\s;&|(])(?:(?:declare|local|typeset|readonly|export)[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)(?:\[[^\]\s]*\])?\+?=/g;
+const ARRAY_WORD = /(?:'[^']*'|"[^"$`\\]*"|[^\s'"$`\\])+/g;
+const ARRAY_USE = /\$\{([A-Za-z_]\w*)\[([^\]{}]*)\]\}|\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)(?![\w[])/g;
+function fillArrays(text) {
+  if (!text.includes('=(')) return text;
+  const sets = new Map();
+  for (const m of text.matchAll(ARRAY_ASSIGN)) sets.set(m[1], (sets.get(m[1]) ?? 0) + 1);
+  const bound = boundVars(text), arrays = new Map();
+  for (const m of text.matchAll(ARRAY_SET)) {
+    const [whole, name, add, body] = m;
+    if (add || sets.get(name) !== 1 || bound.has(name)) continue;
+    if (/[$`\\]/.test(body) || body.replace(ARRAY_WORD, '').trim()) continue;
+    const words = body.match(ARRAY_WORD) ?? [];
+    const keyed = words.some((w) => /^\[[^\]]*\]=/.test(w));
+    const items = words.map((w) => w.replace(/^\[[^\]]*\]=/, '').replace(/'([^']*)'|"([^"]*)"/g, '$1$2'));
+    arrays.set(name, { items, keyed, set: m.index + whole.length, all: items.join(' ') });
+  }
+  if (arrays.size === 0) return text;
+  for (const m of text.matchAll(ARRAY_USE)) {
+    const a = arrays.get(m[1] ?? m[3] ?? m[4]);
+    if (a && m.index < a.set) arrays.delete(m[1] ?? m[3] ?? m[4]); // used before it is set
+  }
+  let added = 0;
+  const out = text.replace(ARRAY_USE, (all, name, key, braced, bare) => {
+    const a = arrays.get(name ?? braced ?? bare);
+    if (!a || added > MAX_ARRAY_FILL) return all;
+    const words = name === undefined ? (a.items[0] ?? '') : /^\d+$/.test(key) && !a.keyed ? (a.items[Number(key)] ?? '') : a.all;
+    added += words.length;
+    return added > MAX_ARRAY_FILL ? all : words;
+  });
+  return added > MAX_ARRAY_FILL ? null : out;
+}
 function fillVars(text) {
-  let out = text;
+  let out = fillArrays(text);
+  if (out === null) return null; // the arrays expand past MAX_ARRAY_FILL: refused (ARRAY_FILL)
   for (let pass = 0; pass < 3 && out.includes('$'); pass++) {
     const { vars } = literalAssignments(out);
     if (vars.size === 0) break;
@@ -8673,6 +8716,7 @@ function fenceWriteOne(command, statements = false, cwd = null, filledOnce = fal
   if (!statements && !filledOnce && command.includes('$')) {
     if (redirectsUnsafe(command)) return FENCE;
     const filled = fillVars(command);
+    if (filled === null) return ARRAY_FILL;
     if (filled !== command && fenceWriteOne(filled, false, cwd, true, pathsRead)) return FENCE;
     if (unresolvedFenceWrite(filled)) return FENCE;
   }
