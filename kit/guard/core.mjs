@@ -11558,7 +11558,7 @@ function writtenBodies(command) {
       for (const f of w.files) { const e = note(f); if (w.texts) e.bodies.add(d.body); else e.unread = true; }
     }
   }
-  const statements = cutAt(outside, ';&\n');
+  const statements = cutAt(outside, ';&\n').filter((s) => s.trim()); // a run of ; or blank lines is no statement (#4834: 600 KB of them)
   for (const s of statements) {
     if (headers.has(s)) continue;
     const w = statementWrites(s, false);
