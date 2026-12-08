@@ -1769,7 +1769,9 @@ function substEnd(t, k, depth) {
   return t.length;
 }
 function dqSubstitutions(raw, value) {
-  if (!value.includes("'") || !/\$\(| \$ /.test(value) || !raw.includes('"')) return null;
+  return !value.includes("'") || !/\$\(| \$ /.test(value) || !raw.includes('"') ? null : wordSubstitutions(raw);
+}
+function wordSubstitutions(raw) {
   // one walk over the word's quote state (the part of a word that is a double-quoted string too, a--x="..", "a"'b'"c"): a single-quoted part
   // is skipped whole, a substitution outside it is collected, in a string or not
   const spans = [];
@@ -1784,6 +1786,38 @@ function dqSubstitutions(raw, value) {
   }
   return spans.length ? spans.join('\n') : null;
 }
+// #7196: word i of a segment is NAME="..." in a statement of assignments alone, no other word of the command text names NAME (the text is
+// message-stripped: --body "$M" is gone from it) and no set -a / allexport exports it, so nothing can run the string's text as code
+const ASSIGN_NAME = /^([A-Za-z_]\w*)=/;
+// (the one use it may have: "$NAME" or "${NAME}" as the quoted argument of a message command (MESSAGE_ARG), which only posts it)
+// R1 on PR 699: it must be used at least once so (a variable no message command reads keeps the old reading), the text holds no ${! or $! (a prefix
+// listing reaches a variable without its name), and the name is none a program runs as code when it is already exported (GIT_EDITOR, PAGER,
+// LESSOPEN, BASH_ENV ...: the guard cannot see the environment, so the names it knows are refused whole)
+const RUNS_AS_CODE = /^(?:GIT_|BASH|LESS|SHELL$|ENV$|PAGER|MANPAGER|EDITOR|VISUAL|BROWSER|PROMPT_|PS[0-4]$|IFS$|PATH$|HOME$|SSH_|LD_|DYLD_|PYTHON|NODE_|PERL|RUBY|ZDOTDIR$|XDG_|TERM|MAIL|CDPATH$|FCEDIT$|HISTFILE|TMOUT$|FUNCNEST$|COMP|PROMPT)/i;
+// A string printed by echo (kind 'expands') is text alone only where the output goes to the terminal: no redirect or pipe, no function (its output
+// can be captured and run), no process substitution anywhere in the command, and not inside a nested read, where it may be captured
+// (printf -v stores the string in a variable instead: PROMPT_COMMAND and the like run it)
+const printsToTerminal = (text) => !/[>|]|\(\s*\)|\bfunction\b|\bcoproc\b|<\(|printf[^;\n|&]{0,256}[ \t]-v/.test(text);
+// (uses of the name are read in the command as typed (cmd): the stripped text drops a "$M" argument when its output is piped on)
+const storedText = (raw, i, text, cmd) => {
+  const name = ASSIGN_NAME.exec(raw[i])?.[1];
+  // (each assignment reads the text once: a long command is read whole, as before, so the work stays linear)
+  if (name === undefined || RUNS_AS_CODE.test(name) || text.length > 16384 || /\$\{?!/.test(cmd) || !raw.every((x) => ASSIGN_NAME.test(x)) ||
+    /\bset[ \t]+-\w*a\b|allexport/.test(text)) return false;
+  // a command that could run its standard input, or a file, may be fed the text by a message command that prints it (#6276): read whole
+  if (COULD_RUN_STDIN.test(text.replace(raw[i], '').replace(/["'\\`]/g, ''))) return false;
+  const rest = cmd.replace(raw[i], '');
+  let used = false;
+  for (const m of rest.matchAll(new RegExp(String.raw`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`, 'g'))) {
+    used = true;
+    const open = rest[m.index - 1] === '$' ? m.index - 1 : rest[m.index - 1] === '{' && rest[m.index - 2] === '$' ? m.index - 2 : -1;
+    const end = m.index + name.length; // after the name: "}" then the quote for ${NAME}, the quote for $NAME
+    if (open < 1 || rest[open - 1] !== '"' || (rest[open + 1] === '{' ? rest.slice(end, end + 2) !== '}"' : rest[end] !== '"')) return false;
+    const head = rest.slice(0, open);
+    if (!MESSAGE_ARG.test(head.slice(head.lastIndexOf('\n') + 1))) return false;
+  }
+  return used;
+};
 const dotTargets = (text) => (!text.includes('`.') ? text : text.replace(SHELL_PARTS, (all, redirect, quoted, at, whole) =>
   (redirect && DOT_TARGET.test(quoted) && TARGET_END.test(whole.charAt(at + all.length)) ? redirect + quoted.replace('`', '') : all)));
 
@@ -1821,6 +1855,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   const shared = scriptText && names === GIT && scriptGitSegments;
   const parsed = shared || new Map();
   // The direct push scan always follows every quoted argument, independent of its neighbours.
+  let terminal; // printsToTerminal(text), read once per scan, not once per word
   const active = checkedSegments ? matches.filter((m) => !checkedSegments.has(m[0])) : matches;
   const segs = active.map((m) => {
     const cached = parsed.get(m[0]);
@@ -1917,6 +1952,11 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         let at = parts === null && kind === 'expands' && i > 0 && !(redefines ??= REDEFINES_PRINT.test(cmd)) ? runs.search(/\$\(| \$ /) : -1;
         if (at > 0 && /\S/.test(runs[at - 1])) at = Math.max(runs.lastIndexOf(' ', at - 1), runs.lastIndexOf('\t', at - 1)) + 1;
         if (at > 0) runs = `_ ${runs.slice(at)}`;
+        // #7196: the text around a substitution is no command line: a string that is only printed, or one stored by a statement of assignments
+        // alone to a variable the rest of the command never names (so its text is no message's argument that stripMessages left, no
+        // command, no export, no child's environment), is read for its substitutions alone (the same walk as #7187's, from the word as written)
+        // (not in a nested read: there the output of a print can be captured, and a variable can leave an eval)
+        if (!nested && (kind === 'expands' ? (terminal ??= printsToTerminal(text) && !REDEFINES_PRINT.test(cmd) && onlyPrints(String(cmd))) : kind === true && storedText(raw, i, text, String(cmd)))) runs = wordSubstitutions(raw[i]) ?? runs;
         const innerFed = piped[k] || fed || feeds(k);
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
         const missed = misses[innerFed ? 1 : 0];
