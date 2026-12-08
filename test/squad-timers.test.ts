@@ -235,7 +235,7 @@ for (const pipeline of [true, false]) test(`#6986: one daily line per parked car
   await sql`select cb.task_block('3', '1', 'orch@pc')`;
   await sql`select cb.ask(project => 'demo', body => 'Which release?', blocking => true, task_id => '4', actor => 'orch@pc')`;
   const lines = async (last: string | null, utc: string) =>
-    (await sql`select cb._parked_digest('demo', ${last}::date, ${utc}::timestamp) as lines`)[0].lines;
+    (await sql`select cb._parked_digest('demo', ${last}::text::date, ${utc}::text::timestamp) as lines`)[0].lines;
   assert.equal(await lines(null, '2026-12-08 07:59'), null);
   const morning = await lines(null, '2026-12-08 08:00');
   assert.equal(morning.split('\n').length, 7);
