@@ -320,7 +320,8 @@ const CODE_FINE = [
   "python3 - <<'EOF'\ns = '$g (a'\nprint(s, '.claude/settings.json')\nEOF",
   "python3 - <<'EOF'\nx = f('$g',\n  'a; b', 'opencode.json')\nEOF",
   "python3 - <<'EOF'\nprint($a,\n  $(b\n  )) # opencode.json\nEOF",
-  "node -e \"log($bin,\n '$(x;', 'opencode.json')\"",
+  // #7230: single-quoted, so the shell expands nothing; double-quoted, $(x; ...) is a real substitution the guard cannot read
+  "node -e 'log($bin,\n \"$(x;\", \"opencode.json\")'",
   // a statement that only reads or prints, though it says replace or dumps, in or after a fenced folder
   `cd ~/.claude && python3 -c "import json; d = json.load(open('settings.json')); print(json.dumps(d))"`,
   "python3 - <<'EOF'\ns = open('.claude/settings.json').read()\nprint(s.replace('a', 'b'))\nEOF",
