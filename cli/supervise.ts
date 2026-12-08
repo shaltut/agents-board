@@ -270,7 +270,7 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
       d.memory.unreadTold.delete(s.actor);
       const lead = leadOf(state), isLead = leads(s.role) || s.actor === lead, toTell = isLead ? undefined : lead;
       const refusalMenu = status.state === 'blocked' && status.detail === 'provider refusal menu';
-      if (s.refusal_menu_told && tail && (status.safeToClose || status.state === 'working' || status.state === 'refused')) {
+      if (s.refusal_menu_told && tail && ((status.safeToClose && a.atInputPrompt?.(tail)) || status.state === 'working' || status.state === 'refused')) {
         if (!d.dryRun) await call('supervise_log', { project: state.project, what: 'menu_cleared', session: s.actor }, d.sql);
         if (status.state === 'working') continue;
       }

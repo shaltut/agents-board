@@ -1533,7 +1533,7 @@ test('#7186: a done seat on the refusal menu is reported once to the lead and in
     return r.out;
   };
   assert.match(sessions(), /sv-B1@macbook[^\n]*stuck \(provider refusal menu\)/);
-  for (screen of ['', refusalNotice]) {
+  for (screen of ['', refusalNotice, 'Refreshing…']) {
     await tick(d);
     assert.match(sessions(), /sv-B1@macbook[^\n]*stuck \(provider refusal menu\)/);
   }

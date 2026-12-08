@@ -44,13 +44,18 @@ const REFUSAL_ERROR = /^[ \t]*■[ \t]*/;
 const REFUSAL_BODY = /This content can[’']t be shown|violat(?:e|ing) our usage polic|limited access to this content|apply for Daybreak/i;
 const isCodexRefusal = (paneTail: string) =>
   atBannerBlock(paneTail, (block) => REFUSAL_LINE.test(block) || (REFUSAL_ERROR.test(block) && REFUSAL_BODY.test(block)));
-// #7186: the modal replaces the prompt with numbered choices and its own keyboard footer.
+// #7186: the notice can stand alone while input is blocked, and stays in scrollback after Escape.
 function refusalMenu(tail: string): boolean {
-  const lines = tail.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-15);
-  if (!/^enter select\s*·\s*esc back$/i.test(lines.pop() ?? '')) return false;
-  const choices = lines.indexOf('You can choose a rewrite to start a new chat with your earlier context:');
-  return choices > 0 && lines.slice(0, choices).some((line) => /^ⓘ\s+This content can[’']t be shown\.?$/i.test(line))
-    && lines.slice(choices + 1).some((line) => /^›\s*\d+\.\s+\S/.test(line));
+  const lines = tail.split(/\r?\n/).filter((line) => line.trim()).slice(-15);
+  const title = lines.findLastIndex((line) => /^ⓘ\s+This content can[’']t be shown\.?\s*$/i.test(line));
+  if (title < 0) return false;
+  const body = lines.slice(title + 1);
+  if (!body.length || (body[0]!.trimStart().startsWith('We take extra caution when content could enable ') &&
+      body.every((line) => /^[ \t]+[^\s›❯>■•●]/.test(line)))) return true;
+  const below = body.map((line) => line.trim());
+  const choices = below.indexOf('You can choose a rewrite to start a new chat with your earlier context:');
+  return choices >= 0 && /^enter select\s*·\s*esc back$/i.test(below.at(-1) ?? '')
+    && below.slice(choices + 1).some((line) => /^›\s*\d+\.\s+\S/.test(line));
 }
 const RETRY_IN = /try again in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m)\b\s*,?\s*(?:and\s+)?)+)/i;
 const UNIT_SEC: Record<string, number> = { d: 86400, h: 3600, m: 60 };
@@ -147,6 +152,13 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
         return { state: 'refused', safeToClose: false, detail: 'provider refusal' };
       }
       return { state, safeToClose: state === 'idle' || state === 'done' };
+    },
+
+    atInputPrompt(tail) {
+      const lines = tail.trimEnd().split(/\r?\n/).filter((line) => line.trim());
+      const at = lines.findLastIndex((line) => /^›(?:\s|$)/.test(line));
+      return at >= 0 && !/^›\s*\d+\.\s/.test(lines[at]!) &&
+        lines.slice(at + 1).every((line) => /^\s*(?:[─━]+$|gpt-[\w.-]+\b)/i.test(line));
     },
 
     // `/exit` is a Codex slash command ("Exit Codex" in the binary). A busy turn queues it, so the supervisor checks

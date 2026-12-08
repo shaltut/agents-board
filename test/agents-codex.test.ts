@@ -142,7 +142,8 @@ test('#7186: an open refusal menu overrides done or idle until the normal prompt
       assert.equal(opened.state, 'blocked');
       assert.equal(opened.safeToClose, false);
     }
-    for (const normal of [dismissedMenu, rewriteMenu + '\n› New request', rewriteMenu.replace('ⓘ This content can’t be shown', 'Choose a model')]) {
+    const quoted = '› Explain this screen:\n' + refusalNotice.replace(/^/gm, '  ');
+    for (const normal of [dismissedMenu, quoted, refusalNotice + '\n• Done.', rewriteMenu + '\n› New request', rewriteMenu.replace('ⓘ This content can’t be shown', 'Choose a model')]) {
       assert.deepEqual(await status(normal), { state: agent_status, safeToClose: true });
     }
   }
