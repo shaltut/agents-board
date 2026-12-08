@@ -6396,8 +6396,10 @@ begin
     -- the body without its stage line: a byte-identical one is not sent again (a new P0 always is)
     select string_agg(x.v, E'\n' order by x.n) into txt from jsonb_array_elements_text(lines) with ordinality x(v, n) where x.n > 1;
     h := md5(coalesce(txt, ''));
-    if parked is not null or (jsonb_array_length(lines) > 1 and (h is distinct from last_hash or newp0 or untold is not null)) then
-      txt := concat_ws(E'\n', lines ->> 0, txt, parked);
+    txt := case when txt is not null and (h is distinct from last_hash or newp0 or untold is not null)
+                then (lines ->> 0) || E'\n' || txt end;
+    if parked is not null or txt is not null then
+      txt := concat_ws(E'\n', txt, parked);
       if parked is not null then parked_day := utc_now::date; end if;
       foreach l in array leads loop
         insert into cb.events (actor, project, kind, summary, data)
