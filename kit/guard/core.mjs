@@ -2415,6 +2415,38 @@ function renamedProgram(w, i, vars = new Set(), moves = false) {
   const renames = rest.some((b) => b !== '' && !/^(?:\.{1,2}|~)$/.test(b));
   return names.size > 1 || renames ? RENAMED : null;
 }
+// #7081: git, gh or az copied by a reader and a file write, not by a copier (cat /usr/bin/gh > g; tee g < /usr/bin/gh; dd if=/usr/bin/gh of=g)
+const COPY_READERS = new Set(['cat', 'head', 'tail', 'tee', 'dd', 'sed', 'base64', 'xxd']);
+// the line writes a file: a stdout redirect, &>, tee or dd's of= (not /dev/null, not stderr: 2> and >&)
+const COPY_WRITE = /(?:&>>?|(?<![&>])(?<!(?:^|[\s;&|(])[2-9])>>?(?![&(]))\s*(?!\/dev\/null(?![\w./-]))\S|\btee\b|\bof=/;
+const COPIED = 'a copy of git, gh or az made with a reader and a file write (cat or tee or dd, a redirect) runs it under another name past the rules that name the program: keep its name, or copy it into a folder (cp /usr/bin/gh /tmp/); the lead handles anything else';
+function copiedByReader(w, i, vars) {
+  if (!isCommandWord(w, i)) return null;
+  const name = cmdName(w[i]);
+  // what x names, as renamedProgram reads an operand; a word after an unquoted $ is run there ($(git ls-files)), not read
+  // shortcut: a glob names the program only with a slash in it (cat /usr/bin/g? > g), so cat * > all stays allowed; cd /usr/bin && cat g? > g is not caught
+  const names = (x, k) => {
+    if ((w.raw?.[k - 1] ?? w[k - 1]) === '$') return false;
+    const base = cmdName(w.raw?.[k] ?? x), bare = cmdName(x);
+    return RENAMABLE.test(base) || RENAMABLE.test(bare)
+      || (/[$\x60]/.test(x) && MENTIONS_RENAMABLE.test(x.replace(SUB_COMMAND, ' ')))
+      || [...vars].some((v) => new RegExp(`^\\$\\{?${v}\\}?$`).test(x))
+      || (/[/\\]/.test(x) && globNamesProgram(bare));
+  };
+  for (let k = i + 1; k < w.length; k++) {
+    let x = w[k];
+    if (RENAME_REDIR.test(x)) {
+      const input = /^\d*<(?!<)/.test(x);
+      const rest = x.replace(RENAME_REDIR, '');
+      if (RENAME_REDIR_BARE.test(x)) k++;
+      if (!input) continue;
+      x = rest || (w[k] ?? '');
+    } else if (x.startsWith('-') || name === 'tee') continue; // tee's operands are what it writes
+    else if (name === 'dd') { if (!x.startsWith('if=')) continue; x = x.slice(3); }
+    if (names(x, k)) return COPIED;
+  }
+  return null;
+}
 const GH = new Set(['gh']);
 const GH_OPT_ARG = /^(?:-R|--repo|--hostname)$/;
 const AZ = new Set(['az']);
@@ -9822,6 +9854,10 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     renamed = exp.closed ? scanCommands(exp.text, RENAMERS, rename, runnerArg) : RENAMED;
   }
   if (renamed) return renamed;
+  // #7081: the same program copied by a reader and a write
+  // (the line is tested for a write once, not by each reader: 20,000 cat commands read a 220 KB line 20,000 times)
+  const copied = COPY_WRITE.test(command) ? scanCommands(unbrace(command), COPY_READERS, (w, i) => copiedByReader(w, i, programVars), runnerArg) : null;
+  if (copied) return copied;
   if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
   return leadOnlyRules(command, role, shell);
 }
