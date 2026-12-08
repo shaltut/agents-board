@@ -9134,12 +9134,20 @@ function heredocBodiesBlanked(text) {
     }
     // a line with $(( may hold a shift that reads like a header, and a pipe may hand the body on to a shell (cat <<EOF | bash):
     // nothing on such a line is blanked, unless every pipe leads to a reader too (| tee f), which can only refuse more
-    const blank = SUB_HEREDOC_READER.test(lines[k]) && !lines[k].includes('$((')
-      && [...lines[k].matchAll(/(?<!\|)\|(?!\|)&?/g)].every((m) => {
-        SUB_READER_AT.lastIndex = m.index + m[0].length;
-        return SUB_READER_AT.test(lines[k]);
-      });
-    for (const m of lines[k].matchAll(SUB_HEREDOC_HEADER)) pending.push({ id: m[2] ?? m[3], from: k + 1, blank });
+    const line = lines[k];
+    const piped = !line.includes('$((') && [...line.matchAll(/(?<!\|)\|(?!\|)&?/g)].every((m) => {
+      SUB_READER_AT.lastIndex = m.index + m[0].length;
+      return SUB_READER_AT.test(line);
+    });
+    // the body is the header's own command's: a reader where that command starts (cd x && python3 - <<EOF), not the line's
+    // first one (python3 x && bash <<EOF). One pass: the separators are walked alongside the headers
+    const seps = [...line.matchAll(/&&|\|\||[;&|({]/g)];
+    let s = 0, start = 0;
+    for (const m of line.matchAll(SUB_HEREDOC_HEADER)) {
+      for (; s < seps.length && seps[s].index < m.index; s++) start = seps[s].index + seps[s][0].length;
+      SUB_READER_AT.lastIndex = start;
+      pending.push({ id: m[2] ?? m[3], from: k + 1, blank: piped && SUB_READER_AT.test(line) });
+    }
   }
   return changed ? lines.join('\n') : text;
 }
