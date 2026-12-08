@@ -2724,7 +2724,7 @@ function valueRuns(setting, value, role, text) {
 // "GIT_EDITOR"=) and the whole assignment may be quoted ('GIT_EDITOR=...'). Linear: each regex is anchored at a name, the values are
 // de-duplicated, and more than MAX_RUN_VALUES of them are refused.
 const RUNS_NAMES = 'GIT_EXTERNAL_DIFF|GIT_SSH_COMMAND|GIT_SSH|GIT_EXEC_PATH|GIT_ASKPASS|SSH_ASKPASS|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PROXY_COMMAND|EDITOR|VISUAL|GIT_PAGER|PAGER';
-const RUN_VALUE = String.raw`("(?:\\.|[^"\\])*"|'[^']*'|(?:\\.|[^\s;&|)\\])*)`;
+const RUN_VALUE = String.raw`((?:${QUOTED}|\\.|[^\s;&|)"'\\])*)`;
 const RUN_ANY = new RegExp(String.raw`(?<![\w.$-])["']?(${RUNS_NAMES})["']?\+?=` + RUN_VALUE, 'gi');
 // a whole assignment in quotes ('GIT_EDITOR=...'): found at its name (one anchored match each), the value read to the next quote of
 // the same kind within MAX_QUOTED_VALUE characters, so no opener scans to the end of the text (PR 373 round two: quadratic)
