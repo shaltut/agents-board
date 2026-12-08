@@ -6808,7 +6808,8 @@ function awkPipePayload(program, out) {
     const c = program[i];
     if (/\s/.test(c)) continue;
     if (c === '"' || c === '/') {
-      if (c === '/' && prev && !['~', '(', ',', '!', '&&', '||'].includes(prev)) return false;
+      // (#7407: after a }, a ; or a { a slash starts a pattern: an awk expression cannot end there, so it is no division)
+      if (c === '/' && prev && !['~', '(', ',', '!', '&&', '||', '}', ';', '{'].includes(prev)) return false;
       const literal = c === '"' ? AWK_STRING : AWK_PATTERN;
       literal.lastIndex = i;
       if (!literal.test(program)) return false;
@@ -6847,6 +6848,35 @@ function awkPipePayload(program, out) {
 // alternation of disjoint parts, so the regex does not backtrack
 const SED_PATTERN = String.raw`/(?:[^/\\\n]|\\[^\n])*/[IM]*`;
 const SED_PRINT = new RegExp(String.raw`^[ \t]*(?:\d+(?:~\d+)?|\$|${SED_PATTERN})(?:[ \t]*,[ \t]*(?:\d+|\$|${SED_PATTERN}|[+~]\d+))?[ \t]*(?:![ \t]*)?[p=d][ \t]*$`);
+// #7407: a list of plain commands separated by ; or a newline (s/a/b/; s/c/d/): each an optional address, then p, d, = , a y///, or an s with the flags 0-9 g p i I m M
+// only (no e, no w). Nothing in it runs a command, reads or writes a file: what is not exactly that (an e command, a w or e flag, r, a block, a label, a comment, a
+// line that goes on) is no list. One pass: a pattern is scanned once, to its closing delimiter
+const SED_LIST_ADDR = new RegExp(String.raw`[ \t]*(?:(?:\d+(?:~\d+)?|\$|${SED_PATTERN})(?:[ \t]*,[ \t]*(?:\d+|\$|${SED_PATTERN}|[+~]\d+))?)?[ \t]*(?:![ \t]*)?`, 'y');
+const SED_LIST_FLAGS = /[0-9gpIiMm]*/y;
+function sedPlainList(script) {
+  let i = 0, n = 0;
+  const end = script.length, atEnd = () => i >= end || /[ \t;\n]/.test(script[i]);
+  for (;;) {
+    while (i < end && /[ \t;\n]/.test(script[i])) i++;
+    if (i >= end) return n > 0;
+    SED_LIST_ADDR.lastIndex = i;
+    if (!SED_LIST_ADDR.test(script)) return false;
+    i = SED_LIST_ADDR.lastIndex;
+    const c = script[i++];
+    if (c === 's' || c === 'y') {
+      const d = script[i++];
+      if (d === undefined || /[\\\s\w;]/.test(d)) return false;
+      for (let k = 0; k < 2; k++) { // the pattern and the replacement, each to its closing delimiter (a backslash takes the next character); no newline in either
+        while (i < end && script[i] !== d) { if (script[i] === '\\') i++; if (script[i] === '\n') return false; i++; }
+        if (i >= end) return false;
+        i++;
+      }
+      if (c === 's') { SED_LIST_FLAGS.lastIndex = i; SED_LIST_FLAGS.test(script); i = SED_LIST_FLAGS.lastIndex; }
+    } else if (!/[pd=]/.test(c ?? '')) return false;
+    if (!atEnd()) return false;
+    n++;
+  }
+}
 // GNU sed executes the pattern space for a bare e or an e substitution flag. Input may supply any part of it.
 function sedPayload(script, out, literal = false) { // literal: the program is one single-quoted word, so a $ or backtick in it is text
   if (!script.includes('e')) return true;
@@ -6857,7 +6887,17 @@ function sedPayload(script, out, literal = false) { // literal: the program is o
   // Only skip a whole ordinary substitution or addressed print. An unplaced e stays unread.
   return /^(?:\d+(?:,\d+)?|\$)?s([^\\\s\w])(?:(?!\1)[^\\\n]|\\[^\n])*\1(?:(?!\1)[^\\\n]|\\[^\n])*\1[0-9gpIiMm]*$/.test(script)
     || /^\/(?:[^/\\\n]|\\[^\n])*\/[pd]$/.test(script)
-    || ((literal || !/[$\x60]/.test(script)) && SED_PRINT.test(script)); // #7297 (a $ or backtick the shell may fill in is a script nobody has read)
+    || ((literal || !/[$\x60]/.test(script)) && (SED_PRINT.test(script) || sedPlainList(script))); // #7297, #7407 (a $ or backtick the shell may fill in is a script nobody has read)
+}
+// a sed program word whose text the shell does not change: one single-quoted string, or one double-quoted string whose every $ is escaped (\$) or stands where
+// no expansion can start (right before a / or at the end: the guard reads a backtick or a $( ) as a $ and a blank, so a $ before a blank is no safe sign) and holds no unescaped backtick (#7407)
+const SED_PROGRAM_OPT = String.raw`(?:-[a-zA-Z]*e|--expression=)?`;
+const SED_SINGLE = new RegExp(String.raw`^${SED_PROGRAM_OPT}'[^']*'$`);
+const SED_DOUBLE = new RegExp(String.raw`^${SED_PROGRAM_OPT}"((?:[^"\\]|\\[\s\S])*)"$`);
+function sedWordIsLiteral(word) {
+  if (SED_SINGLE.test(word)) return true;
+  const m = SED_DOUBLE.exec(word);
+  return m !== null && !/\x60|\$(?!\/|$)/.test(m[1].replace(/\\[\s\S]/g, ''));
 }
 function filterPayloads(command) {
   if (!/(?:awk|sed)/i.test(command.replace(/["'\\\x60^]/g, ''))) return [];
@@ -6877,7 +6917,7 @@ function filterPayloads(command) {
     for (const [program, at] of programs) {
       if (sed && /^\$[dp]$/.test(program) && /^(?:-[a-zA-Z]*e|--expression=)?'\$[dp]'$/.test(raw[i + 1 + at])) continue;
       if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
-      if (sed) { if (!sedPayload(program, out, /^(?:-[a-zA-Z]*e|--expression=)?'[^']*'$/.test(raw?.[i + 1 + at] ?? ''))) return FILTER_UNREAD; continue; }
+      if (sed) { if (!sedPayload(program, out, sedWordIsLiteral(raw?.[i + 1 + at] ?? ''))) return FILTER_UNREAD; continue; }
       if (!awkPipePayload(program, out)) return FILTER_UNREAD;
       for (const m of program.matchAll(/\bsystem\b/g)) {
         AWK_LITERAL.lastIndex = m.index + m[0].length;
