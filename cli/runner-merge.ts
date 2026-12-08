@@ -11,6 +11,38 @@ export type Merged = { branch: string; base: string; heads: { pr: number; sha: s
 const FULL = /^[0-9a-f]{40}$/;
 const prList = (prs: number[]) => prs.map((n, i) => `${i ? '#' : 'PR #'}${n}`).join(', ');
 
+// #7420: a fetch from origin that fails is tried again after each wait (3 tries in all): a short network failure on a runner's
+// machine ended every job it held as an error. A test shortens the waits; a stop ends a wait at once
+export const FETCH_WAITS_MS: readonly number[] = [5_000, 20_000];
+export type Retry = { waits?: readonly number[]; log: (line: string) => void };
+const pause = (ms: number, stop: AbortSignal) => new Promise<void>((done) => {
+  if (stop.aborted) return done();
+  const t = setTimeout(() => { stop.removeEventListener('abort', end); done(); }, ms);
+  const end = () => { clearTimeout(t); done(); };
+  stop.addEventListener('abort', end, { once: true });
+});
+/** The fetch, again after each wait while it fails. missing: asked after a failure, true when origin answered that it has no such
+ *  ref (then no more tries). What the last try gave; missing set when origin said so. */
+export async function fetchOrigin(git: Git, args: string[], stop: AbortSignal, log: (line: string) => void, waits: readonly number[] = FETCH_WAITS_MS,
+  missing?: () => Promise<boolean>): Promise<GitRan & { missing?: true }> {
+  for (let i = 0; ; i++) {
+    const r = await git(args);
+    if (r.code === 0 || stop.aborted) return r;
+    if (missing && (await missing())) return { ...r, missing: true };
+    if (i >= waits.length || stop.aborted) return r;
+    const ms = waits[i]!;
+    log(`runner: fetch failed, trying again in ${ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`}\n`);
+    await pause(ms, stop);
+    if (stop.aborted) return r;
+  }
+}
+/** #7420: whether origin has a pull request's head: true when it answered and named none (ls-remote --exit-code: 2), false when
+ *  it named one, null when it did not answer */
+export async function pullMissing(git: Git, n: number): Promise<boolean | null> {
+  const r = await git(['ls-remote', '--exit-code', 'origin', `refs/pull/${n}/head`], true);
+  return r.code === 2 ? true : r.code === 0 ? false : null;
+}
+
 /** The first pair of PRs (in train order) that change one same file, and the first such file by name; null when they are
  *  file-disjoint. The board's cb._train_check applies the same rule at queue time to the files gh listed. */
 export function trainOverlap(files: [number, string[]][]): { a: number; b: number; file: string } | null {
@@ -35,7 +67,7 @@ export function gitTooOld(out: string): string | null {
 /** Each PR's head (GitHub's refs/pull/<n>/head) is fetched and must be on a branch of origin (a fork's head is on none); two or more
  *  must change different files (git's own lists, from main's tip); then they are merged onto that tip in order.
  *  { error }: the words the job ends with. null: stopped. */
-export async function mergeOnMain(git: Git, prs: number[], stop: AbortSignal): Promise<Merged | { error: string } | null> {
+export async function mergeOnMain(git: Git, prs: number[], stop: AbortSignal, retry: Retry = { log: () => {} }): Promise<Merged | { error: string; unreachable?: true } | null> {
   const train = prs.length > 1;
   const v = await git(['version'], true);
   if (stop.aborted) return null;
@@ -63,10 +95,14 @@ export async function mergeOnMain(git: Git, prs: number[], stop: AbortSignal): P
   };
   try {
     for (const n of prs) {
-      const f = await git(['fetch', '--no-tags', 'origin', `+refs/pull/${n}/head:refs/cb-train/${n}`]);
+      let answered: boolean | null = null;
+      const f = await fetchOrigin(git, ['fetch', '--no-tags', 'origin', `+refs/pull/${n}/head:refs/cb-train/${n}`], stop, retry.log, retry.waits,
+        async () => (answered = await pullMissing(git, n)) === true);
       fetched = true;
       if (stop.aborted) return null;
-      if (f.code !== 0) return { error: `error: PR #${n} has no head on origin (no such pull request, or origin could not be reached): check the number` };
+      // #7420: "no such pull request" only when origin answered so; an origin that did not answer is the network's, not the number's
+      if (f.missing) return { error: `error: PR #${n} has no head on origin (no such pull request): check the number` };
+      if (f.code !== 0) return answered === null ? { error: `error: PR #${n}: origin could not be reached`, unreachable: true } : { error: `error: PR #${n}: its head could not be fetched from origin` };
       const h = await git(['rev-parse', '--verify', '--quiet', `refs/cb-train/${n}^{commit}`], true);
       if (stop.aborted) return null;
       if (h.code !== 0 || !FULL.test(h.out.trim())) return { error: `error: PR #${n} has no head on origin: check the number` };
