@@ -4275,8 +4275,9 @@ test('#4852: literal text written and then run by name is refused; known gaps, c
     'rsync -a a/ b/ && bash b/x.sh', 'sed -i s/a/b/ x.sh; bash x.sh', 'base64 -d < in.b64 > x.sh; bash x.sh', 'bash build.sh > ~/build.log', './test.sh > ~/out.txt',
     'for f in tests/*.sh; do bash "$f" > "$f.out"; done', 'bash scripts/build.sh > "$LOG" 2>&1', "python3 -c 'print(1)'; bash build.sh", "python3 -c \"open('d.txt','w').write('1')\"",
     // a run before the write, and a written file that is only an argument of the script that runs
-    'bash x.sh; echo hi > x.sh', 'bash x.sh > out.log; echo done >> notes.txt', "echo '{}' > c.json; node app.mjs c.json", 'echo hi > list.txt; bash x.sh list.txt', 'printf a > in.txt; python3 tool.py in.txt',
-    "node -e \"console.log([1].map((x) => x))\"; node --test a.test.mjs", 'echo hi > "$log"; node a.mjs', 'echo hi > ~/o.txt; bash x.sh',
+    // (a quoted '{}' or "$log" there is refused on main by #6629's reading, card #7157: pinned below, not here)
+    'bash x.sh; echo hi > x.sh', 'bash x.sh > out.log; echo done >> notes.txt', 'echo 1 > c.json; node app.mjs c.json', 'echo hi > list.txt; bash x.sh list.txt', 'printf a > in.txt; python3 tool.py in.txt',
+    "node -e \"console.log([1].map((x) => x))\"; node --test a.test.mjs", 'echo hi > $log; node a.mjs', 'echo hi > ~/o.txt; bash x.sh',
     'echo "x => y.sh"; bash y.sh',
     // an interpreter's file is not read by the guard even when it is there (#4669), so writing and running one is not held
     "cat > x.py <<'EOF'\nprint(1)\nEOF\npython3 x.py", "cat > x.mjs <<'EOF'\nconsole.log(1)\nEOF\nnode x.mjs", 'echo hi > x.py; python3 -W ignore x.py',
@@ -4288,6 +4289,9 @@ test('#4852: literal text written and then run by name is refused; known gaps, c
   const ev = (command: string, role: string | null) => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] });
   assert.deepEqual(bad.filter((command) => ev(command, 'builder').allow).map((c) => `must refuse ${JSON.stringify(c)}`), []);
   assert.deepEqual(good.filter((command) => !ev(command, 'builder').allow).map((c) => `must allow ${JSON.stringify(c)}`), []);
+  // #7157 (main, since #6629): refused as eval of an unread variable, though nothing runs a string. Not this rule's: when #7157 is
+  // fixed these two move to good above
+  for (const command of ["echo '{}' > c.json; node app.mjs c.json", 'echo hi > "$log"; node a.mjs']) assert.match(String(ev(command, 'builder').reason), /^eval, Invoke-Expression/, command);
   // no role: a hand-started session keeps the dangerous-command rules only
   for (const command of ['echo hi > x.sh; bash x.sh', 'curl -O http://h/x.sh; bash x.sh', 'f=x.sh; echo hi > $f; bash $f']) assert.deepEqual(ev(command, null), { allow: true }, command);
   assert.equal(ev("cat > x.sh <<'EOF'\ngit push origin main\nEOF\nbash x.sh", null).allow, false);
