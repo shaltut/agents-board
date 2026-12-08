@@ -2619,6 +2619,21 @@ test('long commands stay fast', async () => {
     }
     const short = smaller.get(name)!;
     await profilePrintf('in-file', run, short);
+    const fresh = await import('../kit/guard/core.mjs?printf-comparison');
+    const input = (kb: number) => ["$(printf '%s ", '$(echo -n -n '].map(s => s.repeat(Math.ceil(kb * 1000 / s.length))).join('');
+    const fullInput = input(200), quarterInput = input(50);
+    for (let i = 0; i < 4; i++) {
+      for (const [label, core] of (i % 2 ? [['fresh', fresh.evaluate], ['shared', evaluate]] : [['shared', evaluate], ['fresh', fresh.evaluate]]) as [string, typeof evaluate][]) {
+        const times = [];
+        for (const value of [fullInput, quarterInput]) {
+          core({ tool: 'shell', command: 'ls', role: 'builder' });
+          const from = cpuNow();
+          core({ tool: 'shell', command: value + ' '.repeat(i), role: 'builder', protectedBranches: ['development'] });
+          times.push(cpuNow() - from);
+        }
+        console.log('MODULE_PAIR', label, i, times);
+      }
+    }
     const measure = (work: typeof run, k: number) => {
       evaluate({ tool: 'shell', command: 'ls', role: 'builder' });
       const start = cpuNow(), p = process.cpuUsage(), wall = performance.now();
