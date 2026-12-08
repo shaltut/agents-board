@@ -28,13 +28,15 @@ export function mentionAt(text: string, caret: number, members: readonly string[
   const query = text.slice(start + 1, caret)
   if (/\s/u.test(query) && !members.some(name => name.toLowerCase().startsWith(query.toLowerCase()))) return null
   const full = memberAt(text.slice(start + 1), members)
-  const rest = /^[^\s,;!?()[\]]*/u.exec(text.slice(caret))![0]
+  const rest = /^[^\s,;!?()[\]]*/u.exec(text.slice(caret))![0].replace(/[.:]+$/u, '')
   return { start, end: full ? Math.max(caret, start + 1 + full.length) : caret + rest.length, query }
 }
 
 export function completeMention(text: string, token: { start: number; end: number }, member: string) {
-  const insert = '@' + member + ' '
-  return { text: text.slice(0, token.start) + insert + text.slice(token.end).replace(/^ /, ''), caret: token.start + insert.length }
+  const tail = text.slice(token.end)
+  const name = text.slice(0, token.start) + '@' + member
+  if (tail && ends.test(tail)) return { text: name + tail, caret: name.length + (tail.startsWith(' ') ? 1 : 0) }
+  return { text: name + ' ' + tail, caret: name.length + 1 }
 }
 
 /** Pages arrive newest first, each oldest to newest inside: the thread is them reversed and joined. */
