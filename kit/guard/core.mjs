@@ -8380,7 +8380,7 @@ function xargsFenceWrite(text, printed) {
 const FILLED_NAME = /(?:>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?\$\{?([A-Za-z_]\w*)/g;
 // names a command gives a value it reads at run time: a loop word, read and mapfile's names, printf -v, and an assignment
 // whose value starts with $, a backtick or a quote (a literal one was filled in already)
-const BOUND_VAR = /(?:^|[\s;&|(])(?:(?:for|select)[ \t]+([A-Za-z_]\w*)|printf[ \t]+-v[ \t]*([A-Za-z_]\w*)|([A-Za-z_]\w*)\+?=(?=[$`"']|\([^()]*[$`\\(]))/g; // (#7288: an array that is not literal too)
+const BOUND_VAR = /(?:^|[\s;&|(])(?:(?:for|select)[ \t]+([A-Za-z_]\w*)|printf[ \t]+-v[ \t]*([A-Za-z_]\w*)|([A-Za-z_]\w*)=(?=[$`"']))/g;
 const READ_SEG = /(?:^|[\s;&|(])(?:read|mapfile|readarray)(?=[ \t])([^;&|\n]*)/g;
 const TARGET_VAR = /\$\{?([A-Za-z_]\w*)/g;
 const FILL_VAR = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
@@ -8450,28 +8450,34 @@ function literalAssignments(text) {
   }
   return { vars, unsafe, refs };
 }
-// #7288: an array the command sets to literal words (a=(x y), a+=(z), declare -a, local -a, [k]=v items) is its words where
-// it is expanded: ${a[@]}, ${a[*]} and a key that is no plain index as all of them, ${a[i]} as the i-th, $a as the first.
-// A value with $, a backtick, a backslash or a paren is not literal: that array is set at run time (BOUND_VAR). One map of
-// the last literal (+= appends), one replace
+// #7288: an array the command sets once, to literal words, before any use of it (a=(x y), declare -a, local -a, [k]=v items),
+// is its words where it is expanded: ${a[@]}, ${a[*]} and a key that is no plain index as all of them, ${a[i]} as the i-th,
+// $a as the first. Any other array (set twice or appended to, a value with $, a backtick, a backslash or a paren, set by
+// read, mapfile or a loop, or used before it is set) is left as it was (the lead's ruling on R3's review): a known limit.
+// Three linear passes: the assignments, the first use of each name, one replace
 const ARRAY_SET = /(?:^|[\s;&|(])(?:(?:declare|local|typeset|readonly|export)[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)(\+?)=\(([^()]*)\)/g;
+const ARRAY_ASSIGN = /(?:^|[\s;&|(])(?:(?:declare|local|typeset|readonly|export)[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)(?:\[[^\]\s]*\])?\+?=/g;
 const ARRAY_WORD = /(?:'[^']*'|"[^"$`\\]*"|[^\s'"$`\\])+/g;
 const ARRAY_USE = /\$\{([A-Za-z_]\w*)\[([^\]{}]*)\]\}|\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)(?![\w[])/g;
 function fillArrays(text) {
   if (!text.includes('=(')) return text;
-  const arrays = new Map();
+  const sets = new Map();
+  for (const m of text.matchAll(ARRAY_ASSIGN)) sets.set(m[1], (sets.get(m[1]) ?? 0) + 1);
+  const bound = boundVars(text), arrays = new Map();
   for (const m of text.matchAll(ARRAY_SET)) {
-    const [, name, add, body] = m;
-    const words = /[$`\\]/.test(body) || body.replace(ARRAY_WORD, '').trim() ? null : (body.match(ARRAY_WORD) ?? []);
-    if (!words) { arrays.delete(name); continue; }
+    const [whole, name, add, body] = m;
+    if (add || sets.get(name) !== 1 || bound.has(name)) continue;
+    if (/[$`\\]/.test(body) || body.replace(ARRAY_WORD, '').trim()) continue;
+    const words = body.match(ARRAY_WORD) ?? [];
     const keyed = words.some((w) => /^\[[^\]]*\]=/.test(w));
     const items = words.map((w) => w.replace(/^\[[^\]]*\]=/, '').replace(/'([^']*)'|"([^"]*)"/g, '$1$2'));
-    const was = add && arrays.get(name);
-    if (!was) { arrays.set(name, { items, keyed }); continue; }
-    for (const item of items) was.items.push(item); // in place: a copy per += is quadratic (R3)
-    was.keyed ||= keyed;
+    arrays.set(name, { items, keyed, set: m.index + whole.length });
   }
   if (arrays.size === 0) return text;
+  for (const m of text.matchAll(ARRAY_USE)) {
+    const a = arrays.get(m[1] ?? m[3] ?? m[4]);
+    if (a && m.index < a.set) arrays.delete(m[1] ?? m[3] ?? m[4]); // used before it is set
+  }
   return text.replace(ARRAY_USE, (all, name, key, braced, bare) => {
     const a = arrays.get(name ?? braced ?? bare);
     if (!a) return all;
