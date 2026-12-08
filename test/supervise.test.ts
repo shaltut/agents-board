@@ -1,5 +1,5 @@
 import { test, after, afterEach } from 'node:test';
-import { dismissedMenu, rewriteMenu } from './fixtures/codex-rewrite-menu.ts';
+import { dismissedMenu, refusalNotice, rewriteMenu } from './fixtures/codex-rewrite-menu.ts';
 import { runCb } from './cb-run.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -1533,9 +1533,10 @@ test('#7186: a done seat on the refusal menu is reported once to the lead and in
     return r.out;
   };
   assert.match(sessions(), /sv-B1@macbook[^\n]*stuck \(provider refusal menu\)/);
-  screen = '';
-  await tick(d);
-  assert.match(sessions(), /sv-B1@macbook[^\n]*stuck \(provider refusal menu\)/);
+  for (screen of ['', refusalNotice]) {
+    await tick(d);
+    assert.match(sessions(), /sv-B1@macbook[^\n]*stuck \(provider refusal menu\)/);
+  }
   screen = dismissedMenu;
   await tick(d);
   assert.doesNotMatch(sessions(), /sv-B1@macbook[^\n]*stuck/);
