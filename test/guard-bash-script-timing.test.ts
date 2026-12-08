@@ -29,7 +29,7 @@ test('#7267: the shim judges a 13 KB Bash report script in under one second of C
       '}',
       `report_${i} "${i}" >> "daily-report.log" 2>&1`,
     ].join('\n').replace(/\b(number|today|label|item)\b/g, (name) => name + i));
-    const script = '#!/bin/bash\n' + functions.join('\n') + '\n';
+    const script = ('#!/bin/bash\n' + functions.join('\n') + '\n').replaceAll('\n', '\r\n');
     assert.ok(script.length >= 12_500 && script.length <= 14_000, `fixture size: ${script.length}`);
     writeFileSync(join(dir, 'report.sh'), script);
     const input = JSON.stringify({ cwd: dir, tool_name: 'Bash', tool_input: { command: 'setsid nohup bash report.sh 8068 > report.log 2>&1 < /dev/null &' } });
