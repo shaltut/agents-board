@@ -115,13 +115,13 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
   const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_MACHINE: 'testbox', HERDR_PANE_ID: pane, CB_AGENT: '',
                 CLAUDE_CODE_MESSAGING_SOCKET: path, CLAUDE_CODE_MESSAGING_TOKEN: 'tok' };
   let relay = spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env });
-  const other = await stranger('cb-relay/0000000'); // #3772: another run's relay, on its own database
+  const other = await stranger('cb-relay/59ac4fe'); // #3772, #7329: another run's relay, on its own database, named like a real one (a version of its own)
   after(() => other.end());
   try {
     await waitFor(() => fs.existsSync(seatFiles(pane).bridge)); // relay is listening
     // every session runs one: it names its connections, and holds no more than its LISTEN and one for queries
-    // on the worker API: none on any database of this server (the stand-in for another run's relay aside)
-    const names = (await sql`select application_name as n from pg_stat_activity where (${API} or datname = current_database()) and application_name like 'cb-relay%' and application_name <> 'cb-relay/0000000' and pid <> pg_backend_pid()`).map((r: any) => r.n);
+    // on the worker API: none on this test's database (#7329: not on every database of the server: another run's relay is on its own)
+    const names = (await sql`select application_name as n from pg_stat_activity where datname = current_database() and application_name like 'cb-relay%' and pid <> pg_backend_pid()`).map((r: any) => r.n);
     if (API) assert.deepEqual(names, [], 'on the worker API a relay opens no database connection');
     else assert.ok(names.length >= 1 && names.length <= 2, `cb-relay connections: ${names.length}`);
     // named with its code's version: a rollout is checked with one query (2026-11-18: a monitor guessed wrong)
