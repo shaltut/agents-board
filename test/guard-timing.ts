@@ -2,7 +2,6 @@
 // machine's own pace, the load beside a slow run, and growth against the same case at a quarter of the size.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { evaluate } from '../kit/guard/core.mjs';
 
@@ -172,19 +171,20 @@ export function withinBudgetOrGrowth(name: string, run: (again: number) => unkno
 }
 
 // Seat hooks load the guard per command. Keep unrelated rows' JIT history out of this row's CPU measurements.
-export function timeFreshGuard(name: string, full: string, quarter: string, branch: string, base: number) {
-  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
-    input: JSON.stringify({ name, full, quarter, branch, base }), encoding: 'utf8',
+export function runTimingRow(row: TimingRow) {
+  const child = spawnSync(process.execPath, [fileURLToPath(new URL('./guard-timing-worker.ts', import.meta.url))], {
+    input: JSON.stringify(row), encoding: 'utf8',
   });
   if (child.error) throw child.error;
   if (child.stdout) process.stdout.write(child.stdout);
-  assert.equal(child.status, 0, child.stderr || `${name} timing child exited with ${child.signal ?? child.status}`);
+  assert.equal(child.status, 0, child.stderr || `${row.name} timing child exited with ${child.signal ?? child.status}`);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { name, full, quarter, branch, base } = JSON.parse(readFileSync(0, 'utf8'));
-  const run = (command: string) => sized((again: number) => evaluate({
-    tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: [branch],
-  }), command);
-  withinBudgetOrGrowth(name, run(full), run(quarter), base);
+export type TimingRow = { name: string; base: number } & (
+  { kind: 'long' } |
+  { kind: 'shell'; full: string | string[]; quarter: string | string[]; branch?: string }
+);
+
+export function timeFreshGuard(name: string, full: string | string[], quarter: string | string[], branch: string | undefined, base: number) {
+  runTimingRow({ kind: 'shell', name, full, quarter, branch, base });
 }

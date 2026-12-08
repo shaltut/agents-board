@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
-import { slowGrowth, sized, withinBudgetOrGrowth } from './guard-timing.ts';
+import { slowGrowth, timeFreshGuard } from './guard-timing.ts';
 
 // #5132 (PR 308 final check): words after a bash -c string, a seat variable name split by empty quotes, and an empty
 // substitution inside a command word. Only judged with evaluate(), never run.
@@ -348,7 +348,6 @@ test('#5132: long runs of positional words, quotes and substitutions are judged 
     'export ' + 'C""'.repeat(n(50000)) + 'B_ROLE=1', 'export CB_' + '""'.repeat(n(100000)) + 'ROLE=1', 'r' + '`true`'.repeat(n(30000)) + 'm -rf x',
     'echo ' + 'C$(true)'.repeat(n(30000)), 'a=$1; '.repeat(n(30000)),
   ]; };
-  const runOf = (list: string[]) => sized((again: number) => { for (const c of list) ask(c + ' '.repeat(again)); }, list.join(''));
-  withinBudgetOrGrowth('#5132 positional words', runOf(build(1)), runOf(build(0.25)), 4000);
+  timeFreshGuard('#5132 positional words', build(1), build(0.25), 'main', 4000);
 });
 
