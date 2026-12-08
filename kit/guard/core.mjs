@@ -8728,7 +8728,7 @@ const CB_ALIASED = /(?:^|[\s=:'"\\/])cb(?:\.(?:exe|cmd|ps1|ts|mjs|js))?(?=$|[\s'
 const BRACE_RAW = new RegExp(String.raw`${QUOTED}|\{((?:[^\s{}"'\\]|\\.)*)\}`, 'y');
 function braceBuildsTrust(command) {
   if (!command.includes('{') || !/squad/i.test(command) || !/trust/i.test(command)) return false;
-  let hit = false;
+  let hit = false, cbIn = false;
   replaceQuoted(command, (m, inner) => {
     if (inner === undefined || !inner.includes(',')) return m;
     const seen = new Set();
@@ -8736,18 +8736,23 @@ function braceBuildsTrust(command) {
       const plain = alt.replace(/\\(.)/g, '$1'), words = plain.toLowerCase().split(/\s+/).filter(Boolean);
       if (/\s/.test(plain) && words.some((x) => x === 'squad' || x === 'trust')) hit = true;
       for (const x of words) seen.add(x);
+      // R1: {cb,squad} trust expands to cb squad trust: an alternative that is cb (a path or an extension too) is the cb word
+      if (words.some((x) => CB_ALIASED.test(` ${x}`))) cbIn = true;
     }
     if (seen.has('squad') && seen.has('trust')) hit = true;
     return m;
   }, BRACE_RAW);
-  return hit;
+  // the caller's early return holds that both names stand in the text; a cb alternative puts the pair after cb
+  return cbIn || (hit && CB_ALIASED.test(command));
 }
 // main's #6681 pin: the lead may run echo merge-green x --go | xargs cb. An echo or printf with plain literal words (no $, backtick, glob, brace,
 // paren or backslash) piped into xargs (plain flags only) and cb is read as cb with those words after it: refused only when the feed and cb's own
 // words hold both names. Any other feed, or xargs flag with a value, stays fail closed
 const FEED_CB = /((?:^|[;&|\n(])[ \t]*(?:echo|printf)[ \t]+[^|;&\n$\x60*?[{()\\]*\|[ \t]*)xargs(?:[ \t]+-[A-Za-z]+)*[ \t]+(cb(?:\.\w+)?(?![\w.-])[^|;&\n]*)/g;
 function squadTrustRun(command) {
-  if (CB_ALIASED.test(String(command ?? '')) && braceBuildsTrust(String(command ?? ''))) return SQUAD_TRUST;
+  if (braceBuildsTrust(String(command ?? ''))) return SQUAD_TRUST;
+  // lead, PR 682 (option b): the xargs, parallel and shortcut readings need a reason: the text names squad or trust, or the shell fills a word in
+  const named = /squad|trust|[$\x60]/i.test(String(command ?? ''));
   const text = unbrace(String(command ?? '').replace(/`(?=\w)/g, '')).replace(FEED_CB, (all, head, rest) => (/squad/i.test(all) && /trust/i.test(all) ? all : head + rest));
   const run = scanCommands(text, CB_NAMES, (w, i) => {
     const words = w.slice(i + 1), squads = [], trusts = [];
@@ -8755,13 +8760,14 @@ function squadTrustRun(command) {
     if (squads.some((j) => trusts.some((k) => k !== j))) return SQUAD_TRUST;
     // the word right after a literal squad is the subcommand: one the shell fills in can be trust
     if (words.some((x, j) => x.toLowerCase() === 'squad' && /^\$/.test(words[j + 1] ?? ''))) return SQUAD_TRUST;
-    if (w.slice(0, i).some((x) => ARG_FEEDERS.has(cmdName(x).toLowerCase())) && !/^(?!squad$)[a-z][\w-]*$/i.test(words[0] ?? '')) {
+    if (named && w.slice(0, i).some((x) => ARG_FEEDERS.has(cmdName(x).toLowerCase())) && !/^(?!squad$)[a-z][\w-]*$/i.test(words[0] ?? '')) {
       return `${SQUAD_TRUST}. cb run by xargs or parallel takes more words from stdin, which can be squad trust: write cb's own subcommand out`;
     }
     return null;
   }, runnerArg);
   if (run) return run;
   // an alias or a hash table entry for cb runs it under another name, past this rule
+  if (!named) return null;
   return scanCommands(text, ALIAS_MAKERS, (w, i) => {
     const args = w.slice(i + 1, i + 1 + ARGS);
     return args.some((x, k) => w.names[i + 1 + k] === 'cb' || CB_ALIASED.test(x)) ? `${SQUAD_TRUST}. ${w[i].slice(0, 20)} makes an alias for cb, which runs it under another name past the squad trust rule: run cb by its own name` : null;

@@ -18,6 +18,8 @@ test('#6731: cb squad trust rebuilt by xargs, parallel, a brace group, a glob, a
     'cb squad {trust,x}', 'cb {squad,x} trust y', 'cb squad tru{s,}t y', 'cb squad {tr,}ust y',
     // R1 on PR 682: one brace word spells both names, or holds a name after an escaped blank (bash expands cb {squad,trust} to cb squad trust)
     'cb {squad,trust}', 'cb {squad\\ trust,x}', 'cb squad{,\\ trust}', 'cb {trust,squad} y', 'cb {x,squad\\ trust}', 'cb {squad,x,trust}', 'cb {a,b} {squad,trust}',
+    // R1: the group may hold cb itself ({cb,squad} trust expands to cb squad trust)
+    '{cb,squad} trust', '{cb,squad,trust}', 'x;{cb,trust} squad',
     'cb squad tru?t y', 'cb squad t[r]ust y', 'cb squad tr*st y', 'cb sq?ad trust y', 'cb s*d trust y', 'cb squad *', 'cb squad ?????  y',
     'X=trust; cb squad $X y', 'cb squad "$X" y', 'cb squad ${X} y',
     'alias c=cb\nc squad trust y', "alias c='cb squad'\nc trust y", 'shopt -s expand_aliases\nalias c=cb\nc squad trust y',
@@ -37,6 +39,8 @@ test('#6731: ordinary cb commands, and text that names the words, stay allowed',
     'grep -r "squad trust" docs', 'echo squad trust | cat', 'echo squad trust | wc -w', 'cb next | xargs echo',
     'echo 1 | xargs cb log 1', 'echo x | xargs -I{} cb tell {} hi', 'cb log 5 "hello {a,b} *"', 'ls *.md', 'cb done 5 "ok" --pr https://github.com/o/r/pull/7',
     'alias ll="ls -l"', 'alias gs="git status"', 'Set-Alias ll Get-ChildItem', 'cb mem add "the squad *" -m "trust"',
+    // option b (lead, PR 682): the xargs, parallel and shortcut rules fire only when the text names squad or trust, or the shell fills a word in
+    'xargs cb < args.txt', 'parallel -a f cb', 'parallel cb ::: log ::: 12', 'alias m=cb', "alias m='cb log 5'", 'Set-Alias m cb', 'New-Alias m cb', 'sal m cb', 'echo log 5 | xargs cb',
   ];
   const wrong: string[] = [];
   for (const role of ROLES) for (const shell of SHELLS) for (const c of allowed) {
