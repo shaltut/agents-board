@@ -7,6 +7,9 @@ import { stageWordsFor } from '../cli/stage-words.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
+// #7314: 'github' is the poller's own name: a fixture that writes as it uses a cb-github connection
+let gh: any;
+const github = () => (gh ??= (clients.push(postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-github/test' } })), clients.at(-1)));
 
 test('project_pipeline: only the dashboard switches it, and roles read from sessions', async () => {
   const sql = await freshDb(); clients.push(sql);
@@ -66,7 +69,7 @@ const card = async (sql: any, o: { type?: string; status?: string; actor?: strin
 
 test('new cards start at design; PR cards stay unstaged', async () => {
   const sql = await setup();
-  const add = async (extra: any) => (await sql`select t.stage, t.status, t.stage_since is not null as since from cb.tasks t where t.id = ${Number((await sql`select cb.task_add(project => 'demo', title => 'x', actor => ${extra.actor ?? 'B1@mac'}, status => ${extra.status ?? null}, type => ${extra.type ?? null}) as id`)[0].id)}`)[0];
+  const add = async (extra: any) => (await sql`select t.stage, t.status, t.stage_since is not null as since from cb.tasks t where t.id = ${Number((await (extra.actor === 'github' ? github() : sql)`select cb.task_add(project => 'demo', title => 'x', actor => ${extra.actor ?? 'B1@mac'}, status => ${extra.status ?? null}, type => ${extra.type ?? null}) as id`)[0].id)}`)[0];
   assert.deepEqual({ ...(await add({})) }, { stage: 'design', status: 'next', since: true });
   assert.deepEqual({ ...(await add({ status: 'backlog' })) }, { stage: 'design', status: 'backlog', since: true });
   assert.equal((await add({ actor: 'github' })).stage, null);
@@ -336,7 +339,7 @@ test('next gives each role only its stage', async () => {
   const qa = await addCard(sql); await toStage(sql, qa, 'qa');
   const approval = await addCard(sql); await toStage(sql, approval, 'approval');
   const research = await addCard(sql, { type: 'research' });
-  const plain = Number((await sql`select cb.task_add(project => 'demo', title => 'pr', type => 'feature', status => 'next', actor => 'github') as id`)[0].id);
+  const plain = Number((await github()`select cb.task_add(project => 'demo', title => 'pr', type => 'feature', status => 'next', actor => 'github') as id`)[0].id);
   const handed = await addCard(sql, { labels: ['other'] });
   await sql`update cb.tasks set assignee = 'B1@mac' where id = ${handed}`; // the lead handed a design card to a builder
   assert.deepEqual(await take(sql, 'X1@mac'), [plain]);      // roleless: unstaged only
@@ -699,7 +702,7 @@ test('brief: every card carries its stage, so a Next card at merge or qa is not 
   const build = await addCard(sql); await toStage(sql, build, 'build');
   const merge = await addCard(sql); await toStage(sql, merge, 'merge');
   const qa = await addCard(sql); await toStage(sql, qa, 'qa');
-  const plain = Number((await sql`select cb.task_add(project => 'demo', title => 'pr', type => 'feature', status => 'next', actor => 'github') as id`)[0].id);
+  const plain = Number((await github()`select cb.task_add(project => 'demo', title => 'pr', type => 'feature', status => 'next', actor => 'github') as id`)[0].id);
   const next = JSON.parse(cb(['brief', 'demo', '--json']).out).next;
   const by = (id: number) => next.find((t: any) => Number(t.id) === id);
   assert.deepEqual([build, merge, qa, plain].map((id) => [by(id).stage, by(id).stage_words]),
@@ -771,7 +774,7 @@ test('cb show and cb mine say the stage in words where brief does; show --json c
   await sql`update cb.tasks set status = 'in_progress', assignee = null where id = ${atReview}`;
   const held = await addCard(sql); await toStage(sql, held, 'build');
   await sql`update cb.tasks set status = 'in_progress', assignee = 'B1@mac' where id = ${held}`;
-  const plain = Number((await sql`select cb.task_add(project => 'demo', title => 'pr', type => 'feature', status => 'next', actor => 'github') as id`)[0].id);
+  const plain = Number((await github()`select cb.task_add(project => 'demo', title => 'pr', type => 'feature', status => 'next', actor => 'github') as id`)[0].id);
   const first = (id: number) => { const r = cb(['show', String(id)]); assert.equal(r.code, 0, r.err); return r.out.split('\n')[0]; };
   const json = (id: number) => JSON.parse(cb(['show', String(id), '--json']).out);
   // an unheld in-progress card at review reads as waiting for review, not as abandoned work; the holder stays where it was

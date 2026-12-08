@@ -85,5 +85,3 @@ export function Meter({ used, of, label }: { used: number; of: number | null; la
     </span>
   )
 }
-
-export const sha7 = (sha: string) => sha.slice(0, 7)

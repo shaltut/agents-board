@@ -11,7 +11,7 @@ import { freshDb, onProject } from './helpers.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db() { const s = await freshDb('W1@test'); clients.push(s); return s; }
 
 // review I3: the Unicode 17 Cf class, pinned here as cb.guest_text writes it (21 ranges, 170 code points). The SQL
 // test uses this list, so every range is tested whatever Node's tables are; a separate pure test compares it with this

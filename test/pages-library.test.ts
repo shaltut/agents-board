@@ -30,6 +30,7 @@ test('page_approve: a card page is approved, the card carries the version, the a
   const sql = await seed();
   await sql`select cb.page_set('v1', task => '1', actor => 'W1@mac')`;
   await sql`select cb.page_set('v2', task => '1', actor => 'W1@mac')`;
+  await sql`select cb.iam('mac', 'test', 'W1@mac', 'demo')`;
   const [{ q }] = await sql`select cb.ask('demo', 'is v2 right?', '["Yes","No"]'::jsonb, actor => 'W1@mac') as q`;
   await assert.rejects(() => approve(sql, { task: '1', question: q }), /not answered/);
   await assert.rejects(() => approve(sql, { task: '1', question: 999999 }), /no question/);
