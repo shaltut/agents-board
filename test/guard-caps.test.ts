@@ -15,6 +15,20 @@ const edit = (role: string | null, caps?: string): V =>
 const WRITES = ['git commit -m x', 'git push origin feat/x', 'git lfs push origin feat/x', 'git update-ref refs/heads/x HEAD'];
 const MERGES = ['gh pr merge 1', 'az repos pr update --id 1 --auto-complete true'];
 
+test('#7224: invoking a Windows script host or DLL launcher requires merge capability', () => {
+  const names = ['mshta', 'cscript', 'wscript', 'rundll32', 'regsvr32', 'msbuild', 'installutil', 'msiexec', 'forfiles', 'pcalua'];
+  for (const name of names) {
+    for (const command of [name, name.toUpperCase() + '.EXE /?', 'C:\\Windows\\System32\\' + name + '.exe /?']) {
+      assert.equal(sh(command, 'lead', 'none').allow, false, command);
+      assert.equal(sh(command, 'custom', 'merge').allow, true, command);
+    }
+    assert.equal(sh('echo ' + name, 'reviewer').allow, true, name);
+  }
+  for (const command of ['Start-Process -FilePath msbuild.exe', 'cmd.exe /c wscript.exe /?', '& "C:\\Program Files\\Example\\msbuild.exe" /?']) {
+    assert.equal(sh(command, 'builder').allow, false, command);
+  }
+});
+
 test('parseCaps: a comma list of known words, none for no capability; anything else is unreadable', () => {
   assert.deepEqual(parseCaps('build,write'), ['build', 'write']);
   assert.deepEqual(parseCaps(' review , qa '), ['review', 'qa']);
