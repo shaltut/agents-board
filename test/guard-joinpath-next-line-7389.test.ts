@@ -28,6 +28,9 @@ test('#7389: a write to a fenced folder is refused when a .NET call or a ( ) gro
     "<# c #>Set-Content ([IO.Path]::Combine($env:ProgramData,\r 'opencode')) x",
     "Write-Output <# c #>a\rSet-Content ~/.claude/settings.json x\r$p = ([IO.Path]::Combine(\r'a', 'b'))",
     "$p = (\r'x')\rSet-Content <# c #>~/.claude/settings.json y",
+    // R4: CRLF line ends, as a Windows editor saves a .ps1
+    "Set-Content ([IO.Path]::Combine($env:ProgramData,\r\n 'opencode')) x", "Set-Content (\r\n'~/.claude/settings.json') x",
+    "Set-Content -Path (\r\n  Join-Path $HOME '.claude\\settings.json'\r\n) -Value x",
   ]) for (const role of ROLES) for (const shell of SHELLS) if (ask(role, text, shell).allow) open.push(`${role} ${shell}: ${JSON.stringify(text)}`);
   assert.deepEqual(open, []);
 });

@@ -8355,7 +8355,7 @@ function joinedGroups(t) {
   }
   if (!joins.length) return t;
   const out = t.split('');
-  for (const at of joins) out[at] = ' ';
+  for (const at of joins) { out[at] = ' '; if (out[at - 1] === '\r') out[at - 1] = ' '; } // a CRLF's CR goes with its LF
   return out.join('');
 }
 const pwshText = (t) => noBlockComments(t.replace(/\r(?!\n)/g, '\n')).replace(MEMBER_GAP, '$1');
