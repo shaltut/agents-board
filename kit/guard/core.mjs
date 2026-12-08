@@ -9122,6 +9122,59 @@ const NAMED_WORD = /\x22\$(?:([@*\d])|\{([@*]|\d+)\})\x22|\$\{([@*]|\d+)\}|\$([@
 // words put in place either: a=$1, export a=$1, a=("$@"), printf -v a "$1", read a <<< "$1", for a; do, for a in "$@"
 const MOVES_WORDS = /\$\{!|\$\{(?:[@*]|\d+)(?![@*\d}])|(?<![\w-])(?:shift|set[ \t]+--|mapfile|readarray|getopts|read|printf[ \t]+-v)(?![\w-])|=[^;&|\n]{0,300}?\$[@*\d{]|(?<![\w-])(?:for|select)[ \t]+[\w]{1,64}[ \t]{0,4}(?:;|do(?![\w-])|in[ \t][^;\n]{0,400}\$[@*\d{])|<<<[ \t]{0,4}[\x22\x27]?\$[@*\d{]/;
 const UNPLACED_WORDS = 'a split command word in a -c string whose later words the guard cannot put in place: write the command in the string';
+// In program position, a quoted substitution passes the printer's output to the interpreter.
+const PRINTED_PROGRAM = /(\$\(|\x60)[ \t]*(echo|printf)(?=[ \t])/g;
+const PRINT_END = /[ \t]*([)\x60])/y;
+const LITERAL_PRINT_WORD = /[ \t]+('[^']*'|"[^"$\\\x60]*"|[^\s'"$\\\x60();|&<>*?\[\]{}~#]+)/y;
+function printerOutput(name, args, size) {
+  let output;
+  if (name === 'printf') {
+    const format = handedOn(args[0] ?? '');
+    if (format.startsWith('-') || format.replace(/%%|%s/g, '').includes('%') || /\\(?![ntr\\])/.test(format)) throw new Refusal(FED_UNREADABLE);
+    output = printfOutput(args, 4 * size + 1000, true);
+    if (output === null) throw new Refusal(FED_UNREADABLE);
+  } else {
+    const values = args.map(handedOn);
+    if (values[0] === '-n') values.shift();
+    if (/^-[neE]+$/.test(values[0]) || values.some(word => word.includes('\\'))) throw new Refusal(FED_UNREADABLE);
+    output = values.join(' ');
+  }
+  let end = output.length;
+  while (end && output[end - 1] === '\n') end--;
+  return output.slice(0, end);
+}
+function printedProgram(code) {
+  const chunks = [];
+  let end = 0;
+  PRINTED_PROGRAM.lastIndex = 0;
+  for (let head; (head = PRINTED_PROGRAM.exec(code));) {
+    const args = [];
+    LITERAL_PRINT_WORD.lastIndex = PRINTED_PROGRAM.lastIndex;
+    let at = LITERAL_PRINT_WORD.lastIndex;
+    for (let word; (word = LITERAL_PRINT_WORD.exec(code));) {
+      args.push(word[1]);
+      at = LITERAL_PRINT_WORD.lastIndex;
+    }
+    PRINT_END.lastIndex = at;
+    if (PRINT_END.exec(code)?.[1] !== (head[1] === '$(' ? ')' : '`')) throw new Refusal(FED_UNREADABLE);
+    chunks.push(code.slice(end, head.index), printerOutput(head[2], args, at - head.index));
+    end = PRINTED_PROGRAM.lastIndex = PRINT_END.lastIndex;
+  }
+  return chunks.length ? chunks.join('') + code.slice(end) : null;
+}
+
+function interpreterAlias(value) {
+  const words = value.trim().split(/[ \t]+/);
+  let i = 0;
+  while (words[i] === 'command' || words[i] === 'builtin') i++;
+  const name = cmdName(words[i] ?? '');
+  if (name === 'eval' && i + 1 === words.length) return 'eval';
+  if (SHELL_PLAIN.has(name) && i + 2 === words.length && /^-[A-Za-z]*c[A-Za-z]*$/.test(words[i + 1]) && !/[oO]/.test(words[i + 1])) return name + ' -c';
+  if (/\beval\b/.test(value) || (/\b(?:ba|da|k|z)?sh\b/.test(value) && /[ \t]-[A-Za-z]*c/.test(value))) {
+    throw new Refusal('write the interpreter command directly so its program can be checked');
+  }
+  return null;
+}
 export function innerCommands(text) {
   const found = new Set(), done = new Set(), judged = new Set();
   let room = 8 * text.length + 4000; // all the putting in place of one command: it keeps the work linear
@@ -9199,7 +9252,28 @@ export function innerCommands(text) {
   };
   // Every word of a line is looked at once, however far along: the string after a shell's -c, past further options,
   // and what eval, ssh, cmd, pwsh and iex take of the rest of the line
-  const line = (words, value, depth) => {
+  const line = (words, value, depth, aliases, readPrinters = true) => {
+    if (!words.length) return;
+    const first = value(words[0]);
+    if (aliases && first === 'alias') {
+      for (const word of words.slice(1)) {
+        const def = /^([\w.-]+)=([\s\S]*)$/.exec(value(word));
+        if (def) {
+          const target = interpreterAlias(def[2]);
+          if (target) aliases.set(def[1], target);
+        }
+      }
+    }
+    const alias = aliases?.get(first);
+    if (alias) words = [...alias.split(/[ \t]+/), ...words.slice(1)];
+    const program = (code) => {
+      const printed = readPrinters && (code.includes('$(') || code.includes('`')) && !PRINTERS.has(cmdName(first)) ? printedProgram(code) : null;
+      if (printed !== null || alias) {
+        const inner = printed ?? code;
+        found.add(inner);
+        read(inner, false, depth + 1);
+      }
+    };
     let shell = false, pending = false, skip = false, takers = 0;
     for (let i = 0; i < words.length; i++) {
       const x = value(words[i]);
@@ -9208,6 +9282,7 @@ export function innerCommands(text) {
         else if (/^(?:-$|[-+].)/.test(x)) skip = SHELL_VALUE_OPTION.test(x);
         else {
           pending = false;
+          program(x);
           judge(x, outerOff(words[i]), false, depth, NAMES_WORDS.test(x) || MOVES_WORDS.test(x) ? placed(x, words, i) : undefined);
         }
       }
@@ -9227,7 +9302,10 @@ export function innerCommands(text) {
         const codes = spaced ? spaced.map(value) : codeStrings(name, args, false, value);
         const plain = spaced ? spaced.map(outerOff) : codeStrings(name, args, false, outerOff);
         takers = codes.length ? MAX_REST_TAKERS : takers + 1;
-        codes.forEach((code, k) => judge(code, plain[k] ?? '', POWERSHELL_STRING.has(name), depth));
+        codes.forEach((code, k) => {
+          if (name === 'eval') program(code);
+          judge(code, plain[k] ?? '', POWERSHELL_STRING.has(name), depth);
+        });
       }
     }
   };
@@ -9236,16 +9314,41 @@ export function innerCommands(text) {
     // each string once: one taken both as the rest of a line and as the word after -c must not double the work per level
     if (depth > 8 || found.size > MAX_SPLIT_STRINGS || !SPLITTERS.test(command) || done.has(key)) return;
     done.add(key);
-    const value = ps ? psValue : bashValue;
+    const decode = ps ? psValue : bashValue;
+    const printerWords = command.includes('"') && /\$\([ \t]*(?:echo|printf)[ \t]/.test(command) ? new Map() : null;
+    const value = printerWords ? (word) => printerWords.get(word) ?? decode(word) : decode;
+    const aliases = command.includes('alias') ? new Map() : null;
     let words = [];
-    for (const [token] of command.matchAll(ps ? PS_WORDS : BASH_WORDS)) {
+    const tokens = new RegExp(ps ? PS_WORDS : BASH_WORDS);
+    for (let match; (match = tokens.exec(command));) {
+      let token = match[0];
+      // An inner quote in "$(echo "two words")" belongs to the substitution, so the shell argument continues past it.
+      if (printerWords && token.includes('"') && /\$\([ \t]*(?:echo|printf)[ \t]/.test(token)) {
+        const { word, read } = targetWord(command, match.index, '\\', null);
+        room -= read;
+        if (room < 0) throw new Refusal(FED_UNREADABLE);
+        if (word !== null && read >= token.length) {
+          token = command.slice(match.index, match.index + read);
+          tokens.lastIndex = match.index + read;
+          printerWords.set(token, word);
+        }
+      }
       if (!SEPARATOR_TOKEN.test(token)) words.push(token);
       else if (words.length) {
-        line(words, value, depth);
+        line(words, value, depth, aliases);
         words = [];
       }
     }
-    line(words, value, depth);
+    line(words, value, depth, aliases);
+    if (printerWords?.size) {
+      // Keep the original inner-command readings as well. Only the complete words above supply printer arguments.
+      words = [];
+      for (const [token] of command.matchAll(ps ? PS_WORDS : BASH_WORDS)) {
+        if (!SEPARATOR_TOKEN.test(token)) words.push(token);
+        else if (words.length) { line(words, decode, depth, null, false); words = []; }
+      }
+      line(words, decode, depth, null, false);
+    }
   };
   read(text, false, 0);
   read(text, true, 0);
