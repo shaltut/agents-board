@@ -14046,21 +14046,27 @@ const RUN_WORD = new RegExp(String.raw`(?:^|[\s;&|(\x60"'=])(?:sh|bash|zsh|dash|
 const WRITTEN_MAX = 32;
 // the text cut at unquoted separators (a backslash and a quote pair as bash reads them; a quote left open runs to the end).
 // >| and &> are redirects, not a pipe or a background; 2>&1 is not a separator either
-function cutAt(text, seps) {
+function cutAt(text, seps, comments = false) {
   const out = [];
-  let from = 0, q = '';
+  let from = 0, q = '', stop = -1;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = ''; continue; }
     if (c === '\\') i++;
     else if (c === "'" || c === '"') q = c;
+    else if (comments && c === '#' && (i === 0 || /\s/.test(text[i - 1]))) { // #7368: an unquoted # that starts a word is a comment to the end of its line: its ; cuts nothing and it is no part of the statement
+      stop = i;
+      const nl = text.indexOf('\n', i);
+      i = nl < 0 ? text.length : nl - 1;
+    }
     else if (seps.includes(c)) {
       if ((c === '|' && text[i - 1] === '>') || (c === '&' && (text[i + 1] === '>' || text[i - 1] === '>' || text[i - 1] === '<'))) continue;
-      out.push(text.slice(from, i));
+      out.push(text.slice(from, stop >= from ? stop : i));
       from = i + 1;
+      stop = -1;
     }
   }
-  out.push(text.slice(from));
+  out.push(text.slice(from, stop >= from ? stop : text.length));
   return out;
 }
 const wordsOf = (stage) => cutAt(stage, ' \t\r').filter(Boolean);
@@ -14211,14 +14217,14 @@ function writtenBodies(command) {
   };
   const headers = new Set();
   for (const d of docs) {
-    for (const s of cutAt(d.line, ';&\n')) {
+    for (const s of cutAt(d.line, ';&\n', true)) {
       if (!s.includes('<<')) continue;
       headers.add(s);
       const w = writtenStatementWrites(s, true);
       for (const f of w.files) { const e = note(f, -1); if (w.texts) e.bodies.add(d.body); }
     }
   }
-  const statements = cutAt(outside, ';&\n').filter((s) => s.trim()); // a run of ; or blank lines is no statement (#4834: 600 KB of them)
+  const statements = cutAt(outside, ';&\n', true).filter((s) => s.trim()); // a run of ; or blank lines is no statement (#4834: 600 KB of them)
   statements.forEach((s, at) => {
     if (headers.has(s)) return;
     const w = writtenStatementWrites(s, false);
