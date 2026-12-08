@@ -1,0 +1,45 @@
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { freshDb } from './cb-run.ts';
+
+const clients: Awaited<ReturnType<typeof freshDb>>[] = [];
+after(() => Promise.all(clients.map(sql => sql.end())));
+
+async function setup() {
+  const sql = await freshDb();
+  clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`insert into cb.roles (name) values ('watcher')`;
+  await sql`select cb.iam('mac', 'w', 'W@mac', 'demo', 'watcher')`;
+  await sql`select cb.iam('pc', 'lead', 'L@pc', 'demo', 'lead')`;
+  return sql;
+}
+
+test('#6874: move is required at every card transition', async () => {
+  const sql = await setup();
+  const [{ id }] = await sql`select cb.task_add('demo', 'Watch me', actor => 'L@pc') as id`;
+  for (const act of [
+    () => sql`select cb.task_move(${String(id)}, 'next', actor => 'W@mac')`,
+    () => sql`select cb.task_done(${String(id)}, 'done', actor => 'W@mac')`,
+    () => sql`select cb.stage_set(${String(id)}, 'build', 'why', 'W@mac')`,
+    () => sql`select cb.stage_pass(${String(id)}, 'pass', actor => 'W@mac')`,
+    () => sql`select cb.stage_fail(${String(id)}, 'why', actor => 'W@mac')`,
+  ]) await assert.rejects(act, /watcher lacks move.*project lead/i);
+  await sql`select cb.log('demo', 'observed', ${String(id)}, actor => 'W@mac')`;
+  await sql`select cb.task_move(${String(id)}, 'next', actor => 'L@pc')`;
+});
+
+test('#6874: a restricted ask delivers one lead message and no owner question', async () => {
+  const sql = await setup();
+  const [{ receipt }] = await sql`select cb.ask_post('demo', 'Which one?', '["first","second"]',
+    context => 'Details', actor => 'W@mac', to_user => 'ahmed') as receipt`;
+  assert.equal(receipt.to, 'L@pc');
+  const [event] = await sql`select * from cb.events where id = ${receipt.message_id}`;
+  assert.equal(event.data.to, 'L@pc');
+  for (const word of ['Which one?', 'Details', 'first', 'second']) assert.ok(event.summary.includes(word));
+  await assert.rejects(() => sql`select cb.ask('demo', 'Direct?', actor => 'W@mac')`, /lacks ask/i);
+  await assert.rejects(() => sql`select cb.ask_post('demo', 'Unknown?', actor => 'missing')`, /cb sessions/i);
+  await sql`select cb.iam('mac', 'otherlead', 'L2@mac', 'demo', 'lead')`;
+  await assert.rejects(() => sql`select cb.ask_post('demo', 'Ambiguous?', actor => 'W@mac')`, /cb sessions/i);
+  assert.equal((await sql`select count(*)::int as n from cb.questions`)[0].n, 0);
+});
