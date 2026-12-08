@@ -67,6 +67,17 @@ test('#7224: Bash reports can search for JS suffixes and run a local JS program'
   }
 });
 
+test('#7224: Invoke-Item filters are separate from the path being opened', () => {
+  for (const program of ['Invoke-Item', 'ii']) {
+    for (const filter of ['-Exclude', '-Include', '-Filter']) {
+      for (const spec of [filter + ' sample.js', filter + ':sample.js']) {
+        assert.equal(sh(program + ' notes.txt ' + spec, 'builder').allow, true, spec);
+        assert.equal(sh(program + ' ' + spec + ' -Path sample.js', 'builder').allow, false, spec);
+      }
+    }
+  }
+});
+
 test('parseCaps: a comma list of known words, none for no capability; anything else is unreadable', () => {
   assert.deepEqual(parseCaps('build,write'), ['build', 'write']);
   assert.deepEqual(parseCaps(' review , qa '), ['review', 'qa']);
