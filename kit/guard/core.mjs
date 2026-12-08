@@ -6133,9 +6133,9 @@ const countLost = (text, bash = false) => quoteMiscounts(text, bash && !REDEFINE
 // walked: the strings already followed, over all levels of one command. Two ways to find one (eval's words joined, and
 // a quoted one of them alone) lead to the same strings below, so without it the work doubles at every level of nesting.
 // One seen before was walked and passed: a block would have ended the whole walk
-function freshRead(command, hosts, role, deployHost, depth = 0, walked = new Set()) {
-  return freshEnvOne(command, hosts, role, deployHost, depth, false, walked)
-    ?? (countLost(stripMessages(String(command ?? ''), depth > 0), depth === 0 && walked.bash === true) ? freshEnvOne(command, hosts, role, deployHost, depth, true, walked) : null);
+function freshRead(command, hosts, role, deployHost, depth = 0, walked = new Set(), windowsJS = !bashOnly || process.platform === 'win32') {
+  return freshEnvOne(command, hosts, role, deployHost, depth, false, walked, windowsJS)
+    ?? (countLost(stripMessages(String(command ?? ''), depth > 0), depth === 0 && walked.bash === true) ? freshEnvOne(command, hosts, role, deployHost, depth, true, walked, windowsJS) : null);
 }
 // #4823: the words that reach a shell on its stdin. A segment before a stage that is piped into a shell (or iex) feeds it,
 // whatever lies between (tee, a ( ) or { } group): failing closed costs only a quoted line that starts with a launcher.
@@ -7044,7 +7044,7 @@ function freshWords(seg, flat) {
   return { tokens, w, u, names, runsQuote: runnerArg(w, u, names, false), cut: flat && leftOpen(seg) };
 }
 const flatFreshWords = (seg) => freshWords(seg, true);
-function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
+function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked, windowsJS) {
   if (depth > 8) return FRESH_ENV('commands nested deeper than the guard reads');
   const stripped = stripMessages(String(command ?? ''), depth > 0); // past 0 it is the inside of a followed string
   const raw = flat ? stripped : blankComments(stripped);
@@ -7057,25 +7057,25 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   // kind: as runnerArg answers. 'code' and 'shell' are strings a shell runs for certain; true is one it may run (a word
   // after ssh or xargs may be data, as in xargs grep "env -i")
   // #6622: what a bash -c or eval string runs holds backtick pairs bash runs too: read as written, then with them as $( )
-  const followWith = (text, kind = 'code') => {
+  const followWith = (text, kind = 'code', associations = windowsJS) => {
     const ticked = ticksRead(text);
-    return followText(text, kind) ?? (ticked === null ? null : followText(ticked, kind));
+    return followText(text, kind, associations) ?? (ticked === null ? null : followText(ticked, kind, associations));
   };
-  const followText = (text, kind) => {
+  const followText = (text, kind, associations) => {
     if (walked.leaves) walked.follows++;
     // #4844: the seat-variable walk of env reads the words as typed, where a command string is one word
     if (kind === 'code' && envCleared(stripMessages(text, true))) return SEAT_VARS_CHANGE;
-    const key = `${flat}\0${kind === 'shell'}\0${vars.get('VPS')}\0${text}`; // the reading and the deploy host change the verdict
+    const key = `${flat}\0${associations}\0${kind === 'shell'}\0${vars.get('VPS')}\0${text}`;
     if (walked.has(key)) return null;
     walked.add(key);
     // A leaf that consumed no walk budget depends only on its entry state. Keep visits and budget checks for every non-leaf.
-    const leaf = walked.leaves && text.length <= 2048 && JSON.stringify([depth, flat, kind, vars.get('VPS'), text]);
+    const leaf = walked.leaves && text.length <= 2048 && JSON.stringify([depth, flat, associations, kind, vars.get('VPS'), text]);
     if (leaf && walked.leaves.has(leaf)) return null;
     const follows = walked.follows, unsure = walked.unsure;
     // #5116: nothing else reads what script, flock or watch hand a shell, so it gets the whole seat-variable rule
     const changes = kind === 'shell' ? seatVarChangeOne(text, text, false) : null;
     if (changes) return changes;
-    const why = flat ? freshEnvOne(text, hosts, role, vars.get('VPS'), depth + 1, true, walked) : freshRead(text, hosts, role, vars.get('VPS'), depth + 1, walked);
+    const why = flat ? freshEnvOne(text, hosts, role, vars.get('VPS'), depth + 1, true, walked, associations) : freshRead(text, hosts, role, vars.get('VPS'), depth + 1, walked, associations);
     if (!why && leaf && follows === walked.follows && unsure === walked.unsure && walked.leaves.size < 1024) walked.leaves.add(leaf);
     return why;
   };
@@ -7095,7 +7095,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       while (written < writes.length && writes[written].at <= segment.index) applyWrite(vars, writes[written++]);
       const text = scriptPart(fedLines, seg);
       if (text === null) return FRESH_ENV('a printf into a shell whose output is longer than the guard reads');
-      const why = text && text !== seg ? followWith(text) : null;
+      const why = text && text !== seg ? followWith(text, 'code', true) : null;
       if (why) return why;
     }
     const parsed = scriptPart(flat ? flatFreshWords : freshWords, seg);
@@ -7105,7 +7105,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     const follow = followWith;
     // find's ; ends an action's words, so each word is read once; open: actions since the last one
     const ends = (k) => finds && shellValue(w[k]) === ';';
-    let cmd = true, open = 0;
+    let cmd = true, open = 0, windowsLaunch = windowsJS;
     for (let i = 0; i < w.length; i++) {
       while (written < writes.length && writes[written].at <= segment.index + tokens[i].index) applyWrite(vars, writes[written++]);
       if (finds && FRESH_FIND_EXEC.test(shellValue(w[i]))) {
@@ -7131,7 +7131,8 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       if (!cmd) continue;
       const originalName = names[i], name = FRESH_NAME.test(originalName) ? originalName : cmdName(unhide(u[i]));
       if (ASSIGNMENT.test(u[i])) continue;
-      const hostReason = windowsHostReason(name, role);
+      // Local POSIX Bash does not use a Windows file association to execute JavaScript.
+      const hostReason = !windowsLaunch && /\.js$/i.test(name) ? null : windowsHostReason(name, role);
       if (hostReason) return hostReason;
       if ((name === 'invoke-item' || name === 'ii') && role && !can(role, 'merge')) {
         for (let j = i + 1; j < w.length && !/^[()\x60{}]$/.test(w[j]) && !ends(j); j++) {
@@ -7141,6 +7142,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       if (u[i] === '!') continue; // cmdName takes the ! off, so the set below never saw it (#4823)
       if (name === 'find') finds = true; // (find is a wrapper too: its -exec words are a command of their own, read above)
       if (FRESH_WRAP.has(name)) {
+        if (STARTS.has(name) || name === 'conhost' || name === 'call') windowsLaunch = true;
         // Wrapper option values (xargs -a file sudo) are not command words.
         while (u[i + 1]?.startsWith('-')) {
           const opt = u[++i];
@@ -7211,7 +7213,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       while (end < w.length && !/^[(){}`]$/.test(w[end]) && !ends(end)) end++;
       const kind = name === 'watch' || STRING_RUNNERS.has(name) ? 'shell' : 'code';
       for (const code of codeStrings(name, w.slice(i + 1, end), cut)) {
-        const inner = follow(code, kind);
+        const inner = follow(code, kind, windowsLaunch || WINDOWS_SHELL.test(name) || name === 'iex' || name === 'invoke-expression' || name === 'ssh');
         if (inner) return inner;
       }
       cmd = false;

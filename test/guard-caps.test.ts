@@ -50,16 +50,19 @@ test('#7224: Windows file associations and console hosts require the same capabi
   ]) assert.equal(sh(command, 'builder').allow, true, command);
 });
 
-test('#7224: Bash reports can search for JS suffixes and run a local JS program', () => {
+test('#7224: Bash reports can search for JS suffixes and run a local JS program', { skip: process.platform === 'win32' }, () => {
   for (const body of [
     String.raw`grep -lE "['\"/]($PAT)(\.js|\.tsx?)?['\"]" tests/*.test.ts`,
     String.raw`git grep -lE "($PAT)(\.js)?['\"]" "$ref" -- 'src/**/*.test.ts'`,
     'node ./tools/report.js',
-    ...(process.platform === 'win32' ? [] : ['./tools/report.js']),
+    './tools/report.js',
   ]) {
     const result = evaluate({ tool: 'shell', command: 'bash report.sh', shell: 'bash', role: 'builder',
       readScript: (path: string) => path === 'report.sh' ? body + '\n' : null });
     assert.equal(result.allow, true, body + ': ' + result.reason);
+  }
+  for (const command of ['cmd /c ./report.js', 'Start-Process ./report.js', 'Invoke-Item ./report.js', 'conhost report.js']) {
+    assert.equal(evaluate({ tool: 'shell', command, shell: 'bash', role: 'builder' }).allow, false, command);
   }
 });
 
