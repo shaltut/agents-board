@@ -336,7 +336,8 @@ test('a gear beside the project switcher opens Project settings, owner only, not
   assert.match(readFileSync(join(root, 'web', 'src', 'components', 'TopBar.tsx'), 'utf8'), /<ProjectSwitcher project=\{route\.project\} settings=\{pages\.some\(\(p\) => p\.view === 'settings'\)\} \/>/);
   const board = readFileSync(join(root, 'web', 'src', 'views', 'Board.tsx'), 'utf8');
   assert.doesNotMatch(board, /pipeline/i, 'PR 73: no pipeline switch or line on the Board');
-  assert.match(schema, /perform cb\.dashboard_only\('Project settings'\);\s+a := cb\.set_actor\(coalesce\(actor, 'ahmed'\)\);\s+update cb\.projects pr set pipeline/,
+  const pipeline = schema.split('create function cb.project_pipeline(')[1].split('end $$;')[0];
+  assert.match(pipeline, /perform cb\.dashboard_only\('Project settings'\)/,
     'project_pipeline\'s refusal names the page the switch is on');
 });
 
