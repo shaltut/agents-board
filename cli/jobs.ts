@@ -353,7 +353,7 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   };
   let res: Response;
   const signal = AbortSignal.timeout(LOG_MS);
-  try { res = await fetch(url, { signal, redirect: 'error' }); } catch { return unavailable(); }
+  try { res = await fetch(url, { signal, redirect: 'manual' }); } catch { return unavailable(); }
   // #6348: the runner's own peer list refused (runner.json log.peers); a seat on its own machine reads through 127.0.0.1
   if (res.status === 403) throw new Error(refusedWords(String(j.runner), url.hostname === '127.0.0.1'));
   if (!res.ok) throw new Error(`${onRunner(String(j.runner))} answered ${res.status}`);
