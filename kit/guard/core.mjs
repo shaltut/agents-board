@@ -6095,17 +6095,24 @@ const SED_LITERAL_VALUE = /^(?:[^\s$\x60\\'"();&|<>]*|'[^'$\x60\\]*'|"[^"$\x60\\
 const SAFE_BEFORE_SED = /^[ \t]*(?:cd|echo|printf|cat|ls|pwd|true|head|tail|grep|wc|sort)(?![\w.-])[^$\x60(){}<>\\]*$/;
 function plainNamesBefore(before) {
   const vars = new Map();
-  const pieces = before.split(/;|\n|&&|\|\||\||&/);
-  pieces.pop(); // the sed's own statement so far: a prefix assignment (n=5 sed ...) is in the sed's environment, not set for its words
-  for (const piece of pieces) {
+  // pieces and the separators between them, in order: piece, separator, piece ...
+  const parts = before.split(/(;|\n|&&|\|\||\||&)/);
+  parts.pop(); // the sed's own statement so far: a prefix assignment (n=5 sed ...) is in the sed's environment, not set for its words
+  for (let at = 0; at < parts.length; at += 2) {
+    const piece = parts[at];
     const t = piece.trim().replace(/^(?:export|declare|typeset|readonly|local)[ \t]+(?:-\w+[ \t]+)*/, '');
     if (!t) continue;
     const words = t.split(/[ \t]+/);
     if (words.every((w) => /^[A-Za-z_]\w*=/.test(w))) {
+      // an assignment counts when it runs, in this shell, before the sed: its statement starts the line or follows a ; or a newline, and nothing makes it a
+      // pipeline stage or a background job (| or & after it). Behind && or || it may not run (true || x=5), behind a | or before it, or with an & after it, it runs in a
+      // subshell: the name is unknown from there (R2 on #7311)
+      const left = parts[at - 1], right = parts[at + 1];
+      const runs = (left === undefined || left === ';' || left === '\n') && (right === undefined || right === ';' || right === '\n' || right === '&&' || right === '||');
       for (const w of words) {
-        const at = w.indexOf('='), value = w.slice(at + 1);
-        if (SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, at), value.replace(/^(['"])([^]*)\1$/, '$2'));
-        else vars.delete(w.slice(0, at)); // set to something built: unknown from here
+        const eq = w.indexOf('='), value = w.slice(eq + 1);
+        if (runs && SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, eq), value.replace(/^(['"])([^]*)\1$/, '$2'));
+        else vars.delete(w.slice(0, eq)); // set to something built, or not for certain: unknown from here
       }
     } else if (!SAFE_BEFORE_SED.test(piece) || /^[ \t]*printf[ \t]+-v/.test(piece)) return null;
   }

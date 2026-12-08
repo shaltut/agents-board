@@ -24,11 +24,16 @@ const REFUSED = [
   // R2 on 5ee39613: the text before the sed is cut at the sed's own place, not at the first word sed on the line
   "x=5; echo sed; x='a/e touch z #'; sed -n \"/$x/p\" f", "x=5; ls sed; x='a/e touch z #'; sed -n \"/$x/p\" f", "x=5; cd /tmp/sed; x='a/e touch z #'; sed -n \"/$x/p\" f", "x=5; sed -n 5p f; x='a/e touch z #'; sed -n \"/$x/p\" f", "x=5; echo sed; x='a/e touch z #'; sed \"s/a/$x/\" f",
   "x=5; sed -n 1p f; x='5;e date'; sed -n \"${x}p\" f", "x='a/e touch z #'; echo sed; x=5; sed -n \"/$x/p\" f; x='a/e touch z #'", "n=5; sed -n \"${n}p\" f; n='5;e date'; sed -n \"${n}p\" f",
+  // R2 on 602ec652: an assignment behind ||, && or a pipe, or one with an & after it, may not run or runs in a subshell: the name keeps what it had
+  'x=1e; true || x=5; sed -n "$x" f', 'x=1e; grep -q q f && x=5; sed -n "$x" f', 'x=1e; x=5 | true; sed -n "$x" f', 'x=1e; echo hi | x=5; sed -n "$x" f', 'x=1e; x=5 & sed -n "$x" f', 'x=1e; false && x=5; sed -n "${x}" f', 'x=1e; { x=5; } | cat; sed -n "$x" f',
+  "x='a/e touch z #'; true || x=5; sed -n \"/$x/p\" f", "x='a/e touch z #'; test -f f && x=5; sed -n \"/$x/p\" f", "x='a/e touch z #'; echo | x=5; sed -n \"/$x/p\" f", "x='a/e touch z #'; x=5 & sed -n \"/$x/p\" f",
   // one name is plain, the other is not
   "a=3; sed -n \"${a},${b}p\" f", "a=3; b='9;e date'; sed -n \"${a},${b}p\" f",
 ];
 // the everyday forms stay: line numbers and a plain word from names the line sets before, and programs with nothing to fill in
 const ALLOWED = [
+  // (the assignment runs: at the start, after a ; or a newline, with && or || after it)
+  'x=5 && sed -n "$x,\\$p" f', 'x=5 || sed -n "$x,\\$p" f', 'y=1; x=5 && sed -n "${x}p" f', 'n=5\nsed -n "${n}p" f',
   // (a word sed earlier on the line, set again to a plain word after it)
   "echo sed; n=5; sed -n \"${n}p\" f", "ls sed; n=5; sed -n \"${n}p\" f", "cd /tmp/sed; n=5; sed -n \"${n}p\" f", "x='a/e'; echo sed; x=5; sed -n \"${x}p\" f",
   'n=5; sed -n "${n}p" f', 'n=5; sed -n "$n,\\$p" f', 'n=5; sed -n "${n},\\$p" f', 'a=3; b=9; sed -n "${a},${b}p" f', 'a=3 b=9; sed -n "${a},${b}p" f', 'a=3; b=9; sed -n "${a},${b}p" f | head', 'a=3; b=9; sed -n -e "${a}p" -e "${b}p" f',
