@@ -273,7 +273,7 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
     // no match from here: a later ^ on this line (after \r) only reaches some of the same <<, so none matches either
     if (!found) { s = nl + 1; continue; }
     out += text.slice(pos, s);
-    const kept = fn(text.slice(s, found.end), line, found.id, (o) => bash.starts[s + o] === 1);
+    const kept = fn(text.slice(s, found.end), line, found.id, (o) => bash.starts[s + o] === 1, s);
     const base = out.length - s;
     docs.push({ at: base + found.at, header: found.header, nl: base + nl, end: out.length + kept.length, lost: bash.unsure });
     out += kept;
@@ -11060,19 +11060,36 @@ function psEnvSet(text, segs, k, opened) {
 const DATA_HEREDOC = /^[ \t]*(?:(?:gh[ \t]+(?:pr|issue)[ \t]+(?:comment|review|create|edit)|cb)[ \t][^|;&$()\x60\\<>\n]*|(?:cat|tee)(?:[ \t][^|;&$()\x60\\<\n]*)?)<<-?[ \t]*(['"])\w+\1[^|;&$()\x60\\<\n]*$/;
 // each such heredoc (header line, body and end line, as replaceHeredocs gives it) through data(all, line, id); the rest as written.
 // #7006: the built-name rule blanks these, except a cat or tee that names no file (ruling B, dataBodyBlanked)
-function dataHeredocs(raw, shell, data) {
+// #6954 (lead's ruling B): for that rule (unnamed), a cat or tee into a file with more after it is data too, where no other
+// word of the command names a file it writes (a run of the file written then is what PR 580 keeps judged)
+function dataHeredocs(raw, shell, data, unnamed = false) {
   if (shell === 'powershell' || !raw.includes('<<')) return raw;
   const last = raw.trimEnd();
-  return replaceHeredocs(raw, (all, line, id) => {
+  let budget = 4 * raw.length; // each heredoc reads the rest of the command once per file: past this, it stays judged (linear)
+  return replaceHeredocs(raw, (all, line, id, _starts, at) => {
     const fileWriter = /^[ \t]*(?:cat|tee)\b/.test(line);
-    return DATA_HEREDOC.test(line) && (!fileWriter || last.endsWith(all.trimEnd())) ? data(all, line, id) : all;
+    if (!DATA_HEREDOC.test(line)) return all;
+    if (!fileWriter || last.endsWith(all.trimEnd())) return data(all, line, id);
+    const files = unnamed && heredocFiles(line);
+    if (!files || (budget -= raw.length * files.length) < 0) return all;
+    return namedNowhere(`${raw.slice(0, at)}\n${raw.slice(at + all.length)}`, files) ? data(all, line, id) : all;
   });
+}
+// #6954: whether no word of rest names one of files: its name without the extension, in any case, with quotes and backslashes
+// taken out. A glob, a brace, a $, a backtick or a % there may spell it, so each counts as naming it, and a written file
+// whose name is a glob is no name the guard knows (fail closed)
+function namedNowhere(rest, files) {
+  if (/[*?[{$\x60%]/.test(rest) || files.some((f) => /[*?[{]/.test(f))) return false;
+  const words = rest.replace(/["'\\]/g, '').toLowerCase();
+  return files.every((f) => !words.includes(f.replace(/^.*[\\/]/, '').replace(/(.)\.[^.]*$/, '$1').toLowerCase()));
 }
 // #7006 ruling B: a cat or tee header names a file when it redirects into one, or tee is given a path.
 // No file, a device (/dev, /proc) or a target the guard cannot read is not one: the body stays read. One pass over the header.
-function heredocNamesFile(line) {
+// The files it names, or null (#6954)
+function heredocFiles(line) {
   const tee = /^[ \t]*tee(?![\w-])/.test(line);
-  let i = 0, cmd = true, saw = false;
+  let i = 0, cmd = true;
+  const saw = [];
   const plain = (w) => w.length > 0 && !w.startsWith('-') && !/[$`]/.test(w) && !/^\/+(?:\.\/+)*(?:dev|proc)\//.test(w);
   while (i < line.length) {
     const c = line[i];
@@ -11093,15 +11110,15 @@ function heredocNamesFile(line) {
       i++;
       if (line[i] === '>') i++;
       while (line[i] === ' ' || line[i] === '\t') i++;
-      if (line[i] === '&') return false;
+      if (line[i] === '&') return null;
       let q = '';
       if (line[i] === '"' || line[i] === "'") q = line[i++];
       const start = i;
       while (i < line.length && (q ? line[i] !== q : !/[\s|&;<>]/.test(line[i]))) i++;
       const target = line.slice(start, i);
       if (q && line[i] === q) i++;
-      if (!plain(target)) return false;
-      saw = true;
+      if (!plain(target)) return null;
+      saw.push(target);
       continue;
     }
     if (c === '<') { i++; continue; }
@@ -11114,18 +11131,20 @@ function heredocNamesFile(line) {
     if (q && line[i] === q) i++;
     if (cmd) { cmd = false; continue; }
     if (!tee || word.startsWith('-')) continue;
-    if (!plain(word)) return false;
-    saw = true;
+    if (!plain(word)) return null;
+    saw.push(word);
   }
-  return saw;
+  return saw.length ? saw : null;
 }
 // #7006: the text with each data heredoc's body blanked at its own length (lines and offsets match the text).
 // A cat or tee that names no file is not blanked: the body is what the terminal sees, so it stays read (ruling B)
+// #6954: and a file written with more after it, where nothing else names the file. Both readers are the built-name rule: dropGlued,
+// and revealedByLine, which reads each body line alone through it
 const dataBodyBlanked = (text) => dataHeredocs(text, undefined, (all, line, id) => {
   if (!all.startsWith(line) || !all.endsWith(id)) return all;
-  if (/^[ \t]*(?:cat|tee)(?![\w-])/.test(line) && !heredocNamesFile(line)) return all;
+  if (/^[ \t]*(?:cat|tee)(?![\w-])/.test(line) && !heredocFiles(line)) return all;
   return line + all.slice(line.length, all.length - id.length).replace(/[^\n]/g, ' ') + id;
-});
+}, true);
 export function stdinSession(command, shell) {
   const raw = String(command ?? ''), vars = new Map();
   const cmd = dataHeredocs(raw, shell, (_all, line, id) => `${line}\n${id}`);
