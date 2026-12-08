@@ -1176,7 +1176,8 @@ function unreadableTarget(raw, cd) {
     if (top !== null && SYSTEM_TOP.test(top[1])) return 'a top-level system folder';
   } else if (!NEVER_EMPTY.test(t)) {
     // (a variable that may be empty: ${T:?} is not, it stops the shell; the rest of the name is taken out, and what stands first is the path)
-    const guarded = t.replace(/\$\{\w+:?\?[^}]*\}/g, 'X'), rest = guarded.replace(VAR_ANY, '').replace(/\/+/g, '/');
+    // (R2 on PR 825: the default of ${T:-/etc} and ${T:=/etc} is the path when T is empty, and a . segment hides the folder: $T/./etc)
+    const guarded = t.replace(/\$\{\w+:?\?[^}]*\}/g, 'X'), rest = guarded.replace(/\$\{\w+:?[-=]([^}$\x60]*)\}/g, '$1').replace(VAR_ANY, '').replace(/\/+/g, '/').replace(/\/\.(?=\/|$)/g, '');
     if (/^[$%\x60]/.test(guarded) && /^\/[^\/]+/.test(rest) && SYSTEM_TOP.test(/^\/([^\/]+)/.exec(rest)[1])) return 'a variable that can be empty in front of a top-level system folder';
   }
   if (TEMP_WORD.test(t)) return 'the temp root';
@@ -1309,6 +1310,9 @@ const freshTarget = (w, fresh) => {
   // (#7378: mktemp can fail and leave the name empty: $T is then nothing to delete, but $T/etc is /etc)
   return m !== null && fresh.has(m[1] ?? m[2]) && !/(?:^|\/)\.\.?(?:\/|$)/.test(m[3]) && !SYSTEM_TOP.test(m[3].split('/')[1] ?? '');
 };
+// #7378 (R2): rm -rf link/ follows a symbolic link through the trailing slash, so a delete of a folder spelled with one is refused in a text that makes a link (ln -s, --symbolic,
+// mklink /D, New-Item -ItemType SymbolicLink)
+const MAKES_LINK = /(?<![\w.-])ln[ \t]+(?:-[\w-]*s[\w-]*|--symbolic)(?![\w-])|(?<![\w.-])mklink(?![\w.-])|SymbolicLink/i;
 const DELETE_HINT = /(?<![\w.-])(?:rm|remove-item|ri|rd|rmdir|del|erase)(?![\w.-])|(?<![\w-])-delete(?![\w-])/i; // and a find's -delete (#7228)
 const WORK_MAX = 20000; // words a command may hold and still be read; past it a command with a delete verb is refused (no real command is that long)
 const UNREADABLE_DELETE = { test: (text) => {
@@ -1320,6 +1324,7 @@ const UNREADABLE_DELETE = { test: (text) => {
   const parts = filled.split(/([;&|\n]+)/);
   let cd = null, cwd = null;
   const fresh = new Set(); // #7373
+  const links = MAKES_LINK.test(filled); // #7378
   // (eval, source, a . file, a nameref or a ${n:=} can bind any name: no folder is known then; read, for, printf -v and the rest are looked for by the name below)
   // (in what is left of the text when its comments and quoted strings are blanked: "a source path" in an echo is no source command, and a quoted string a shell runs binds
   // names of its own subshell only; ${n:=} binds from inside a string, so it is looked for before)
@@ -1374,6 +1379,7 @@ const UNREADABLE_DELETE = { test: (text) => {
         continue;
       }
       if (operands.some((w) => !freshTarget(w, fresh) && unreadableTarget(w, cd) !== null)) return true;
+      if (links && operands.some((w) => /[\w\x60)}]\/$/.test(w))) return true; // #7378: a folder spelled with a trailing slash follows a link made in this text
       for (const w of operands) {
         const v = /^\$\{?(\w+)\}?$/.exec(w)?.[1];
         if (v !== undefined && loops.has(v) && loops.get(v).some((item) => !hasVar(item) && unreadableTarget(item, cd) !== null)) return true;
