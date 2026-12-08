@@ -93,6 +93,19 @@ test('#5253: a hand-started session (no role) keeps the dangerous-command rules 
   for (const c of [`echo '${B64}' | base64 -d | bash`, 'echo "$(cat f)" | bash', 'bash -c "$(cat f)"']) assert.equal(ask(c, null, 'bash'), true, c);
 });
 
+test('#5253 (R3 #1557): a pipeline that feeds many shells is judged in linear time, each stage once', () => {
+  const time = (n: number) => {
+    const t0 = process.hrtime.bigint();
+    ask(`${Array.from({ length: n }, () => 'cat').join(' | ')}${' | bash -s'.repeat(n)}`, 'builder', 'bash');
+    ask(`base64 -d f${' | bash -s'.repeat(n)}`, 'builder', 'bash');
+    ask(`base64 -d f > x; ${Array.from({ length: n }, () => 'cat x | bash').join('; ')}`, 'builder', 'bash');
+    return Number(process.hrtime.bigint() - t0) / 1e6;
+  };
+  time(100); // (warm)
+  const base = Math.min(time(300), time(300)), double = Math.min(time(600), time(600));
+  assert.ok(double < Math.max(base * 4, 600), `300 -> ${base.toFixed(0)} ms, 600 -> ${double.toFixed(0)} ms`);
+});
+
 test('#5253: a long pipeline of data stages and many substitutions are judged in linear time', () => {
   const time = (n: number) => {
     const t0 = process.hrtime.bigint();
@@ -120,7 +133,7 @@ const SAME_PIPELINE = [
   // through a variable set from it
   'd=$(base64 -d f); echo "$d" | bash', 'd=$(base64 -d f); bash <<< "$d"', 'd=$(zcat f.gz); printf %s "$d" | sh', 'zcat f.gz > x; bash <<< "$(cat x)"',
 ];
-const FILE_CONTROLS = ['base64 -d f > x; bash x', 'base64 -d f > x; sh ./x', 'base64 -d f > x && . ./x', 'cat x | bash', 'ls > x; cat x | bash', 'date > x; bash x', 'base64 -d f > x; cat x | wc -c', 'base64 -d f > x; bash -c "cat x"', 'base64 -d f > x; y=1; date | bash'];
+const FILE_CONTROLS = ['base64 -d f > x; echo x | bash', 'base64 -d f > x; printf x | sh', 'base64 -d f > x; echo "x" | bash', "base64 -d f > x; echo 'x y' | bash", 'zcat f.gz > out; echo out | sh', 'base64 -d f | tee x > /dev/null; echo x | bash', 'base64 -d f > x; bash x', 'base64 -d f > x; sh ./x', 'base64 -d f > x && . ./x', 'cat x | bash', 'ls > x; cat x | bash', 'date > x; bash x', 'base64 -d f > x; cat x | wc -c', 'base64 -d f > x; bash -c "cat x"', 'base64 -d f > x; y=1; date | bash'];
 
 test('#5253 (R3 #1542): a decoder in one pipeline is no feed of a shell in another, and a decoder that does reach the shell is refused', () => {
   const bad: string[] = [];

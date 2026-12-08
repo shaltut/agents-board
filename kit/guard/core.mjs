@@ -5954,16 +5954,16 @@ function stdinFed(raw, segments) {
   // #5253: start[k] is where segment k's pipeline begins (a segment piped into continues the one before it); codeFeeds are the segments whose
   // output reaches a shell that takes its CODE from stdin (the stages before it in its pipeline, or a here-string's own stage); stdinShells are the
   // shells that do (piped into, fed a here-string, or given a file by <)
-  let lastPiped = 0, pending = false, end = 0, stdinCode = false, pipeStart = 0;
+  let lastPiped = 0, pending = false, end = 0, stdinCode = false, pipeStart = 0, added = 0;
   const start = [], codeFeeds = new Set(), stdinShells = new Set();
   for (const [k, m] of segments.entries()) {
     pending ||= PIPE_END.test(raw.slice(end, m.index));
     end = m.index + m[0].length;
-    if (!pending) pipeStart = k;
+    if (!pending) { pipeStart = k; added = k; }
     start[k] = pipeStart;
     if (!m[0].trim()) continue;
     if (runs[k] && readsCodeFromStdin(m[0])) {
-      if (pending) for (let q = pipeStart; q < k; q++) codeFeeds.add(q);
+      if (pending) { for (let q = Math.max(pipeStart, added); q < k; q++) codeFeeds.add(q); added = Math.max(added, k); }
       else if (m[0].includes('<<<')) codeFeeds.add(k);
       if (pending || m[0].includes('<<<') || /(?:^|[\s;&|(])\d*<(?![<(&])/.test(m[0])) { stdinCode = true; stdinShells.add(k); }
     }
@@ -6302,9 +6302,12 @@ function decoderReachesShell(segments, fed) {
     const text = m[0];
     if (!text.trim()) continue;
     if (fed.start[k] === k) carrying = false;
-    const words = (text.replace(OUT_TARGET, ' ').match(GIT_TOKEN) ?? []).map(unquote);
-    if (fed.stdinShells.has(k) && (carrying || words.some((x) => decoded.has(x)))) return true;
-    if (feedsUnread(text) || words.some((x) => decoded.has(x))) carrying = true;
+    const all = text.replace(OUT_TARGET, ' ').match(GIT_TOKEN) ?? [];
+    const words = all.map(unquote);
+    // (an echo or printf names the file as text: it reads nothing)
+    const reads = !FEED_PRINTERS.has(cmdName(all[commandStart(all)] ?? '')) && words.some((x) => decoded.has(x));
+    if (fed.stdinShells.has(k) && (carrying || reads)) return true;
+    if (feedsUnread(text) || reads) carrying = true;
     if (carrying) {
       for (const t of text.matchAll(OUT_TARGET)) if (!t[1].startsWith('&') && t[1] !== '/dev/null') decoded.add(unquote(t[1]));
       const tee = (text.match(GIT_TOKEN) ?? []).map(unquote);
