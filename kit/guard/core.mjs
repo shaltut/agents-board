@@ -1095,7 +1095,8 @@ function unreadableTarget(raw, cd) {
   if (VAR_BARE.test(t)) {
     if (cd === 'root') return 'a variable or substitution in a root or the temp root';
     const inner = /^\$\(([^)]*)\)$/.exec(t)?.[1] ?? /^\x60([^\x60]*)\x60$/.exec(t)?.[1];
-    if (inner !== undefined && inner.split(/\s+/).some((w) => /^(?:\/|~)/.test(w) && isRootPath(pathOf(w.replace(/\/+$/, '') || '/')))) return 'a substitution that names a root';
+    // a substitution that is the whole target is read only when it makes a fresh folder ($(mktemp -d)); any other can print a root (R2 on PR 705)
+    if (inner !== undefined && !/^\s*mktemp\b/.test(inner)) return 'a substitution that can name a root';
     return null;
   }
   if (hasVar(t)) {
@@ -1138,6 +1139,8 @@ const UNREADABLE_DELETE = { test: (text) => {
   const filled = fillVars(text); // t=build; rm -rf $t reads as rm -rf build
   const parts = filled.split(/([;&|\n]+)/);
   let cd = null, cwd = null;
+  const loops = new Map(); // for t in a b c; do ...: t -> its items (a list the guard cannot read is left out: allowed, as the ruling says)
+  for (const m of filled.matchAll(/(?:^|[;&|\n(]\s*)for[ \t]+(\w+)[ \t]+in[ \t]+([^;\n]*?)[ \t]*[;\n][ \t]*do\b/g)) loops.set(m[1], m[2].match(/(?:"[^"]*"|'[^']*'|\S)+/g)?.map((w) => w.replace(/["']/g, '')) ?? []);
   const wordsOf = (seg) => (seg.match(/(?:\$\([^)]*\)|\x60[^\x60]*\x60|"[^"]*"|'[^']*'|\S)+/g) ?? []).map((w) => w.replace(/["']/g, ''));
   for (let s = 0; s < parts.length; s += 2) {
     const words = wordsOf(parts[s]);
@@ -1163,6 +1166,10 @@ const UNREADABLE_DELETE = { test: (text) => {
         continue;
       }
       if (operands.some((w) => unreadableTarget(w, cd) !== null)) return true;
+      for (const w of operands) {
+        const v = /^\$\{?(\w+)\}?$/.exec(w)?.[1];
+        if (v !== undefined && loops.has(v) && loops.get(v).some((item) => !hasVar(item) && unreadableTarget(item, cd) !== null)) return true;
+      }
     }
   }
   for (const m of filled.matchAll(DOTNET_DELETE)) if (unreadableTarget((m[1] ?? '').trim(), null) !== null) return true;
