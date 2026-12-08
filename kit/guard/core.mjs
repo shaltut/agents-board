@@ -9463,6 +9463,7 @@ for (const name of GLUE_NAME_WORDS) {
   GLUE_MAX = Math.max(GLUE_MAX, name.length);
   for (let k = 1; k <= name.length; k++) GLUE_PREFIXES.add(name.slice(0, k));
 }
+const GLUE_TAIL_NAMES = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'cmd', 'wsl', 'gh', 'git', 'az']);
 const GLUE_UNMODELLED_PAREN = /[\\#]|<<|\$\{|(?<![\w-])case(?![\w-])/;
 const GLUE_NAME_BUILT = 'a command or variable name built with a substitution the guard cannot read exactly: write the name out';
 const PARAMETER = /\$(?:\{|[A-Za-z_]\w*|[0-9@*?#!$-])/g;
@@ -9564,7 +9565,10 @@ function dropGlued(text, ps = false) {
     const before = text[from - 1], after = text[to];
     const left = from === removedTo || (before !== undefined && GLUE_EDGE.test(before));
     const right = after !== undefined && (GLUE_EDGE.test(after) || after === '$' || after === '`');
-    if (left && right) {
+    // #7184: one glued to the end of a shell's or a guarded tool's name (bash"$(true)", gh$(x)) is read as printing nothing too:
+    // then that program runs with the words after it
+    const tail = left && !right && GLUE_TAIL_NAMES.has(glueWordBefore(text, from, ranges).toLowerCase());
+    if ((left && right) || tail) {
       out += text.slice(last, from);
       last = to;
       removedTo = to;
