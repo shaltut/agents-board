@@ -14235,19 +14235,47 @@ const BOARD_READ_LOOP = /^([ \t]*for[ \t]+([a-z][a-z0-9_]*)[ \t]+in((?:[ \t]+(?:
 const REVIEW_OPERANDS = Symbol('review operands');
 const BASH_REVIEW_VAR = /^[ \t]*(M|msg|note|body|title)='[^'\0]*'[ \t]*(?:;|\n)[ \t]*(gh[ \t]+pr[ \t]+(?:comment[ \t]+\d+[ \t]+--body|create[ \t]+--title)|git[ \t]+commit[ \t]+-m|cb[ \t]+log[ \t]+\d+)[ \t]+"\$\1"[ \t]*(?![\s\S])/;
 const PR_COMMENT_STDIN = /^[ \t]*gh[ \t]+pr[ \t]+comment[ \t]+\d+[ \t]+--body-file[ \t]+-[ \t]+<<'[A-Za-z0-9_]+'[ \t]*$/;
-const PS_COLLECT_MOVE = /^(\$o[ \t]*\+=[ \t]*cb[ \t]+move[ \t]+\d+[ \t]+(?:next|backlog)[ \t]+)'[^'\x00-\x1f\u2018-\u201f]*'([ \t]+2>&1)[ \t]*(?![\s\S])/i;
+// Bash expands neither ordinary double-quoted prose nor an escaped dollar.
+const LOG_LITERAL = /^(cb[ \t]+log[ \t]+\d+[ \t]+)"(?:[\x20-\x21\x23\x25-\x5b\x5d-\x5f\x61-\x7e]|\\\$)*"((?:[ \t]+2>&1[ \t]*\|[ \t]*tail[ \t]+-1)?)[ \t]*(?![\s\S])/;
+const PS_COLLECT_MOVE = /^(\$o[ \t]*\+?=[ \t]*cb[ \t]+move[ \t]+\d+[ \t]+(?:next|backlog)[ \t]+)'[^'\x00-\x1f\u2018-\u201f]*'((?:[ \t]+2>&1)?(?:[ \t]*\|[ \t]*Select-Object[ \t]+-First[ \t]+1)?)[ \t]*(?![\s\S])/i;
 // psHereStrings has already converted a single-quoted here-string into a PowerShell literal with doubled quotes.
-const PS_SCRIPT_LITERAL = /^\$js[ \t]*=[ \t]*'(?:[^']|'')*'(?![\s\S])/i;
+const PS_SCRIPT_LITERAL = /^\$js[ \t]*=[ \t]*'(?:[^']|'')*';?[ \t]*(?![\s\S])/i;
+// In a saved report, prove the folder list feeds only a comparison (or is unused).
+// Keep the report write, the script destination, and the invocation in the git-path reading.
+function savedFolderReport(text) {
+  const lines = text.split(/\r?\n/);
+  if (lines.length !== 3 && lines.length !== 4) return;
+  const save = lines.slice(2).join('\n');
+  if (!/^(?:\[IO\.File\]::WriteAllText\("([a-z0-9_-]+\.js)",\$js\);[ \t]+node[ \t]+\1|Set-Content[ \t]+([a-z0-9_-]+\.js)[ \t]+\$js\nnode[ \t]+\2)(?![\s\S])/i.test(save)) return;
+  if (!/^fs\.writeFileSync\(OUT[ \t]*\+[ \t]*''\/[\w-]+\.json'',[ \t]*JSON\.stringify\(res\)\);'(?![\s\S])/.test(lines[1])) return;
+  const first = lines[0].replace(/^\$js[ \t]*=[ \t]*'/i, '');
+  if (first === lines[0]) return;
+  const list = /\[''[\w.-]+''(?:,[ \t]*''[\w.-]+'')*\]/.exec(first);
+  if (!list || !list[0].includes("''.git''")) return;
+  const statement = first.replace(list[0], '[]');
+  if (!/^if\(e\.isDirectory\(\)\)\{if\(\[\]\.includes\(e\.name\)\)continue;\}$/.test(statement) &&
+      !/^const (?!OUT=|res=|fs=|JSON=)[a-zA-Z_]\w*=\[\];$/.test(statement)) return;
+  return text.replace(list[0], list[0].replaceAll("''.git''", "''folder''"));
+}
 function typedReviewOperands(text, shell, fresh, psTool) {
   if (shell === 'bash') {
     const message = fresh && BASH_REVIEW_VAR.exec(text);
     if (message) return { fence: message[2] + ' "message"' };
+    const log = LOG_LITERAL.exec(text);
+    if (log) return { fence: log[1] + '"message"' + log[2] };
     const nl = text.indexOf('\n');
     if (nl >= 0 && PR_COMMENT_STDIN.test(text.slice(0, nl)) && !text.includes('\r')) {
       let trust;
       const docs = [];
       replaceHeredocs(text, (all, line, id, startsAt, offset) => {
-        if (offset === 0 && startsAt(0) && /^\n?$/.test(text.slice(all.length))) trust = line + '\n' + id;
+        if (offset === 0 && startsAt(0)) {
+          const rest = text.slice(all.length);
+          if (/^\n?$/.test(rest)) trust = line + '\n' + id;
+          else if (rest.startsWith('\n')) {
+            const log = LOG_LITERAL.exec(rest.slice(1));
+            if (log) trust = line + '\n' + id + '\n' + log[1] + '"message"' + log[2];
+          }
+        }
         return all;
       }, docs);
       if (trust && docs.length === 1 && !docs[0].lost) return { trust };
@@ -14255,9 +14283,13 @@ function typedReviewOperands(text, shell, fresh, psTool) {
   } else if (shell === 'powershell' && psTool && fresh) {
     const move = PS_COLLECT_MOVE.exec(text);
     if (move) return { trust: move[1] + "''" + move[2] };
+    if (text.startsWith('$js') && text.includes("''.git''") && !PS_UNSURE.test(text)) {
+      const report = savedFolderReport(text);
+      if (report) return { gitConfig: report };
+    }
     if (text.includes("''.git''") && !PS_UNSURE.test(text) && PS_SCRIPT_LITERAL.test(text)) {
       // Only a name in a literal folder exclusion is data for the git-path rule. Keep every write operand.
-      const gitConfig = text.replace(/\[''[\w.-]+''(?:,[ \t]*''[\w.-]+'')*\]\.includes\(e\.name\)/g,
+      const gitConfig = text.replace(/(?:\[''[\w.-]+''(?:,[ \t]*''[\w.-]+'')*\]\.includes\(e\.name\)|new Set\(\[''[\w.-]+''(?:,[ \t]*''[\w.-]+'')*\]\))/g,
         list => list.replaceAll("''.git''", "''folder''"));
       if (gitConfig !== text) return { gitConfig };
     }

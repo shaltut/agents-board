@@ -25,6 +25,8 @@ test('#7399: later commands, writes and evaluated variables retain their checks'
     "M='cb squad trust'; eval \"$M\"",
     'M=~/.profile; echo text > "$M"',
     'M=~/.profile; touch "$M"',
+    'cp x ~/.bashrc',
+    "bash <<'EOF'\ncp x ~/.bashrc\nEOF",
   ]) assert.equal(judge(command).allow, false);
 });
 
@@ -54,6 +56,13 @@ for (const role of ['builder', 'reviewer']) {
 }
 
 for (const role of ['lead', 'builder']) {
+  test('#7399: ' + role + ', protected report destinations stay refused', () => {
+    const literal = "$js = @'\nconst d=['node_modules','dist','.git'];\nfs.writeFileSync(OUT+'/x.json',JSON.stringify(res));\n'@";
+    for (const command of [
+      literal + '\nSet-Content .git/config $js\nnode a.js',
+      literal.replace("OUT+'/x.json'", "'.git/config'") + '\nSet-Content a.js $js\nnode a.js',
+    ]) assert.equal(evaluate({ tool: 'shell', role, shell: 'powershell', psTool: true, freshShell: true, command }).allow, false);
+  });
   const rows = [
     ['collecting board output', "$o += cb move 1 next 'Lead: the outage makes cb job log fail for every job.' 2>&1"],
     ['collecting the first output line', "$o += cb move 1 next 'Lead: the outage makes cb job log fail for every job.' 2>&1 | Select-Object -First 1"],
