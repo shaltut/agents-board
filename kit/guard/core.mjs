@@ -7154,8 +7154,9 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked, wind
       if (ASSIGNMENT.test(u[i])) continue;
       // Local POSIX Bash does not use a Windows file association to execute JavaScript.
       const at = segment.index + tokens[i].index;
-      const localJS = /\.js$/i.test(name) && (!windowsLaunch || (raw[at - 1] === '}' && (copySuffixes ??= copyOperandSuffixes(raw)).has(at)));
-      const hostReason = localJS ? null : windowsHostReason(name, role);
+      const localJS = !windowsLaunch && /\.js$/i.test(name);
+      const fileOperand = raw[at - 1] === '}' && ASSOCIATED_FILE.test(name) && (copySuffixes ??= copyOperandSuffixes(raw)).has(at);
+      const hostReason = localJS || fileOperand ? null : windowsHostReason(name, role);
       if (hostReason) return hostReason;
       if ((name === 'invoke-item' || name === 'ii') && role && !can(role, 'merge')) {
         for (let j = i + 1; j < w.length && !/^[()\x60{}]$/.test(w[j]) && !ends(j); j++) {
