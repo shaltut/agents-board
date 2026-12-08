@@ -28,6 +28,9 @@ test('#7368: a ; inside a # comment cuts no statement', () => {
 test('#7368: a # that is no comment still cuts, and the line after a comment runs', () => {
   const open: string[] = [];
   for (const c of [
+    // R2 (PR 804): a # inside ${ } or a backtick pair or $( ) is no comment: the ; after it cuts and the next word runs the file
+    `${WRITE}\n: \${y:- #}; \${R:-sh} a`, `${WRITE}\n: \${y/ #/z}; \${R:-sh} a`, `${WRITE}\n: \${y: #}; \${R:-sh} a`, `${WRITE}\n: \`true #\`; sh a`,
+    `${WRITE}\n: \${y:- #}; [x] a`, `${WRITE}\n: $(true #\n); sh a`, `${WRITE}\n: \${y:- #}; sh a`,
     `${WRITE}\necho "x # y"; sh a`, `${WRITE}\necho 'x # y'; sh a`, `${WRITE}\necho x#y; sh a`, `${WRITE}\necho x # c\nsh a`, `${WRITE}\necho x # c; sh a\nsh a`,
     `${WRITE}\n# c\nsh a`, `${WRITE}\ntrue # c\nbash a`, `${WRITE}\necho "\\" # y"; sh a`,
   ]) for (const role of ROLES) for (const shell of SHELLS) if (run(c, role, shell).allow) open.push(`${role} ${shell ?? 'unnamed'}: ${JSON.stringify(c).slice(0, 90)}`);

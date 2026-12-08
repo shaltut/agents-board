@@ -14123,13 +14123,18 @@ const WRITTEN_MAX = 32;
 // >| and &> are redirects, not a pipe or a background; 2>&1 is not a separator either
 function cutAt(text, seps, comments = false) {
   const out = [];
-  let from = 0, q = '', stop = -1;
+  let from = 0, q = '', stop = -1, nest = 0, bt = false; // nest, bt: inside a ${ } or $( ) or a backtick pair, where a # is no comment (a word of it, a ; after it still runs)
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = ''; continue; }
+    if (comments) {
+      if (c === '\x60') bt = !bt;
+      else if (c === '$' && (text[i + 1] === '{' || text[i + 1] === '(')) { nest++; i++; continue; }
+      else if (nest > 0) { if (c === '(' || c === '{') nest++; else if (c === ')' || c === '}') nest--; }
+    }
     if (c === '\\') i++;
     else if (c === "'" || c === '"') q = c;
-    else if (comments && c === '#' && (i === 0 || /\s/.test(text[i - 1]))) { // #7368: an unquoted # that starts a word is a comment to the end of its line: its ; cuts nothing and it is no part of the statement
+    else if (comments && c === '#' && nest === 0 && !bt && (i === 0 || /\s/.test(text[i - 1]))) { // #7368: an unquoted # that starts a word is a comment to the end of its line: its ; cuts nothing and it is no part of the statement
       stop = i;
       const nl = text.indexOf('\n', i);
       i = nl < 0 ? text.length : nl - 1;
