@@ -27,6 +27,12 @@ test('#7260: a PowerShell alias named after a message command, or of the string 
     // the other message commands, and a shell as the value
     `${SAL} gh ${STR}; gh '${merge}'`, `${SAL} herdr ${STR}; herdr '${merge}'`, `${SAL} git ${STR}; git '${merge}'`, `${SAL} cb pwsh; cb -c '${merge}'`,
     `${SAL} cb.ts notepad`,
+    // a common parameter that takes a value, before the positional words (R3 on 1d49d6b4): its value is no alias name
+    `${SAL} -ErrorAction SilentlyContinue cb ${STR}; cb x '${merge}'`, `${SAL} -ea 0 cb ${STR}`, `${SAL} -OutVariable o cb ${STR}`, `${SAL} -ov o x ${STR}`,
+    `${SAL} -WarningAction Ignore -InformationVariable i cb pwsh`, `${SAL} -PipelineVariable p -OutBuffer 1 cb ${STR}`, `${SAL} -ErrorAction:Stop cb ${STR}`,
+    `${SAL} -proga 0 x ${STR}`, `${SAL} -Verbose cb ${STR}`, `${SAL} -wi cb ${STR}`,
+    // a parameter the guard does not know, or an ambiguous prefix: every word is checked
+    `${SAL} -Bogus x cb ${STR}`, `${SAL} -v ${STR} cb`, `${SAL} -In x cb ${STR}`,
     // the string runner under another name
     `${SAL} x ${STR}; x '${merge}'`, `${NAL} -Name run -Value ${STR_FULL}; run '${merge}'`, `sal -v ${STR} -n x`,
   ]) for (const role of ['builder', 'reviewer', 'lead']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c.replaceAll(STR, 'STR')}`);
@@ -36,6 +42,8 @@ test('#7260: a PowerShell alias named after a message command, or of the string 
 test('#7260: other aliases and plain message commands stay allowed', () => {
   const shut: string[] = [];
   for (const c of [`${SAL} ll Get-ChildItem; ll`, `${SAL} np notepad`, `${NAL} -Name gs -Value Get-Service`, `cb tell lead 'hi'`, `cb log 7 'done'`,
+    // a common parameter's value is consumed, so the binding stays readable (R3)
+    `${SAL} -ErrorAction SilentlyContinue ll Get-ChildItem`, `${SAL} -ea 0 -Scope Global ll Get-ChildItem`, `${NAL} -OutVariable o -Name np -Value notepad -PassThru`,
     `echo '${SAL} cb ${STR}'`])
     for (const shell of SHELLS) if (!ask(c, 'builder', shell)) shut.push(`${shell ?? 'unnamed'}: ${c.replaceAll(STR, 'STR')}`);
   assert.deepEqual(shut, []);
