@@ -10077,6 +10077,44 @@ const heredocBodiesBlanked = (text) => (text.includes('<<') ? replaceHeredocs(te
 // a redirect may stand before the program (2>/dev/null $(x) -c ..., > out $(x)): it and its separate target are skipped too
 const SUB_REDIRECT = /^(?:\d*|&)[<>]/;
 const beforeBuilt = (x, k, w) => beforeProgram(x, k, w) || SUB_REDIRECT.test(x) || (k > 0 && /^(?:\d*|&)[<>]+[&|]?$/.test(w[k - 1]));
+// #7201, the lead's ruling: a command substitution or a backtick among eval's arguments is code the guard cannot read, refused
+// for a role without merge rights, as iex's is; nothing is resolved. Variables stay with #6935's carrier rule. The scanner finds
+// the eval word as a command (unquoted, after assignments, launchers and keywords, in a -c string and a $( ) it reads), and a
+// later word of its statement that holds $( or a backtick (each read as " $ ") refuses
+const EVAL_UNREAD = 'eval runs its arguments as code, and here they hold a command substitution or a backtick: the guard cannot read what it runs. Write the command itself, or give eval literal text';
+// the lead keeps two idioms, written exactly (a word glued after the closing quote is another word: not kept)
+const EVAL_KEPT = /(?<![\w-])(eval[ \t]+(?:--[ \t]+)?)"\$\((?:ssh-agent -s|direnv hook (?:bash|zsh))\)"(?=$|[ \t;&|\n)])/g;
+const EVAL_NAME = new Set(['eval']);
+const EVAL_EXPANSION = /\$(?:$|[ \t(])/;
+// an echo's double-quoted word is read whole here: #6927's reading turns its substitutions into ( ) groups, and then
+// "$(eval $(x))" loses the $ that tells eval's argument is a substitution
+const evalArg = (raw, w, name, piped) => {
+  const kind = runnerArg(raw, w, name, piped);
+  return (i) => (kind(i) === 'expands' ? true : kind(i));
+};
+const evalScan = (text) => {
+  // once per word list: the last word holding an expansion, and a case word that is a command (the scanner splits a case arm's
+  // ) off, so its pattern stands before the eval). Each eval word is then one test: linear however many stand in a statement
+  let words = null, lastExpansion = -1, caseAt = -1;
+  return !!scanCommands(text.replace(EVAL_KEPT, (m, head) => head + 'x'.repeat(m.length - head.length)), EVAL_NAME, () => true, evalArg,
+    (w, name, i) => {
+      if (name[i] !== 'eval' && cmdName(w[i]) !== 'eval') return false;
+      if (w !== words) {
+        words = w;
+        lastExpansion = -1;
+        for (let k = w.length - 1; k >= 0 && lastExpansion < 0; k--) if (EVAL_EXPANSION.test(w[k])) lastExpansion = k;
+        const c = w.indexOf('case');
+        caseAt = c >= 0 && isProgram(w, c) ? c : -1;
+      }
+      return lastExpansion > i && (isProgram(w, i) || (caseAt >= 0 && caseAt < i));
+    });
+};
+// and with each command word read bare (e\val, ev""al: bash takes the quotes and backslash off)
+const evalRunsUnread = (text) => {
+  const bare = bareCommands(text);
+  if (!bare.includes('eval') && !text.includes('eval')) return false;
+  return evalScan(text) || (bare !== text && evalScan(bare));
+};
 function substitutionBuildsCommand(source, depth = 0) {
   const text = heredocBodiesBlanked(source.replace(SUB_WHICH, (_, a, b) => a ?? b));
   if (!text.includes('$(') && !text.includes('\x60')) return false;
@@ -13169,6 +13207,7 @@ function evaluateOne(req) {
         const joined = text.replace(/\\\r?\n/g, '');
         if (substitutionBuildsCommand(text) || (joined !== text && substitutionBuildsCommand(joined))) return block('role', SUB_BUILT);
       }
+      if (role && !can(role, 'merge')) for (const text of substitutionCommands) if (evalRunsUnread(text)) return block('role', EVAL_UNREAD); // #7201
       return { allow: true };
     }
     // a plan update (Codex update_plan) changes nothing outside the session, like Claude's own plan tool
