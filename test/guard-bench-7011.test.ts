@@ -11,6 +11,12 @@ test.before(async () => {
 });
 test.after(async () => {
   const { profile } = await profiler.post('Profiler.stop');
+  const hits = new Map<string, number>();
+  for (const node of profile.nodes) {
+    const name = node.callFrame.functionName;
+    hits.set(name, (hits.get(name) ?? 0) + (node.hitCount ?? 0));
+  }
+  console.log('CPU self samples', JSON.stringify([...hits].sort((a,b) => b[1] - a[1]).slice(0, 20)));
   const rows = profile.nodes.flatMap(node => (node.positionTicks ?? []).map(pos => ({
     name: node.callFrame.functionName, line: pos.line, ticks: pos.ticks,
   }))).sort((a, b) => b.ticks - a.ticks);
