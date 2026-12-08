@@ -6080,6 +6080,46 @@ function awkPipePayload(program, out) {
 // alternation of disjoint parts, so the regex does not backtrack
 const SED_PATTERN = String.raw`/(?:[^/\\\n]|\\[^\n])*/[IM]*`;
 const SED_PRINT = new RegExp(String.raw`^[ \t]*(?:\d+(?:~\d+)?|\$|${SED_PATTERN})(?:[ \t]*,[ \t]*(?:\d+|\$|${SED_PATTERN}|[+~]\d+))?[ \t]*(?:![ \t]*)?[p=d][ \t]*$`);
+// #7311: a sed program the shell fills in. The e check reads the text before the shell expands it (x='a/e touch z #'; sed -n "/$x/p" f runs the e), so a
+// program that holds $name, ${name}, $( ), $@ or a backtick outside single quotes is unread, unless every name in it is set on the same line, before the
+// sed, to a plain word (letters, digits, _ . -): then it is read as filled in (n=5; sed -n "${n}p" f; new=bar; sed "s/old/$new/" f). What the line did before
+// the sed must be assignments, or a command known to set no variable: anything else (a function, a loop, a group, read, eval, a prefix assignment of the
+// sed itself) may have changed the names, and the program stays unread. One pass over the text before the sed
+// (the word the scanner hands over has each backtick as " $ ": a $ before a blank is read as an expansion too)
+const SED_EXPANDS = /(?<!\\)(?:\$[A-Za-z_{(@*#?!$0-9 -]|\x60)/;
+const SED_NAME = /(?<!\\)\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+const SED_PLAIN = /^[\w.-]*$/;
+const SED_LITERAL_VALUE = /^(?:[^\s$\x60\\'"();&|<>]*|'[^'$\x60\\]*'|"[^"$\x60\\]*")$/;
+const SAFE_BEFORE_SED = /^[ \t]*(?:cd|echo|printf|cat|ls|pwd|true|head|tail|grep|wc|sort)(?![\w.-])[^$\x60(){}<>\\]*$/;
+function plainNamesBefore(before) {
+  const vars = new Map();
+  const pieces = before.split(/;|\n|&&|\|\||\||&/);
+  pieces.pop(); // the sed's own statement so far: a prefix assignment (n=5 sed ...) is in the sed's environment, not set for its words
+  for (const piece of pieces) {
+    const t = piece.trim().replace(/^(?:export|declare|typeset|readonly|local)[ \t]+(?:-\w+[ \t]+)*/, '');
+    if (!t) continue;
+    const words = t.split(/[ \t]+/);
+    if (words.every((w) => /^[A-Za-z_]\w*=/.test(w))) {
+      for (const w of words) {
+        const at = w.indexOf('='), value = w.slice(at + 1);
+        if (SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, at), value.replace(/^(['"])([^]*)\1$/, '$2'));
+        else vars.delete(w.slice(0, at)); // set to something built: unknown from here
+      }
+    } else if (!SAFE_BEFORE_SED.test(piece) || /^[ \t]*printf[ \t]+-v/.test(piece)) return null;
+  }
+  return vars;
+}
+function fillSedProgram(token, before) {
+  const vars = plainNamesBefore(before);
+  if (vars === null) return null;
+  let bad = false;
+  const filled = token.replace(SED_NAME, (_all, braced, bare) => {
+    const value = vars.get(braced ?? bare);
+    if (value === undefined || !SED_PLAIN.test(value)) { bad = true; return ''; }
+    return value;
+  });
+  return bad || SED_EXPANDS.test(filled) ? null : filled;
+}
 // GNU sed executes the pattern space for a bare e or an e substitution flag. Input may supply any part of it.
 function sedPayload(script, out, literal = false) { // literal: the program is one single-quoted word, so a $ or backtick in it is text
   if (!script.includes('e')) return true;
@@ -6110,7 +6150,22 @@ function filterPayloads(command) {
     for (const [program, at] of programs) {
       if (sed && /^\$[dp]$/.test(program) && /^(?:-[a-zA-Z]*e|--expression=)?'\$[dp]'$/.test(raw[i + 1 + at])) continue;
       if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
-      if (sed) { if (!sedPayload(program, out, /^(?:-[a-zA-Z]*e|--expression=)?'[^']*'$/.test(raw?.[i + 1 + at] ?? ''))) return FILTER_UNREAD; continue; }
+      if (sed) {
+        // #7311: the word as typed says whether the shell fills the program in: single-quoted whole, it is text; with an expansion in it, it is read as filled in
+        // from names this line set to plain words, or not at all; with none (an escaped $), it is text too. No word (a nested command): as before
+        const token = raw?.[i + 1 + at];
+        let script = program, literal = token !== undefined && /^(?:-[a-zA-Z]*e|--expression=)?'[^']*'$/.test(token);
+        if (token !== undefined && !literal) {
+          if (SED_EXPANDS.test(token)) {
+            const filled = fillSedProgram(token, command.slice(0, Math.max(0, command.indexOf(raw[i]))));
+            if (filled === null) return FILTER_UNREAD;
+            script = unquote(filled.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
+          }
+          literal = true; // (no expansion is left in it)
+        }
+        if (!sedPayload(script, out, literal)) return FILTER_UNREAD;
+        continue;
+      }
       if (!awkPipePayload(program, out)) return FILTER_UNREAD;
       for (const m of program.matchAll(/\bsystem\b/g)) {
         AWK_LITERAL.lastIndex = m.index + m[0].length;

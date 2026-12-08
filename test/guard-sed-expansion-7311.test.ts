@@ -1,0 +1,62 @@
+// #7311 (R2, on PR 755): a sed program in double quotes (or unquoted) that holds a shell expansion is read by the e check BEFORE the shell fills it in, so
+// x='a/e touch z #'; sed -n "/$x/p" f was allowed: GNU sed runs the program /a/e touch z #/p. A program the shell may fill in ($name, ${name}, $( ), a
+// backtick, outside single quotes) is unread, unless every name in it is set on the same line, before the sed, to a plain word (letters, digits, _ . -):
+// then it is read as filled in (n=5; sed -n "${n}p" f; new=bar; sed "s/old/$new/" f). A $ the shell reads as text (escaped, or in single quotes) is text.
+// Stricter only. Pure: every string is only asked of the guard, none is run.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const ROLES = ['builder', 'reviewer', 'qa', 'investigator', 'architect', 'lead'];
+const SHELLS = ['bash', undefined] as const;
+const ask = (command: string, role: string, shell: string | undefined = 'bash') =>
+  (evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
+const X = "x='a/e touch z #'; ";
+
+// a program the shell fills in with something the guard cannot read, or not at all on this line
+const REFUSED = [
+  `${X}sed -n "/$x/p" f`, `${X}sed -n "/a/,\${x}p" f`, `${X}sed -n "/$x/,/b/p" f`, `${X}sed -n "/\${x}/p" f`, `${X}sed -e "/$x/p" f`, `${X}sed --expression="/$x/p" f`, `${X}sed -n -e "/$x/p" -e 5p f`, `${X}sed -n -e5p -e"/$x/p" f`,
+  `${X}sed "s/a/$x/" f`, `${X}sed -n /$x/p f`, `${X}sed -n "$x" f`, `${X}sed -E -n "/$x/p" f`, `${X}sed -n "/a/,/$x/p" f`,
+  'sed -n "/a/,/`date`/p" f', 'sed -n "/$(date)/p" f', 'sed "s/a/$(date)/" f', 'sed -n "$(echo 5p)" f', 'sed -n "/a/,/$X/p" f', 'sed -n "/$X/p" f', 'sed "s/a/$B/" f', 'sed -n "${n}p" f', 'sed -n "$n,\\$p" f',
+  // set on the line, but not to a plain word, or not before the sed, or built
+  "x='5;e date'; sed -n \"${x}p\" f", "x='b/e date #'; sed \"s/a/$x/\" f", "x='a b'; sed \"s/a/$x/\" f", "x='a/'; sed \"s/a/$x/\" f", 'x=$(cat f); sed -n "${x}p" f', 'x=`cat f`; sed -n "${x}p" f', 'x=$1; sed -n "${x}p" f', 'read x; sed -n "${x}p" f',
+  'sed -n "${n}p" f; n=5', 'n=5; n=$y; sed -n "${n}p" f', 'n=5; for n in a; do sed -n "${n}p" f; done', 'n=5 sed -n "${n}p" f', 'f() { n=5; }; f; sed -n "${n}p" f', 'n=5; (n=6; sed -n "${n}p" f)', 'echo n=5; sed -n "${n}p" f',
+  // one name is plain, the other is not
+  "a=3; sed -n \"${a},${b}p\" f", "a=3; b='9;e date'; sed -n \"${a},${b}p\" f",
+];
+// the everyday forms stay: line numbers and a plain word from names the line sets before, and programs with nothing to fill in
+const ALLOWED = [
+  'n=5; sed -n "${n}p" f', 'n=5; sed -n "$n,\\$p" f', 'n=5; sed -n "${n},\\$p" f', 'a=3; b=9; sed -n "${a},${b}p" f', 'a=3 b=9; sed -n "${a},${b}p" f', 'a=3; b=9; sed -n "${a},${b}p" f | head', 'a=3; b=9; sed -n -e "${a}p" -e "${b}p" f',
+  'new=bar; sed "s/old/$new/" f', 'new=bar_1.2; sed "s/old/${new}/g" f', 'new=bar-x; sed -e "s/old/$new/" f', 'n=5 ; sed -n "${n}d" f', 'export n=5; sed -n "${n}p" f', "n='5'; sed -n \"${n}p\" f", 'n="5"; sed -n "${n}p" f', 'cd d; n=5; sed -n "${n}p" f',
+  'sed -n "5,\\$p" f', 'sed -n "/e/,/b/p" f', 'sed "s/old/new/" f', 'sed -n \'/e/,/$x/p\' f', "sed -n '/e/,/$(date)/p' f", "sed 's/a/$x/' f", "sed -n '5p;${x}p' f", 'sed -n 5p f', 'sed -n "5p" f', 'n=5; cat f | sed -n "${n}p"', 'cd d; echo hi; n=5; sed -n "${n}p" f',
+];
+
+test('#7311: a sed program the shell fills in with what the guard cannot read is refused, for every role and shell', () => {
+  const open: string[] = [];
+  for (const role of ROLES) for (const shell of SHELLS) for (const c of REFUSED) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
+  assert.deepEqual(open, []);
+});
+
+test('#7311: line numbers and a plain word from names the same line sets first, and programs with nothing to fill in, stay allowed', () => {
+  const shut: string[] = [];
+  for (const role of ROLES) for (const shell of SHELLS) for (const c of ALLOWED) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
+  assert.deepEqual(shut, []);
+});
+
+test('#7311: a hand-started session (no role) keeps the dangerous-command rules only', () => {
+  assert.equal(ask(`${X}sed -n "/$x/p" f`, null as never), true);
+});
+
+test('#7311: many names, many assignments and long programs are judged in linear time', () => {
+  const time = (n: number) => {
+    const t0 = process.hrtime.bigint();
+    ask(`${Array.from({ length: n }, (_, i) => `v${i}=${i}`).join('; ')}; sed -n "${Array.from({ length: n }, (_, i) => `\${v${i}}p`).join(';')}" f`, 'builder');
+    ask(`sed -n "${'$x'.repeat(n)}p" f`, 'builder');
+    ask(`n=5; sed -n "${'${n}'.repeat(n)}p" f`, 'builder');
+    ask(`${Array.from({ length: n }, () => 'n=5; sed -n "${n}p" f').join('; ')}`, 'builder');
+    return Number(process.hrtime.bigint() - t0) / 1e6;
+  };
+  time(200); // (warm)
+  const base = Math.min(time(1000), time(1000)), double = Math.min(time(2000), time(2000));
+  assert.ok(double < Math.max(base * 4, 500), `1000 -> ${base.toFixed(0)} ms, 2000 -> ${double.toFixed(0)} ms`);
+});
