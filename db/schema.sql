@@ -1556,6 +1556,9 @@ declare qid bigint := cb.norm_id(regexp_replace(trim(coalesce(id, '')), '^[qQ]',
 begin
   select * into q from cb.questions x where x.id = qid for update;
   if q.id is null then raise exception 'question Q% not found', qid; end if;
+  if q.approval_for is not null and not cb._is_dashboard() then -- #7313: as cb.reask, the board's approval question is fixed
+    raise exception 'Q% is the board''s approval question: its words are fixed, so no picture goes on it', qid;
+  end if;
   if a <> q.asked_by then raise exception 'Q% was asked by %: only its asker adds pictures to it', qid, q.asked_by; end if;
   if q.status not in ('open', 'dormant', 'sent_back') then
     raise exception 'Q% is already %: pictures go on a question still waiting for its answer, so ask a new one', qid, q.status;
@@ -1853,6 +1856,10 @@ declare qid bigint := cb.norm_id(regexp_replace(trim(coalesce(id, '')), '^[qQ]',
 begin
   select * into q from cb.questions x where x.id = qid for update;
   if q.id is null then raise exception 'question Q% not found', qid; end if;
+  -- #7313: the board's design-approval question has fixed words, and 'board' is no reserved name: only Ahmed's dashboard rewrites it
+  if q.approval_for is not null and not cb._is_dashboard() then
+    raise exception 'Q% is the board''s approval question: its words are fixed, so it takes no rewrite. Change the page (cb page set) and ask again', qid;
+  end if;
   if not cb._is_dashboard() and a <> q.asked_by then
     raise exception 'only Q%''s asker (%) or Ahmed can rewrite it', qid, q.asked_by;
   end if;

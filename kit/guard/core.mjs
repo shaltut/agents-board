@@ -6349,6 +6349,34 @@ const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[
 const SCRIPT_LANG_ALL = new RegExp(SCRIPT_LANG.source, 'gi');
 // The only quoted words here bind or name the executable. The call has one literal filename and no inline script.
 const BOUND_FILE_CALL = /^[ \t]*(?:export[ \t]+)?([A-Za-z_]\w{0,199})=(["']?)[\w./-]+\2[ \t]*(?:;|&&)[ \t]*("?)\$\1\3[ \t]+[\w./][\w./-]*[ \t]*$/;
+// #7157: an interpreter given a literal entry file receives the remaining words as argv.
+// Only set aside a chain we can place completely; inline code, stdin and uncertain quoting keep the full scan.
+const FILE_PROGRAM = /^(?:node(?:js)?|python[\d.]*|pypy[\d.]*|ruby|perl)(?:\.exe)?[ \t]+[\w./][\w./-]*\.(?:[cm]?[jt]s|py|rb|pl)(?=[ \t]|$)/;
+const DATA_PROGRAM = /^(?:echo|printf|cat)(?=[ \t]|$)/;
+// Other quoted argv can contain a command for the script to run; leave those to the existing role checks.
+const PLAIN_SCRIPT_ARGS = /^(?:[ \t]+(?:[\w./,:=-]+|'\{\}'|"\$[A-Za-z_]\w*"))*$/;
+const FILE_OPERAND = /[ \t]+|>>?|[\w./,:=-]+|'[\w \t{}":,./$=-]*'|"[\w \t{},./:=-]*"|"\$[A-Za-z_]\w*"/y;
+function onlyScriptFiles(text) {
+  if (/[|\x60\\]|&(?!&)|<</.test(text.replaceAll('&&', ';'))) return false;
+  let file = false;
+  for (const part of quotedSegments(text)) {
+    const segment = part.trim();
+    if (!segment) continue;
+    const entry = FILE_PROGRAM.exec(segment);
+    if (entry) {
+      if (!PLAIN_SCRIPT_ARGS.test(segment.slice(entry[0].length))) return false;
+      file = true;
+      continue;
+    }
+    const head = DATA_PROGRAM.exec(segment);
+    if (!head) return false;
+    FILE_OPERAND.lastIndex = head[0].length;
+    while (FILE_OPERAND.lastIndex < segment.length) {
+      if (!FILE_OPERAND.test(segment)) return false;
+    }
+  }
+  return file;
+}
 const LANG_WRAPPER = /^(?:sudo|exec|env|time|nice|nohup|command|xargs|-\S*|[A-Za-z_]\w*=\S*)$/;
 function scriptLangAt(text) {
   for (const m of text.matchAll(SCRIPT_LANG_ALL)) {
@@ -6484,7 +6512,7 @@ const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1
 function scriptPayloads(command, shell) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
-  if (BOUND_FILE_CALL.test(command)) return [];
+  if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
   const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000 };
