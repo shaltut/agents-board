@@ -9493,44 +9493,46 @@ begin
 end $$;
 
 -- Each step checks the current owner's settings. A squad save, manual primary, or turning backup off clears b.
-create function cb.seat_return(project text, actor text, reset_at timestamptz, step text, pane text, idle boolean)
+create function cb.seat_return(project text, actor text, reset_at text, step text, pane text, idle boolean)
 returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare p text := cb.read_project(project); b cb.seat_backups; r cb.seat_returns; s cb.sessions;
+        reset_time timestamptz := reset_at::timestamptz; -- text on the wire preserves microseconds through postgres.js
 begin
   perform cb._supervisor_only();
   if step is null or step not in ('claim', 'close', 'start', 'finish') then raise exception 'unknown quota return step'; end if;
   perform 1 from cb.projects pr where pr.slug = p for update;
   if not cb._switching(p) or exists (select 1 from cb.supervisor_rules v where v.project = p and v.rule = 'paused' and v.value = 'true')
-     or reset_at is null or reset_at not between clock_timestamp() - interval '24 hours' and clock_timestamp() then return false; end if;
-  select * into b from cb.seat_backups x where x.project = p and x.actor = actor and x.reset_at = reset_at for update;
+     or reset_time is null or reset_time not between clock_timestamp() - interval '24 hours' and clock_timestamp() then return false; end if;
+  select * into b from cb.seat_backups x where x.project = p and x.actor = actor and x.reset_at = reset_time for update;
   if not found then return false; end if;
   select * into s from cb.sessions x where x.actor = actor order by x.last_seen desc limit 1;
   if s.project is distinct from p or cb._can(actor, 'lead') then return false; end if;
   if step in ('claim', 'close') and (idle is not true or nullif(pane, '') is null or s.pane is distinct from pane
       or s.agent is distinct from b.agent or s.model is distinct from b.model) then return false; end if;
   if step = 'claim' then
-    insert into cb.seat_returns values (p, actor, reset_at, b.since, pane, 'claimed') on conflict do nothing;
+    insert into cb.seat_returns values (p, actor, reset_time, b.since, pane, 'claimed') on conflict do nothing;
   end if;
-  select * into r from cb.seat_returns x where x.project = p and x.actor = actor and x.reset_at = reset_at
+  select * into r from cb.seat_returns x where x.project = p and x.actor = actor and x.reset_at = reset_time
     and x.backup_since = b.since and x.pane = pane;
   if not found or r.phase = 'done' then return false; end if;
   if step = 'claim' then return r.phase in ('claimed','closing'); end if;
   if step = 'close' then
     if r.phase not in ('claimed','closing') then return false; end if;
     update cb.sessions x set closing_at = now() where x.actor = actor and x.pane = pane and x.project = p;
-  elsif step = 'start' and r.phase not in ('closing','starting') then return false;
+  elsif step = 'start' and (r.phase not in ('closing','starting') or s.pane is distinct from r.pane
+      or s.agent is distinct from b.agent or s.model is distinct from b.model) then return false;
   elsif step = 'finish' then
     if r.phase <> 'starting' then return false; end if;
     delete from cb.seat_backups x where x.project = p and x.actor = actor;
   end if;
   update cb.seat_returns x set phase = case step when 'close' then 'closing' when 'start' then 'starting' else 'done' end
-    where x.project = p and x.actor = actor and x.reset_at = reset_at;
+    where x.project = p and x.actor = actor and x.reset_at = reset_time;
   return true;
 end $$;
 
 -- #4787: ends a seat's backup, by the project's lead or Ahmed: it is back on its own setting at its next start, or at
--- the supervisor's idle restart. False when it was on none. There is no automatic way back.
+-- the supervisor's idle restart. False when it was on none.
 create function cb.seat_backup_clear(project text, seat text, actor text default null) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); p text := cb.read_project(project);

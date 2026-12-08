@@ -1073,9 +1073,19 @@ test('#6865: an idle backup returns once; a draft and dry-run leave its pane alo
   await tick({ ...returning, dryRun: true });
   assert.equal(exits(backup.calls).length, 0);
   assert.equal((await sql`select count(*)::int as n from cb.seat_returns`)[0].n, 0);
-  const out = await tick(returning);
+  // A new supervisor can resume after the close, including a pause set just before the start.
+  const interrupted = gate(sup, async (text, send, values) => {
+    if (text.includes('seat_return') && values.includes('start'))
+      await sql`select cb.supervisor_rule_set('sv', 'paused', 'true', 'ahmed')`;
+    return send();
+  });
+  const out = await tick({ ...returning, sql: interrupted });
   assert.deepEqual(exits(backup.calls), ['sv-b1-macbook'], out.join('\n'));
-  assert.ok(starts(backup.calls)[0]?.args.includes('sonnet'), out.join('\n'));
+  assert.equal(starts(backup.calls).length, 0);
+  await sql`select cb.supervisor_rule_set('sv', 'paused', null, 'ahmed')`;
+  const recovered = await tick(deps(sup, run));
+  assert.ok(starts(backup.calls)[0]?.args.includes('sonnet'), recovered.join('\n'));
+  assert.equal(exits(backup.calls).length, 1);
   assert.equal(await holder(sql), 'sv-B1@macbook');
   await binds(sql, backup, 'sonnet');
   await tick(returning);

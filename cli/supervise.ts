@@ -15,6 +15,7 @@ import { loadConfig } from './recipes.ts';
 import { portHeld } from './runner-drain.ts';
 import { classifyAgentGet, find, herdrJson, herdrName, launchFor, launchSpec, promptCommand, realRun, runsOn, seatSpec, startOne, wantList, START_MAX_MS, type Launch, type Runner } from './squad-up.ts';
 import { emptyInputPrompt } from './agents/screen.ts';
+import { MAC_CAP } from './squad-limits.ts';
 import { RETRY_AFTER, herdrLabel, mayBeLeaving, nextBackup, onBackups, pastSeatNames, planTick, quotaChecks, quotaWatched, seatMachine, windDownQuiet, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
 import { getAdapter } from './agents/index.ts';
 import { DeadlineError, withDeadline } from './deadline.ts';
@@ -170,10 +171,14 @@ export async function tick(d: Deps): Promise<string[]> {
         if (!s || !b?.due || !b.reset_at || !state.auto_backup || state.winding_down || moving.has(w.name)) continue;
         if (b.phase) moving.add(w.name); // recovery owns this seat even if the tick has no start slots
         if (returns.length + switches.length >= Math.min(SWITCHES, startsLeft) || herdrDown.has(seatMachine(s))) continue;
-        const pane = b.return_pane ?? herdrPane[herdrName(w.name)];
-        if (!pane || (!b.phase && (!safeToClose[w.name] || !emptyInputPrompt(tails.get(w.name) ?? '')))) continue;
+        const livePane = herdrPane[herdrName(w.name)], pane = b.return_pane ?? livePane;
+        if (!pane || (!b.phase && (s.quota_told || s.refusal_menu_told || !safeToClose[w.name] || !emptyInputPrompt(tails.get(w.name) ?? '')))) continue;
         const launch = launchFor(state.project, state.squad, w, 'resume');
-        if (startProblem(launch)) continue;
+        if (startProblem(launch) || now - (memory.failedAt.get(w.name) ?? -Infinity) < RETRY_AFTER) continue;
+        if (!livePane && (launch.herdr === MAC || launch.machine === MAC)) {
+          if (macLive >= MAC_CAP) continue;
+          if (!state.rules?.paused) macLive++;
+        }
         returns.push({ launch, reset: b.reset_at, pane, phase: b.phase });
         moving.add(w.name);
       }
