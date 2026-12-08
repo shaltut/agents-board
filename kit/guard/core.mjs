@@ -4506,10 +4506,18 @@ function assignsThrough(raw, depth = 0) {
     // eval runs its words as code (eval $s is #6935's rule); options and redirections are no names; a comment ends them
     // with -f or -F the words name functions, not variables (declare -f ${fn}_impl)
     let bare = !/^eval$/i.test(m[0]);
+    // #6959: a word that expands with no = of its own (export $x, "$x", $(...), `...`) is carried assignments. A word inside
+    // a substitution an earlier word opened (export A=`echo a b`) is that value's, so open backticks and parens are counted
+    let tick = false, parens = 0;
     for (const w of span.slice(m[0].length).match(ASSIGN_WORD) ?? []) {
-      if (w.startsWith('#')) break;
-      if (/^-\w*[fF]/.test(w)) bare = false;
-      if (!/^(?:[-+]|\d*[<>])/.test(w) && builtName(w, bare)) return true;
+      if (w.startsWith('#') && !tick && parens === 0) break;
+      const inside = tick || parens > 0, plain = w.replace(QUOTED_OR_ESCAPED, '');
+      tick = tick !== (plain.split('\x60').length % 2 === 0);
+      parens = Math.max(0, parens + (plain.match(/\(/g)?.length ?? 0) - (plain.match(/\)/g)?.length ?? 0));
+      if (!inside && /^-\w*[fF]/.test(w)) bare = false;
+      // a lone backtick is PowerShell's line continuation (export A `), or an unclosed substitution bash refuses to run
+      if (inside || w === '\x60' || /^(?:[-+]|\d*[<>])/.test(w)) continue;
+      if (builtName(w, bare) || (bare && !w.includes('=') && expands(w))) return true;
     }
   }
   return false;
@@ -4532,7 +4540,7 @@ const SEAT_RUNS_CODE = new RegExp(String.raw`${INTERPRETER.source}|(?<![\w.\\/-]
 // CB_ROLE), and a -S/--split-string value's words are more options for env (at most 64 words are added)
 function envChangesSeat(seg) {
   // #6957: WORD splits at braces, so a ${...} becomes a plain $v first: env ${R}_ROLE=lead stays one word
-  const w = (seg.replace(/\$\{[^{}]*\}/g, () => '$v').match(WORD) ?? []).map(unquote);
+  const raw = seg.replace(/\$\{[^{}]*\}/g, () => '$v').match(WORD) ?? [], w = raw.map(unquote), lastRaw = raw.at(-1) ?? '';
   let added = 0;
   for (let i = 0; i < w.length; i++) {
     // #5116: a backtick glued before it opens a substitution (x=`env -i claude`)
@@ -4569,6 +4577,11 @@ function envChangesSeat(seg) {
         continue;
       }
       if (x.startsWith('-') || /^[A-Za-z_]\w*=/.test(x)) continue;
+      // #6959: an expansion where env reads NAME=value words (env $x claude, env "$@"): what it gives is unknown. Except one
+      // double-quoted last word with no @: it gives one word and nothing runs after it (grep -c env "$0"). And positional
+      // words ("$@", $1): where they come from words in the command (bash -c '...' x a b, a function call) the #5132 walk
+      // puts them in place and reads them there
+      if (/[$\x60]/.test(x) && !/^\$(?:[@*]|\d)$/.test(x) && !(j === w.length - 1 && added === 0 && /^"[^"@]*"$/.test(lastRaw))) return true;
       i = j - 1; // the command: an env further on is read from there
       break;
     }
@@ -11324,13 +11337,21 @@ function evaluateOne(req) {
 // would be case-sensitive on Windows: cb_role is CB_ROLE there). `file` is the shim's path; makeBlock(reason) shapes the
 // block in the shim's own CLI format. CB_GUARD_BOUND_MS may only make the bound shorter.
 const GUARD_BOUND_MS = 8000;
+// #6412 (Q4158): the bound above counts the judging only, from the child's "loaded" (one blank it writes before it reads its input;
+// JSON.parse skips it). Starting it (node and the guard's modules: 5-33 s on a loaded PC, against 2-5 ms of judging) has a bound of
+// its own, counted from this hook process's own start, so the whole answer stays under the agent's hook timeout, past which the
+// hook is skipped (allowed): Claude's default 60 s (checkWiring refuses an explicit one under 35 s), Codex and Cursor 30 s, agy and
+// the OpenCode and Pi plugins 15 s. A child that never says it loaded (an older shim) is held to this bound alone. Both refuse.
+const START_BOUND_MS = { 'shim-claude.mjs': 30_000, 'shim-codex.mjs': 25_000, 'shim-cursor.mjs': 25_000 };
+export const startBound = (file) => START_BOUND_MS[String(file).split(/[\\/]/).pop()] ?? 12_000;
+const shorter = (value, most) => { const n = Number(value); return Number.isFinite(n) && n > 0 ? Math.min(n, most) : most; };
 export async function runGuarded(file, raw, makeBlock, env = process.env) {
   const { spawn } = await import('node:child_process');
   const { setPriority, constants } = await import('node:os');
-  const asked = Number(env.CB_GUARD_BOUND_MS);
-  const bound = Number.isFinite(asked) && asked > 0 ? Math.min(asked, GUARD_BOUND_MS) : GUARD_BOUND_MS;
+  const bound = shorter(env.CB_GUARD_BOUND_MS, GUARD_BOUND_MS);
+  const start = shorter(env.CB_GUARD_START_MS, startBound(file));
   return new Promise((done) => {
-    let child = null, over = false, timer = null, out = '';
+    let child = null, over = false, timer = null, out = '', loaded = false;
     const finish = (answer) => {
       if (over) return;
       over = true;
@@ -11339,14 +11360,24 @@ export async function runGuarded(file, raw, makeBlock, env = process.env) {
       done(answer);
     };
     const fail = (why) => finish(makeBlock(`Blocked: guard ${why}`));
-    timer = setTimeout(() => fail(`did not answer within ${bound} ms, so the command is refused (a hook that overruns would be skipped)`), bound);
+    const left = () => Math.max(0, start - performance.now()); // performance.now(): ms since this process started
+    timer = setTimeout(() => fail(`did not start its judge within ${start} ms, so the command is refused (the machine is too busy; a hook that overruns would be skipped)`), left());
     try {
       child = spawn(process.execPath, ['--max-old-space-size=512', file, '--cb-guard-child'], { env: process.env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
       // #6412: on a busy PC the bound is spent starting this process, not judging (2-5 ms): above normal priority, a CPU
       // spike delays it less. Windows needs no privilege for it; elsewhere it is refused and the judge keeps its priority
       try { setPriority(child.pid, constants.priority.PRIORITY_ABOVE_NORMAL); } catch { /* not allowed here */ }
       child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (d) => { out += d; if (out.length > 1_000_000) fail('gave an answer too long to be one'); });
+      child.stdout.on('data', (d) => {
+        out += d;
+        if (out.length > 1_000_000) return fail('gave an answer too long to be one');
+        if (loaded || over) return;
+        loaded = true; // the judging bound from here, never past the start-up bound's end
+        clearTimeout(timer);
+        timer = left() < bound
+          ? setTimeout(() => fail(`did not answer within ${start} ms of the hook starting, so the command is refused (the machine is too busy; a hook that overruns would be skipped)`), left())
+          : setTimeout(() => fail(`did not answer within ${bound} ms, so the command is refused (a hook that overruns would be skipped)`), bound);
+      });
       child.stdin.on('error', () => {}); // a child that died first: its exit says so
       child.on('error', (e) => fail(`could not start its judge (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`));
       child.on('close', (code, signal) => {
