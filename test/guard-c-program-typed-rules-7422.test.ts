@@ -36,6 +36,8 @@ const ALLOWED = [
   `bash -lc 'ls | head -3'`, `bash -lc 'x=$(date); echo "$x" | cut -c1-4'`, `bash -lc 'for f in a b; do cb log 1 "$f"; done'`, `bash -lc 'a=$(cb show 1 2>&1 | head -1); echo "$a"'`,
   `bash -lc 'cd /tmp && ls'`, `bash -lc 'printf "%s\\n" a b | sort'`, `bash -lc 'J=$(cb run check --pr 8 2>&1 | tail -1); echo "$J"'`,
   `bash -lc 'echo "$(date)" | tee out.txt'`, `bash -lc 'echo $(date) | wc -c'`, `bash -c 'echo hi'`, `sh -c 'true'`,
+  // the first run at f6b304b7 refused these two (test/guard-iex-scriptblock.test.ts): an eval word's string and message text are no -c program
+  `s='ls'; eval "$s -la"`, `cb log 1 <<'EOF'\nthe eval $s rule\nEOF`, `bash -lc 'eval "ls -la"'`, `bash -c 'cb log 1 "the eval $s rule"'`,
 ];
 test('#7422: the other programs of a -c word stay allowed, for every role', () => {
   const shut: string[] = [];

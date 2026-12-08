@@ -9092,7 +9092,8 @@ const ansiRead = (text) => (text.includes("$'") ? text.replace(ANSI_WORD, (w) =>
 // (a switch with one dash or plus, or cmd's: a long option such as --rcfile is no -c cluster; Git Bash keeps // for cmd's)
 const C_FLAG = /^(?:[-+][a-z]{1,10}|\/{1,2}[a-z]{1,10})$/i;
 const isCFlag = (w) => C_FLAG.test(w) && /[ck]/i.test(w);
-function layeredCommands(raw) {
+// shellsOnly (#7422): the strings a shell -c takes, not the one an eval word takes (the eval's string is judged where the eval is)
+function layeredCommands(raw, shellsOnly = false) {
   const found = new Set(), out = [], limit = 8 * raw.length + 4096;
   let spent = 0, over = false;
   const queue = [[raw, 1, false], [raw, 1, true]];
@@ -9135,7 +9136,7 @@ function layeredCommands(raw) {
         const name = value.replace(/^.*[\\/]/, '');
         if (SHELLISH.test(name)) {
           shell = name;
-          if (EVALS.test(name)) { takes = true; childPs = /^(?:iex|invoke-expression)$/i.test(name); }
+          if (EVALS.test(name)) { if (shellsOnly) shell = null; else { takes = true; childPs = /^(?:iex|invoke-expression)$/i.test(name); } }
         } else if (shell !== null && isCFlag(value)) { takes = true; childPs = PS_SHELL.test(shell); childCmd = /^cmd(?:\.exe)?$/i.test(shell); }
       }
       i = Math.max(end, i + 1);
@@ -14579,7 +14580,7 @@ function evaluateOne(req) {
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
         // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
         // #7422: and the same for the program of a shell -c word (bash -lc 'a=$X; $a'), which is a command line the shell runs
-        const layers = HAS_C_FLAG.test(written) ? layeredCommands(written).found : [];
+        const layers = HAS_C_FLAG.test(written) ? layeredCommands(stripMessages(written), true).found : [];
         if (role) {
           for (const text of [written, ...layers]) {
             const ps = psCodeStrings(text, freshShell === true && !inScript, shell !== 'powershell');
