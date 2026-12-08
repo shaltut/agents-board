@@ -250,3 +250,27 @@ test('#6997: an older question changed after a newer ask no longer stamps; the c
   await press(sql, q2, 'Approve');
   assert.equal((await get(sql)).approved_version, 2);
 });
+
+// R4's NO-GO at e4c8c8fb: the two functions that write or clear the stamp check the owner themselves, at the write, not only in their callers:
+// any connection can call a function
+test('#6997: cb._page_stamp and cb._page_unstamp refuse a seat connection and a signed-in admin who is not the owner; the owner passes', async () => {
+  const { sql, seat } = await seed();
+  await sql`insert into cb.users (name, display, role) values ('guest1', 'Guest One', 'admin')`;
+  const stamp = (c: any, name: string) => c`select cb._page_stamp((select g from cb.pages g where g.task_id = 1), 1, ${name}, null)`;
+  const unstamp = (c: any, name: string) => c`select cb._page_unstamp(1, 1, null, ${name})`;
+  const OWNER = /only Ahmed approves a design, from the board/;
+  // a seat connection, naming itself or the owner
+  for (const name of ['B1@m', 'ahmed']) {
+    await assert.rejects(stamp(seat, name), OWNER);
+    await assert.rejects(unstamp(seat, name), OWNER);
+  }
+  // a signed-in admin: the dashboard connection under their own name, naming themselves or the owner
+  for (const name of ['guest1', 'ahmed']) {
+    await assert.rejects(sql.begin(async (tx: any) => { await tx`select cb.set_actor('guest1')`; await stamp(tx, name); }), OWNER);
+    await assert.rejects(sql.begin(async (tx: any) => { await tx`select cb.set_actor('guest1')`; await unstamp(tx, name); }), OWNER);
+  }
+  assert.equal((await get(sql)).approved_version, null);
+  // the owner: the dashboard connection acting as ahmed
+  await sql.begin(async (tx: any) => { await tx`select cb.set_actor('ahmed')`; await stamp(tx, 'ahmed'); });
+  assert.equal((await get(sql)).approved_version, 1);
+});

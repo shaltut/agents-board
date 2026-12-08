@@ -4864,6 +4864,7 @@ drop function if exists cb.page_get cascade;
 drop function if exists cb._page_approved cascade;
 drop function if exists cb.page_approve cascade;
 drop function if exists cb._page_stamp cascade;
+drop function if exists cb._owner_write cascade;
 drop function if exists cb._page_unstamp cascade;
 drop function if exists cb.page_ask_approval cascade;
 drop function if exists cb.page_list cascade;
@@ -5215,11 +5216,22 @@ begin
                    from cb.page_versions x where x.page_id = pg.id));
 end $$;
 
+-- #6997 (R4): the owner writes an approval or takes it back: Ahmed himself (cb._is_owner: the dashboard connection AND the actor ahmed), named by the
+-- caller AND by the transaction's actor (cb.set_actor), so another signed-in admin on cb-web, or a seat that calls the function directly, is refused.
+-- The database user is shared by every seat, so a grant could not tell them apart: the check is in the function.
+create function cb._owner_write(a text) returns void language plpgsql as $$
+begin
+  if not (cb._is_owner(a) and cb._is_owner(current_setting('cb.actor', true))) then
+    raise exception 'only Ahmed approves a design, from the board (acting as %)', coalesce(nullif(current_setting('cb.actor', true), ''), a, 'no one');
+  end if;
+end $$;
+
 -- #6997: the one place an approval is written: the Pages button (cb.page_approve, owner only) and an owner's picked Approve on a page question
 -- (cb._approval_answered, reached only through cb.answer, which refuses every answer to an approval question but Ahmed's from cb-web). Internal:
 -- in no web or worker list, so a seat has no way in.
 create function cb._page_stamp(pg cb.pages, v int, a text, question bigint default null) returns void language plpgsql as $$
 begin
+  perform cb._owner_write(a); -- R4: any connection can call a function, so the write itself checks, not only its callers
   update cb.page_versions pv set approved_by = a, approved_at = now(), approved_q = question where pv.page_id = pg.id and pv.version = v;
   if pg.task_id is not null then
     update cb.tasks x set approved_version = v where x.id = pg.task_id;
@@ -5236,6 +5248,7 @@ end $$;
 create function cb._page_unstamp(task bigint, v int, question bigint, a text) returns void language plpgsql as $$
 declare pg cb.pages%rowtype; n int;
 begin
+  perform cb._owner_write(a); -- R4: as cb._page_stamp
   select * into pg from cb.pages g where g.task_id = task;
   if pg.id is null then return; end if;
   update cb.page_versions pv set approved_by = null, approved_at = null, approved_q = null where pv.page_id = pg.id and pv.version = v and pv.approved_q = question;
