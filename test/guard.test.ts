@@ -6,14 +6,13 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, rootTargetAt, scriptReader, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
+import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, rootTargetAt, scriptReader, secretPath, stripMessages } from '../kit/guard/core.mjs';
 import { parseClaudeInput, runClaudeShim } from '../kit/guard/shim-claude.mjs';
 import { runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { runOpencodeShim } from '../kit/guard/shim-opencode.mjs';
 import { runAgyShim } from '../kit/guard/shim-agy.mjs';
 import { installGuard, checkWiring, hookPath } from '../kit/guard/install.mjs';
 import { PAIRS, cpuNow, machineBudget, loadReference, loadBudget, bestRun, withinBudget, GROWTH_BOUND, textLength, sized, MIN_STEPS, steps, clockStep, MAX_REPEATS, bestWindow, grownLike, excused, runTimingRow, timeFreshGuard } from './guard-timing.ts';
-
 import { longCommandRows } from './guard-long-command-rows.ts';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
