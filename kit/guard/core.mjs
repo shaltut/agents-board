@@ -6402,6 +6402,34 @@ const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[
 const SCRIPT_LANG_ALL = new RegExp(SCRIPT_LANG.source, 'gi');
 // The only quoted words here bind or name the executable. The call has one literal filename and no inline script.
 const BOUND_FILE_CALL = /^[ \t]*(?:export[ \t]+)?([A-Za-z_]\w{0,199})=(["']?)[\w./-]+\2[ \t]*(?:;|&&)[ \t]*("?)\$\1\3[ \t]+[\w./][\w./-]*[ \t]*$/;
+// #7157: an interpreter given a literal entry file receives the remaining words as argv.
+// Only set aside a chain we can place completely; inline code, stdin and uncertain quoting keep the full scan.
+const FILE_PROGRAM = /^(?:node(?:js)?|python[\d.]*|pypy[\d.]*|ruby|perl)(?:\.exe)?[ \t]+[\w./][\w./-]*\.(?:[cm]?[jt]s|py|rb|pl)(?=[ \t]|$)/;
+const DATA_PROGRAM = /^(?:echo|printf|cat)(?=[ \t]|$)/;
+// Other quoted argv can contain a command for the script to run; leave those to the existing role checks.
+const PLAIN_SCRIPT_ARGS = /^(?:[ \t]+(?:[\w./,:=-]+|'\{\}'|"\$[A-Za-z_]\w*"))*$/;
+const FILE_OPERAND = /[ \t]+|>>?|[\w./,:=-]+|'[\w \t{}":,./$=-]*'|"[\w \t{},./:=-]*"|"\$[A-Za-z_]\w*"/y;
+function onlyScriptFiles(text) {
+  if (/[|\x60\\]|&(?!&)|<</.test(text.replaceAll('&&', ';'))) return false;
+  let file = false;
+  for (const part of quotedSegments(text)) {
+    const segment = part.trim();
+    if (!segment) continue;
+    const entry = FILE_PROGRAM.exec(segment);
+    if (entry) {
+      if (!PLAIN_SCRIPT_ARGS.test(segment.slice(entry[0].length))) return false;
+      file = true;
+      continue;
+    }
+    const head = DATA_PROGRAM.exec(segment);
+    if (!head) return false;
+    FILE_OPERAND.lastIndex = head[0].length;
+    while (FILE_OPERAND.lastIndex < segment.length) {
+      if (!FILE_OPERAND.test(segment)) return false;
+    }
+  }
+  return file;
+}
 const LANG_WRAPPER = /^(?:sudo|exec|env|time|nice|nohup|command|xargs|-\S*|[A-Za-z_]\w*=\S*)$/;
 function scriptLangAt(text) {
   for (const m of text.matchAll(SCRIPT_LANG_ALL)) {
@@ -6537,7 +6565,7 @@ const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1
 function scriptPayloads(command, shell) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
-  if (BOUND_FILE_CALL.test(command)) return [];
+  if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
   const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000 };
@@ -8837,7 +8865,31 @@ const filledCb = (w, i) => filledName(w[i]) && (i < FILLED_REACH ? isProgram(w, 
 const ALIAS_MAKE = /\b(?:alias|set-alias|new-alias|sal|nal|hash|BASH_CMDS|BASH_ALIASES)\b|\balias:/i;
 const ALIAS_FILE = /\b(?:import-alias|ipal)\b/i;
 const CB_WORD = /(?:^|[^\w.-])cb(?:\.(?:cmd|ps1|ts|mjs|js|exe|bat))?(?![\w-])/i;
-const aliasMerge = (text) => {
+// #7269: a read-only search (rg, grep, ag, ack, a git subcommand that only reads) with no substitution, redirect, here-string or program
+// option is left out of that reading: the words alias and hash in its pattern make nothing. Statements are split outside quotes, and an
+// unclosed quote or a pipe on keeps its statement. One pass
+// (a statement of the board's own cb, of gh other than its alias and extension commands, and of git's reading and plain write commands is data
+// the same way: its message or pattern is text, nothing a shell runs; git -c and git config can make a git alias, and stay)
+const SEARCH_STATEMENT = /^[ \t]*(?:(?:rg|grep|egrep|fgrep|ag|ack|cb)(?![\w.-])|gh(?![\w.-])(?![ \t]+(?:alias|extension|api)\b)|git(?:[ \t]+(?:--no-pager|-P|-C[ \t]+[^\s;&|]+))*[ \t]+(?:grep|log|diff|show|status|rev-parse|ls-files|blame|shortlog|describe|add|commit|push|fetch|pull|branch|switch|checkout|merge-base|diff-tree|cat-file|rev-list|restore|worktree)(?![\w-]))/;
+const SEARCH_UNSAFE = /\$\(|\x60|<|>|\$\{|merge-green|(?<![\w-])--(?:pre|hostname-bin|open-files-from)\b/i;
+function withoutSearches(text) {
+  const kept = [];
+  let seg = '', q = '';
+  const flush = (piped = false) => { if (q || piped || !SEARCH_STATEMENT.test(seg) || SEARCH_UNSAFE.test(seg)) kept.push(seg); seg = ''; q = ''; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { seg += c; if (c === q && !(q === '"' && text[i - 1] === '\\')) q = ''; continue; }
+    if (c === '\\') { seg += c + (text[i + 1] ?? ''); i++; continue; }
+    if (c === "'" || c === '"') { q = c; seg += c; continue; }
+    if (';&|\n'.includes(c)) { flush(c === '|' && text[i + 1] !== '|' && text[i - 1] !== '|'); continue; } // (a search piped on is kept: what it prints may be run)
+    seg += c;
+  }
+  flush();
+  return kept.join(';');
+}
+const aliasMerge = (whole) => {
+  if (!ALIAS_FILE.test(whole) && !ALIAS_MAKE.test(whole)) return false;
+  const text = withoutSearches(whole);
   const file = ALIAS_FILE.test(text);
   if (!file && !ALIAS_MAKE.test(text)) return false;
   const t = text.replace(/[\\\x22\x27\x60]/g, '');
@@ -8846,7 +8898,10 @@ const aliasMerge = (text) => {
 };
 function mergeGreenRun(command) {
   const text = String(command ?? '');
-  if (aliasMerge(text)) return MERGE_GREEN;
+  // #7266: with message text taken out (an alias word or a seat address's @ there is prose), as a shell makes no alias from it;
+  // but a line that also makes one outside its messages is read whole, as the message may be run as code (R2 on 9aef8f5a)
+  const prose = text.includes('cb') ? stripMessages(text) : text;
+  if (aliasMerge(ALIAS_MAKE.test(prose) || ALIAS_FILE.test(prose) ? text : prose)) return MERGE_GREEN;
   return mergeGreenWords(spacedStaticAssign(text), CB_NAMES);
 }
 function mergeGreenWords(command, names) {
