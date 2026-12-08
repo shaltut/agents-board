@@ -1154,10 +1154,17 @@ function climbs(t) {
   }
   return false;
 }
+// #7406: the home folder itself, or every entry in it, by its names (~, $HOME, ${HOME}, $USERPROFILE, $env:USERPROFILE, %USERPROFILE%) or as the one-level folder of a
+// user (/home/u, /Users/u, /root; /home and /Users too): a variable the same text sets to one of them reads as it (HOME_SET), so S=$HOME; rm -rf "$S" is a delete of it. A
+// path below it (~/x, $HOME/.cache, /home/u/work) is not. Linear: one anchored match
+const HOME_TARGET = /^(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$env:USERPROFILE|%USERPROFILE%|\/(?:home|Users)(?:\/[^\/*?\[]+)?|\/root)(?:\/(?:\.?[*?])?)?$/i;
+// the one assignment of a name to the home folder or a path below it: NAME=$HOME, NAME="${HOME}", NAME=~, NAME=$HOME/x (export, local and readonly too)
+const HOME_SET = /(?:^|[\s;&|(])(?:(?:export|local|readonly|declare|typeset)[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)=(["']?)(~|\$\{?(?:HOME|USERPROFILE)\}?)((?:\/[\w.@%+,-]*)*)\2(?=[\s;&|)]|$)/g;
 // why a target can reach a root: a text, or null when it cannot
 function unreadableTarget(raw, cd) {
   const t = raw.replace(/["']/g, '');
   if (t === '') return null;
+  if (HOME_TARGET.test(t)) return 'the home folder';
   if (TEMP_WORD.test(t)) return 'the temp root';
   if (VAR_BARE.test(t)) {
     if (cd === 'root') return 'a variable or substitution in a root or the temp root';
@@ -9605,6 +9612,13 @@ function fillVars(text) {
   let out = text;
   for (let pass = 0; pass < 3 && out.includes('$'); pass++) {
     const { vars } = literalAssignments(out);
+    // #7406: NAME=$HOME (or ~, or $HOME/x) written once, and no other write of the name, is that text where $NAME stands
+    let homes = 0;
+    if (/HOME|USERPROFILE|~/.test(out)) for (const m of out.matchAll(HOME_SET)) {
+      if (++homes > 16) break; // (each one looks for the name's other writes: a bounded few)
+      if (vars.has(m[1]) || [...out.matchAll(new RegExp(String.raw`(?<![\w$.\/-])${m[1]}\+?=`, 'g'))].length !== 1) continue;
+      vars.set(m[1], m[3] + m[4]);
+    }
     if (vars.size === 0) break;
     FILL_VAR.lastIndex = 0;
     const next = out.replace(FILL_VAR, (all, braced, bare) => vars.get(braced || bare) ?? all);
