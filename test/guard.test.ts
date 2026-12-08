@@ -414,12 +414,12 @@ test('#4834: a heredoc body a shell runs is judged; a body written to a file or 
     text("cat > notes.md <<'EOF' || echo no"),
     text("cat > notes.md <<'EOF' && git add notes.md"),
   ].filter((c) => !allow(c)), []);
-  // #4837 (PR 348, lead ruling): a message heredoc inside a substitution is read as code, so one whose text pairs unset with the seat
-  // variable's name is refused (the accepted cost; word the message without the pair, or write it to a file and pass -F)
+  // #4837 (PR 348) read a message heredoc inside a substitution as code, so one whose text paired unset with the seat variable's name
+  // was refused (the accepted cost). #7148 reverses that: it is text, as the same words in a quoted message always were
   assert.deepEqual([
     text(`git commit -m "$(cat <<'EOF'`, '\n)"'),
     text(`git add -A && git commit -m "$(cat <<'EOF'`, '\n)"'),
-  ].filter(allow), []);
+  ].filter((c) => !allow(c)), []);
 });
 
 // #4774: message text is dropped only where a shell runs the message command. In each of these the command, or the

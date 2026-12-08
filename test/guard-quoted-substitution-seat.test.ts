@@ -71,15 +71,16 @@ test('#4837: apostrophes in double quotes, the depth limit, case arms and commen
   }
 });
 
-// PR 348 round four (lead ruling, as PR 325): a heredoc body inside a substitution is read as code, quoted delimiter or not. So a commit
-// or board message written through a quoted heredoc that names a seat change is refused (the accepted cost: write the message with
-// the editor tool, or word it without the change), and the four shapes the skip leaked are refused
-test('a quoted heredoc body inside a substitution that names a seat variable is read as code; the shapes of the old skip are refused (#5941: not one that names none)', () => {
+// PR 348 round four (lead ruling, as PR 325): a heredoc body inside a substitution is read as code, quoted delimiter or not, except a
+// message command's quoted one (#5941, and #7148 for one that names a seat variable); the four shapes the skip leaked are refused
+test('a heredoc body inside a substitution is read as code unless it is a message command\'s quoted one; the shapes of the old skip are refused (#5941, #7148)', () => {
   const allowed = ['git commit -m "fix: the rule for unset CB_ROLE"', 'git commit -m "$(cat <<\'EOF\'\nsay: the rule for status\nEOF\n)"', 'echo "$(date)"',
     // #5941 (reverses two rows of the accepted cost): a message heredoc that names no seat variable is text, whatever its backticks,
     // substitutions and words (read, unset) say; a PR body of that shape was refused. One that names a variable stays refused (above)
-    "git commit -m \"$(cat <<'EOF'\nfix: read `x` once\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nfix: unset $(date) once\nEOF\n)\""];
-  const refused = ["git commit -m \"$(cat <<'EOF'\nsay: unset CB_ROLE\nEOF\n)\"", "cb log 1 \"$(cat <<'EOF'\nexport CB_ROLE=x is refused\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nbody $(unset CB_ROLE) text\nEOF\n)\"",
+    "git commit -m \"$(cat <<'EOF'\nfix: read `x` once\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nfix: unset $(date) once\nEOF\n)\"",
+    // #7148 (reverses the rest of the accepted cost): one that names a variable is text too, as a quoted message that names it is
+    "git commit -m \"$(cat <<'EOF'\nsay: unset CB_ROLE\nEOF\n)\"", "cb log 1 \"$(cat <<'EOF'\nexport CB_ROLE=x is refused\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nbody $(unset CB_ROLE) text\nEOF\n)\""];
+  const refused = [
     // a header inside a double-quoted or a single-quoted string
     'echo "$(echo "<<\'E\'"\nunset CB_ROLE\nE\n)"', 'echo "$(echo \'<<"E"\'\nunset CB_ROLE\nE\n)"',
     // two heredocs on one line, the unquoted one first

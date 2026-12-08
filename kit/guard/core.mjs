@@ -8379,18 +8379,28 @@ function bodyEnd(text, at, ps) {
 // A here-document body inside a substitution is read as code (PR 325's ruling: a body is not told from commands), except the
 // message text the first reading already dropped (#5941): a typed command's `gh pr create --body "$(cat <<'EOF' ... EOF)"`,
 // whose prose ('s, backticks) was read as a substitution of its own and refused. Only what stripMessages drops is left out
-// (its text-writer rule, linear): a quoted heredoc whose cat feeds a message command's argument. Kept as the ruling has it:
-// a command that names a seat variable anywhere (a body that talks of unset CB_ROLE) still has every body read as code, a
-// script file's text (typed false) stays whole (#4758), and a command over MESSAGE_DOC_MAX is read as before, so the extra
-// reading is bounded and the linear-time pins stay as they are.
-const MESSAGE_DOC = /"\$\([ \t]*cat[ \t]*<<-?[ \t]*['"]/;
+// (its text-writer rule, linear): a quoted heredoc whose cat feeds a message command's argument. A body that talks of a seat
+// variable is text too (#7148, which reverses that part of PR 325's ruling: the first reading already leaves a message command's
+// quoted text out whatever it names). A script file's text (typed false) stays whole (#4758), and a command over MESSAGE_DOC_MAX
+// is read as before, so the extra reading is bounded and the linear-time pins stay as they are.
+// Any quoted heredoc header starts the second reading: a --body-file - heredoc whose prose holds a backtick pair (`CB_ROLE`) is a
+// substitution to it as well; it reads the text stripMessages leaves, so only what that already drops goes out of the reading.
+const MESSAGE_DOC = /<<-?[ \t]*['"]/;
 const MESSAGE_DOC_MAX = 32768;
 // #6927: and the same for a quoted heredoc outside any substitution that stripMessages drops as text (cat > r.mjs <<'EOF' with
-// `read '$1'` in a JS line): bash expands nothing in it. A body it keeps (bash <<'EOF', cat <<'EOF' | sh) is read as before
-const TEXT_DOC = /<<-?[ \t]*['"]/;
+// `read '$1'` in a JS line): bash expands nothing in it. A body it keeps (bash <<'EOF', cat <<'EOF' | sh) is read as before.
+// Only a heredoc that is a message (a "$(cat <<'EOF' ...)" word, or fed to --body-file -) is text where the command names a seat variable
+// (#7148); any other quoted heredoc (a script file's text, cat>r.mjs, cat > "r x.mjs") keeps #6927's gate and stays whole
+const MESSAGE_ONLY_DOC = /"\$\([ \t]*cat[ \t]*<<-?[ \t]*['"]|(?:--body-file|--file|-F)[ \t]+-[ \t]+<<-?[ \t]*['"]/g;
+const QUOTED_DOCS = /<<-?[ \t]*['"]/g;
+// (all or nothing: one script's heredoc beside a message's keeps the gate for every body)
+const allMessageDocs = (text) => (text.match(MESSAGE_ONLY_DOC)?.length ?? 0) >= (text.match(QUOTED_DOCS)?.length ?? 0);
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false, judgeOne = seatVarChangeOne) {
   const outside = cut(command), joined = joinLines(command);
-  const own = judgeOne(command, outside, typed, ps) ?? (joined === command ? null : judgeOne(joined, joinLines(outside), typed, ps));
+  // #7148: joined from the text stripMessages leaves: a message heredoc's body line that ends in a backtick pair swallows the line
+  // after it (the end line), and the body is then read as code
+  const text = typed && joined !== command ? joinLines(seatText(command)) : joined;
+  const own = judgeOne(command, outside, typed, ps) ?? (joined === command ? null : judgeOne(text, typed ? text : joinLines(outside), typed, ps));
   // #6937: after PowerShell's --% a quote opens nothing, so each later line of the text stands as a statement of its own: read line by line
   if (!own && typeof command === 'string' && /[\r\n]/.test(command) && STOP_WORD.test(command)) {
     for (const line of command.split(/\r\n|[\r\n]/)) {
@@ -8399,7 +8409,7 @@ function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0
     }
   }
   if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
-  const scanned = typed && command.length <= MESSAGE_DOC_MAX && (MESSAGE_DOC.test(outside) || TEXT_DOC.test(outside)) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
+  const scanned = typed && command.length <= MESSAGE_DOC_MAX && MESSAGE_DOC.test(outside) && (allMessageDocs(outside) || !SEAT_VARS.test(command)) ? seatText(outside) : outside;
   // a body left unread at the depth limit is refused, not passed
   if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(scanned, ps).length > 0 ? SEAT_VARS_CHANGE : null;
   for (const body of substitutionBodies(scanned, ps)) {
