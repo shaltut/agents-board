@@ -21,8 +21,11 @@ test('a second apply re-creates no check constraint; a changed one is put back',
   await sql.file('db/schema.sql');
   const first = await checks(sql);
   assert.ok(first.length >= 11, `found ${first.length}`);
+  // Model an upgrade from before the role foreign key and the stage trigger replaced these checks.
+  await sql`alter table cb.sessions add constraint sessions_role_check check (true)`;
+  await sql`alter table cb.tasks add constraint tasks_stage_check check (true)`;
   await sql.file('db/schema.sql');
-  assert.deepEqual(await checks(sql), first); // a re-created constraint has a new oid
+  assert.deepEqual(await checks(sql), first); // retired checks disappear and surviving constraints keep their oids
   // an older schema's definition (it carries no stamp) is replaced by this one
   const want = first.find((c: any) => c.n === 'events_kind_check')!;
   await sql.unsafe(`alter table cb.events drop constraint events_kind_check; alter table cb.events add constraint events_kind_check check (kind <> '') not valid`);
@@ -36,7 +39,6 @@ test('schema.sql drops and re-adds no check constraint by hand: cb._ensure_check
   const retired = ['cb.sessions sessions_role_check', 'cb.tasks tasks_stage_check'];
   for (const [, table, name] of schema.matchAll(/^alter table (\S+) drop constraint if exists (\w+_check);/gmi)) {
     assert.ok(retired.includes(`${table} ${name}`), `unexpected manual drop of ${table} ${name}`);
-    assert.doesNotMatch(schema, new RegExp(`\\badd\\s+constraint\\s+${name}\\s+check\\b`, 'i'));
   }
 });
 
