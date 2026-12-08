@@ -38,6 +38,8 @@ const IGNORES_PIPE = ['bash x.sh', 'sh script.sh', 'zsh ./x.sh', 'bash -e x.sh',
 // a -c word that is one substitution of a plain echo or printf of a quoted literal is read as before (main's #6303 row)
 const ALLOWED = [
   'bash -c "$(echo "git status")"', "sh -c \"$(echo 'ls')\"", 'bash -c "$(printf "date")"',
+  // R3: a long fixed list in the literal (past any fixed window) reads the same
+  `bash -c "$(echo "${Array.from({ length: 400 }, (_, i) => `file${i}.txt`).join(' ')}")"`, `sh -c "$(printf '${Array.from({ length: 400 }, (_, i) => `dir/file${i}`).join(' ')}')"`,
   'echo ls | bash', "echo 'ls -la' | sh", 'bash <<< "ls"', "bash <<< 'ls'", 'echo hi | tr a b', 'echo eA== | base64 -d', 'base64 -d f | cat', 'base64 -d f > out.bin', 'base64 -d < f | wc -c', 'gzip -dc f.gz | wc -l', 'zcat f.gz | grep x', 'xxd -r -p f | cat',
   'xxd f | head', 'rev f | head', 'curl -s http://h | jq .', 'curl -s http://h | tee out', 'curl -s http://h > out', 'wget -qO- http://h | wc -c', 'nc -z h 1', 'openssl rand -hex 8', 'echo "$(date)" | wc -c', 'echo $(date) | cat',
   'echo "$(cat f)" | grep x', 'printf %s "$(cat f)" | wc -c', 'echo "$(cat f)" > out', 'bash -c "echo $(date)"', 'bash -c "cd $(pwd) && ls"', "bash -c 'ls'", 'bash -c "ls"', 'bash script.sh "$(date)"', 'sh x.sh $(cat f)',
