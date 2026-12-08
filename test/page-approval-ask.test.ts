@@ -1,0 +1,149 @@
+// #6997 (Ahmed, Q4294: option A, buttons only): cb page ask <card> [--version N] opens a question the BOARD words, about one stored
+// version of the card's page; Ahmed's picked "Approve" (dashboard or Telegram: both are cb-web as ahmed) stamps exactly that version
+// through the code the Pages button uses (cb._page_stamp). A seat can never reach the stamp: not by answering, not by --as ahmed, not by
+// changing a delivered question. A typed answer stamps nothing.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { freshDb, postgres, TEST_URL } from './helpers.ts';
+import { help } from '../cli/help.ts';
+
+const clients: any[] = [];
+after(() => Promise.all(clients.map((c) => c.end())));
+const seatConn = () => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'claude-session' } }); clients.push(c); return c; };
+
+/** demo (no pipeline) with builder B1 and reviewer R1, card #1 with a page at v2 (v1 is the older text), card #2 of project other. */
+async function seed() {
+  const sql = await freshDb(); clients.push(sql); // cb-web: the dashboard
+  await sql`select cb.ensure_project('demo'), cb.ensure_project('other')`;
+  await sql`select cb.iam('m', 'b1', 'B1@m', 'demo', role => 'builder')`;
+  await sql`select cb.iam('m', 'r1', 'R1@m', 'demo', role => 'reviewer')`;
+  await sql`select cb.iam('m', 'o1', 'O1@m', 'other', role => 'builder')`;
+  await sql`insert into cb.tasks (project, title) values ('demo', 'first card'), ('other', 'their card')`;
+  await sql`select cb.page_set('the first text', task => '1', actor => 'B1@m')`;
+  await sql`select cb.page_set('the second text', task => '1', actor => 'B1@m')`;
+  return { sql, seat: seatConn() };
+}
+const ask = (c: any, task: string | number, version: number | null = null, actor = 'B1@m') =>
+  c`select cb.page_ask_approval(task => ${String(task)}, version => ${version}, actor => ${actor}) as q`.then((r: any) => Number(r[0].q));
+const q = async (sql: any, id: number) => (await sql`select * from cb.questions where id = ${id}`)[0];
+const answer = (c: any, id: number, text: string, actor = 'ahmed') => c`select cb.answer(${String(id)}, ${text}, ${actor})`;
+const get = async (sql: any) => (await sql`select cb.page_get(task => '1') as g`)[0].g;
+
+test('#6997: the board words the question and fixes the version, the options and the card; the seat chooses neither', async () => {
+  const { sql, seat } = await seed();
+  const id = await ask(seat, 1, 1);
+  const row = await q(sql, id);
+  assert.equal(row.asked_by, 'board');
+  assert.equal(Number(row.approval_for), 1);
+  assert.equal(row.page_version, 1);
+  assert.equal(row.page_ask, true);
+  assert.equal(row.body, 'Approve the design of #1 "first card", v1?');
+  assert.deepEqual(row.options.map((o: any) => o.label), ['Approve', 'Changes needed']);
+  assert.match(row.context, /the first text/, 'the body of the version asked, from the stored versions');
+  assert.doesNotMatch(row.context, /the second text/);
+  assert.match(row.context, /asked by B1@m/);
+  // no version: the page's current one
+  const cur = await ask(seat, 1);
+  assert.equal((await q(sql, cur)).page_version, 2);
+  assert.equal((await q(sql, id)).status, 'withdrawn', 'a newer ask replaces the open one of another version');
+});
+
+test('#6997: the same ask twice is the same question; refused: no card, no page, no such version, another project, an approved version', async () => {
+  const { sql, seat } = await seed();
+  const id = await ask(seat, 1, 2);
+  assert.equal(await ask(seat, 1, 2), id, 'a retry opens nothing new');
+  assert.equal((await sql`select count(*)::int as n from cb.questions where approval_for = 1`)[0].n, 1);
+  await assert.rejects(ask(seat, 99), /no card #99/);
+  await assert.rejects(ask(seat, 2, null, 'O1@m'), /has no page: write it first: cb page set 2 -f <file>/);
+  await assert.rejects(ask(seat, 1, 7), /the page has no v7: it is at v2/);
+  await assert.rejects(ask(seat, 1, 2, 'O1@m'), /a seat of demo asks for approval of its card's page \(O1@m is a seat of other\)/);
+  await sql`select cb.page_approve(task => '1', version => 2, actor => 'ahmed')`;
+  await assert.rejects(ask(seat, 1, 2), /v2 of #1 is already approved/);
+});
+
+test('#6997: a card at a pipeline approval step has the board\'s own question: the ask names it', async () => {
+  const { sql, seat } = await seed();
+  await sql`update cb.projects set pipeline = true where slug = 'demo'`;
+  await sql`update cb.tasks set stage = 'approval', status = 'review' where id = 1`;
+  await assert.rejects(ask(seat, 1), /waits for your approval/);
+});
+
+test('#6997: a seat can never answer it: not as itself, not as ahmed, not from another connection', async () => {
+  const { sql, seat } = await seed();
+  const id = await ask(seat, 1);
+  await assert.rejects(answer(seat, id, 'Approve', 'B1@m'), /only Ahmed approves designs, from the board/);
+  await assert.rejects(answer(seat, id, 'Approve', 'R1@m'), /only Ahmed approves designs, from the board/);
+  await assert.rejects(answer(seat, id, 'Approve', 'ahmed'), /ahmed|dashboard/i);
+  await assert.rejects(answer(sql, id, 'Approve', 'B1@m'), /only Ahmed approves designs, from the board/, 'the dashboard connection with a seat name');
+  assert.equal((await q(sql, id)).status, 'open');
+  assert.equal((await get(sql)).approved_version, null);
+});
+
+test('#6997: Ahmed\'s picked Approve stamps exactly the version asked, as the Pages button does; the page keeps showing changed after a newer save', async () => {
+  const { sql, seat } = await seed();
+  const id = await ask(seat, 1, 1);
+  await sql`select cb.page_set('a third text', task => '1', actor => 'B1@m')`; // v3 saved after the ask
+  await answer(sql, id, 'Approve');
+  const g = await get(sql);
+  assert.equal(g.approved_version, 1, 'the version he saw, not the newest');
+  assert.equal(g.approval.by, 'ahmed'); assert.equal(Number(g.approval.q), id); assert.ok(g.approval.at);
+  assert.equal(g.version, 3);
+  assert.equal((await sql`select approved_version from cb.tasks where id = 1`)[0].approved_version, 1);
+  assert.equal((await sql`select count(*)::int as n from cb.events where task_id = 1 and summary like 'page v1 approved (Q%'`)[0].n, 1);
+  assert.equal((await q(sql, id)).status, 'delivered');
+});
+
+test('#6997: a typed answer, the other button and a typed Approve v2 stamp nothing; a delivered question cannot be changed by a seat', async () => {
+  const { sql, seat } = await seed();
+  const a = await ask(seat, 1);
+  await answer(sql, a, 'Approve v2');
+  assert.equal((await get(sql)).approved_version, null, 'typed: nothing');
+  assert.equal((await q(sql, a)).status, 'delivered');
+  await assert.rejects(answer(seat, a, 'Approve', 'B1@m'), /already delivered|only Ahmed approves designs/);
+  await assert.rejects(answer(seat, a, 'Approve', 'ahmed'), /ahmed|dashboard|already delivered/i);
+  assert.equal((await get(sql)).approved_version, null);
+  assert.equal((await q(sql, a)).answer, 'Approve v2');
+  const b = await ask(seat, 1);
+  assert.notEqual(b, a, 'a delivered question is history: a new ask opens a new one');
+  assert.equal((await q(sql, b)).status, 'open');
+});
+
+test('#6997: Changes needed notes the card and approves nothing; Ahmed changing his answer approves, or takes his own approval back', async () => {
+  const { sql, seat } = await seed();
+  const id = await ask(seat, 1, 2);
+  await answer(sql, id, 'Changes needed — shorten it');
+  assert.equal((await get(sql)).approved_version, null);
+  assert.equal((await sql`select count(*)::int as n from cb.events where task_id = 1 and summary like 'v2 of the page is not approved%'`)[0].n, 1);
+  await answer(sql, id, 'Approve');
+  assert.equal((await get(sql)).approved_version, 2);
+  await answer(sql, id, 'Changes needed');
+  const g = await get(sql);
+  assert.equal(g.approved_version, null, 'his own approval, taken back');
+  assert.equal((await sql`select approved_version from cb.tasks where id = 1`)[0].approved_version, null);
+  // a version approved some other way (the Pages button) is not touched by a Changes needed answer on a question that never approved it
+  const other = await ask(seat, 1, 1);
+  await sql`select cb.page_approve(task => '1', version => 2, actor => 'ahmed')`;
+  await answer(sql, other, 'Changes needed');
+  assert.equal((await get(sql)).approved_version, 2);
+});
+
+test('#6997: the stamp is reached through no seat or web call; page_approve keeps its words; help says it', () => {
+  const root = new URL('..', import.meta.url).pathname;
+  const web = readFileSync(`${root}server/rpc.ts`, 'utf8'), ops = readFileSync(`${root}server/ops.ts`, 'utf8');
+  for (const f of [web, ops]) assert.ok(!f.includes('_page_stamp'));
+  assert.ok(!web.includes('page_ask_approval'), 'not a web call');
+  assert.match(ops, /\bpage_ask_approval\b/);
+  assert.match(JSON.stringify(help('page')), /cb page ask <task> \[--version <N>\]/);
+});
+
+test('#6997: a card that later reaches a pipeline approval step has the board\'s own question there: an open page question is withdrawn, not answered by mistake', async () => {
+  const { sql, seat } = await seed();
+  const id = await ask(seat, 1);
+  await sql`update cb.projects set pipeline = true where slug = 'demo'`;
+  await sql`update cb.tasks set stage = 'approval', status = 'review' where id = 1`;
+  assert.equal((await q(sql, id)).status, 'withdrawn');
+  const [own] = await sql`select id, page_ask from cb.questions where approval_for = 1 and status = 'open'`;
+  assert.ok(own && own.page_ask === false, 'the pipeline question is the open one');
+  await assert.rejects(answer(sql, id, 'Approve'), /withdrawn/);
+});

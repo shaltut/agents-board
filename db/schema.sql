@@ -4859,6 +4859,9 @@ drop function if exists cb.page_set cascade;
 drop function if exists cb.page_get cascade;
 drop function if exists cb._page_approved cascade;
 drop function if exists cb.page_approve cascade;
+drop function if exists cb._page_stamp cascade;
+drop function if exists cb._page_unstamp cascade;
+drop function if exists cb.page_ask_approval cascade;
 drop function if exists cb.page_list cascade;
 drop function if exists cb.stage_set cascade;
 drop function if exists cb._stage_move cascade;
@@ -5011,6 +5014,8 @@ alter table cb.tasks add column if not exists repos text[];
 
 alter table cb.questions add column if not exists approval_for bigint references cb.tasks(id) on delete set null;
 alter table cb.questions add column if not exists page_version int;
+-- #6997: an approval question the board opened for a card's page (cb page ask), not at a pipeline approval step: its answer stamps page_version
+alter table cb.questions add column if not exists page_ask boolean not null default false;
 
 -- A card's page (task_id) or an area's page (area): one current body, older ones in page_versions.
 create table if not exists cb.pages (
@@ -5203,6 +5208,76 @@ begin
                    from cb.page_versions x where x.page_id = pg.id));
 end $$;
 
+-- #6997: the one place an approval is written: the Pages button (cb.page_approve, owner only) and an owner's picked Approve on a page question
+-- (cb._approval_answered, reached only through cb.answer, which refuses every answer to an approval question but Ahmed's from cb-web). Internal:
+-- in no web or worker list, so a seat has no way in.
+create function cb._page_stamp(pg cb.pages, v int, a text, question bigint default null) returns void language plpgsql as $$
+begin
+  update cb.page_versions pv set approved_by = a, approved_at = now(), approved_q = question where pv.page_id = pg.id and pv.version = v;
+  if pg.task_id is not null then
+    update cb.tasks x set approved_version = v where x.id = pg.task_id;
+  else
+    update cb.pages g set approved_version = v where g.id = pg.id;
+  end if;
+  insert into cb.events (actor, project, task_id, kind, summary)
+  values (a, pg.project, pg.task_id, 'note', format('%s v%s approved%s', coalesce(pg.area || ' page', 'page'), v,
+          case when question is not null then format(' (Q%s)', question) else '' end));
+end $$;
+
+-- #6997: Ahmed changed his answer to a page question from Approve to something else: the approval that question wrote is taken back, and only
+-- that one (a version approved on the Pages button, or by another question, stays)
+create function cb._page_unstamp(task bigint, v int, question bigint, a text) returns void language plpgsql as $$
+declare pg cb.pages%rowtype; n int;
+begin
+  select * into pg from cb.pages g where g.task_id = task;
+  if pg.id is null then return; end if;
+  update cb.page_versions pv set approved_by = null, approved_at = null, approved_q = null where pv.page_id = pg.id and pv.version = v and pv.approved_q = question;
+  get diagnostics n = row_count;
+  if n = 0 then return; end if;
+  update cb.tasks x set approved_version = null where x.id = task and x.approved_version = v;
+  insert into cb.events (actor, project, task_id, kind, summary)
+  values (a, pg.project, task, 'note', format('page v%s approval taken back (Q%s answered again)', v, question));
+end $$;
+
+-- #6997: ask Ahmed to approve one stored version of a card's page, in a project that has no pipeline approval step for it. Any seat of the card's
+-- project may ask; the BOARD words the question (title, the two buttons and the body of that version are fixed here, as cb.tasks_open_approval
+-- fixes them), so the asker chooses only the card and the version. The answer is Ahmed's alone: cb.answer refuses any other on a question with
+-- approval_for (his dashboard, which Telegram also uses). The same ask again is the same question; another version replaces the open one.
+create function cb.page_ask_approval(task text, version int default null, actor text default null) returns bigint language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); tid bigint := cb.norm_id(task); t cb.tasks%rowtype; pg cb.pages%rowtype; v int; prev cb.questions%rowtype;
+        pv cb.page_versions%rowtype; qid bigint; saved text := current_setting('cb.actor', true);
+begin
+  select * into t from cb.tasks x where x.id = tid;
+  if not found then raise exception 'no card #%: cb search finds it', tid; end if;
+  if not cb._is_owner(a) and cb.session_project_of(a) is distinct from t.project then
+    raise exception 'a seat of % asks for approval of its card''s page (% is a seat of %)', t.project, a, coalesce(cb.session_project_of(a), 'no project');
+  end if;
+  select * into pg from cb.pages g where g.task_id = tid;
+  if pg.id is null then raise exception '#% has no page: write it first: cb page set % -f <file>', tid, tid; end if;
+  v := coalesce(version, pg.version);
+  select * into pv from cb.page_versions x where x.page_id = pg.id and x.version = v;
+  if not found then raise exception 'the page has no v%: it is at v%', v, pg.version; end if;
+  if cb._pipeline(t.project) and cb._flow_step(t.project, t.stage) ->> 'kind' = 'approve' and t.status not in ('done', 'cancelled') then
+    select max(q.id) into qid from cb.questions q where q.approval_for = tid and q.status <> 'withdrawn' and not q.page_ask;
+    raise exception '#% waits for your approval: answer %, which also sends it to build', tid, coalesce('Q' || qid, 'its approval question');
+  end if;
+  if t.approved_version = v then raise exception 'v% of #% is already approved', v, tid; end if;
+  -- one open page question per card: the same version again is it, another version replaces it
+  select * into prev from cb.questions q where q.approval_for = tid and q.page_ask and q.status in ('open', 'answered') order by q.id desc limit 1 for update;
+  if found then
+    if prev.page_version = v then return prev.id; end if;
+    update cb.questions q set status = 'withdrawn' where q.id = prev.id;
+  end if;
+  qid := cb.ask(t.project, format('Approve the design of #%s "%s", v%s?', tid, t.title, v),
+                jsonb_build_array(jsonb_build_object('label', 'Approve', 'description', format('approve v%s of the page', v)),
+                                  jsonb_build_object('label', 'Changes needed', 'description', 'say what to change')),
+                task_id => tid::text, context => pv.body || E'\n\nv' || v || ', written by ' || pv.updated_by || '; asked by ' || a, actor => 'board');
+  perform set_config('cb.actor', coalesce(saved, ''), true);
+  update cb.questions q set approval_for = tid, page_version = v, page_ask = true where q.id = qid;
+  return qid;
+end $$;
+
 -- Ahmed approves one version of a page from the Pages page (#6858): it marks the version and never moves a stage. A card
 -- waiting at the approval stage is approved by answering its question, which also sends it to build. question: the Q in
 -- which he approved it (a plain cb ask), shown with the approval.
@@ -5237,15 +5312,7 @@ begin
     if qs is null then raise exception 'no question Q%', question; end if;
     if qs not in ('answered', 'delivered') then raise exception 'Q% is not answered (%): approve once you have answered it', question, qs; end if;
   end if;
-  update cb.page_versions pv set approved_by = a, approved_at = now(), approved_q = question where pv.page_id = pg.id and pv.version = v;
-  if pg.task_id is not null then
-    update cb.tasks x set approved_version = v where x.id = pg.task_id;
-  else
-    update cb.pages g set approved_version = v where g.id = pg.id;
-  end if;
-  insert into cb.events (actor, project, task_id, kind, summary)
-  values (a, pg.project, pg.task_id, 'note', format('%s v%s approved%s', coalesce(pg.area || ' page', 'page'), v,
-          case when question is not null then format(' (Q%s)', question) else '' end));
+  perform cb._page_stamp(pg, v, a, question);
   return v;
 end $$;
 
@@ -5372,6 +5439,7 @@ begin
      (select 1 from cb.questions q where q.approval_for = new.id and q.status = 'open') then
     return null;
   end if;
+  update cb.questions q set status = 'withdrawn' where q.approval_for = new.id and q.page_ask and q.status in ('open', 'sent_back', 'dormant'); -- #6997
   select * into pg from cb.pages g where g.task_id = new.id;
   -- #4559: a card already in flight can still reach approval while the project wraps up.
   perform set_config('cb.ask_internal', 'on', true);
@@ -5759,14 +5827,14 @@ end $$;
 -- Changes needed back to its designer. Moved on already: a note for the digest, the card is left alone.
 create function cb._approval_answered(qid bigint) returns void language plpgsql as $$
 #variable_conflict use_variable
-declare q cb.questions%rowtype; t cb.tasks%rowtype; picked text[]; latest bigint; st jsonb; nxt text;
+declare q cb.questions%rowtype; t cb.tasks%rowtype; picked text[]; latest bigint; st jsonb; nxt text; pg cb.pages%rowtype;
 begin
   select * into q from cb.questions x where x.id = qid;
   if q.approval_for is null then return; end if;
   select * into t from cb.tasks x where x.id = q.approval_for for update;
   if not found then return; end if;
   -- only the card's current approval question moves it: an older one, corrected later, is history
-  select max(x.id) into latest from cb.questions x where x.approval_for = t.id and x.status <> 'withdrawn';
+  select max(x.id) into latest from cb.questions x where x.approval_for = t.id and x.status <> 'withdrawn' and not x.page_ask;
   st := cb._flow_step(t.project, t.stage);
   if st ->> 'kind' = 'approve' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project) and qid = latest then
     picked := cb._picked(q.options, q.answer, false);
@@ -5786,6 +5854,23 @@ begin
       nxt := coalesce(st ->> 'on_fail', cb._flow_kind_first(t.project, 'page'));
       if nxt is null then raise exception 'approval step % needs an on_fail target', t.stage; end if;
       perform cb._stage_move(t.id, nxt, t.crew ->> nxt, q.answer);
+    end if;
+  elsif q.page_ask then
+    -- #6997: a page question: only a picked Approve stamps the version it was asked about (a typed answer, even "Approve v2", stamps nothing);
+    -- any other answer takes back what this question stamped before
+    select * into pg from cb.pages g where g.task_id = t.id;
+    if pg.id is not null and q.page_version is not null then
+      if 'Approve' = any (cb._picked(q.options, q.answer, false)) then
+        if not exists (select 1 from cb.page_versions pv where pv.page_id = pg.id and pv.version = q.page_version and pv.approved_at is not null and pv.approved_q = q.id) then
+          perform cb._page_stamp(pg, q.page_version, coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), q.id);
+        end if;
+      else
+        perform cb._page_unstamp(t.id, q.page_version, q.id, coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'));
+        insert into cb.events (actor, project, task_id, kind, summary, data)
+        values (coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), t.project, t.id, 'note',
+                format('v%s of the page is not approved: the answer was "%s"%s', q.page_version, left(q.answer, 300),
+                       case when 'Changes needed' = any (cb._picked(q.options, q.answer, false)) then '' else ' (only the Approve button approves)' end), '{"digest": true}');
+      end if;
     end if;
   elsif t.status not in ('done', 'cancelled') and cb._pipeline(t.project) then
     insert into cb.events (actor, project, task_id, kind, summary, data)
