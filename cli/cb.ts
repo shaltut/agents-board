@@ -531,7 +531,18 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
       return { out: lines.join('\n') || 'no memory here yet: cb mem add <project> "<title>" -k fact', json: rows };
     }
     if (sub === 'show') {
-      if (!a.length) throw new Error('usage: cb mem show M<id>');
+      if (!a.length) throw new Error('usage: cb mem show M<id>  |  cb mem show Q<id>');
+      // #6795: a question, with its answer and the memory made from it (the seats of its project)
+      if (/^q\d+$/i.test(a[0])) {
+        const q: any = await call('question_show', { id: a[0], actor });
+        const mems = (q.memories as any[]).map((x) => `M${x.id} ${x.kind} ${x.status}: ${x.title}`);
+        return { out: [`Q${q.id} [${q.status}] ${q.project} · asked by ${q.asked_by} ${String(q.created_at).slice(0, 16).replace('T', ' ')}`,
+          q.body, q.context && `context: ${q.context}`,
+          q.answer == null ? 'no answer yet' : `answer: ${q.answer}`,
+          q.picked.length && `picked: ${q.picked.join('; ')}`,
+          q.answered_by && `answered by ${q.answered_by} ${String(q.answered_at).slice(0, 16).replace('T', ' ')}`,
+          mems.length && `made: ${mems.join(' | ')}`].filter(Boolean).join('\n'), json: q };
+      }
       const m: any = await call('mem_show', { id: a[0] });
       const src = Object.entries(m.source ?? {}).map(([k, v]) => `${k}=${v}`).join(' ');
       const lk = Object.entries(m.links ?? {}).map(([k, v]) => `${k}=${v}`).join(' ');
@@ -728,7 +739,7 @@ async function run(): Promise<unknown> {
       const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable || r.stuck);
       const out = open.map((r: any) => {
         const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${relayHead(r)}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
-          ` · ${r.queued} queued · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
+          ` · ${r.queued} in next · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
           // #6721: every cause (an older board sends only the first)
           (r.stuck ? `  ⚠ stuck (${(r.stuck_all ?? [r.stuck]).map((c: string) => c === 'quota' ? quotaWords(r.quota_until) : c).join('; ')})` : '') +
           (!r.live && r.doing.length && idle(r) > 60 ? '  ⚠ holds work, gone quiet' : '');
