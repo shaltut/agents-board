@@ -102,3 +102,14 @@ test('#6688: only the holder\'s own writing counts: another seat logging on the 
   await sql`select cb.log('p', 'how is it going?', ${String(id)}, '{}', 'orch@m')`;
   assert.deepEqual(ids(await stale(sql)), [id]);
 });
+
+test('#6688: a mirror-shaped title with a number past the integer range does not fail the tick, and the other cards are still listed', async () => {
+  const sql = await board();
+  const huge = Number((await sql`select cb.task_add(project => 'p', title => 'GitHub PR #99999999999999999999: x', status => 'review', assignee => 'R1@m', actor => 'github') as id`)[0].id);
+  await sql`select cb.log('p', '[GitHub] octo PR #1 comment', ${String(huge)}, ${sql.json({ github: 'acme/app', pr: 1 })}, 'github')`;
+  await sql`update cb.events set at = at - interval '2 hours' where task_id = ${huge}`;
+  // a verdict row of the holder is what the title is compared with
+  await sql`select cb.verdict_add('NO-GO', 'acme/app', 7, ${SHA}, null, 'R1@m')`;
+  const id = await reviewCard(sql, 'Q1@m', 90);
+  assert.deepEqual(ids(await stale(sql)).sort(), [huge, id].sort());
+});
