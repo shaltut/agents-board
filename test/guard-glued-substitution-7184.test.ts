@@ -25,13 +25,29 @@ test('#7184: a shell or gh/git name with an expansion glued to its end is judged
   assert.deepEqual(open, []);
 });
 
-test('#7184: a substitution glued to an ordinary word stays allowed', () => {
+// #7192, the lead's ruling: a program word built with a command substitution is an unknown program, refused for a role without
+// merge rights, whatever it is handed. The one form allowed is $(command -v X) or $(which X) with X a literal word, judged as X
+test('#7192: a program word built with a command substitution is refused for a role that cannot merge', () => {
+  const open: string[] = [];
+  for (const c of [
+    'bas"$(echo h)" -c "echo hi"', '$(echo bash) -c "echo hi"', '"$(printf gh)" pr view 5', 'g$(echo it) status', '`echo git` status',
+    'bash"$(true)" -c "echo hi"', 'node"$(true)" -e 1', 'git"$(true)" status', 'x=1 "$(cat prog.txt)" --flag', 'cd /tmp; $(cat cmd.txt)',
+    'echo "$(bas$(echo h) -c \'echo hi\')"', 'out=$(g$(echo it) status)', 'sudo $(echo bash) -c x', '$(which bash) -c "' + merge + '"',
+    '"$(command -v gh)" pr merge 5',
+  ]) for (const role of ['builder', 'reviewer', 'qa']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
+  assert.deepEqual(open, []);
+});
+
+test('#7184, #7192: a substitution in an argument, a path before the name, or $(which X) stays allowed', () => {
   const shut: string[] = [];
   for (const c of [
-    'bash"$(true)" -c "echo hi"', 'echo "v$(cat VERSION)"', 'printf "%s\\n" "release $(date +%F)"', 'ls build$(date +%s)', 'mkdir -p out"$(date +%F)"',
-    'echo bash"$(true)"', 'node"$(true)" -e 1', 'git"$(true)" status',
+    'echo "v$(cat VERSION)"', 'printf "%s\\n" "release $(date +%F)"', 'ls build$(date +%s)', 'mkdir -p out"$(date +%F)"', 'echo bash"$(true)"',
+    'x=$(date +%s); echo "$x"', '[ -n "$(git status --porcelain)" ] && echo dirty', 'kill $(cat app.pid)',
+    '$(which node) server.js', '"$(command -v python3)" -m http.server', '`which node` -v', '"$(git rev-parse --show-toplevel)/scripts/check.sh"',
+    '$(dirname "$0")/run.sh --fast',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
-  // the lead may merge, however the name is spelled
-  for (const shell of SHELLS) if (!ask(`bash"$(true)" -c "${merge}"`, 'lead', shell)) shut.push(`lead/${shell ?? 'unnamed'}: merge`);
+  // the lead may merge, however the name is spelled, and may run a program a substitution names
+  for (const shell of SHELLS) for (const c of [`bash"$(true)" -c "${merge}"`, 'bas"$(echo h)" -c "echo hi"'])
+    if (!ask(c, 'lead', shell)) shut.push(`lead/${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(shut, []);
 });
