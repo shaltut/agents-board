@@ -17,7 +17,16 @@ const REFUSED = [
   "cd /tmp && find . -maxdepth 0 -name tmp -delete", 'cd /tmp && find . -maxdepth 0 -exec rm -rf {} +', 'cd /tmp && find . -type f -delete', "cd /tmp && find . -name 'a*' -o -mindepth 1 -delete", 'cd /tmp && find . -user u -mmin +180 -delete',
   'cd C:\\ && find . -delete', "ssh dev-vps 'cd /tmp && find . -mindepth 1 -delete'", 'cd /tmp && ls && find . -delete',
 ];
+// R2 at d9705461: the current folder as a variable or a substitution, a glob start, .. from a folder whose parent is the temp root, and a find fed to xargs from .
+REFUSED.push(
+  'cd /tmp && find "$PWD" -mindepth 1 -delete', 'cd /tmp && find $PWD -mindepth 1 -delete', 'cd /tmp && find ${PWD} -delete', 'cd /tmp && find $(pwd) -mindepth 1 -delete', 'cd /tmp && find "$(pwd)" -delete', 'cd /tmp && find * -delete', 'cd /tmp && find .[!.]* * -delete',
+  'cd /tmp && find ? -delete', 'cd /tmp && find . -mindepth 1 -print0 | xargs -0 rm -rf', 'cd /tmp && find -mindepth 1 -print0 | xargs -0 rm -rf', 'cd / && find . -print0 | xargs -0 rm -rf', 'cd /tmp/x && find .. -mindepth 1 -delete',
+  'cd /tmp/x/y && find ../.. -delete', 'cd /tmp/x && find ../ -exec rm -rf {} +', 'cd ~/a && find .. -mindepth 1 -delete', "cd /tmp && find . -mindepth 1 -print0 | xargs -0 rm -rf; echo 'cd /tmp && find . -delete'",
+);
 const ALLOWED = [
+  // text that only names the shape (echo, printf, grep), a find after a cd to a deeper folder, and a find from the parent of a deeper folder
+  "echo 'cd /tmp && find . -delete is refused'", "echo 'cd /tmp && rm -rf * is refused'", 'echo "cd /tmp && find . -mindepth 1 -delete"', "printf '%s\\n' 'cd / && rm -rf *'", "grep -rn 'cd /tmp && find . -delete' docs",
+  'cd /tmp/a/b && find .. -mindepth 1 -delete', 'cd /tmp/ihop_x && find "$PWD" -delete', "cd /tmp && find . -name 'ihop_*' -print0 | xargs -0 rm -rf", "cd /tmp/ihop_x && find . -print0 | xargs -0 rm -rf", "cd /tmp && find * -name x -print",
   'cd /tmp/ihop_x && find . -mindepth 1 -delete', 'cd build && find . -delete', 'cd ~/w/app && find . -name node_modules -prune -exec rm -rf {} +', "cd /tmp && find . -name 'ihop_*' -delete", "cd /tmp && find . -maxdepth 1 -name 'ihop_*' -exec rm -rf {} \\;",
   'cd /tmp && find ihop_x -delete', "cd /tmp && find . -path './ihop*' -delete", 'cd /tmp && find . -mindepth 1 -print', 'cd /tmp && find . -name x', 'find . -delete', 'find . -name x -exec rm -rf {} +', 'cd /tmp/a && find . -delete', 'cd dist && find . -mindepth 1 -delete',
   "cd /tmp && find . -maxdepth 1 -name 'ihop_*' -mmin +180 -exec rm -rf {} +", 'cd /tmp && ls . && echo done', 'cd /tmp && find . -mindepth 1 -exec ls {} +', "ssh dev-vps 'cd /tmp/ihop_x && find . -mindepth 1 -delete'",
