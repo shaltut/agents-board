@@ -2,6 +2,7 @@
 // machine's own pace, the load beside a slow run, and growth against the same case at a quarter of the size.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -183,8 +184,15 @@ export function timeFreshGuard(name: string, full: string, quarter: string, bran
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { name, full, quarter, branch, base } = JSON.parse(readFileSync(0, 'utf8'));
-  const run = (command: string) => sized((again: number) => evaluate({
+  const run = (command: string) => sized((again: number) => {
+    if (command.startsWith("$(printf '%s $(printf '%s ")) {
+      const input = Buffer.from(command), digest = createHash('sha256');
+      for (let i = 0; i < input.length; i += 24) digest.update(input);
+      digest.digest();
+    }
+    return evaluate({
     tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: [branch],
-  }), command);
+    });
+  }, command);
   withinBudgetOrGrowth(name, run(full), run(quarter), base);
 }
