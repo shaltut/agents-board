@@ -16,13 +16,12 @@ const REFUSED = [
   '(cd /tmp && find . -delete)', '{ cd /tmp; find . -mindepth 1 -delete; }', 'cd /tmp && find . -not -name keep -delete', "cd /tmp && find . -name '*' -delete", "cd /tmp && find . -mindepth 1 ! -name '.X11-unix' -delete",
   "cd /tmp && find . -maxdepth 0 -name tmp -delete", 'cd /tmp && find . -maxdepth 0 -exec rm -rf {} +', 'cd /tmp && find . -type f -delete', "cd /tmp && find . -name 'a*' -o -mindepth 1 -delete", 'cd /tmp && find . -user u -mmin +180 -delete',
   'cd C:\\ && find . -delete', "ssh dev-vps 'cd /tmp && find . -mindepth 1 -delete'", 'cd /tmp && ls && find . -delete',
-];
+
 // R2 at d9705461: the current folder as a variable or a substitution, a glob start, .. from a folder whose parent is the temp root, and a find fed to xargs from .
-REFUSED.push(
   'cd /tmp && find "$PWD" -mindepth 1 -delete', 'cd /tmp && find $PWD -mindepth 1 -delete', 'cd /tmp && find ${PWD} -delete', 'cd /tmp && find $(pwd) -mindepth 1 -delete', 'cd /tmp && find "$(pwd)" -delete', 'cd /tmp && find * -delete', 'cd /tmp && find .[!.]* * -delete',
   'cd /tmp && find ? -delete', 'cd /tmp && find . -mindepth 1 -print0 | xargs -0 rm -rf', 'cd /tmp && find -mindepth 1 -print0 | xargs -0 rm -rf', 'cd / && find . -print0 | xargs -0 rm -rf', 'cd /tmp/x && find .. -mindepth 1 -delete',
   'cd /tmp/x/y && find ../.. -delete', 'cd /tmp/x && find ../ -exec rm -rf {} +', 'cd ~/a && find .. -mindepth 1 -delete', "cd /tmp && find . -mindepth 1 -print0 | xargs -0 rm -rf; echo 'cd /tmp && find . -delete'",
-);
+];
 const ALLOWED = [
   // text that only names the shape (echo, printf, grep), a find after a cd to a deeper folder, and a find from the parent of a deeper folder
   "echo 'cd /tmp && find . -delete is refused'", "echo 'cd /tmp && rm -rf * is refused'", 'echo "cd /tmp && find . -mindepth 1 -delete"', "printf '%s\\n' 'cd / && rm -rf *'", "grep -rn 'cd /tmp && find . -delete' docs",
