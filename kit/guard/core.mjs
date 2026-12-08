@@ -11206,7 +11206,9 @@ const SH_DEFAULT_SET =/\$\{[A-Za-z_]\w{0,199}:?=/;
 const SH_PRINTS_ONE =/^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s(?:\\n)?))[ \t]+"\$(?:\{([A-Za-z_]\w{0,199})\}|([A-Za-z_]\w{0,199}))"[ \t]*$/;
 // what else can bind a name in bash: a declaration, read, printf -v, mapfile, a loop word, getopts, ${s:=}, and a source or . of a file,
 // which can set any name (eval is a carrier: what it runs is read as code). With one of these in the line a variable not set there is not the environment's own
-const SH_SETS_ANY = /(?<![\w.$\/\\-])(?:source(?![ \t]+<\()|declare|typeset|read|mapfile|readarray|getopts|for|select|let|printf[^;\n|&]{0,256}-v)(?![\w.\/\\-])|(?<![\w.$\/\\-])\.[ \t](?![ \t]*<\()|\$\{[A-Za-z_]\w{0,199}:?=/;
+const SH_SETS_ANY = /(?<![\w.$\/\\-])(?:source(?![ \t]+<\()|declare|typeset|read|mapfile|readarray|getopts|for|select|let|printf[^;\n|&]{0,256}-v)(?![\w.\/\\-])|(?<![\w.$\/\\-])(?<!(?<=(?:^|[;&|\n({])[ \t]*(?:(?:then|do|else)[ \t]+)?(?:[A-Za-z_]\w*=[^\s\\"'$\x60]*[ \t]+)*)find[ \t]+(?:-[HLPOD]\w*[ \t]+)*)\.[ \t](?![ \t]*<\()|\$\{[A-Za-z_]\w{0,199}:?=/;
+// (#7240: every . is a source, but find's start folder (find . -exec sh -c, find -L .) is an argument: it sets no name. find must start
+// its command: after a start, ; & | ( { or a newline, then/do/else, and plain x=1 words; x=a\ find . ./e.sh is a source (R1 on PR 720))
 const CMD_WORDS = new Set(['then', 'do', 'else', 'exec', 'command', 'builtin', 'time', 'nohup', 'nice', 'env', 'sudo', 'doas', 'setsid', '!', '{', '(']);
 // is i (in u, the text with its quoted spans blanked) where a command word starts: after an operator or a word that runs the next,
 // with only x=... words between. Looks back over at most 16 words
@@ -11562,7 +11564,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
         const a = PLAIN_ASSIGN.exec(seg);
         if (c < heads.length && heads[c][0] < to) {
           const [start, end, commandVariable] = heads[c];
-          if (!CARRIER_HEAD.test(t.slice(from, start))) return false;
+          if (!CARRIER_HEAD.test(t.slice(from, start)) && !afterLauncher(unmasked, start)) return false; // (#7240: behind a launcher the string is the same text)
           // A dot inside a literal filename argument is not a member access on the command variable.
           const plainArgs = commandVariable === true && /^(?:[ \t]+[\w./-]+)+[ \t]*$/.test(t.slice(end, to));
           if (!plainArgs && CARRIER_WRITES.test(unmasked.slice(end, to))) return false;
