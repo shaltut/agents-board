@@ -2761,10 +2761,9 @@ begin
        and not exists (select 1 from cb.questions q where q.task_id = t.id and q.status = 'open')  -- waiting on a person is not silence (Q2357)
   loop
     continue when r.last_at > now() - interval '1 hour';
-    -- #4665: an in_progress card nobody holds is asked about once per quiet stretch (the fix is to move it back), not
-    -- every 30 minutes; an update starts a new stretch. #4679: and again each day, so it is not forgotten
+    -- #7229: after the first ask, give the lead a full day from the latest reminder or update.
     continue when r.status = 'in_progress' and r.assignee is null
-              and r.last_ping_at >= r.last_at and r.last_ping_at > now() - interval '24 hours';
+              and r.last_ping_at is not null and greatest(r.last_ping_at, r.last_at) > now() - interval '24 hours';
     mins := floor(extract(epoch from now() - r.last_at) / 60);
     idle := (mins / 60) || 'h ' || (mins % 60) || 'm';
     live := r.assignee is not null and exists (select 1 from cb.sessions s where s.actor = r.assignee and s.last_seen > now() - interval '10 minutes');
