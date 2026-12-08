@@ -435,9 +435,13 @@ const STRIP_LONG_MIN = 2048, STRIP_LONG_MAX = 12;
 export function stripMessages(cmd, inner = false) {
   if (stripLast && stripLast.in === cmd && stripLast.inner === inner && stripLast.shell === stripShell && stripLast.script === scriptText) return stripLast.out;
   const long = stripLong !== null && cmd.length >= STRIP_LONG_MIN;
-  const key = long ? `${inner ? 1 : 0}${scriptText ? 1 : 0}${fedWhole === true ? 1 : fedWhole ? 2 : 0}${bashOnly ? 1 : 0}${stripShell}\0${cmd}` : '';
-  const out = long && stripLong.has(key) ? stripLong.get(key) : stripMessagesOnce(cmd, inner);
-  if (long && !stripLong.has(key) && stripLong.size < STRIP_LONG_MAX) stripLong.set(key, out);
+  const key = long ? `${inner ? 1 : 0}${scriptText ? 1 : 0}${fedWhole === true ? 1 : fedWhole ? 2 : 0}${bashOnly ? 1 : 0}${stripShell}` : '';
+  const entry = long && stripLong.get(cmd);
+  const out = entry && entry.key === key ? entry.out : stripMessagesOnce(cmd, inner);
+  if (long && (!entry || entry.key !== key)) {
+    if (!entry && stripLong.size >= STRIP_LONG_MAX) stripLong.delete(stripLong.keys().next().value);
+    stripLong.set(cmd, { key, out });
+  }
   stripLast = { in: cmd, inner, shell: stripShell, script: scriptText, out };
   return out;
 }
@@ -1702,7 +1706,8 @@ function scriptPart(read, text) {
   if (!scriptText || !scriptParts || text.length > 2048) return read(text);
   let cache = scriptParts.get(read);
   if (!cache) { cache = new Map(); scriptParts.set(read, cache); }
-  if (cache.has(text)) return cache.get(text);
+  const cached = cache.get(text);
+  if (cached !== undefined) return cached;
   const result = read(text);
   if (cache.size < 1024) cache.set(text, result);
   return result;
@@ -1718,7 +1723,9 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   if (nameCache && text.length >= 4096) lastSegments = { text, matches };
   const shared = scriptText && names === GIT && scriptGitSegments;
   const parsed = shared || new Map();
-  const segs = matches.map((m) => {
+  // The direct push scan always follows every quoted argument, independent of its neighbours.
+  const active = checkedSegments ? matches.filter((m) => !checkedSegments.has(m[0])) : matches;
+  const segs = active.map((m) => {
     const cached = parsed.get(m[0]);
     if (cached) return cached;
     const raw = m[0].match(WORD) ?? [], grouped = new Set();
@@ -1733,7 +1740,10 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         n++;
       }
     }
-    const segment = { raw, grouped, name: raw.map((x) => scannedName(x, names)) };
+    const plain = raw.map(unquote);
+    const quotes = [];
+    for (let i = 0; i < raw.length; i++) if (/["'\\]/.test(raw[i]) && /[\s;&|]/.test(plain[i])) quotes.push(i);
+    const segment = { raw, plain, quotes, grouped, name: raw.map((x) => scannedName(x, names)) };
     if (shared ? m[0].length <= 2048 && parsed.size < 1024 : parsed.size < 128) parsed.set(m[0], segment);
     return segment;
   });
@@ -1762,9 +1772,9 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   }
   let printLine, redefines; // #6927: asked of the whole text once a call, not once a word (linear)
   const misses = [new Set(), new Set()];
-  for (const [k, { raw, name, grouped }] of segs.entries()) {
-    if (checkedSegments?.has(matches[k][0])) continue;
-    const w = raw.map(unquote);
+  for (const [k, { raw, plain, quotes, name, grouped }] of segs.entries()) {
+    if (checkedSegments?.has(active[k][0])) continue;
+    const w = plain.slice();
     if (grouped.size) w.grouped = grouped; // #6928 (only then: most segments have none)
     const found = w.map((_x, i) => isHit(w, name, i));
     const hits = found.filter(Boolean).length;
@@ -1772,8 +1782,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
       throw new Error(`${hits} ${[...names].join('/')} commands in one command segment are more than the guard reads (${MAX_COMMANDS_PER_SEGMENT}): split the command`);
     }
     let isCommand;
-    for (let i = 0; i < w.length; i++) {
-      if (!/["'\\]/.test(raw[i]) || !/[\s;&|]/.test(w[i])) continue;
+    for (const i of quotes) {
       isCommand ??= quoted(raw, w, name, piped[k] || fed || feeds(k), quiet);
       const kind = isCommand(i);
       if (kind) {
@@ -1810,13 +1819,13 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
       }
     }
     // the segment as written, for a rule that must see what the words drop (#6635: a ( before a word)
-    w.seg = matches[k][0];
+    w.seg = active[k][0];
     for (let i = 0; i < w.length; i++) {
       if (!found[i]) continue;
       const hit = fn(w, i, raw);
       if (hit) return hit;
     }
-    if (checkedSegments && matches[k][0].length <= 2048 && checkedSegments.size < 1024) checkedSegments.add(matches[k][0]);
+    if (checkedSegments && active[k][0].length <= 2048 && checkedSegments.size < 1024) checkedSegments.add(active[k][0]);
   }
   return null;
 }
@@ -10135,7 +10144,8 @@ export function innerCommands(text) {
     // each string once: one taken both as the rest of a line and as the word after -c must not double the work per level
     if (depth > 8 || found.size > MAX_SPLIT_STRINGS || !SPLITTERS.test(command) || done.has(key)) return;
     done.add(key);
-    const decode = ps ? psValue : bashValue;
+    const readWord = ps ? psValue : bashValue;
+    const decode = scriptText ? (word) => scriptPart(readWord, word) : readWord;
     const printerWords = command.includes('"') && /\$\([ \t]*(?:echo|printf)[ \t]/.test(command) ? new Map() : null;
     const value = printerWords ? (word) => printerWords.get(word) ?? decode(word) : decode;
     const aliases = command.includes('alias') ? new Map() : null;
