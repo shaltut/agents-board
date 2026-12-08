@@ -1278,13 +1278,45 @@ test('#4787: a pane that cannot be read is said once, until it reads again', asy
   const h = fakeHerdr({ read: () => (broken ? { status: 1, stdout: '', stderr: 'no such pane' } : { status: 0, stdout: '> ', stderr: '' }) });
   h.live.set('sv-b1-macbook', 'w1:p9');
   const d = deps(sup, h.run);
-  const said = (out: string[]) => out.filter((l) => l.startsWith('cannot check sv-B1@macbook for a quota stop')).length;
+  const said = (out: string[]) => out.filter((l) => l.startsWith('macbook: sv-B1@macbook not checked for a quota stop')).length;
   assert.equal(said(await tick(d)), 1);
   assert.equal(said(await tick(d)), 0);
   broken = false;
   await tick(d);
   broken = true;
   assert.equal(said(await tick(d)), 1);
+});
+
+// #7332: one network drop between the supervisor and a machine printed one line per seat (17 lines, three different ssh texts)
+test('#7332: seats that cannot be checked on one machine are one line per outage, and one line when it is back', async () => {
+  const { sql, sup } = await stopSetup();
+  for (const n of ['B2', 'B3']) { await session(sql, `sv-${n}@macbook`, 'builder'); await card(sql, { assignee: `sv-${n}@macbook`, status: 'in_progress' }); }
+  let broken = true;
+  const why: Record<string, string> = { 'w1:p9': 'ssh: connect to host x port 22: Connection timed out', 'w1:p10': 'Connection reset by peer', 'w1:p11': 'Connection closed by remote host' };
+  const h = fakeHerdr({ read: (pane) => (broken && pane !== 'w1:p1' ? { status: 1, stdout: '', stderr: why[pane] } : { status: 0, stdout: '> ', stderr: '' }) }); // the lead's pane reads
+  h.live.set('orch-macbook', 'w1:p1'); h.live.set('sv-b1-macbook', 'w1:p9'); h.live.set('sv-b2-macbook', 'w1:p10'); h.live.set('sv-b3-macbook', 'w1:p11');
+  const d = deps(sup, h.run);
+  const lines = (out: string[]) => out.filter((l) => /not checked for a quota stop|cannot check|checked for a quota stop again/.test(l));
+  const first = lines(await tick(d));
+  assert.equal(first.length, 1, first.join('\n'));
+  for (const seat of ['sv-B1@macbook', 'sv-B2@macbook', 'sv-B3@macbook']) assert.ok(first[0]!.includes(seat), first[0]);
+  assert.match(first[0]!, /^macbook: .* not checked for a quota stop \(.+\); trying again next tick$/);
+  assert.deepEqual(lines(await tick(d)), [], 'said once per outage');
+  broken = false;
+  assert.deepEqual(lines(await tick(d)), ['macbook: seats checked for a quota stop again']);
+  assert.deepEqual(lines(await tick(d)), []);
+  broken = true;
+  assert.equal(lines(await tick(d)).length, 1, 'a new outage is a new line');
+});
+
+test('#7332: more than three seats on a machine are counted, not listed', async () => {
+  const { sql, sup } = await stopSetup();
+  for (const n of ['B2', 'B3', 'B4', 'B5']) { await session(sql, `sv-${n}@macbook`, 'builder'); await card(sql, { assignee: `sv-${n}@macbook`, status: 'in_progress' }); }
+  const h = fakeHerdr({ read: (pane) => (pane === 'w1:p1' ? { status: 0, stdout: '> ', stderr: '' } : { status: 1, stdout: '', stderr: 'Connection timed out' }) });
+  h.live.set('orch-macbook', 'w1:p1');
+  [1, 2, 3, 4, 5].forEach((n) => h.live.set(`sv-b${n}-macbook`, `w1:p${n + 8}`));
+  const out = await tick(deps(sup, h.run));
+  assert.deepEqual(out.filter((l) => /not checked for a quota stop/.test(l)), ['macbook: 5 seats not checked for a quota stop (Connection timed out); trying again next tick']);
 });
 
 test('#4806: the supervisor says which projects it acts on, at its first tick and when the list changes', async () => {

@@ -253,6 +253,9 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
   sightedBefore: Memory['sighted'], room: number, out: string[], tails?: Map<string, string>) {
   const switches: Switch[] = [];
   const seen = seenIn(state, herdr);
+  // #7332: a machine that cannot be reached fails every one of its seats at once: one line per machine and outage (the seats named, or counted
+  // past three, and the first reason), one when a check there works again. unreadTold holds `machine <label>` while an outage is told
+  const unread = new Map<string, { seats: string[]; why: string }>(), failing = new Set<string>(), checked = new Set<string>();
   for (const s of quotaChecks(state, herdr.status, herdr.down, (x) => seen(x)?.status)) {
     d.signal?.throwIfAborted();
     const m = herdrLabel(state, s, machine()) ?? null, got = seen(s)!, hn = got.name, pane = got.pane;
@@ -268,6 +271,7 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
       const status = await a.readStatus(seatHandle, herdrAgent, tail);
       const stop: QuotaSignal | null = a.detectQuotaStop(seatHandle, herdrAgent, tail);
       d.memory.unreadTold.delete(s.actor);
+      checked.add(m ?? 'this PC');
       const lead = leadOf(state), isLead = leads(s.role) || s.actor === lead, toTell = isLead ? undefined : lead;
       const refusalMenu = status.state === 'blocked' && status.detail === 'provider refusal menu';
       if (s.refusal_menu_told && tail && ((status.safeToClose && a.atInputPrompt?.(tail)) || status.state === 'working' || status.state === 'refused')) {
@@ -330,11 +334,18 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
           : ' Nothing was switched or closed: check the pane, then restart it on another model or hand its cards over.'), out);
     } catch (e) {
       if (keyRefused(e)) throw e;
+      failing.add(m ?? 'this PC');
       if (d.memory.unreadTold.has(s.actor)) continue;
       d.memory.unreadTold.add(s.actor);
-      out.push(`cannot check ${s.actor} for a quota stop: ${msg(e)}`);
+      const at = unread.get(m ?? 'this PC') ?? unread.set(m ?? 'this PC', { seats: [], why: msg(e) }).get(m ?? 'this PC')!;
+      at.seats.push(s.actor);
     }
   }
+  for (const [where, u] of unread) {
+    d.memory.unreadTold.add(`machine ${where}`);
+    out.push(`${where}: ${u.seats.length <= 3 ? u.seats.join(', ') : `${u.seats.length} seats`} not checked for a quota stop (${u.why}); trying again next tick`);
+  }
+  for (const where of checked) if (!failing.has(where) && d.memory.unreadTold.delete(`machine ${where}`)) out.push(`${where}: seats checked for a quota stop again`);
   return switches;
 }
 /** #6689: what herdr shows for each session, on its own machine's herdr: the agent of its generated name, else the agent of
