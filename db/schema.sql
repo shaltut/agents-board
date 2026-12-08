@@ -3441,6 +3441,15 @@ begin
        and not (t.stage is not null and cb._pipeline(t.project))
        -- #6739: cb._reviewed_ids once, not cb._has_reviewer per card (a scan of the project's cards each: 4 of tick's 6 s)
        and not cb._is_review(t.labels, t.title) and t.id not in (select i.id from cb._reviewed_ids(p) i(id))
+       -- #6415: a GO or NO-GO verdict row (cb verdict; only a reviewer seat or the owner can record one) of the card, or of its PR,
+       -- since the card last moved into review covers it (a squad that routes reviews by its review lead has no reviewer task).
+       -- A note never counts: "Waiting for GO at <sha>" is no verdict (R3 on PR 675). A withdrawn row is not counted
+       and not exists (select 1 from cb.verdicts v where v.kind in ('GO', 'NO-GO') and v.withdrawn_at is null
+             -- the card's PR as cb verdict ties a row to it (cb._is_pr_link: any spelling, a part's PR too), not a second parser
+             and (v.task_id = t.id or (v.project = t.project
+                  and (cb._is_pr_link(t.links ->> 'pr', v.repo, v.pr, v.project, t.project)
+                       or exists (select 1 from cb.task_parts tp where tp.task_id = t.id and cb._is_pr_link(tp.pr, v.repo, v.pr, v.project, t.project)))))
+             and v.at > coalesce((select max(m.at) from cb.events m where m.task_id = t.id and m.kind = 'moved' and m.data ->> 'to' = 'review'), '-infinity'))
        -- held by Ahmed, a user or a lead, "review" means waiting on a person, not on a code review. Any lead (cb._role, as
        -- misheld below, #3746 C10): a lead holds cards of the projects it led before it was bound to another one. "is
        -- distinct from": cb._role is null for a worker with no role, and that row must stay
