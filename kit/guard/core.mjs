@@ -1994,6 +1994,84 @@ function scannedName(raw, names) {
 const SHELL_PARTS = new RegExp(String.raw`\\.|(>[ \t]*)?(${QUOTED})`, 'g');
 const DOT_TARGET = /^"[\w.:\\/-]*\$(?:env:)?\w+`\.[\w.-]*"$/;
 const TARGET_END = /^(?:[\s;|&)]|$)/;
+// #7187: the substitutions ($( ), backtick pairs) of a word that has a double-quoted string in it, whole or a part (a"..", --x="..", "a"'b'".."),
+// read from the word as written: a single quote in a string is a plain character, so '$(gh pr merge 5)' inside "..." is run by the shell, while the same text read one layer deeper
+// as a command line takes the apostrophes for quotes. One pass; a body is followed by counting parentheses past quotes, strings and backticks
+// (to DQ_DEPTH levels, then the rest of the word is one body: fail closed). Only a word that holds an apostrophe and a substitution is read
+const DQ_DEPTH = 32;
+const backtickEnd = (t, k) => { for (k++; k < t.length; k++) { if (t[k] === '\\') k++; else if (t[k] === '`') return k + 1; } return t.length; };
+function dqEnd(t, k, depth) {
+  for (; k < t.length; k++) {
+    if (t[k] === '\\') k++;
+    else if (t[k] === '"') return k + 1;
+    else if (t[k] === '`') k = backtickEnd(t, k) - 1;
+    else if (t[k] === '$' && t[k + 1] === '(') k = substEnd(t, k + 2, depth + 1) - 1;
+  }
+  return t.length;
+}
+function substEnd(t, k, depth) {
+  if (depth > DQ_DEPTH) return t.length;
+  for (let open = 1; k < t.length; k++) {
+    const c = t[k];
+    if (c === '\\') k++;
+    else if (c === "'") { const e = t.indexOf("'", k + 1); if (e < 0) return t.length; k = e; }
+    else if (c === '"') k = dqEnd(t, k + 1, depth) - 1;
+    else if (c === '`') k = backtickEnd(t, k) - 1;
+    else if (c === '(') open++;
+    else if (c === ')' && --open === 0) return k + 1;
+  }
+  return t.length;
+}
+function dqSubstitutions(raw, value) {
+  return !value.includes("'") || !/\$\(| \$ /.test(value) || !raw.includes('"') ? null : wordSubstitutions(raw);
+}
+function wordSubstitutions(raw) {
+  // one walk over the word's quote state (the part of a word that is a double-quoted string too, a--x="..", "a"'b'"c"): a single-quoted part
+  // is skipped whole, a substitution outside it is collected, in a string or not
+  const spans = [];
+  for (let k = 0, dq = false; k < raw.length; k++) {
+    const c = raw[k];
+    if (c === '\\') k++;
+    else if (c === '"') dq = !dq;
+    else if (c === "'" && !dq) { const e = raw.indexOf("'", k + 1); if (e < 0) break; k = e; }
+    // scanCommands has turned every backtick into " $ " by now: a pair of them is one backtick substitution
+    else if (c === ' ' && raw.startsWith(' $ ', k)) { const e = raw.indexOf(' $ ', k + 3); spans.push(`$(${raw.slice(k + 3, e < 0 ? raw.length : e)})`); if (e < 0) break; k = e + 2; }
+    else if (c === '$' && raw[k + 1] === '(') { const e = substEnd(raw, k + 2, 1); spans.push(raw.slice(k, e)); k = e - 1; }
+  }
+  return spans.length ? spans.join('\n') : null;
+}
+// #7196: word i of a segment is NAME="..." in a statement of assignments alone, no other word of the command text names NAME (the text is
+// message-stripped: --body "$M" is gone from it) and no set -a / allexport exports it, so nothing can run the string's text as code
+const ASSIGN_NAME = /^([A-Za-z_]\w*)=/;
+// (the one use it may have: "$NAME" or "${NAME}" as the quoted argument of a message command (MESSAGE_ARG), which only posts it)
+// R1 on PR 699: it must be used at least once so (a variable no message command reads keeps the old reading), the text holds no ${! or $! (a prefix
+// listing reaches a variable without its name), and the name is none a program runs as code when it is already exported (GIT_EDITOR, PAGER,
+// LESSOPEN, BASH_ENV ...: the guard cannot see the environment, so the names it knows are refused whole)
+const RUNS_AS_CODE = /^(?:GIT_|BASH|LESS|SHELL$|ENV$|PAGER|MANPAGER|EDITOR|VISUAL|BROWSER|PROMPT_|PS[0-4]$|IFS$|PATH$|HOME$|SSH_|LD_|DYLD_|PYTHON|NODE_|PERL|RUBY|ZDOTDIR$|XDG_|TERM|MAIL|CDPATH$|FCEDIT$|HISTFILE|TMOUT$|FUNCNEST$|COMP|PROMPT)/i;
+// A string printed by echo (kind 'expands') is text alone only where the output goes to the terminal: no redirect or pipe, no function (its output
+// can be captured and run), no process substitution anywhere in the command, and not inside a nested read, where it may be captured
+// (printf -v stores the string in a variable instead: PROMPT_COMMAND and the like run it)
+const printsToTerminal = (text) => !/[>|]|\(\s*\)|\bfunction\b|\bcoproc\b|<\(|printf[^;\n|&]{0,256}[ \t]-v/.test(text);
+// (uses of the name are read in the command as typed (cmd): the stripped text drops a "$M" argument when its output is piped on)
+const storedText = (raw, i, text, cmd) => {
+  const name = ASSIGN_NAME.exec(raw[i])?.[1];
+  // (each assignment reads the text once: a long command is read whole, as before, so the work stays linear)
+  if (name === undefined || RUNS_AS_CODE.test(name) || text.length > 16384 || /\$\{?!/.test(cmd) || !raw.every((x) => ASSIGN_NAME.test(x)) ||
+    /\bset[ \t]+-\w*a\b|allexport/.test(text)) return false;
+  // a command that could run its standard input, or a file, may be fed the text by a message command that prints it (#6276): read whole
+  if (COULD_RUN_STDIN.test(text.replace(raw[i], '').replace(/["'\\`]/g, ''))) return false;
+  const rest = cmd.replace(raw[i], '');
+  let used = false;
+  for (const m of rest.matchAll(new RegExp(String.raw`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`, 'g'))) {
+    used = true;
+    const open = rest[m.index - 1] === '$' ? m.index - 1 : rest[m.index - 1] === '{' && rest[m.index - 2] === '$' ? m.index - 2 : -1;
+    const end = m.index + name.length; // after the name: "}" then the quote for ${NAME}, the quote for $NAME
+    if (open < 1 || rest[open - 1] !== '"' || (rest[open + 1] === '{' ? rest.slice(end, end + 2) !== '}"' : rest[end] !== '"')) return false;
+    const head = rest.slice(0, open);
+    if (!MESSAGE_ARG.test(head.slice(head.lastIndexOf('\n') + 1))) return false;
+  }
+  return used;
+};
 const dotTargets = (text) => (!text.includes('`.') ? text : text.replace(SHELL_PARTS, (all, redirect, quoted, at, whole) =>
   (redirect && DOT_TARGET.test(quoted) && TARGET_END.test(whole.charAt(at + all.length)) ? redirect + quoted.replace('`', '') : all)));
 
@@ -2031,6 +2109,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   const shared = scriptText && names === GIT && scriptGitSegments;
   const parsed = shared || new Map();
   // The direct push scan always follows every quoted argument, independent of its neighbours.
+  let terminal; // printsToTerminal(text), read once per scan, not once per word
   const active = checkedSegments ? matches.filter((m) => !checkedSegments.has(m[0])) : matches;
   const segs = active.map((m) => {
     const cached = parsed.get(m[0]);
@@ -2097,6 +2176,12 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     }
     let isCommand;
     for (const i of quotes) {
+      // #7187: the substitutions of a double-quoted word, whatever apostrophes stand around them, are code the shell runs
+      const subs = dqSubstitutions(raw[i], w[i]);
+      if (subs) {
+        const hit = scanCommands(subs, names, fn, quoted, isHit, true, piped[k] || fed || feeds(k));
+        if (hit) return hit;
+      }
       isCommand ??= quoted(raw, w, name, piped[k] || fed || feeds(k), quiet);
       const kind = isCommand(i);
       if (kind) {
@@ -2121,6 +2206,11 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         let at = parts === null && kind === 'expands' && i > 0 && !(redefines ??= REDEFINES_PRINT.test(cmd)) ? runs.search(/\$\(| \$ /) : -1;
         if (at > 0 && /\S/.test(runs[at - 1])) at = Math.max(runs.lastIndexOf(' ', at - 1), runs.lastIndexOf('\t', at - 1)) + 1;
         if (at > 0) runs = `_ ${runs.slice(at)}`;
+        // #7196: the text around a substitution is no command line: a string that is only printed, or one stored by a statement of assignments
+        // alone to a variable the rest of the command never names (so its text is no message's argument that stripMessages left, no
+        // command, no export, no child's environment), is read for its substitutions alone (the same walk as #7187's, from the word as written)
+        // (not in a nested read: there the output of a print can be captured, and a variable can leave an eval)
+        if (!nested && (kind === 'expands' ? (terminal ??= printsToTerminal(text) && !REDEFINES_PRINT.test(cmd) && onlyPrints(String(cmd))) : kind === true && storedText(raw, i, text, String(cmd)))) runs = wordSubstitutions(raw[i]) ?? runs;
         const innerFed = piped[k] || fed || feeds(k);
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
         const missed = misses[innerFed ? 1 : 0];
@@ -5252,7 +5342,8 @@ const builtName = (raw, bare = false) => {
     // #7205: a lone { or } is a brace group's own word ('export {' in a quoted search is a signature), no name: the shell builds a name from
     // a brace with other characters glued to it ({CB_ROLE,X})
     if (word === '{' || word === '}') return false;
-    const head = raw.split(/[();|&<>]/)[0];
+    // (a brace the word escapes, \{, is a literal brace in bash: it builds no name, so it is dropped here: 'export \{(a|b)' is a regex)
+    const head = raw.split(/[();|&<>]/)[0].replace(/\\\{/g, '');
     if (head.split('\x60').length % 2 === 0 || !/[$\x60{]/.test(head)) return false;
     return /[\w{]/.test(unquote(head.replace(/\$\{[^{}]*\}|\x60[^\x60]*\x60|\$\w+/g, '')));
   }
@@ -9125,15 +9216,22 @@ function bodyEnd(text, at, ps) {
 // A here-document body inside a substitution is read as code (PR 325's ruling: a body is not told from commands), except the
 // message text the first reading already dropped (#5941): a typed command's `gh pr create --body "$(cat <<'EOF' ... EOF)"`,
 // whose prose ('s, backticks) was read as a substitution of its own and refused. Only what stripMessages drops is left out
-// (its text-writer rule, linear): a quoted heredoc whose cat feeds a message command's argument. Kept as the ruling has it:
-// a command that names a seat variable anywhere (a body that talks of unset CB_ROLE) still has every body read as code, a
-// script file's text (typed false) stays whole (#4758), and a command over MESSAGE_DOC_MAX is read as before, so the extra
-// reading is bounded and the linear-time pins stay as they are.
-const MESSAGE_DOC = /"\$\([ \t]*cat[ \t]*<<-?[ \t]*['"]/;
+// (its text-writer rule, linear): a quoted heredoc whose cat feeds a message command's argument. A body that talks of a seat
+// variable is text too (#7148, which reverses that part of PR 325's ruling: the first reading already leaves a message command's
+// quoted text out whatever it names). A script file's text (typed false) stays whole (#4758), and a command over MESSAGE_DOC_MAX
+// is read as before, so the extra reading is bounded and the linear-time pins stay as they are.
+// Any quoted heredoc header starts the second reading: a --body-file - heredoc whose prose holds a backtick pair (`CB_ROLE`) is a
+// substitution to it as well; it reads the text stripMessages leaves, so only what that already drops goes out of the reading.
+const MESSAGE_DOC = /<<-?[ \t]*['"]/;
 const MESSAGE_DOC_MAX = 32768;
 // #6927: and the same for a quoted heredoc outside any substitution that stripMessages drops as text (cat > r.mjs <<'EOF' with
-// `read '$1'` in a JS line): bash expands nothing in it. A body it keeps (bash <<'EOF', cat <<'EOF' | sh) is read as before
-const TEXT_DOC = /<<-?[ \t]*['"]/;
+// `read '$1'` in a JS line): bash expands nothing in it. A body it keeps (bash <<'EOF', cat <<'EOF' | sh) is read as before.
+// Only a heredoc that is a message (a "$(cat <<'EOF' ...)" word, or fed to --body-file -) is text where the command names a seat variable
+// (#7148); any other quoted heredoc (a script file's text, cat>r.mjs, cat > "r x.mjs") keeps #6927's gate and stays whole
+const MESSAGE_ONLY_DOC = /"\$\([ \t]*cat[ \t]*<<-?[ \t]*['"]|(?:--body-file|--file|-F)[ \t]+-[ \t]+<<-?[ \t]*['"]/g;
+const QUOTED_DOCS = /<<-?[ \t]*['"]/g;
+// (all or nothing: one script's heredoc beside a message's keeps the gate for every body)
+const allMessageDocs = (text) => (text.match(MESSAGE_ONLY_DOC)?.length ?? 0) >= (text.match(QUOTED_DOCS)?.length ?? 0);
 // #7235: joinLines turns a backtick before a line end into a space, so a message heredoc whose last body line ends in a backtick span
 // (read `x`) swallowed its delimiter line: the heredoc no longer ended, stripMessages kept the body, and the taker walk read it as shell.
 // The body the first reading drops as text is left out before the lines are joined, so a join never crosses its end. Its header is a
@@ -9153,7 +9251,7 @@ function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0
     }
   }
   if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
-  const scanned = typed && command.length <= MESSAGE_DOC_MAX && (MESSAGE_DOC.test(outside) || TEXT_DOC.test(outside)) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
+  const scanned = typed && command.length <= MESSAGE_DOC_MAX && MESSAGE_DOC.test(outside) && (allMessageDocs(outside) || !SEAT_VARS.test(command)) ? seatText(outside) : outside;
   // a body left unread at the depth limit is refused, not passed
   if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(scanned, ps).length > 0 ? SEAT_VARS_CHANGE : null;
   for (const body of substitutionBodies(scanned, ps)) {
@@ -14273,7 +14371,7 @@ function evaluateOne(req) {
       }
       // #6629: the strings a script that can start a process may hand to a shell. They are read a few levels down already, so a
       // string is judged without reading its own strings again
-      if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(command)) return block('role', REFLECTION_REASON);
+      if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(stripMessages(command))) return block('role', REFLECTION_REASON);
       if (fromScript) return null;
       const scripted = scriptPayloads(command, shell);
       if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
