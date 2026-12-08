@@ -136,6 +136,38 @@ test('#7198: a written Makefile or package.json that make, just, rake or npm rea
   assert.deepEqual(open, []);
 });
 
+// R2's FAIL on 6f9f292a: a Rakefile is Ruby, not shell; and a default file a command only reads is no write of it
+test('#7198: a file a runner reads in its own language is judged in that language, not as shell', () => {
+  const rows = [
+    `cat > Rakefile <<'E'\ntask :x do\n  sh "${MERGE}"\nend\nE\nrake x`,
+    `printf 'task :x do\\n sh "${MERGE}"\\nend\\n' > Rakefile; rake x`,
+    `echo 'system("${MERGE}")' > t.rb; ruby t.rb`,
+    `echo 'import os; os.system("${MERGE}")' > t.py; python3 t.py`,
+    `echo "require('child_process').execSync('${MERGE}')" > t.js; node t.js`,
+    `echo '{"scripts":{"x":"${MERGE}"}}' > package.json; npm run x`,
+    `cp a.txt Rakefile; rake x`,
+  ];
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of rows) if (run(c, role).allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 80)}`);
+  assert.deepEqual(open, []);
+  // a harmless file in each language still runs
+  for (const c of [`echo 'puts 1' > t.rb; ruby t.rb`, `echo 'print(1)' > t.py; python3 t.py`, `echo 'task :x do\\n puts 1\\nend' > Rakefile; rake x`]) assert.equal(run(c, 'builder').allow, true, c);
+});
+
+test('#7198: a default file a command only reads (cp from it, grep, jq, git diff, cat) is no write of it', () => {
+  const rows = [
+    `cp package.json package.json.bak; npm install`,
+    `cp Makefile Makefile.orig; make`,
+    `grep version package.json > v.txt; npm run build`,
+    `jq .version package.json > v.txt; npm run build`,
+    `git diff Makefile > d.patch; make test`,
+    `cat package.json > /tmp/p.json; npm test`,
+  ];
+  const wrong: string[] = [];
+  for (const role of ROLES) for (const c of rows) { const v = run(c, role); if (!v.allow) wrong.push(`${role}: ${c} -> ${v.reason?.slice(0, 60)}`); }
+  assert.deepEqual(wrong, []);
+});
+
 test('#7198: a lone . as an argument is not source: jq . f, find ., grep -c . f after a write stay allowed', () => {
   const rows = [
     `python3 gen.py > out.json; jq . out.json`,

@@ -11140,6 +11140,8 @@ const COMPUTED = /[$\x60*?[{]/;
 // left to the other rules; a command word the shell fills in is an operand of its own
 // a build tool reads a file it names by default when no -f names another (make reads Makefile)
 const IMPLICIT_FILES = { make: ['Makefile', 'makefile', 'GNUmakefile'], gmake: ['Makefile', 'makefile', 'GNUmakefile'], just: ['Justfile', 'justfile'], rake: ['Rakefile'], ninja: ['build.ninja'], npm: ['package.json'], yarn: ['package.json'], pnpm: ['package.json'], npx: ['package.json'] };
+// the language a runner reads a written file in: a shell's text is judged as shell, the rest as the heredoc an interpreter reads (its strings that start a process)
+const langOf = (name) => (/^python[\d.]*$|^py$/.test(name) ? 'python3' : /^(?:ruby|rake)$/.test(name) ? 'ruby' : /^(?:node|nodejs|deno|bun)$/.test(name) ? 'node' : /^(?:npm|yarn|pnpm|npx)$/.test(name) ? 'package' : /^(?:perl|php|lua)$/.test(name) ? name : 'shell');
 const runName = (w) => unquote(w).replace(/^.*\//, '').replace(/\.exe$/i, '').toLowerCase();
 function runnerOperands(words) {
   const out = [];
@@ -11165,6 +11167,7 @@ function runnerOperands(words) {
       ops.push(w);
     }
     if (name in IMPLICIT_FILES && !explicit) ops.push(...IMPLICIT_FILES[name]);
+    ops.lang = langOf(name);
     out.push(ops);
   }
   if (k0 < words.length && COMPUTED.test(words[k0])) out.push([words[k0]]);
@@ -11172,7 +11175,10 @@ function runnerOperands(words) {
 }
 // commands that change no file but through a redirect or tee: a statement of only these does not make a name one the guard cannot read
 const NO_WRITE = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'cut', 'ls', 'stat', 'file', 'chmod', 'chown', 'test', '[', '[[', 'diff', 'cmp', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'realpath', 'readlink', 'dirname', 'basename', 'less', 'more', 'nl', 'od', 'xxd', 'cd', 'pwd', 'echo', 'printf', 'true', 'false']);
-const cannotWrite = (s) => cutAt(s, '|').every((st) => { const w = stageWrites(wordsOf(st)); return !w.files.length && NO_WRITE.has(w.cmd); });
+// a stage whose program is known to write only the files stageWrites names (a copy's source is read, git diff reads): it mentions no other name
+const GIT_NO_WRITE = new Set(['diff', 'log', 'show', 'status', 'blame', 'grep', 'ls-files', 'rev-parse', 'cat-file', 'add', 'fetch', 'remote', 'tag', 'branch', 'shortlog', 'describe']);
+const KNOWN_STAGE = new Set([...NO_WRITE, 'jq', 'cp', 'mv', 'ln', 'install', 'ginstall', 'rsync', 'tee']);
+const knownStage = (w) => KNOWN_STAGE.has(w.cmd) || (w.cmd === 'git' && GIT_NO_WRITE.has(w.args.find((a) => !a.startsWith('-')) ?? ''));
 // what a statement writes and whether the guard reads the text it writes whole: a first stage that is cat (no operands) or tee, for a heredoc,
 // or echo or printf of words with no expansion, and then only tee stages; its texts are the printed words
 function statementWrites(statement, heredoc) {
@@ -11230,42 +11236,67 @@ function writtenBodies(command) {
   const named = new Set();
   const mentionedAt = new Map(); // base name -> the first statement that mentions it and could write it
   statements.forEach((s, j) => {
-    if (cannotWrite(s)) return;
     // the files a runner reads are not mentioned by it (running one twice is no write); anything else it holds is
     const own = new Set(operandsOf[j].filter((ops) => ops.length).map((ops) => baseName(unquote(ops[0])))); // the script; its arguments may be written
-    for (const m of s.matchAll(NAME_TOKEN)) { const key = baseName(m[0]); if (!own.has(key) && !mentionedAt.has(key)) mentionedAt.set(key, j); }
+    // a stage of a known program writes only what stageWrites names (R2: cp package.json x.bak; npm install is no write of package.json)
+    for (const st of cutAt(s, '|')) {
+      if (knownStage(stageWrites(wordsOf(st)))) continue;
+      for (const m of st.matchAll(NAME_TOKEN)) { const key = baseName(m[0]); if (!own.has(key) && !mentionedAt.has(key)) mentionedAt.set(key, j); }
+    }
   });
-  operandsOf.forEach((ops, j) => {
-    for (const operand of ops.flat()) {
-      anyRunnerOperand = true;
-      if (/[$\x60*?[{~]/.test(operand)) { computedRun = true; continue; }
-      const key = baseName(unquote(operand));
-      if (!written.has(key) && mentionedAt.has(key) && mentionedAt.get(key) < j) written.set(key, { bodies: new Set(), unread: true });
-      if (written.has(key)) named.add(key); // a file a runner names, or reads by default (make reads Makefile)
+  const langs = new Map(); // base name -> the languages the runners that name it read it in
+  const allLangs = new Set(['shell']);
+  const langsOf = (key) => { if (!langs.has(key)) langs.set(key, new Set()); return langs.get(key); };
+  operandsOf.forEach((lists, j) => {
+    for (const ops of lists) {
+      allLangs.add(ops.lang);
+      for (const operand of ops) {
+        anyRunnerOperand = true;
+        if (/[$\x60*?[{~]/.test(operand)) { computedRun = true; continue; }
+        const key = baseName(unquote(operand));
+        if (!written.has(key) && mentionedAt.has(key) && mentionedAt.get(key) < j) written.set(key, { bodies: new Set(), unread: true });
+        if (written.has(key)) { named.add(key); langsOf(key).add(ops.lang); } // a file a runner names, or reads by default (make reads Makefile)
+      }
     }
   });
   if (!written.size && !wild) return none;
   const runs = new Set(named);
-  for (const s of statements) {
+  for (const [at, s] of statements.entries()) {
     let runner = null;
     for (const m of s.matchAll(NAME_TOKEN)) {
       const key = baseName(m[0]);
-      if (!written.has(key) || runs.has(key)) continue;
+      if (!written.has(key)) continue;
       // where it is written: after a redirect or tee, or the destination word of cp mv ln install
       if (/(?:>>?|>\||&>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?$/.test(s.slice(Math.max(0, m.index - 40), m.index))) continue;
       runner ??= RUN_WORD.test(s) || baseName(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*["']?(\S*)/.exec(s)[1].replace(/["']/g, ''));
-      if (runner === true || runner === key) runs.add(key);
+      if (runner === true || runner === key) {
+        runs.add(key);
+        for (const ops of operandsOf[at]) langsOf(key).add(ops.lang); // the languages of the runners of this statement
+      }
     }
   }
-  if (computedRun) for (const key of written.keys()) runs.add(key);
-  const bodies = new Set(), unread = [];
+  if (computedRun) for (const key of written.keys()) { runs.add(key); for (const l of allLangs) langsOf(key).add(l); }
+  const bodies = new Map(), unread = [];
   for (const key of runs) {
     const e = written.get(key);
     if (e.unread) unread.push(key);
-    for (const b of e.bodies) if (b.trim()) bodies.add(b);
+    const kinds = langs.get(key)?.size ? langs.get(key) : new Set(['shell']);
+    for (const b of e.bodies) if (b.trim()) for (const lang of kinds) bodies.set(lang + '\0' + b, { text: b, lang });
   }
   if (wild && anyRunnerOperand) unread.push('a computed file name');
-  return bodies.size > WRITTEN_MAX ? null : { bodies: [...bodies], unread };
+  return bodies.size > WRITTEN_MAX ? null : { bodies: [...bodies.values()], unread };
+}
+// a body run by a shell is a command line; one an interpreter reads is judged as the heredoc fed to that interpreter (where its strings that start a process are read)
+const LANG_END = 'B7198_END';
+function bodyCommand({ text, lang }) {
+  if (lang === 'shell') return text;
+  if (lang === 'package') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
+    try {
+      const scripts = JSON.parse(text)?.scripts;
+      return scripts && typeof scripts === 'object' && Object.values(scripts).every((v) => typeof v === 'string') ? Object.values(scripts).join('\n') : null;
+    } catch { return null; }
+  }
+  return text.includes(LANG_END) ? null : lang + " - <<'" + LANG_END + "'\n" + text + '\n' + LANG_END;
 }
 function judgeWritten(req, depth) {
   const w = writtenBodies(req.command);
@@ -11275,7 +11306,9 @@ function judgeWritten(req, depth) {
   if (w.unread.length) {
     return { allow: false, kind: 'input', reason: `a file this command writes and then runs (${w.unread[0].slice(0, 60)}) is made by a writer whose text the guard cannot read (cp, mv, ln, a decoder, an echo with an expansion, a file descriptor): write it with a heredoc or echo in one command, then run it in the next` };
   }
-  for (const body of w.bodies) {
+  for (const entry of w.bodies) {
+    const body = bodyCommand(entry);
+    if (body === null) return { allow: false, kind: 'input', reason: 'a file this command writes and then runs cannot be read as the language it runs in (a line the guard reads it by, or a package file with no scripts object): write it in one command and run it in the next' };
     const sub = { ...req, command: body };
     const r = evaluateOne(sub);
     if (!r.allow) return { ...r, reason: `a file this command writes and then runs holds code the guard refuses: ${r.reason}` };
