@@ -549,24 +549,22 @@ async function steps(j: JobRow, o: RunOpts, io: Io, note: { text: string }): Pro
     // git no longer reads (a job emptied .git/HEAD) fails here like a failed fetch
     const u = await run([...G, 'config', 'remote.origin.url', p.git], { cwd: dir, env: genv, io, ms: GIT_MS, stop, show: 'git config remote.origin.url <origin>' });
     if (stop.aborted) return null;
-    // start over only when origin answers (the clone is what broke); an outside problem (network, credentials) keeps
-    // the slot and its install. Asked outside the clone, which may be what broke. --exit-code: 2 = origin answered with
-    // no HEAD (a bare origin's unborn default branch). #7420: while origin does not answer, the fetch is tried again after a wait
-    const answers = async () => {
-      const ls = await run([...G, 'ls-remote', '--exit-code', p.git, 'HEAD'], { cwd: p.base, env: genv, io, ms: GIT_MS, stop, capture: true, show: 'git ls-remote --exit-code <origin> HEAD' });
-      return ls.code === 0 || ls.code === 2;
-    };
-    let fetched = false, answered = true;
+    // #7420: the fetch is tried again in place after each wait. Origin may list its refs while a fetch's transfer fails, so
+    // whether it answers is asked only after the last try
+    let fetched = false;
     if (u.code === 0) {
       copyFileSync(join(gitDir, 'config'), saved);
-      const f = await fetchOrigin(git, ['fetch', '--write-commit-graph', '--prune', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*'], stop, say, waits, answers);
+      const f = await fetchOrigin(git, ['fetch', '--write-commit-graph', '--prune', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*'], stop, say, waits);
       if (stop.aborted) return null;
       fetched = f.code === 0;
-      answered = fetched || !!f.missing;
-    } else answered = await answers();
-    if (stop.aborted) return null;
+    }
     if (fetched) break;
-    if (!answered) return unreachable();
+    // start over only when origin answers (the clone is what broke); an outside problem (network, credentials) keeps
+    // the slot and its install, and hands the job back (#7420). Asked outside the clone, which may be what broke.
+    // --exit-code: 2 = origin answered with no HEAD (a bare origin's unborn default branch)
+    const ls = await run([...G, 'ls-remote', '--exit-code', p.git, 'HEAD'], { cwd: p.base, env: genv, io, ms: GIT_MS, stop, capture: true, show: 'git ls-remote --exit-code <origin> HEAD' });
+    if (stop.aborted) return null;
+    if (ls.code !== 0 && ls.code !== 2) return unreachable();
     if (again) return err('error: could not fetch from origin');
   }
   let full: string;
