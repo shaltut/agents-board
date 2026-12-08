@@ -4918,7 +4918,15 @@ function messageReadback(command, judge) {
   if (!bodies.size) return null;
   const blocked = { allow: false, kind: 'role', reason: READBACK_REASON };
   if (COMMAND_SOURCE.test(outside)) return blocked;
-  const consumer = READBACK_RUNNER.test(outside) || scanCommands(outside, READBACK_TOOLS, () => true,
+  // These literal shells discard their input or receive none. Other stages are still checked.
+  const stages = STAND_IN.test(outside) ? outside : outside
+    .replace(/^[ \t]*env[ \t]*\|[ \t]*sh[ \t]+-c[ \t]+'cat[ \t]*>[ \t]*\/dev\/null'[ \t]*;/, ';')
+    .replace(/&&[ \t]*true[ \t]*\|[ \t]*sh[ \t]*(?![\s\S])/, '&& true');
+  const consumer = READBACK_RUNNER.test(stages) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
+    // node is the board CLI launcher here; arguments and subsequent commands remain visible.
+    if (i === 0 && raw?.[0] === 'node' && /^(?:\.\/)?cli\/cb\.ts$/.test(raw[1] ?? '') && READBACK_MESSAGE.test(words.seg)) return null;
+    return true;
+  },
     EVERY_QUOTED, (_w, names, i) => READBACK_TOOLS.has(names[i]) || INTERPRETER_NAME.test(names[i]) || POSIX_SHELLS.has(names[i]));
   if (!consumer) return null;
   if (bodies.size > 32) return blocked;
