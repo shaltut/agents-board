@@ -8918,7 +8918,9 @@ function substitutionBuildsCommand(source, depth = 0) {
     if (!word.includes(PARAM_MARK) || ASSIGNMENT.test(word) || /^\d*[<>]/.test(word)) return false;
     if (w !== words) [words, evalAt] = [w, w.findIndex((x) => cmdName(x) === 'eval')];
     if (evalAt >= 0 && evalAt < i) return false;
-    return word.slice(word.lastIndexOf('/') + 1).includes(PARAM_MARK) && (isProgram(w, i) || w.slice(0, i).every(beforeBuilt));
+    // a name with a space or tab is no program a shell finds: a quoted -c string (pwsh -c "Write-Host $(x)") is code, read as such
+    const last = word.slice(word.lastIndexOf('/') + 1);
+    return last.includes(PARAM_MARK) && !/[ \t]/.test(last) && (isProgram(w, i) || w.slice(0, i).every(beforeBuilt));
   });
   return built || bodies.some((b) => substitutionBuildsCommand(b, depth + 1));
 }
