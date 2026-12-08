@@ -220,6 +220,7 @@ function lineIndex(text, re) {
   };
 }
 function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredocs bash reads, as offsets in the answer
+  if (!text.includes('<<')) return text;
   const ends = lineIndex(text, END_LINE), closings = lineIndex(text, CLOSING_LINE);
   const bash = bashReader(text);
   // whether bash reads the heredoc found at `at` on the line ending at nl, with its body ending where the guard's does
@@ -293,7 +294,8 @@ const ANSI_QUOTED = /\$'(?:\\[\s\S]|[^'\\])*'/y;
 const ANY_HEADER = /<<-?[ \t]*(["']?)\\?([A-Za-z_]\w*)\1/y;
 export function uncommented(text) {
   if (!text.includes('#')) return text;
-  const ends = lineIndex(text, END_LINE), open = [], pending = [];
+  let ends;
+  const open = [], pending = [];
   let out = '', done = 0, i = 0, ansi = true, block = true;
   const comment = (to) => {
     const said = text.slice(i, to);
@@ -304,6 +306,7 @@ export function uncommented(text) {
     const c = text[i];
     if (c === '\n' && pending.length) { // the heredoc bodies start here: their quotes are not the command's
       let at = i;
+      ends ??= lineIndex(text, END_LINE);
       for (const id of pending) at = ends(id, at)?.[1] ?? at;
       pending.length = 0;
       i = at > i ? at : i + 1;
@@ -1322,7 +1325,18 @@ function namesImage(n, rest) {
 // stop's arguments
 function killWords(seg) {
   const raw = seg.match(WORD) ?? [];
-  return { raw, w: raw.map(unquote), name: raw.map(cmdName) };
+  const w = raw.map(unquote), name = raw.map(cmdName), actions = [];
+  let fed = false;
+  for (let i = 0; i < w.length; i++) {
+    fed ||= i > 0 && (((w[i - 1] === '<' || w[i - 1] === '<<<') && (w[i - 2] === '<' || name[i - 2] === 'done'))
+      || (name[i - 1] === 'done' && w[i].startsWith('<<<')));
+    const n = name[i], shell = SHELLS.has(n), defines = DEFINES.has(n);
+    const nested = /["']/.test(raw[i]) && /[\s;&|]/.test(w[i]);
+    const term = /^(?:-(?:method)?name:|methodname=)terminate$/.test(n);
+    const kill = KILL_WORDS.has(n) || /\.(?:kill|terminate|foreach)$/.test(n) || n.includes('getprocessesbyname');
+    if (shell || defines || nested || term || kill) actions.push({ i, shell, defines, nested, term, kill, fed });
+  }
+  return { raw, w, name, actions };
 }
 function scanKills(text, seen, inArgs) {
   // the } that closes a ${...}, and whether the text before that ${ was a block's arguments or a stop's, and which stop
@@ -1330,7 +1344,7 @@ function scanKills(text, seen, inArgs) {
   let dollarClose = -1, dollarAfter = false, lastAfter = false, dollarArgs = false, lastArgs = false;
   let dollarStop = null, lastStop = null;
   for (const m of text.matchAll(KILL_SEGMENT)) {
-    const { raw, w, name } = scriptPart(killWords, m[0]);
+    const { raw, w, name, actions } = scriptPart(killWords, m[0]);
     let argsEnd = -1; // the last word of a stop's arguments in this segment
     let openStop = null; // the stop those arguments are for
     // once per segment, not once per word (#4002: per word, both re-read the whole segment: 200 KB took 7 to 16 s)
@@ -1366,18 +1380,16 @@ function scanKills(text, seen, inArgs) {
       const rest = stopArgs(['$', ...w.slice(0, ARGS)]);
       if (!dryRun(rest) && namesImage(segStop, rest)) return true;
     }
-    let fed = false; // an earlier word feeds stdin: < <(...), done < ..., done <<< ... (a here-string, glued or not)
     let shell = false; // an earlier word of the segment is a shell: powershell -NoProfile -ExecutionPolicy Bypass -Command
-    for (let i = 0; i < w.length; i++) {
-      if (i > 0 && (((w[i - 1] === '<' || w[i - 1] === '<<<') && (w[i - 2] === '<' || name[i - 2] === 'done'))
-        || (name[i - 1] === 'done' && w[i].startsWith('<<<')))) fed = true;
+    for (const action of actions) {
+      const { i, fed } = action;
       const args = segArgs || i <= argsEnd;
       // a quoted here-string of a lookup is fed to the loop's earlier stop: done <<< "$(pgrep node)"
-      if (/["']/.test(raw[i]) && /[\s;&|]/.test(w[i]) && scanKills(stripMessages(w[i], true), seen, args || (fed && seen.stop))) return true;
+      if (action.nested && scanKills(stripMessages(w[i], true), seen, args || (fed && seen.stop))) return true;
       const n = name[i], prev = name[i - 1];
       // CIM/WMI Terminate, quoted or not: Invoke-CimMethod -MethodName "Terminate", -Name Terminate, @{ MethodName = 'Terminate' }
       // (-MethodName:Terminate too); its arguments, like any stop's, hold its source: -MethodName Terminate -Query "..."
-      if ((n === 'terminate' && TERMINATE_AFTER.has(prev)) || /^(?:-(?:method)?name:|methodname=)terminate$/.test(n)) {
+      if ((n === 'terminate' && TERMINATE_AFTER.has(prev)) || action.term) {
         if (seen.lookup) return true;
         seen.stop = true;
         if ((prev === '=' && name[i - 2] === 'methodname') || n === 'methodname=terminate') seen.splat = true;
@@ -1386,10 +1398,10 @@ function scanKills(text, seen, inArgs) {
       }
       // a quoted word is an argument (Select-String "kill"), unless it is the command: & 'taskkill' /IM node.exe, or
       // the word after a shell's -c / -Command / /c, with the shell's options between (cmd /d /c "taskkill" /IM node.exe)
-      if (/^["']/.test(raw[i]) && i > 0 && !PS_BEFORE.has(prev) && !(RUNS_NEXT.has(prev) && shell)) { shell ||= SHELLS.has(n); continue; }
-      shell ||= SHELLS.has(n);
-      if (DEFINES.has(n)) seen.defines = true; // function Format-Table { ... }, Set-Alias ft Stop-Process
-      if (!KILL_WORDS.has(n) && !/\.(?:kill|terminate|foreach)$/.test(n) && !n.includes('getprocessesbyname')) continue;
+      if (/^["']/.test(raw[i]) && i > 0 && !PS_BEFORE.has(prev) && !(RUNS_NEXT.has(prev) && shell)) { shell ||= action.shell; continue; }
+      shell ||= action.shell;
+      if (action.defines) seen.defines = true; // function Format-Table { ... }, Set-Alias ft Stop-Process
+      if (!action.kill) continue;
       if (NOT_RUN.has(prev) || (prev === '-v' && name[i - 2] === 'command')) continue; // which pkill, command -v pkill
       const rest = stopArgs(w.slice(i + 1, i + 1 + ARGS));
       if (/^--(?:help|version)$/.test(rest[0] ?? '') || dryRun(rest)) continue;
@@ -1712,7 +1724,7 @@ function scriptPart(read, text) {
   if (cache.size < 1024) cache.set(text, result);
   return result;
 }
-function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false, checkedSegments) {
+function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false, checkedSegments, hitCache) {
   const typed = dropEmptyTicks(dotTargets(stripMessages(String(cmd ?? ''), nested)));
   // Only runnerArg's double-quoted operand check uses quiet. Read before backticks become $.
   const quiet = quoted === runnerArg && typed.includes('"') && substitutionsQuoted(typed);
@@ -1772,14 +1784,20 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   }
   let printLine, redefines; // #6927: asked of the whole text once a call, not once a word (linear)
   const misses = [new Set(), new Set()];
-  for (const [k, { raw, plain, quotes, name, grouped }] of segs.entries()) {
+  for (const [k, segment] of segs.entries()) {
     if (checkedSegments?.has(active[k][0])) continue;
+    const { raw, plain, quotes, name, grouped } = segment;
+    let found = hitCache?.get(segment);
+    if (found?.length === 0 && !quotes.length) continue;
     const w = plain.slice();
     if (grouped.size) w.grouped = grouped; // #6928 (only then: most segments have none)
-    const found = w.map((_x, i) => isHit(w, name, i));
-    const hits = found.filter(Boolean).length;
-    if (hits > MAX_COMMANDS_PER_SEGMENT) {
-      throw new Error(`${hits} ${[...names].join('/')} commands in one command segment are more than the guard reads (${MAX_COMMANDS_PER_SEGMENT}): split the command`);
+    if (!found) {
+      found = [];
+      for (let i = 0; i < w.length; i++) if (isHit(w, name, i)) found.push(i);
+      if (found.length > MAX_COMMANDS_PER_SEGMENT) {
+        throw new Error(`${found.length} ${[...names].join('/')} commands in one command segment are more than the guard reads (${MAX_COMMANDS_PER_SEGMENT}): split the command`);
+      }
+      hitCache?.set(segment, found);
     }
     let isCommand;
     for (const i of quotes) {
@@ -1813,15 +1831,14 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         const inner = scanCommands(runs, names, (words, index) => {
           matched = true;
           return fn(words, index);
-        }, quoted, isHit, true, innerFed);
+        }, quoted, isHit, true, innerFed, undefined, hitCache);
         if (inner) return inner;
         if (!matched && missed.size < 64) missed.add(runs);
       }
     }
     // the segment as written, for a rule that must see what the words drop (#6635: a ( before a word)
     w.seg = active[k][0];
-    for (let i = 0; i < w.length; i++) {
-      if (!found[i]) continue;
+    for (const i of found) {
       const hit = fn(w, i, raw);
       if (hit) return hit;
     }
@@ -2188,7 +2205,7 @@ function pushIn(text, hit, list, checkedSegments) {
       branch = named && `${ALIAS_MARK}${w[j]}${ALIAS_MARK}${named}`;
     } else branch = aliasPush(w, i, j, hit); // an alias set for the call
     return branch ? `${FILLED_MARK}${w[i]}${FILLED_MARK}${branch}` : null;
-  }, EVERY_QUOTED, gitOrFilled, false, false, checkedSegments) ?? hiddenPushes(runsBody(text), hit, list); // #4661 S1: git $S / an alias naming the branch; B1: a setting's command
+  }, EVERY_QUOTED, gitOrFilled, false, false, checkedSegments?.direct) ?? hiddenPushes(runsBody(text), hit, list, checkedSegments?.hidden); // #4661 S1: git $S / an alias naming the branch; B1: a setting's command
 }
 // #6375: the command without the body of its quoted script heredoc when that script can start no process (scriptRunsNothing),
 // else the command: a git word in such a body (markdown's `git lg` ... main) is text no shell or git ever runs
@@ -2595,7 +2612,7 @@ function aliasPush(w, i, j, hit) {
 // 600 KB command took about six unbrace-and-scan passes, past the guard's time budget)
 // (r3-1: cmdName reads a command word without its quotes, so g""it and 'gi''t' are git too)
 const GIT_WORD = /g\W*i\W*t/i;
-function hiddenPushes(text, hit, list) {
+function hiddenPushes(text, hit, list, hitCache) {
   if (!GIT_WORD.test(text) && !/[$%]/.test(text)) return null;
   // #4826: a filled program, then a word that is no git command but could name one (an alias set by an earlier statement
   // or in the environment, xargs' {}), then a protected branch: as the literal git rule (aliasPush). A script or a path
@@ -2617,7 +2634,7 @@ function hiddenPushes(text, hit, list) {
     }
     const j = gitSub(w, i);
     return aliasPush(w, i, j, hit) ?? valuesPush(w, i, j, list, text);
-  }, runnerArg, (w, name, i) => GIT.has(name[i]) || unknownFilled(w, i) >= 0);
+  }, runnerArg, (w, name, i) => GIT.has(name[i]) || unknownFilled(w, i) >= 0, false, false, undefined, hitCache);
 }
 const RUNS_ENV = /^(GIT_EXTERNAL_DIFF|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_ASKPASS|SSH_ASKPASS|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PROXY_COMMAND|EDITOR|VISUAL|GIT_PAGER|PAGER)=(.*)$/is;
 const SWITCH = /^(?:true|false|yes|no|on|off|[01])?$/i;
@@ -6383,15 +6400,22 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     return followText(text, kind) ?? (ticked === null ? null : followText(ticked, kind));
   };
   const followText = (text, kind) => {
+    if (walked.leaves) walked.follows++;
     // #4844: the seat-variable walk of env reads the words as typed, where a command string is one word
     if (kind === 'code' && envCleared(stripMessages(text, true))) return SEAT_VARS_CHANGE;
     const key = `${flat}\0${kind === 'shell'}\0${vars.get('VPS')}\0${text}`; // the reading and the deploy host change the verdict
     if (walked.has(key)) return null;
     walked.add(key);
+    // A leaf that consumed no walk budget depends only on its entry state. Keep visits and budget checks for every non-leaf.
+    const leaf = walked.leaves && text.length <= 2048 && JSON.stringify([depth, flat, kind, vars.get('VPS'), text]);
+    if (leaf && walked.leaves.has(leaf)) return null;
+    const follows = walked.follows, unsure = walked.unsure;
     // #5116: nothing else reads what script, flock or watch hand a shell, so it gets the whole seat-variable rule
     const changes = kind === 'shell' ? seatVarChangeOne(text, text, false) : null;
     if (changes) return changes;
-    return flat ? freshEnvOne(text, hosts, role, vars.get('VPS'), depth + 1, true, walked) : freshRead(text, hosts, role, vars.get('VPS'), depth + 1, walked);
+    const why = flat ? freshEnvOne(text, hosts, role, vars.get('VPS'), depth + 1, true, walked) : freshRead(text, hosts, role, vars.get('VPS'), depth + 1, walked);
+    if (!why && leaf && follows === walked.follows && unsure === walked.unsure && walked.leaves.size < 1024) walked.leaves.add(leaf);
+    return why;
   };
   for (const [k, segment] of segments.entries()) {
     let seg = segment[0];
@@ -6687,11 +6711,11 @@ function ticksRead(written, shell) {
   return named ? read : null;
 }
 // shell: the hook's word for the shell ('bash' lets the miscount test take bash's own quoting at the top level, #6927)
-const freshEnv = (raw, hosts, role = null, deployHost, shell, checked) => {
+const freshEnv = (raw, hosts, role = null, deployHost, shell, checked, leaves) => {
   const joined = joinLines(raw);
   const read = (text) => {
     if (checked?.has(text)) return null;
-    const why = freshRead(text, hosts, role, deployHost, 0, Object.assign(new Set(), { bash: shell === 'bash' }));
+    const why = freshRead(text, hosts, role, deployHost, 0, Object.assign(new Set(), { bash: shell === 'bash', leaves, follows: 0 }));
     if (!why && checked && checked.size < 256) checked.add(text);
     return why;
   };
@@ -9158,7 +9182,9 @@ function scriptTextWhy(text, role, hostList, vps, protectedBranches, shell) {
 function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) {
   const checked = new Set();
   const freshChecked = new Set();
-  const pushSegments = new Set();
+  const freshLeaves = new Set();
+  // The branch list is fixed here. Hidden pushes reuse word positions, then judge them against each whole reading.
+  const pushSegments = { direct: new Set(), hidden: new WeakMap() };
   const seatChecked = new Set();
   const judgeOne = (text) => {
     if (seatChecked.has(text)) return null;
@@ -9175,7 +9201,7 @@ function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) 
       // Joining lines and stripping redirects or comments can produce the same script reading.
       if (checked.has(t)) continue;
       if (checked.size < 64) checked.add(t);
-      const why = (role ? judgeSeatVars(t, WHOLE, false, 0, undefined, false, judgeOne) ?? freshEnv(t, hostList, role, vps, undefined, freshChecked) : null) ?? check(t)
+      const why = (role ? judgeSeatVars(t, WHOLE, false, 0, undefined, false, judgeOne) ?? freshEnv(t, hostList, role, vps, undefined, freshChecked, freshLeaves) : null) ?? check(t)
         ?? ((b) => (b ? pushReason(b) : null))(checkProtectedPush(t, protectedBranches, pushSegments));
       if (why) return why;
     }
