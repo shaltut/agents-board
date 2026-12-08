@@ -23,7 +23,7 @@ test('#7026: a filter operand stays data in the middle of a pipeline', () => {
 });
 
 test('#7026: interpreter null input, stdin and unreadable devices', () => {
-  const ask = (command: string) => evaluate({ tool: 'shell', command, shell: 'bash', role: 'builder', agent: 'codex', readScript: () => null });
+  const ask = (command: string) => evaluate({ tool: 'shell', command, shell: 'bash', role: 'builder', agent: 'codex', stdin: true, freshShell: true, readScript: () => null });
   assert.deepEqual(ask('python3 /dev/null'), { allow: true });
   for (const entry of ['/dev/stdin', '/dev/fd/0', '-']) {
     assert.equal(ask('node ' + entry).allow, false);
