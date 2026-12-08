@@ -8103,6 +8103,8 @@ create function cb._need_runner(p text, repo text, recipe text, params jsonb def
 #variable_conflict use_variable
 declare why text; rn cb.runners;
 begin
+  -- #6802: --fresh on a commit only forces a new run: the capability matters for a PR job alone. Here, so queueing, retrying and moving a pin read it one way
+  fresh := coalesce(fresh, false) and pr is not null;
   -- #6388: a pinned job needs that runner live and offering the recipe with these parameters; no other runner counts
   if pin is not null then
     select * into rn from cb.runners r where r.name = pin;
@@ -8331,7 +8333,7 @@ begin
   -- #6438: --fresh on a PR job: a stale merge ref ends it failed (the runner's flag). #6802: on a commit it only forces a new run
   fresh := coalesce(fresh, false);
   low := coalesce(low, false); -- #6841: omitted means a normal job, including a board that has the argument and a caller that does not send it
-  perform cb._need_runner(p, r, recipe, params, pin, pr, fresh => fresh and pr is not null, train => train is not null); -- named: both are booleans after pr
+  perform cb._need_runner(p, r, recipe, params, pin, pr, fresh => fresh, train => train is not null); -- named: both are booleans after pr
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
   if not fresh then
     -- a second round only when the job read in the first ended before the follower write (below)
@@ -9059,7 +9061,7 @@ begin
     raise exception 'job #% is followed by %, who asked for this check on %: cb job cancel % and queue it again where you want it, or ask %',
       id, array_to_string(j.followers, ', '), coalesce(was, 'any runner'), id, j.followers[1];
   end if;
-  perform cb._need_runner(j.project, j.repo, j.recipe, j.params, runner, j.pr, fresh => j.fresh and j.pr is not null, train => j.train is not null); -- as job_add: --fresh on a commit only forces a new run
+  perform cb._need_runner(j.project, j.repo, j.recipe, j.params, runner, j.pr, fresh => j.fresh, train => j.train is not null); -- the one rule job_add and job_retry use
   update cb.jobs x set pin = runner, pin_told_at = null where x.id = id;
   perform pg_notify('cb_jobs', id::text); -- the runners look at it now, not at their next tick
   return jsonb_build_object('id', j.id, 'pin', runner, 'was', was, 'changed', true);

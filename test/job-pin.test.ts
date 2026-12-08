@@ -388,4 +388,7 @@ test('#6712: a --fresh commit job moves to a runner that lacks the fresh capabil
   const [{ r: pr }] = await session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, 'mac', 12, true) as r`.catch((e: any) => [{ r: { err: String(e.message) } }]);
   assert.match(pr.err ?? '', /does not run --fresh yet/);
   assert.ok(add);
+  // one rule for queueing, retrying and moving: the check itself reads --fresh on a commit as nothing
+  await session`select cb._need_runner('demo', 'main', 'test', '{}'::jsonb, 'mac', null, true)`;
+  await assert.rejects(session`select cb._need_runner('demo', 'main', 'test', '{}'::jsonb, 'mac', 12, true)`, refusal(/does not run --fresh yet/));
 });
