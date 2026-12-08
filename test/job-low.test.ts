@@ -121,10 +121,13 @@ test('#6841: a normal job pinned to another runner keeps a low job of its projec
   assert.equal(Number((await claimPc()).id), low.id);
 });
 
-test('#7147: an unpinned normal job counts ahead of a pinned low job in its project', async () => {
+test('#7147: a pinned low job waits through the claim position of its last normal blocker', async () => {
   const { runner } = await setup();
+  const earlier = idOf(runCb(['run', 'test', '--sha', 'ccccccc', '--json'], other));
   const normal = idOf(runCb(['run', 'test', '--sha', 'aaaaaaa', '--json'], demo));
   const low = idOf(runCb(['run', 'test', '--sha', 'bbbbbbb', '--low', '--runner', 'pc', '--json'], demo));
-  assert.equal(low.ahead, 1);
+  assert.equal(low.ahead, 2);
+  assert.equal(Number((await runner`select cb.job_claim('pc', true) as j`)[0].j.id), earlier.id);
   assert.equal(Number((await runner`select cb.job_claim('pc', true) as j`)[0].j.id), normal.id);
+  assert.equal(Number((await runner`select cb.job_claim('pc', true) as j`)[0].j.id), low.id);
 });
