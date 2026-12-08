@@ -14,6 +14,9 @@ const REFUSED = [
   // a relative glob after a change of folder to a root or the temp root (or to a place the guard cannot read)
   'cd /tmp && rm -rf *', 'cd /tmp; rm -rf ./*', 'cd / && rm -rf *', 'cd ~ && rm -rf *', 'cd $TMPDIR && rm -rf *', 'cd /var/tmp && rm -rf *', 'pushd /tmp && rm -rf *', 'cd /tmp/.. && rm -rf *', 'cd /tmp/ihop_x/../.. && rm -rf *',
   'cd "$d" && rm -rf *', 'cd $(mktemp -d)/.. && rm -rf *', 'cd /tmp && rm -rf .* *', 'cd /tmp && rm -rf "*"', 'cd /tmp && ls && rm -rf *', 'Set-Location /tmp; Remove-Item -Recurse -Force *', 'cd C:\\ ; Remove-Item -Recurse -Force *',
+  // R2 at 29ef825f: a bare cd goes home, a group, and the glob spellings that start with ? [ or a brace (every entry, hidden ones too)
+  'cd; rm -rf *', 'cd && rm -rf *', 'cd - && rm -rf *', '(cd /tmp && rm -rf *)', '{ cd /tmp; rm -rf *; }', 'cd /tmp && rm -rf ?*', 'cd /tmp && rm -rf [a-z]*', 'cd /tmp && rm -rf ./{*,.*}', 'cd /tmp && rm -rf {a,b}*', 'cd /tmp && rm -rf .?*',
+  'cd / && rm -rf [!.]*', 'rm -rf /tmp/?*', 'rm -rf /tmp/[a-z]*', 'rm -rf /tmp/.?*', 'rm -rf /tmp/[!.]*', 'pushd; rm -rf *', 'Set-Location; Remove-Item -Recurse -Force *', 'cd /tmp && rm -rf ./[a-z]* ./.[a-z]*',
   // a target fed through xargs or a pipe
   'echo /tmp | xargs rm -rf', "printf '%s\\n' /tmp | xargs rm -rf", 'xargs rm -rf < list.txt', 'find . -name x -print0 | xargs -0 rm -rf', 'ls /x | xargs -I{} rm -rf {}', 'cat list | xargs rm -r',
   'Get-ChildItem $env:TEMP | Remove-Item -Recurse -Force', 'gci /tmp | ri -r -fo', 'Get-Content list.txt | Remove-Item -Recurse', 'ls | ForEach-Object { Remove-Item -Recurse -Force $_ }',

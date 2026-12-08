@@ -1056,7 +1056,7 @@ const TEMP_TARGET = new RegExp(String.raw`["'\\]*${TEMP_ROOT}(?=["'\s;&|)]|$)`, 
 // variable the same command sets to a literal (fillVars reads those first). One pass over the segments; linear.
 const DELETE_VERB = /^(?:rm|remove-item|ri|rd|rmdir|del|erase)$/i;
 const CD_VERB = /^(?:cd|chdir|pushd|set-location|sl|push-location)$/i;
-const RELATIVE_GLOB = /^(?:\.\/)?(?:\.?\*+|\.\[!?\.\]\*)\/?$/;
+const RELATIVE_GLOB = /^(?:\.\/)?\.?[*?[{]/; // a glob that starts with a glob character (or a dot and one): every entry of a folder, hidden ones too; ihop_* names an entry
 const ANCHORED = /^(?:\$\{?(?:home|tmpdir|temp|tmp|pwd)\}?|\$env:(?:temp|tmp|userprofile)|%(?:temp|tmp|userprofile)%)[\\/][\w.-][^$`]*$/i;
 const VAR_CHILD = /^(?:\$\{?\w+\}?|%\w+%|\$env:\w+)[\\/]+\.?[A-Za-z0-9_][^$`]*$/;
 const DOTNET_DELETE =/\[(?:System\.)?IO\.Directory\]::Delete\(\s*([^,)]*)/gi;
@@ -1085,7 +1085,7 @@ function unreadableTarget(raw, cd) {
   const p = /^[a-z]:/i.test(t) || t === '~' || t.startsWith('~/') ? t.replace(/\\/g, '/') : normalPath(t);
   const abs = p.startsWith('/') || /^[a-z]:/i.test(p) || p.startsWith('~');
   if (abs && (rootLike(p.replace(/\/+$/, '') || '/') || rootLike(p))) return 'a root or the temp root';
-  if (/^\/+(?:private\/)?(?:var\/)?tmp\/+(?:\{[^}]*\}|\.?\*+|\.\[!?\.\]\*)/i.test(p)) return 'every entry of the temp root';
+  if (/^\/+(?:private\/)?(?:var\/)?tmp\/+\.?[*?[{]/i.test(p)) return 'every entry of the temp root';
   if (cd === 'root' && RELATIVE_GLOB.test(t)) return 'a glob in a root or the temp root';
   return null;
 }
@@ -1097,10 +1097,10 @@ const UNREADABLE_DELETE = { test: (text) => {
     const words = parts[s].trim().split(/\s+/).map((w) => w.replace(/["']/g, '')).filter(Boolean);
     const piped = s > 0 && /\|/.test(parts[s - 1]) && !/\|\|/.test(parts[s - 1]);
     for (let i = 0; i < words.length; i++) {
-      const name = words[i].replace(/\.(?:exe|com|bat|cmd)$/i, '').split(/[\\/]/).pop();
+      const name = words[i].replace(/^[({]+/, '').replace(/\.(?:exe|com|bat|cmd)$/i, '').split(/[\\/]/).pop(); // (cd /tmp && rm -rf *): the word is "(cd"
       if (CD_VERB.test(name)) {
         const target = words.slice(i + 1).find((w) => !/^-/.test(w));
-        if (target === undefined) continue;
+        if (target === undefined || target === '-') { cd = 'root'; cwd = null; continue; } // a bare cd goes home, cd - to where it was: not read
         if (/[$`]/.test(target)) { cd = 'root'; cwd = null; } else {
           const next = target.startsWith('/') || /^[a-z]:/i.test(target) || target.startsWith('~') ? (target.startsWith('~') || /^[a-z]:/i.test(target) ? target.replace(/\\/g, '/') : normalPath(target)) : cwd === null ? null : normalPath(`${cwd}/${target}`);
           cwd = next;
