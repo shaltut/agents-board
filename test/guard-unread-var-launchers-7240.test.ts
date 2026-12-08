@@ -47,7 +47,11 @@ test('#7240: literal code, a script, a set variable and a launcher that starts n
   // freshShell: an unbound name is the seat's environment, as at a command position (#6946)
   for (const c of ['timeout 5 bash -c "$SCRIPT"', 'find /tmp -exec sh -c "$CMD" \\;', 'find . -exec sh -c "$CMD" \\;', 'python3 -c"$PY_SNIPPET"']) if (!ask(c, 'builder', 'bash', true)) shut.push(`fresh: ${c}`);
   // a real source of a file can set any name: an unbound name after it is not the environment's own
-  for (const c of ['. ./env.sh; bash -c "$S"', 'X=1 . ./env.sh; timeout 5 bash -c "$S"', 'true && . ./env.sh; sh -c "$S"', 'if true; then . ./e.sh; fi; bash -c "$S"'])
+  // (a . after if, while, until, !, elif, a backtick or a launcher is a source too: R1 on PR 720)
+  for (const c of ['. ./env.sh; bash -c "$S"', 'X=1 . ./env.sh; timeout 5 bash -c "$S"', 'true && . ./env.sh; sh -c "$S"', 'if true; then . ./e.sh; fi; bash -c "$S"',
+    'if . ./env.sh; then :; fi; bash -c "$S"', 'while . ./e.sh; do break; done; bash -c "$S"', 'until . ./e.sh; do break; done; bash -c "$S"', '! . ./e.sh; bash -c "$S"',
+    'echo `. ./e.sh`; bash -c "$S"', 'setsid . ./e.sh; bash -c "$S"', 'if false; then :; elif . ./e.sh; then :; fi; bash -c "$S"', 'time . ./e.sh; bash -c "$S"',
+    'find . -name x; . ./e.sh; bash -c "$S"', 'find . -exec true \\; ; . ./e.sh; sh -c "$S"', 'nice . ./e.sh; sh -c "$S"', '{ . ./e.sh; }; bash -c "$S"', '( . ./e.sh ); bash -c "$S"'])
     if (ask(c, 'builder', 'bash', true)) shut.push(`source then unbound, fresh: ${c}`);
   assert.deepEqual(shut, []);
 });
