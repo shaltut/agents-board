@@ -51,6 +51,8 @@ test('#7240: literal code, a script, a set variable and a launcher that starts n
   for (const c of ['. ./env.sh; bash -c "$S"', 'X=1 . ./env.sh; timeout 5 bash -c "$S"', 'true && . ./env.sh; sh -c "$S"', 'if true; then . ./e.sh; fi; bash -c "$S"',
     'if . ./env.sh; then :; fi; bash -c "$S"', 'while . ./e.sh; do break; done; bash -c "$S"', 'until . ./e.sh; do break; done; bash -c "$S"', '! . ./e.sh; bash -c "$S"',
     'echo `. ./e.sh`; bash -c "$S"', 'setsid . ./e.sh; bash -c "$S"', 'if false; then :; elif . ./e.sh; then :; fi; bash -c "$S"', 'time . ./e.sh; bash -c "$S"',
+    // find as the end of an assignment's value is no command: the . after it is a source (R1 on PR 720)
+    'x=find . ./env.sh; bash -c "$S"', 'X=find . ./env.sh; sh -c "$S"', 'a=b x=find . ./env.sh; bash -c "$S"', 'x=find -L . ./env.sh; bash -c "$S"', 'x=find; $x . ./env.sh; bash -c "$S"',
     'find . -name x; . ./e.sh; bash -c "$S"', 'find . -exec true \\; ; . ./e.sh; sh -c "$S"', 'nice . ./e.sh; sh -c "$S"', '{ . ./e.sh; }; bash -c "$S"', '( . ./e.sh ); bash -c "$S"'])
     if (ask(c, 'builder', 'bash', true)) shut.push(`source then unbound, fresh: ${c}`);
   assert.deepEqual(shut, []);
