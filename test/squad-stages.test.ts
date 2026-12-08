@@ -26,6 +26,11 @@ test('project_pipeline: only the dashboard switches it, and roles read from sess
   }), /only the owner/i);
   assert.deepEqual(await audit(), before);
   assert.equal((await sql`select cb._pipeline('demo') as r`)[0].r, false);
+  await sql.begin(async tx => {
+    await tx`select cb.set_actor('ahmed')`;
+    assert.equal((await tx`select cb.project_pipeline('demo', true) as r`)[0].r, true);
+  });
+  assert.equal((await audit()).at(-1)?.actor, 'ahmed');
   assert.equal((await sql`select cb.project_pipeline('demo', true, 'ahmed') as r`)[0].r, true);
   assert.equal((await sql`select cb._pipeline('demo') as r`)[0].r, true);
   await sql`insert into cb.sessions (machine, pane, actor, project, role, area) values ('mac','p1','W1@mac','demo','builder',null), ('pc','p2','orch@pc','demo',null,null)`;
