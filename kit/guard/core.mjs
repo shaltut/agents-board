@@ -11317,7 +11317,11 @@ function leadOnlyRules(command, role, shell, psForeachValue = false) {
   const green = mergeGreenRun(command, psForeachValue); // #6681
   if (green) return green;
   const readOnly = readOnlySeat(role);
-  let helperSet;
+  const noCaps = role && capsOf(role).length === 0;
+  // A helper exported by one command can be used by a later GitHub read in the same shell.
+  if (noCaps && setsCommandEnv(sparePatterns(command, shell, false, true), GH_HELPER_SET, GH_HELPER_NAME)) {
+    return 'this seat cannot set a pager, browser or editor for GitHub; use its default helper';
+  }
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
   // repos/{owner}/{repo}/pulls/5/merge -X PUT)
@@ -11325,11 +11329,7 @@ function leadOnlyRules(command, role, shell, psForeachValue = false) {
     let j = pastOpts(w, i + 1, GH_OPT_ARG);
     const runs = ghRuns(w, i, j); // #4661 L2
     if (runs) return runs;
-    if (role && capsOf(role).length === 0 && ghMayRun(w, i)) {
-      if (!ghSeatRead(w, i, j)) return 'this seat can only read GitHub; ask the lead to post or make a change';
-      helperSet ??= setsCommandEnv(sparePatterns(command, shell, false, true), GH_HELPER_SET, GH_HELPER_NAME);
-      if (helperSet) return 'this GitHub read selects a pager, browser or editor program; use the default helper for this seat';
-    }
+    if (noCaps && ghMayRun(w, i) && !ghSeatRead(w, i, j)) return 'this seat can only read GitHub; ask the lead to post or make a change';
     if (w[j] === 'api') return ghApiWrites(w, j) ? GH_WRITES : null; // #4638
     if (w[j] === 'alias' && /^(?:set|import)$/.test(w[pastOpts(w, j + 1, GH_OPT_ARG)] ?? '')) return `gh alias ${w[pastOpts(w, j + 1, GH_OPT_ARG)]} renames a gh command past the merge rule: ${LEAD_MERGES}`;
     // #6928 (R2): a word the shell fills in where pr or merge stands, a PowerShell expression (gh pr ('mer'+'ge') 5, $('merge'),
