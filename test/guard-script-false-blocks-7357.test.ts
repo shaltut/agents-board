@@ -50,6 +50,9 @@ const HELD = [
   // a comment hides nothing that is not one
   'x=#; cb merge-green --go\n', 'echo a#b; cb merge-green --go\n', '[ $# -gt 0 ] && cb merge-green --go\n', 'echo ${#x}; cb merge-green --go\n',
   '# a note on source\ncb merge-green --go\n', 'echo "$p: $(cb merge-green --go)"\n# source\n',
+  // R1 on 792: a # inside ${ } is no comment, on one line or after a line break in the braces, with a quoted } inside them too
+  'echo ${x/ #/y} ; cb merge-green --go\n', 'echo ${x% #*} ; cb merge-green --go\n', 'echo ${x/\n#/y} ; cb merge-green --go\n',
+  'echo ${x/"}"/y} " #" ; cb merge-green --go\n', 'echo "${x/ #/y}" ; cb merge-green --go\n', 'x=$(\n# c\n) ; cb merge-green --go\n',
   // in a file bash runs, a merge after a string that ends in an escaped backslash ("a\\" ends there)
   'echo "a\\\\" ; cb merge-green --go ; echo \\"b"\n',
   // a merge a bash script hands to PowerShell: bash passes a" ; gh pr merge 1 ; echo "b to pwsh, which runs it
