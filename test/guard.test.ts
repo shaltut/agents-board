@@ -16,6 +16,23 @@ import { PAIRS, cpuNow, machineBudget, loadReference, loadBudget, bestRun, withi
 import { longCommandRows } from './guard-long-command-rows.ts';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+test('#7207: piping a board notification to Out-Null preserves its literal message boundary', () => {
+  const message = "cb tell lead 'meeting notes'";
+  assert.ok(!stripMessages(message).includes('meeting notes'));
+  for (const sink of ['Out-Null', "Select-String -NotMatch 'noise'", 'Where-Object', 'Select-Object', 'grep', 'head', 'tee', 'cat', 'Out-File', 'Out-Host', 'wc', 'sort', 'findstr', 'more']) {
+    assert.ok(!stripMessages(message + ' | ' + sink).includes('meeting notes'), sink);
+  }
+  for (const suffix of [' | unknown-reader', ' | Out-Null | unknown-reader']) {
+    assert.ok(stripMessages(message + suffix).includes('meeting notes'));
+  }
+  for (const cmd of ["echo 'meeting notes'", "git commit -m 'meeting notes'", 'cb log 7207 "$message"']) {
+    assert.equal(stripMessages(cmd + ' | Out-Null'), cmd + ' | Out-Null');
+  }
+  for (const cmd of ['cb tell lead', 'cb log 7207', 'cb ask project']) {
+    assert.equal(check(cmd + " 'Discussion of git reset --hard' | Out-Null"), null);
+  }
+});
+
 test('#7182: a seat with no named shell checks PowerShell reflection too', () => {
   const command = "[string].GetMethod('ToString').Invoke($null, @())";
   assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, false);
@@ -415,12 +432,12 @@ test('#4834: a heredoc body a shell runs is judged; a body written to a file or 
     text("cat > notes.md <<'EOF' || echo no"),
     text("cat > notes.md <<'EOF' && git add notes.md"),
   ].filter((c) => !allow(c)), []);
-  // #4837 (PR 348, lead ruling): a message heredoc inside a substitution is read as code, so one whose text pairs unset with the seat
-  // variable's name is refused (the accepted cost; word the message without the pair, or write it to a file and pass -F)
+  // #4837 (PR 348) read a message heredoc inside a substitution as code, so one whose text paired unset with the seat variable's name
+  // was refused (the accepted cost). #7148 reverses that: it is text, as the same words in a quoted message always were
   assert.deepEqual([
     text(`git commit -m "$(cat <<'EOF'`, '\n)"'),
     text(`git add -A && git commit -m "$(cat <<'EOF'`, '\n)"'),
-  ].filter(allow), []);
+  ].filter((c) => !allow(c)), []);
 });
 
 // #4774: message text is dropped only where a shell runs the message command. In each of these the command, or the
@@ -3382,8 +3399,10 @@ test('#4949: the taker words in a quoted heredoc fed to a script interpreter are
     "deno <<'EOF'", "bun - <<'EOF'", "ruby <<'EOF'", "perl <<'EOF'", "cd /e/w/t1 && python3 -I - <<'EOF'", "cd 'a dir' && node <<'EOF'",
     'cd "/e/w/a dir" && python3 <<\'EOF\'', 'python3 -I - "$F" \'two words\' --check docs/a.md <<\'EOF\'', "python3 - $F/x.md <<'EOF'",
   ];
+  // #7077: ruby and perl run a backtick string as a shell command, here one whose program word is filled in at run time
+  const runsTicks = (header: string, line: string) => /^(?:ruby|perl) /.test(header) && /\x60\$\{/.test(line);
   const allowed = [
-    ...headers.flatMap((header) => prose.map((line) => `${header}\n${line}\nEOF`)),
+    ...headers.flatMap((header) => prose.filter((line) => !runsTicks(header, line)).map((line) => `${header}\n${line}\nEOF`)),
     ...prose.map((line) => `python3 - <<'EOF'\ns = 1\n${line}\nEOF\ngit status && node --test test/help.test.ts`),
     ...prose.map((line) => `python3 <<-'EOF'\n\t${line}\n\tEOF\ngit status`),
   ];
@@ -3420,6 +3439,9 @@ test('#4949: the taker words in a quoted heredoc fed to a script interpreter are
     "python3 <<'EOF'\nimport os\nos.system('unset $n')\nEOF", "node <<'EOF'\nunset $n\nEOF",
   ];
   assert.deepEqual(stays.filter((c) => kind(c).allow), [], 'let through');
+  const ticked = headers.flatMap((header) => prose.filter((line) => runsTicks(header, line)).map((line) => `${header}\n${line}\nEOF`));
+  assert.equal(ticked.length, 2);
+  assert.deepEqual(ticked.filter((c) => kind(c).allow), [], 'ruby or perl backticks let through');
   assert.deepEqual(allowed.filter((c) => !kind(c).allow), [], 'script text refused');
   // a script file the seat runs or sources is judged as before: the line that runs it may have renamed the interpreter
   const sourced = evaluate({ tool: 'shell', command: '. ./x.sh', role: 'builder', readScript: () => `python3 <<'EOF'\n${run}\nEOF` });

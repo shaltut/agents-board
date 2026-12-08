@@ -99,6 +99,29 @@ function fakeInbox(path: string, token: string) {
   return { got, ready, close: () => new Promise((r) => server.close(r)) };
 }
 
+// #7329: on the worker API a relay connects to its board and to nothing else. The check is what the relay process itself connects to
+// (test/connect-probe.cjs, preloaded into it), not a count of cb-relay connections on the Postgres server: another run's relay is on the same server
+// and may start or reconnect at any moment, and a wrong connect() of the relay goes to the configured or default database, not the test's.
+const PROBE = resolve('test/connect-probe.cjs').replace(/\\/g, '/');
+const probeEnv = (file: string) => ({ NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${PROBE}"`.trim(), CB_PROBE_FILE: file });
+const probed = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
+
+test('#7329: the connection probe records what its own process connects to, and nothing a neighbour does', async () => {
+  const server = net.createServer((c) => c.end());
+  after(() => { server.close(); });
+  await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+  const port = (server.address() as net.AddressInfo).port, file = join(tmpdir(), `cb-probe-unit-${process.pid}.txt`);
+  fs.rmSync(file, { force: true });
+  const neighbour = await stranger('cb-relay/59ac4fe'); // another run's relay, connecting while the probed process runs
+  after(() => neighbour.end());
+  // not spawnSync: the server above is in this process and must answer while the child connects
+  const child = spawnChild(process.execPath, ['-e', `require('node:net').connect(${port}, '127.0.0.1').on('connect', function () { this.end(); })`],
+    { env: { ...process.env, ...probeEnv(file) }, stdio: 'ignore', timeout: 30_000 });
+  assert.equal(await new Promise((done) => child.on('exit', done)), 0);
+  assert.deepEqual(probed(file), [`127.0.0.1:${port}`]);
+  fs.rmSync(file, { force: true });
+});
+
 test('relay pushes an answer into its session and marks it delivered', { timeout: 90_000 }, async () => {
   const sql = await db();
   const waitFor = async (cond: () => boolean | Promise<boolean>, ms = 15_000) => {
@@ -112,17 +135,21 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
   // a previous relay of this session exited and left an empty lock (pid 0 must not count as running)
   rmSeat(pane);
   fs.writeFileSync(seatFiles(pane).lock, '');
-  const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_MACHINE: 'testbox', HERDR_PANE_ID: pane, CB_AGENT: '',
+  const probe = join(tmpdir(), `cb-probe-${process.pid}.txt`);
+  fs.rmSync(probe, { force: true });
+  after(() => fs.rmSync(probe, { force: true }));
+  const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_MACHINE: 'testbox', HERDR_PANE_ID: pane, CB_AGENT: '', ...probeEnv(probe),
                 CLAUDE_CODE_MESSAGING_SOCKET: path, CLAUDE_CODE_MESSAGING_TOKEN: 'tok' };
-  let relay = spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env });
-  const other = await stranger('cb-relay/0000000'); // #3772: another run's relay, on its own database
+  const other = await stranger('cb-relay/59ac4fe'); // #3772, #7329: another run's relay, on its own database, named like a real one (a version of its own)
   after(() => other.end());
+  let relay = spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env });
   try {
     await waitFor(() => fs.existsSync(seatFiles(pane).bridge)); // relay is listening
     // every session runs one: it names its connections, and holds no more than its LISTEN and one for queries
-    // on the worker API: none on any database of this server (the stand-in for another run's relay aside)
-    const names = (await sql`select application_name as n from pg_stat_activity where (${API} or datname = current_database()) and application_name like 'cb-relay%' and application_name <> 'cb-relay/0000000' and pid <> pg_backend_pid()`).map((r: any) => r.n);
-    if (API) assert.deepEqual(names, [], 'on the worker API a relay opens no database connection');
+    // on the worker API: it connects to its board only (#7329: what this relay process itself connects to, on any address)
+    const names = API ? [] : (await sql`select application_name as n from pg_stat_activity where datname = current_database() and application_name like 'cb-relay%' and pid <> pg_backend_pid()`).map((r: any) => r.n);
+    // exactly one address, the board's: present (the probe is loaded in the relay) and exclusive
+    if (API) assert.deepEqual([...new Set(probed(probe))], [new URL(onKey!.CB_BOARD_URL!).host], 'on the worker API a relay connects to its board and to nothing else');
     else assert.ok(names.length >= 1 && names.length <= 2, `cb-relay connections: ${names.length}`);
     // named with its code's version: a rollout is checked with one query (2026-11-18: a monitor guessed wrong)
     for (const n of names) assert.match(n, /^cb-relay\/[0-9a-f]{7}$/);

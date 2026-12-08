@@ -47,6 +47,8 @@ export interface AgentAdapter {
   readStatus(seat: SeatHandle, herdrAgent: { agent_status?: string } | null, paneTail?: string): Promise<AgentStatus>;
   /** Positive screen evidence that an input dialog has returned to the ordinary prompt. */
   atInputPrompt?(paneTail: string): boolean;
+  /** Confirm an empty composer from styled output when an empty placeholder has the same text as a draft. */
+  emptyStyledPrompt?(ansi: string): boolean;
   close(seat: SeatHandle, run: Runner): Promise<'sent' | 'failed'>;
   detectQuotaStop(seat: SeatHandle, herdrAgent: { agent_status?: string } | null, paneTail?: string): QuotaSignal | null;
   /** #4787: whether the quota words stand where this CLI prints its own limit message (cli/agents/screen.ts). Only then
