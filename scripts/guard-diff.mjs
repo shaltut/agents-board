@@ -16,7 +16,7 @@
 // --roles, --shells  what to ask each row as (default builder, reviewer, lead; bash, none, powershell; "none" is no shell named, no role is "-")
 // --show N         the first N looser rows per role (default 10); --json prints one JSON object; --fail-looser exits 1 when looser > 0
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -48,10 +48,22 @@ function kitOf(ref) {
   }
   return join(dir, 'kit');
 }
-// (a query on the URL makes each side its own module instance: two arguments that resolve to one file would otherwise share its state)
-const load = async (ref, side) => {
+// each side runs from a copy of its own kit/ tree in a folder of its own, so no module, relative import or helper is shared: two arguments that
+// resolve to one folder (or a ref against itself) still make two independent module graphs. The copies are removed when the run ends
+const copies = [];
+process.on('exit', () => { for (const d of copies) { try { rmSync(d, { recursive: true, force: true }); } catch { /* temp folder */ } } });
+const load = async (ref) => {
   const kit = ref === '.' ? join(REPO, 'kit') : kitOf(ref);
-  return import(`${pathToFileURL(existsSync(join(kit, 'guard', 'core.mjs')) ? join(kit, 'guard', 'core.mjs') : join(kit, 'core.mjs')).href}?guard-diff=${side}`);
+  const own = mkdtempSync(join(tmpdir(), 'guard-diff-side-'));
+  copies.push(own);
+  cpSync(kit, join(own, 'kit'), { recursive: true });
+  const core = existsSync(join(own, 'kit', 'guard', 'core.mjs')) ? join(own, 'kit', 'guard', 'core.mjs') : join(own, 'kit', 'core.mjs');
+  return import(pathToFileURL(core).href);
+};
+// what a count is about, stated with it: the commit of a ref (or "folder"), so a count is never read against another base
+const shaOf = (ref) => {
+  if (existsSync(join(resolve(ref), 'kit', 'guard', 'core.mjs')) || existsSync(join(resolve(ref), 'core.mjs'))) return 'folder';
+  try { return execFileSync('git', ['-C', REPO, 'rev-parse', '--verify', `${ref === '.' ? 'HEAD' : ref}^{commit}`], { encoding: 'utf8' }).trim() + (ref === '.' ? ' (+ the working tree)' : ''); } catch { return 'unknown'; }
 };
 
 // every string literal of a source file (', ", and a template without ${}), comments and regex literals stepped over; one pass. A regex literal
@@ -105,11 +117,11 @@ async function corpusOf() {
   return [...new Set(rows.filter((r) => typeof r === 'string' && r.length))];
 }
 
-const [A, B, corpus] = await Promise.all([load(base, 'base'), load(head, 'head'), corpusOf()]);
+const [A, B, corpus] = await Promise.all([load(base), load(head), corpusOf()]);
 const ask = (m, command, role, shell) => {
   try { return m.evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] }).allow === true ? 'allow' : 'refuse'; } catch { return 'error'; }
 };
-const tally = { rows: corpus.length, asks: 0, looser: 0, stricter: 0, same: 0, errors: 0, byRole: {}, looserRows: {} };
+const tally = { baseSha: shaOf(base), headSha: shaOf(head), corpus: opt('corpus').length ? opt('corpus').join(',') + (flag('tests') ? ' + tests' : '') : 'tests', rows: corpus.length, asks: 0, looser: 0, stricter: 0, same: 0, errors: 0, byRole: {}, looserRows: {} };
 for (const command of corpus) for (const role of roles) for (const shell of shells) {
   const a = ask(A, command, role, shell), b = ask(B, command, role, shell), r = role ?? '-';
   const by = (tally.byRole[r] ??= { looser: 0, stricter: 0 });
@@ -125,7 +137,7 @@ for (const command of corpus) for (const role of roles) for (const shell of shel
 const incomplete = tally.asks === 0 || tally.errors > 0;
 if (flag('json')) console.log(JSON.stringify({ base, head, incomplete, ...tally }));
 else {
-  console.log(`guard-diff: base ${base}, head ${head}: ${tally.rows} rows x ${roles.length} roles x ${shells.length} shells = ${tally.asks} asks`);
+  console.log(`guard-diff: base ${base} = ${tally.baseSha}\n            head ${head} = ${tally.headSha}\n            corpus ${tally.corpus}: ${tally.rows} rows x ${roles.length} roles x ${shells.length} shells = ${tally.asks} asks`);
   console.log(`looser ${tally.looser}, stricter ${tally.stricter}, same ${tally.same}, errors ${tally.errors} (one side threw)`);
   if (incomplete) console.log(`INCOMPLETE: ${tally.asks === 0 ? 'no row was judged' : `${tally.errors} asks threw`}: this run certifies nothing`);
   for (const [r, v] of Object.entries(tally.byRole)) console.log(`  ${r}: looser ${v.looser}, stricter ${v.stricter}`);

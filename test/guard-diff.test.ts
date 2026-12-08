@@ -119,3 +119,26 @@ test('#7270: a folder named as base and head is two module instances: a stateful
   assert.equal(r.looser + r.stricter, 0);
   assert.equal(r.same, 8);
 });
+
+test('#7270: the whole module graph of a side is its own: a counter in an imported helper is not shared by two sides naming one folder', () => {
+  const dir = join(root, 'helper', 'kit', 'guard');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'counter.mjs'), 'export let n = 0;\nexport const next = () => ++n;\n');
+  writeFileSync(join(dir, 'core.mjs'), "import { next } from './counter.mjs';\nexport const evaluate = () => ({ allow: next() % 2 === 0 });\n");
+  const folder = join(root, 'helper');
+  const r = json('--base', folder, '--head', folder, '--corpus', corpusFile('h.json', ['a', 'b', 'c', 'd', 'e']), '--roles', 'builder', '--shells', 'bash');
+  assert.equal(r.looser + r.stricter, 0);
+  assert.equal(r.same, 5);
+});
+
+test('#7270: the run states what a count is about: the base and head commits (or folder) and the corpus', () => {
+  const r = json('--base', BASE, '--head', HEAD, '--corpus', corpusFile('st.json', ['ls']), '--roles', 'builder', '--shells', 'bash');
+  assert.equal(r.baseSha, 'folder');
+  assert.equal(r.headSha, 'folder');
+  assert.match(r.corpus, /st\.json$/);
+  const text = run('--base', BASE, '--head', HEAD, '--corpus', corpusFile('st2.json', ['ls']), '--roles', 'builder', '--shells', 'bash').stdout;
+  assert.match(text, /base .* = folder/);
+  assert.match(text, /corpus .*st2\.json: 1 rows/);
+  const git = spawnSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf8', cwd: join(import.meta.dirname, '..') });
+  if (git.status === 0) assert.equal(json('--base', 'HEAD', '--head', 'HEAD', '--corpus', corpusFile('st3.json', ['ls']), '--roles', 'builder', '--shells', 'bash').baseSha, git.stdout.trim());
+});

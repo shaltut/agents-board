@@ -1656,7 +1656,10 @@ node scripts/guard-diff.mjs --base origin/main [--head <ref|sha|folder>] [--test
 - `--corpus` is a JSON array of strings, `{"product": [[...], [...]], "join": ""}` (every combination, one part from each
   list: line starts x wrappers x writers x continuations), or an `.mjs` whose default export is an array or a function that
   returns one. Repeat it to add more. A repeated row is judged once.
-- Counts are comparable between PRs only for the same corpus, roles and shells: put the command line and the three numbers in the PR body.
+- A count is about one base, one head and one corpus: the run prints the commit of the base and of the head (a folder is named as one) and the
+  corpus, and a PR body quotes all three with the numbers. Main moves: for a PR, take the base as the PR's merge base
+  (`--base $(git merge-base origin/main <head>)`), or judge the merge the runner tests as the head; a later main can show rows the PR never touched.
+- Each side runs from its own copy of its `kit/` tree, so two sides that name one folder, or a ref against itself, share no module state.
 - `--fail-looser` exits 1 when looser is more than 0 (a recipe can end red on it). A run that judged no row, or in which one side threw on any
   ask, is incomplete: it prints INCOMPLETE and exits 3, with or without the flag, and certifies nothing.
 - The cost is per ask (row x role x shell): about 90,000 asks (the default corpus, 3 roles, 2 shells) take about 50 seconds.
