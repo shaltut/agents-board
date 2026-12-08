@@ -1085,9 +1085,9 @@ test('#5067: linking a secret file counts as reading it; links between ordinary 
   assert.match(shell('ln -s .env x', { CB_ROLE: 'builder' }).reason!, /#4347.*model provider.*cb ask/s);
   for (const long of ['ln -s ' + 'a'.repeat(200000) + ' x', 'ni '.repeat(60000) + 'x', 'ln ' + '-s '.repeat(60000) + '.env', 'mklink '.repeat(40000), 'ni -i' + ' '.repeat(80000) + 'x -Target .env',
     'ni -Type' + ' '.repeat(80000) + '- x', 'ni ' + '-i '.repeat(30000) + 'x']) {
-    const t0 = Date.now();
+    const t0 = cpuNow();
     shell(long, { CB_ROLE: 'builder' });
-    assert.ok(Date.now() - t0 < 3000, `${long.slice(0, 20)}: ${Date.now() - t0} ms`);
+    assert.ok(cpuNow() - t0 < 3000, `${long.slice(0, 20)}: ${cpuNow() - t0} ms`);
   }
 });
 
@@ -3799,9 +3799,9 @@ test('a find that deletes under a root, drive or home folder is a dangerous comm
     // PR 294 re-review: each del after a switch's colon started the whole run again (26 s at 400 KB)
     `${'del/a:'.repeat(60000)}. x`, `${'rd/a:'.repeat(60000)}. x`, `${'erase/a:'.repeat(40000)}. C:`, `${'del/a-'.repeat(60000)}. x`, `${'rmdir//a:'.repeat(40000)}! x`,
     `find / ${'-exec pwsh '.repeat(20000)}`, `find / -exec cmd ${'del/q'.repeat(40000)}x`, `find / -exec cmd ${'/del'.repeat(50000)}`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     check(c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 60));
   }
 });
 
@@ -4495,9 +4495,9 @@ test('#6945: a quoted script path before a message command does not make the mes
 
 test('#6945: a quoted program word of many variables is read in linear time', () => {
   for (const word of ['"' + '$ab'.repeat(28) + '$1"', '"' + '$ab'.repeat(20000) + '/x"']) {
-    const t = Date.now();
+    const t = cpuNow();
     evaluate({ tool: 'shell', command: `${word}; cb tell B x`, role: 'reviewer' });
-    assert.ok(Date.now() - t < 2000, `took ${Date.now() - t} ms`);
+    assert.ok(cpuNow() - t < 2000, `took ${cpuNow() - t} ms`);
   }
 });
 
@@ -4538,4 +4538,26 @@ test('#6696: the PR-comment form the reviewer role text gives passes the guard w
     assert.equal(evaluate({ ...opts, command: `${form.replace('<pr>', '7')}\n${body}` }).allow, true, shell);
     assert.equal(evaluate({ ...opts, command: `cat <<'EOF' | gh pr comment 7 -F -\n${body}` }).allow, false, shell);
   }
+});
+
+// #7109: a variable assigned quoted text that names the guard's installer (M="Read install.mjs") runs nothing: the first word of an
+// assignment-only segment was read as the command word, and M="Read is no plain name, so it counted as one the guard cannot read.
+// Leading assignments are skipped to find the command word; an assignment whose value substitutes ($( ) or a backtick) still counts
+test('#7109: quoted text naming install.mjs in an assignment is no run of the installer; a run of it stays refused', () => {
+  const allowed = ['M="Read install.mjs"', "M='Read install.mjs'", 'M="install.mjs"', 'A=1 M="Read install.mjs"', 'M="Read install.mjs"; echo "$M"',
+    'M="Read install.mjs"; gh pr comment 5 --body "$M"', 'M="Read install.mjs"; cb log 1 "$M"', 'M="Read install.mjs"; ls "$M"'];
+  const refused = ['M="x" ./install.mjs', 'M=a ./install.mjs', 'M="a b" "./install.mjs"', 'M="x"; ./install.mjs', 'M="$(./install.mjs)"', 'M="`./install.mjs`"',
+    'M=$(./install.mjs)', 'M="./install.mjs"; $M', 'M="./install.mjs"; "$M"', 'M="./install.mjs"; bash -c "$M"', 'M="./install.mjs"; eval "$M"',
+    'M="install.mjs"; node $M', 'M="x" node install.mjs', 'M="Read install.mjs" sh -c "./install.mjs"', './install.mjs', 'cd kit/guard && ./install.mjs',
+    // a shell as the command word runs its text (on main these were allowed bare, and refused after an assignment only by accident)
+    'sh -c "./install.mjs"', 'bash -c ./install.mjs', 'X=1 sh -c "./install.mjs"', 'pwsh -c ./install.mjs', '/bin/sh -c "./install.mjs"',
+    // a JS runner anywhere in the command still counts (a separate, broader rule: interpreter code can name the file)
+    'M="node install.mjs"'];
+  const open: string[] = [];
+  for (const role of ['reviewer', 'builder']) for (const shell of [undefined, 'bash', 'powershell']) {
+    const ask = (command: string) => evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] }) as { allow: boolean };
+    for (const c of allowed) if (!ask(c).allow) open.push(`${role}/${shell} must allow: ${c}`);
+    for (const c of refused) if (ask(c).allow) open.push(`${role}/${shell} must refuse: ${c}`);
+  }
+  assert.deepEqual(open, []);
 });
