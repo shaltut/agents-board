@@ -99,6 +99,24 @@ function fakeInbox(path: string, token: string) {
   return { got, ready, close: () => new Promise((r) => server.close(r)) };
 }
 
+// #7329: the cb-relay connections that were not there at `before`, on every database of the server. A relay of this test that opened a database
+// connection on the worker API goes to the configured or default database, not the test's (its environment names none: test/api-board.ts), so the
+// test's own database is the wrong place to look. Another run's relay is on the same server, on its own database and with its own version in
+// its name: it was already connected before this test spawned its relay, so it is in `before` and not counted.
+const relayPids = async (sql: any) => (await sql`select pid from pg_stat_activity where application_name like 'cb-relay%' and pid <> pg_backend_pid()`).map((r: any) => Number(r.pid));
+const newRelays = async (sql: any, before: number[]) => (await sql`select application_name as n from pg_stat_activity where application_name like 'cb-relay%' and pid <> pg_backend_pid() and not (pid = any(${before}::int[]))`).map((r: any) => r.n as string);
+
+test('#7329: the API-mode count ignores a relay that was connected before, and sees a new one on another database', async () => {
+  const sql = await db();
+  const old = await stranger('cb-relay/59ac4fe');
+  const before = await relayPids(sql);
+  assert.ok(before.includes(old.pid));
+  assert.deepEqual(await newRelays(sql, before), [], 'another run\'s relay, already there, is not this test\'s');
+  const mine = await stranger('cb-relay/aaaaaaa'); // what a relay of this test would do: connect, on a database that is not the test's
+  try { assert.deepEqual(await newRelays(sql, before), ['cb-relay/aaaaaaa'], 'a connection made after the baseline is seen on any database'); }
+  finally { await Promise.all([old.end(), mine.end()]); }
+});
+
 test('relay pushes an answer into its session and marks it delivered', { timeout: 90_000 }, async () => {
   const sql = await db();
   const waitFor = async (cond: () => boolean | Promise<boolean>, ms = 15_000) => {
@@ -114,14 +132,16 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
   fs.writeFileSync(seatFiles(pane).lock, '');
   const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_MACHINE: 'testbox', HERDR_PANE_ID: pane, CB_AGENT: '',
                 CLAUDE_CODE_MESSAGING_SOCKET: path, CLAUDE_CODE_MESSAGING_TOKEN: 'tok' };
-  let relay = spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env });
   const other = await stranger('cb-relay/59ac4fe'); // #3772, #7329: another run's relay, on its own database, named like a real one (a version of its own)
   after(() => other.end());
+  const relaysBefore = await relayPids(sql); // not `before`: the try block below has its own
+  let relay = spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env });
   try {
     await waitFor(() => fs.existsSync(seatFiles(pane).bridge)); // relay is listening
     // every session runs one: it names its connections, and holds no more than its LISTEN and one for queries
-    // on the worker API: none on this test's database (#7329: not on every database of the server: another run's relay is on its own)
-    const names = (await sql`select application_name as n from pg_stat_activity where datname = current_database() and application_name like 'cb-relay%' and pid <> pg_backend_pid()`).map((r: any) => r.n);
+    // on the worker API: none that was not there before this test spawned its relay, on any database (#7329)
+    const names = API ? await newRelays(sql, relaysBefore)
+      : (await sql`select application_name as n from pg_stat_activity where datname = current_database() and application_name like 'cb-relay%' and pid <> pg_backend_pid()`).map((r: any) => r.n);
     if (API) assert.deepEqual(names, [], 'on the worker API a relay opens no database connection');
     else assert.ok(names.length >= 1 && names.length <= 2, `cb-relay connections: ${names.length}`);
     // named with its code's version: a rollout is checked with one query (2026-11-18: a monitor guessed wrong)
