@@ -4917,12 +4917,11 @@ function messageReadback(command, judge) {
   const outside = MAY_HOLD_TEXT.test(masked) ? withoutCallText(masked, bodies) : masked;
   if (!bodies.size) return null;
   const blocked = { allow: false, kind: 'role', reason: READBACK_REASON };
-  if (COMMAND_SOURCE.test(outside)) return blocked;
   // These literal shells discard their input or receive none. Other stages are still checked.
   const stages = STAND_IN.test(outside) ? outside : outside
     .replace(/^[ \t]*env[ \t]*\|[ \t]*sh[ \t]+-c[ \t]+'cat[ \t]*>[ \t]*\/dev\/null'[ \t]*;/, ';')
     .replace(/&&[ \t]*true[ \t]*\|[ \t]*sh[ \t]*(?![\s\S])/, '&& true');
-  const consumer = READBACK_RUNNER.test(stages) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
+  const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(stages) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
     // node is the board CLI launcher here; arguments and subsequent commands remain visible.
     if (i === 0 && raw?.[0] === 'node' && /^(?:\.\/)?cli\/cb\.ts$/.test(raw[1] ?? '') && READBACK_MESSAGE.test(words.seg)) return null;
     return true;
