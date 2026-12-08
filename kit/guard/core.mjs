@@ -2788,18 +2788,21 @@ const CONFIG_SET_AT = /(?<![\w.$-])(["']?)(GIT_CONFIG_(?:KEY_\d+|VALUE_\d+|PARAM
 // again, and a command past the budget is refused the same way
 const MAX_SETTER_READ = 64 * MAX_QUOTED_VALUE;
 function setterWord(text, from, open, budget) {
-  let q = open || null;
+  let q = open || null, at = -1; // at: where the quote still open opened, when the word itself opened it
   const end = Math.min(text.length, from + MAX_QUOTED_VALUE, from + Math.max(0, budget.left));
   for (let i = from; i < end; i++) {
     const c = text[i];
     if (q === "'") { if (c === "'") q = null; continue; }
     if (q === '"') { if (c === '\\') i++; else if (c === '"') q = null; continue; }
     if (c === '\\') { i++; continue; }
-    if (c === "'" || c === '"') { q = c; continue; }
+    if (c === "'" || c === '"') { q = c; at = i; continue; }
     if (/[\s;&|()<>]/.test(c)) { budget.left -= i - from; return (open || '') + text.slice(from, i); }
   }
   budget.left -= end - from;
   if (end === text.length && !q) return (open || '') + text.slice(from, end);
+  // the text ends inside a quote the word opened: run as it is, an unclosed quote is a syntax error and nothing runs; inside an
+  // outer quote (echo 'export GIT_EDITOR="vim -n"' >> notes.txt, or a bash -c script) that quote is where the word ends (R2)
+  if (end === text.length && at >= from) return (open || '') + text.slice(from, at);
   return `$QUOTED_VALUE_TOO_LONG_FOR_THE_GUARD_TO_READ(${text.slice(from, from + 40)})`;
 }
 function lastingRunsEnv(command, role) {
