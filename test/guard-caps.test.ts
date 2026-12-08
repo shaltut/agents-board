@@ -29,6 +29,18 @@ test('#7224: invoking a Windows script host or DLL launcher requires merge capab
   }
 });
 
+test('#7224: Windows file associations and console hosts require the same capability', () => {
+  for (const ext of ['hta', 'js', 'jse', 'vbs', 'vbe', 'wsf', 'wsh', 'sct', 'msi']) {
+    const file = '.\\sample.' + ext;
+    for (const command of [file, 'Invoke-Item ' + file, 'ii ' + file, 'start ' + file, 'cmd /c ' + file]) {
+      assert.equal(sh(command, 'builder').allow, false, command);
+      assert.equal(sh(command, 'custom', 'merge').allow, true, command);
+    }
+    assert.equal(sh('Get-Content ' + file, 'builder').allow, true, file);
+  }
+  assert.equal(sh('conhost mshta /?', 'builder').allow, false);
+});
+
 test('parseCaps: a comma list of known words, none for no capability; anything else is unreadable', () => {
   assert.deepEqual(parseCaps('build,write'), ['build', 'write']);
   assert.deepEqual(parseCaps(' review , qa '), ['review', 'qa']);
