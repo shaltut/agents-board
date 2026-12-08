@@ -11615,7 +11615,7 @@ function writtenBodies(command) {
   });
   const written = new Map(); // base name of the file -> { bodies, unread }
   let wild = false; // a file written under a name the shell fills in
-  const statements = normalizeStatements(cutAt(outside, ';&\n'));
+  const statements = normalizeStatements(cutAt(outside, ';&\n')).filter((s) => s.trim()); // a run of ; or blank lines is no statement (#4834)
   const stmtSet = new Set(statements);
   const note = (file, at) => {
     if (COMPUTED.test(file)) wild = true;
