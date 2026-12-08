@@ -18,6 +18,13 @@ test('project_pipeline: only the dashboard switches it, and roles read from sess
   await assert.rejects(() => session`select cb.project_pipeline('demo', true, 'W1@mac')`, /only Ahmed can do this, on the Project settings page/);
   await sql`select cb.user_add('cai', 'Cai', role => 'admin')`;
   await assert.rejects(() => sql`select cb.project_pipeline('demo', true, 'cai')`, /only the owner/i);
+  const audit = () => sql`select id, actor, summary from cb.events where project = 'demo' and summary like 'pipeline %' order by id`;
+  const before = await audit();
+  await assert.rejects(sql.begin(async tx => {
+    await tx`select cb.set_actor('cai')`;
+    await tx`select cb.project_pipeline('demo', true)`;
+  }), /only the owner/i);
+  assert.deepEqual(await audit(), before);
   assert.equal((await sql`select cb._pipeline('demo') as r`)[0].r, false);
   assert.equal((await sql`select cb.project_pipeline('demo', true, 'ahmed') as r`)[0].r, true);
   assert.equal((await sql`select cb._pipeline('demo') as r`)[0].r, true);
