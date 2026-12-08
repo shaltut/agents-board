@@ -328,6 +328,33 @@ test('an identical digest is not repeated, a changed one is', async () => {
   assert.equal(await due(), 1, 'a changed body goes out');
 });
 
+test('#6986: a parked list accompanies an ordinary digest only when that digest is due', async () => {
+  const { sql } = await setup();
+  await sql`select cb.task_add(project => 'demo', title => 'Ready for review', actor => 'orch@pc')`;
+  await sql`update cb.tasks set stage = 'merge', status = 'next' where id = 2`;
+  await sql`select cb.task_add(project => 'demo', title => 'Parked item', actor => 'orch@pc')`;
+  await sql`select cb.task_move('3', 'blocked', 'Need a release date', 'orch@pc')`;
+  const send = async () => (await sql`select cb.digests_due() as n`)[0].n;
+  const latest = async () => (await sql`select summary from cb.events where data ? 'digest' order by id desc limit 1`)[0].summary;
+  const nextMorning = async () => sql`update cb.settings set value = (value - 'parked_day') ||
+    jsonb_build_object('at', now() - interval '16 minutes') where key = 'digest:demo'`;
+  assert.equal(await send(), 1);
+  assert.match(await latest(), /#2 reviewed/);
+  const [{ morning }] = await sql`select (now() at time zone 'UTC')::time >= time '08:00' as morning`;
+  await nextMorning();
+  assert.equal(await send(), morning ? 1 : 0);
+  if (morning) {
+    assert.match(await latest(), /Need a release date/);
+    assert.doesNotMatch(await latest(), /#2 reviewed/);
+  }
+  await sql`select cb.task_add(project => 'demo', title => 'Another reviewed card', actor => 'orch@pc')`;
+  await sql`update cb.tasks set stage = 'merge', status = 'next' where id = 4`;
+  await nextMorning();
+  assert.equal(await send(), 1);
+  assert.match(await latest(), /#4 reviewed/);
+  if (morning) assert.match(await latest(), /Need a release date/);
+});
+
 test('an unheld review card whose only live reviewer built it is named; a down holder of a blocked card too', async () => {
   const { sql } = await setup();
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p8','R1@mac','demo','reviewer')`;
