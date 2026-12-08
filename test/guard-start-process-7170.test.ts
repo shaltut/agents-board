@@ -19,6 +19,8 @@ test('#7170: a launcher handing a shell an argument string that merges or pushes
     "Start-Process cmd -ArgumentList '/c','gh pr merge 5'", "Start-Process cmd -ArgumentList @('/c','gh','pr','merge','5')", "Start-Process cmd -Args '/c gh pr merge 5' -Wait",
     "Start-Process cmd -ArgumentList:'/c gh pr merge 5'", "Start-Process cmd -NoNewWindow -ArgumentList '/c gh pr merge 5' -WindowStyle Hidden",
     "Start-Process \"cmd\" -ArgumentList '/c gh pr merge 5'", "Get-Date; Start-Process cmd -ArgumentList '/c gh pr merge 5'",
+    // PowerShell's common parameters (seen in PR 679's list)
+    "Start-Process cmd -ArgumentList '/c gh pr merge 5' -ErrorAction Stop", "Start-Process cmd -Verbose -ArgumentList '/c gh pr merge 5' -OutVariable p",
     // already refused on main: they stay so
     "Start-Process gh -ArgumentList 'pr merge 5'", 'Start-Process cmd -ArgumentList "/c git push origin HEAD:main"', "Start-Process powershell -ArgumentList '-c gh pr merge 5'",
   ]) for (const role of ['reviewer', 'builder']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
