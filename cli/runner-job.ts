@@ -39,7 +39,9 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   try { return await mine; } finally { if (cacheLocks.get(key) === mine) cacheLocks.delete(key); }
 }
 
-export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; fresh?: unknown; train?: unknown };
+export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; fresh?: unknown; ref?: unknown; train?: unknown };
+// #6648: a branch name as the board checks it (cb.schedule_add): the runner reads it as refs/remotes/origin/<ref> only
+const REF = /^(?!.*\.\.)(?![-/])(?!.*(?:^|\/)\.)(?!.*\/\/)(?!.*\/$)(?!.*\.lock$)[A-Za-z0-9._/-]{1,200}$/;
 // requeue (#6368): the job's DB lane could not start its test stack because a host port is taken; the runner hands the job back
 // to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
 // requeue.docker (#6745): the Docker engine did not answer, before the recipe ran or after a step failed: the machine's fault, not the
@@ -417,6 +419,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, note: { text: string }): Pro
     : Array.isArray(j.train) && j.train.length >= 2 && j.train.length <= 10 && j.train.every((n) => Number.isSafeInteger(n) && n > 0)
       && new Set(j.train).size === j.train.length && pr === null ? (j.train as number[]) : undefined;
   if (train === undefined) return err('error: bad job row');
+  const ref = j.ref === undefined || j.ref === null ? null : typeof j.ref === 'string' && REF.test(j.ref) && pr === null && train === null ? j.ref : undefined;
+  if (ref === undefined) return err('error: bad job row');
   // #4338: a path given from the repo root counts as the same path from the recipe's folder
   const params = relPaths(recipe, j.params);
   const bad = checkParams(recipe, params);
@@ -566,6 +570,14 @@ async function steps(j: JobRow, o: RunOpts, io: Io, note: { text: string }): Pro
     if ('error' in t) return err(t.error);
     full = t.merge;
     note.text = t.note;
+  } else if (ref !== null) {
+    // #6648: a scheduled job runs the branch's commit as it is now (the fetch above brought every branch of origin, and only
+    // refs/remotes/origin/ counts, as below). It is on that branch by construction, and is the tip: nothing supersedes it
+    const rv = await git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${ref}^{commit}`], true);
+    if (stop.aborted) return null;
+    if (rv.code !== 0 || !/^[0-9a-f]{40}$/.test(rv.out.trim())) return err(`error: no branch ${ref} on origin`);
+    full = rv.out.trim();
+    note.text = `${ref} at ${full.slice(0, 12)}. `;
   } else if (pr === null) {
     const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
     if (stop.aborted) return null;
@@ -676,7 +688,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, note: { text: string }): Pro
     const prefix = folder === '.' ? '' : `${folder}/`;
     gone = missingPaths(ls.out.split('\0').filter((f) => f && f.startsWith(prefix)).map((f) => f.slice(prefix.length)), recipe, params);
   }
-  if (gone.length) return err(`error: not in the repo at ${j.sha.slice(0, 12)}: ${gone.join(', ')} (paths are relative to the recipe's folder, ${folder})`);
+  if (gone.length) return err(`error: not in the repo at ${full.slice(0, 12)}: ${gone.join(', ')} (paths are relative to the recipe's folder, ${folder})`);
 
   // 3. install when the lockfile's blob differs from this slot's last install, when the slot has no install record, and
   // always when the blob cannot be read (a lockfile missing at the sha, a wrong lockfile path)
