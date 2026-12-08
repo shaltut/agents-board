@@ -357,6 +357,7 @@ test('a ref job runs the branch\'s current commit and its result names it; a bra
   const j = await ended(await addRef('nightly'));
   assert.equal(j.state, 'passed', j.summary);
   assert.ok(j.summary.startsWith(`nightly at ${tip.slice(0, 12)}. `), j.summary);
+  assert.equal(j.sha, tip, 'the job row holds the commit it ran (#6676)');
   const n = await ended(await addRef('no-such-branch'));
   assert.equal(n.state, 'error');
   assert.equal(n.summary, 'error: no branch no-such-branch on origin');

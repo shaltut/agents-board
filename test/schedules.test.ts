@@ -330,3 +330,40 @@ test('--mine-stale leaves a job of another branch: a ref job is superseded only 
   assert.deepEqual(left, [b, c, d], 'only the commit job a newer commit job covers goes');
   void a;
 });
+
+// #6676: the Runners page reads the schedules with the queue; the runner records the commit a ref job resolved to
+test('the runner queue lists the schedules, a project\'s only when one is named', async () => {
+  const { sql, made } = await setup();
+  await sql`select cb.ensure_project('other')`;
+  const s = await made();
+  await sql`insert into cb.schedules (project, recipe, at_time, created_by) values ('other', 'x', '03:00', 'ahmed')`;
+  const [{ q }] = await sql`select cb.runner_queue('demo') as q`;
+  assert.deepEqual(q.schedules.map((x: any) => [x.id, x.project, x.at, x.created_by]), [[s.id, 'demo', '02:00', 'L1@mac']]);
+  const [{ all }] = await sql`select cb.runner_queue() as all`;
+  assert.equal(all.schedules.length, 2);
+});
+
+test('the runner records the commit a ref job resolved to, once, for its own running job only', async () => {
+  const { sql, pc, session, made, due } = await setup();
+  await made();
+  await due('2026-12-05T02:00Z');
+  const [{ j }] = await pc`select cb.job_claim('pc', true) as j`;
+  const full = 'abcdef1234567890abcdef1234567890abcdef12';
+  await assert.rejects(session`select cb.job_resolved(${j.id}::bigint, 'pc', ${full})`, refusal(/only the runner/));
+  assert.equal((await pc`select cb.job_resolved(${j.id}::bigint, 'other', ${full}) as ok`)[0].ok, false, 'not its job');
+  await assert.rejects(pc`select cb.job_resolved(${j.id}::bigint, 'pc', 'abc')`, refusal(/a full commit sha/));
+  assert.equal((await pc`select cb.job_resolved(${j.id}::bigint, 'pc', ${full}) as ok`)[0].ok, true);
+  assert.equal((await pc`select cb.job_resolved(${j.id}::bigint, 'pc', ${'1'.repeat(40)}) as ok`)[0].ok, false, 'once');
+  assert.equal((await sql`select sha from cb.jobs where id = ${j.id}`)[0].sha, full);
+  await pc`select cb.job_finish(${j.id}::bigint, 'pc', 'passed', 0, 'ok')`;
+  const [m] = await sql`select summary from cb.events where kind = 'message' and summary like ${`job #${j.id} %`}`;
+  assert.match(m.summary, new RegExp(`^job #${j.id} test at main \\(abcdef1\\): passed`));
+  // run again: the branch as it is then, so the commit is read again
+  const [{ n }] = await sql`select cb.job_retry(${j.id}::bigint, 'ahmed') as n`;
+  assert.deepEqual({ ...(await sql`select sha, ref from cb.jobs where id = ${n.id}`)[0] }, { sha: '0'.repeat(40), ref: 'main' });
+  await sql`update cb.jobs set state = 'cancelled' where id = ${n.id}`;
+  // a plain job is never touched
+  const [{ r }] = await session`select cb.job_add('demo', 'test', 'abcdef1', '{"files": []}'::jsonb, null, 'L1@mac') as r`;
+  await pc`select cb.job_claim('pc', true)`;
+  assert.equal((await pc`select cb.job_resolved(${r.id}::bigint, 'pc', ${full}) as ok`)[0].ok, false);
+});
