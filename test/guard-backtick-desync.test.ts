@@ -33,7 +33,8 @@ test('#6622: a quoted ANSI string with an escaped quote hides nothing after it',
 });
 
 test('#6622: reading both texts costs no allowed command: backticks that run nothing refused stay allowed', () => {
-  const ok = ['echo |echo "hi"| "|date|"', 'echo a\\ # "|date|"', 'cat <<EOF\n"|date|"\nEOF', 'x=|git rev-parse HEAD|; echo "$x"', 'python3 - <<\'EOF\'\ns = "|at|"\nEOF\necho done', '# note |at now|'].map(row);
+  // an unquoted cat <<EOF body whose line is a substitution is refused since #7192 (the lead's ruling A): the quoted form stays
+  const ok = ['echo |echo "hi"| "|date|"', 'echo a\\ # "|date|"', 'cat <<\'EOF\'\n"|date|"\nEOF', 'x=|git rev-parse HEAD|; echo "$x"', 'python3 - <<\'EOF\'\ns = "|at|"\nEOF\necho done', '# note |at now|'].map(row);
   for (const role of ROLES) for (const c of ok) assert.equal(ask(c, role, 'bash').allow, true, `${role}: ${c}: ${ask(c, role, 'bash').reason}`);
 });
 
