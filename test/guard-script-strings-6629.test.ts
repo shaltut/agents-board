@@ -14,6 +14,11 @@ const misjudged = (allowed: string[], refused: string[], roles: string[], shell?
 ]);
 const PUSH_F = 'git push -f origin feat';
 
+test('#7174: ordinary steps before a script file leave its literal argument as data', () => {
+  const allowed = ["cd sub && node a.mjs '{}'", "git status; node a.mjs '{}'", "pnpm -s build && node a.mjs '{}'"];
+  assert.deepEqual(misjudged(allowed, [], ['builder', 'lead'], 'bash'), []);
+});
+
 test('#7157: a quoted command passed to a script still gets the role check', () => {
   const result = ask("node file.mjs 'gh pr merge 5'", 'builder', 'bash');
   assert.equal(result.allow, false);
