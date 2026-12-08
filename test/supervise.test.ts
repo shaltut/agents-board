@@ -1075,6 +1075,10 @@ test('#6865: a done Codex backup returns at its empty placeholder; a draft and d
   let placeholder = false;
   const returning = deps(sup, run);
   await tick(returning);
+  screen = '› Draft release notes\n  >\ngpt-6.1-sol';
+  await tick(returning);
+  assert.equal(exits(backup.calls).length, 0, 'the quote marker continues a multiline draft');
+  assert.equal((await sql`select count(*)::int as n from cb.seat_returns`)[0].n, 0);
   screen = dismissedMenu;
   await tick(returning); // identical words typed into the input field
   assert.equal(exits(backup.calls).length, 0);
