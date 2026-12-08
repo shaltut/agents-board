@@ -43,8 +43,11 @@ test('#7311: line numbers and a plain word from names the same line sets first, 
   assert.deepEqual(shut, []);
 });
 
-test('#7311: a hand-started session (no role) keeps the dangerous-command rules only', () => {
-  assert.equal(ask(`${X}sed -n "/$x/p" f`, null as never), true);
+// (my first row said a hand-started session keeps the dangerous-command rules only: wrong for this rule: the sed script reader is no role rule. It judges every
+// session, as it always did for a program that is a whole variable (sed -n "$S" f), so the refusal and the allowed forms hold with no role too)
+test('#7311: the sed script reader binds a session with no role as it binds a seat', () => {
+  assert.equal(ask(`${X}sed -n "/$x/p" f`, null as never), false);
+  assert.equal(ask('n=5; sed -n "${n}p" f', null as never), true);
 });
 
 test('#7311: many names, many assignments and long programs are judged in linear time', () => {
