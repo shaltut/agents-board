@@ -35,7 +35,7 @@ test('a launch carries CB_CAPS from the library (none for a role with none) and 
   const by = Object.fromEntries(wantList('demo', squad).map((w) => [w.role, launchFor('demo', squad, w)]));
   assert.deepEqual(by.tester.env, { CB_ROLE: 'tester', CB_CAPS: 'qa', CB_AGENT: 'claude' });
   assert.equal(by.watcher.env.CB_CAPS, 'none');
-  assert.equal(by.lead.env.CB_CAPS, 'lead,merge,write');
+  assert.equal(by.lead.env.CB_CAPS, 'lead,merge,write,move,ask');
   assert.equal(by.tester.settings, '/w/board/kit/permissions/reviewer.json');
   assert.equal(by.maker.settings, '/w/board/kit/permissions/builder.json');
   assert.equal(by.lead.settings, '/w/board/kit/permissions/lead.json');

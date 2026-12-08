@@ -75,7 +75,7 @@ test('cb roles lists the library, an added role marked and a role with none read
   const { runCb } = await import('./cb-run.ts');
   const r = runCb(['roles'], { CB_ACTOR: 'B1@m' });
   assert.equal(r.code, 0, r.err);
-  assert.match(r.out, /^lead  lead,merge,write  scope single  model opus$/m);
+  assert.match(r.out, /^lead  lead,merge,write,move,ask  scope single  model opus$/m);
   assert.match(r.out, /^watcher \(added\)  none: reads and reports  scope project  letter W  model opus$/m);
   assert.match(r.out, /^coder \(added\)  build  scope repo  letter C  agent codex  model gpt-x$/m);
   const j = JSON.parse(runCb(['roles', '--json'], { CB_ACTOR: 'B1@m' }).out);

@@ -28,13 +28,13 @@ test('the built-ins are library rows with today\'s capabilities, scope, letter a
   const sql = await setup(false);
   const rows = await sql`select name, caps, scope, letter, model from cb.roles order by name`;
   assert.deepEqual(rows.map((r: any) => ({ ...r })), [
-    { name: 'architect', caps: ['design', 'steer', 'write'], scope: 'project', letter: 'A', model: 'opus' },
-    { name: 'builder', caps: ['build', 'write'], scope: 'repo', letter: 'B', model: 'sonnet' },
-    { name: 'investigator', caps: ['research'], scope: 'project', letter: 'I', model: 'opus' },
-    { name: 'lead', caps: ['lead', 'merge', 'write'], scope: 'single', letter: null, model: 'opus' },
-    { name: 'owner', caps: ['design', 'write'], scope: 'area', letter: 'O', model: 'opus' },
-    { name: 'qa', caps: ['qa'], scope: 'project', letter: 'Q', model: 'sonnet' },
-    { name: 'reviewer', caps: ['review'], scope: 'repo', letter: 'R', model: 'opus' },
+    { name: 'architect', caps: ['design', 'steer', 'write', 'move', 'ask'], scope: 'project', letter: 'A', model: 'opus' },
+    { name: 'builder', caps: ['build', 'write', 'move', 'ask'], scope: 'repo', letter: 'B', model: 'sonnet' },
+    { name: 'investigator', caps: ['research', 'move', 'ask'], scope: 'project', letter: 'I', model: 'opus' },
+    { name: 'lead', caps: ['lead', 'merge', 'write', 'move', 'ask'], scope: 'single', letter: null, model: 'opus' },
+    { name: 'owner', caps: ['design', 'write', 'move', 'ask'], scope: 'area', letter: 'O', model: 'opus' },
+    { name: 'qa', caps: ['qa', 'move', 'ask'], scope: 'project', letter: 'Q', model: 'sonnet' },
+    { name: 'reviewer', caps: ['review', 'move', 'ask'], scope: 'repo', letter: 'R', model: 'opus' },
   ]);
   assert.equal((await sql`select cb._role_model('builder') as r`)[0].r, 'sonnet');
   assert.equal((await sql`select cb._role_model('lead') as r`)[0].r, 'opus');
@@ -61,7 +61,7 @@ test('iam takes a library role and refuses one that is not in the library', asyn
 
 test('a role Ahmed defines works by its capabilities: a qa-capable role takes and passes qa', async () => {
   const sql = await setup();
-  await sql`insert into cb.roles (name, caps, scope, letter) values ('tester', '{qa}', 'project', 'T')`;
+  await sql`insert into cb.roles (name, caps, scope, letter) values ('tester', '{qa,move}', 'project', 'T')`;
   await seat(sql, 'p1', 'T1@mac', 'tester');
   const qa = await addCard(sql); await toStage(sql, qa, 'qa');
   const build = await addCard(sql); await toStage(sql, build, 'build');

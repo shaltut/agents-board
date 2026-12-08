@@ -15,10 +15,10 @@ export const READ_ONLY_ROLES = Object.freeze(['reviewer', 'qa', 'investigator'])
 // pane's env as CB_CAPS (a comma list, or none). The guard reads only write (edit, commit, push a feature branch), merge
 // (merge a pull request) and lead (prompt panes, ssh to the deploy target); the others gate the board. A built-in role
 // launched without CB_CAPS (a seat started before this release) keeps this table, today's rules
-export const CAPS = Object.freeze(['lead', 'steer', 'merge', 'design', 'build', 'review', 'qa', 'research', 'write']);
+export const CAPS = Object.freeze(['lead', 'steer', 'merge', 'design', 'build', 'review', 'qa', 'research', 'write', 'move', 'ask']);
 export const BUILTIN_CAPS = Object.freeze({
-  lead: ['lead', 'merge', 'write'], architect: ['design', 'steer', 'write'], owner: ['design', 'write'], builder: ['build', 'write'],
-  reviewer: ['review'], qa: ['qa'], investigator: ['research'],
+  lead: ['lead', 'merge', 'write', 'move', 'ask'], architect: ['design', 'steer', 'write', 'move', 'ask'], owner: ['design', 'write', 'move', 'ask'], builder: ['build', 'write', 'move', 'ask'],
+  reviewer: ['review', 'move', 'ask'], qa: ['qa', 'move', 'ask'], investigator: ['research', 'move', 'ask'],
 });
 // a library role's name, as the board takes it (cb.roles): anchored and bounded
 const ROLE_NAME = /^[a-z][a-z0-9-]{0,23}$/;

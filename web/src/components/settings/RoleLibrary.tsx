@@ -25,6 +25,7 @@ export const CAPS: [string, string][] = [
   ['merge', 'merges pull requests'], ['design', 'writes and passes designs'], ['build', 'builds cards and opens pull requests'],
   ['review', 'reviews pull requests (GO, NO-GO)'], ['qa', 'checks a merged change (PASS, FAIL)'], ['research', 'takes research cards'],
   ['write', 'edits files, commits and pushes a feature branch'],
+  ['move', 'changes card status or stage'], ['ask', 'posts questions to the owner'],
 ]
 const SCOPES: [Scope, string][] = [['single', 'one seat'], ['project', 'a count per project'], ['repo', 'a count per repo'], ['area', 'one per area']]
 

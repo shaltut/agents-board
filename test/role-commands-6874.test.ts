@@ -39,7 +39,11 @@ test('#6874: a restricted ask delivers one lead message and no owner question', 
   for (const word of ['Which one?', 'Details', 'first', 'second']) assert.ok(event.summary.includes(word));
   await assert.rejects(() => sql`select cb.ask('demo', 'Direct?', actor => 'W@mac')`, /lacks ask/i);
   await assert.rejects(() => sql`select cb.ask_post('demo', 'Unknown?', actor => 'missing')`, /cb sessions/i);
+  await sql`select cb.ensure_project('other')`;
+  await assert.rejects(() => sql`select cb.ask_post('other', 'Cross-project?', actor => 'W@mac')`, /cb sessions/i);
+  await assert.rejects(() => sql`select cb.ask_post('demo', 'Block?', blocking => true, actor => 'W@mac')`, /lead message/i);
   await sql`select cb.iam('mac', 'otherlead', 'L2@mac', 'demo', 'lead')`;
   await assert.rejects(() => sql`select cb.ask_post('demo', 'Ambiguous?', actor => 'W@mac')`, /cb sessions/i);
   assert.equal((await sql`select count(*)::int as n from cb.questions`)[0].n, 0);
+  assert.equal((await sql`select count(*)::int as n from cb.events where kind = 'message'`)[0].n, 1);
 });

@@ -1286,9 +1286,12 @@ ${body}`, json: pg };
       const opts = o.option ? options() : null;
       // one call, one transaction (cb.ask_post): never a question without its pictures, and a resend of one still open
       // returns it (#3331)
-      const { id, again } = await call('ask_post', { project: args[0], body, options: opts,
+      const receipt = await call('ask_post', { project: args[0], body, options: opts,
         multi: !!o.multi, blocking: !!o.blocking, task_id: o.task ?? null, context: context ?? null, reply_to, actor, to_user: o.to ?? null,
         parent: o.after ?? null, if_answer: o.if ?? null, images: pictures(pics) });
+      if (receipt.message_id != null)
+        return { out: `Question sent to ${receipt.to}. Expect a reply via cb tell.`, json: receipt };
+      const { id, again } = receipt;
       // #3331: the question is stored. Nothing after this may turn that into an error (a retry would ask it twice): the
       // reads below only shape the message, so a board that drops now costs their detail, never the exit code.
       const [f] = o.after ? await call('ask_parent', { id: Number(id) })
