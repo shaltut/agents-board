@@ -10521,7 +10521,7 @@ begin
   -- a card whose link, or a part's link, is this PR (cb search misses one whose title does not say it); a cancelled card is no card of it
   select array_agg(x.id order by x.id) into ids from (
     select t.id from cb.tasks t
-     where t.status <> 'cancelled'
+     where t.status <> 'cancelled' and (project is null or t.project = project) -- the reviewer's own project: a verdict refuses another's card
        and (position(pr::text in coalesce(t.links ->> 'pr', '')) > 0 or exists (select 1 from cb.task_parts p where p.task_id = t.id and position(pr::text in coalesce(p.pr, '')) > 0))
        and (cb._is_pr_link(t.links ->> 'pr', repo, pr, t.project, t.project)
             or exists (select 1 from cb.task_parts p where p.task_id = t.id and cb._is_pr_link(p.pr, repo, pr, t.project, t.project)))

@@ -594,6 +594,13 @@ test('#660: a GO with no card, or with a card of another PR, names the PR\'s own
   await sql`update cb.tasks set status = 'cancelled' where id = ${multi}`;
   const none = /cb search "PR 14"; none yet: cb add demo "Review PR 14" -s next -l review --link pr=https:\/\/github\.com\/acme\/app\/pull\/14, then -t its id/;
   await assert.rejects(add(sql, 'GO', 'R1@m', { pr: 14 }), none);
+  // R4's NO-GO at b190a8c7: a card of another project is no card for this seat (the verdict would refuse it): it is not named, and it does not use up
+  // the limit before the seat's own project is read
+  await sql`select cb.ensure_project('other')`;
+  for (const n of [16, 16, 16, 16]) await sql`select cb.task_add(project => 'other', title => 'their review', status => 'review', links => ${sql.json({ pr: URL + n })}, actor => 'R1@m')`;
+  await assert.rejects(add(sql, 'GO', 'R1@m', { pr: 16 }), /Find it: cb search "PR 16"; none yet: cb add demo "Review PR 16"/);
+  const [{ id: mine }] = await sql`select cb.task_add(project => 'demo', title => 'our review', status => 'review', links => ${sql.json({ pr: URL + '16' })}, actor => 'R1@m') as id`;
+  await assert.rejects(add(sql, 'GO', 'R1@m', { pr: 16 }), new RegExp(`Card #${mine} already links PR 16: name it with -t ${mine}$`));
   // no card at all for PR 15: the cb add
   await assert.rejects(add(sql, 'GO', 'R1@m', { pr: 15 }), /cb add demo "Review PR 15" -s next -l review --link pr=https:\/\/github\.com\/acme\/app\/pull\/15, then -t its id/);
 });
