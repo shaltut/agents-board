@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -116,6 +116,29 @@ test('#5300: a longer installed hook reserves ten seconds and refuses a judge pa
   assert.equal(r.status, 0, r.stderr);
   assert.ok(s.blocked(answer(r)), r.stdout);
   assert.match(r.stdout, /did not answer within 20000 ms/);
+});
+
+test('#5300: a probe past its outer deadline fails staging and leaves the target absent', (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cb-probe-timeout-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const source = join(tmp, 'source');
+  const target = join(tmp, 'installed');
+  mkdirSync(source);
+  copyFileSync(join(GUARD, 'core.mjs'), join(source, 'core.mjs'));
+  const marker = JSON.stringify(join(tmp, 'first-probe'));
+  const slowFirstProbe = `import * as fixtureFs from 'node:fs';
+if (!fixtureFs.existsSync(${marker})) {
+  fixtureFs.writeFileSync(${marker}, '');
+  await new Promise(resolve => setTimeout(resolve, 40_000));
+}
+`;
+  const shim = 'shim-claude.mjs';
+  writeFileSync(join(source, shim), slowFirstProbe + readFileSync(join(GUARD, shim), 'utf8'));
+  const result = installGuard(source, target);
+  assert.equal(result.ok, false);
+  assert.equal(result.probes, 5);
+  assert.match(result.failures[0], /ls with tool_name omitted passes:.*ETIMEDOUT/);
+  assert.equal(existsSync(target), false);
 });
 
 test('a core.mjs with no runGuarded (an older copy) is judged in this process, as before', (t) => {
