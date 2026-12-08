@@ -1,5 +1,13 @@
 // The huddle thread as a chat (#6851). No imports: test/chat.test.ts runs it in node.
 
+/** Match the same word start as cb._huddle_post; an email address never opens the picker. */
+export function mentionAt(text: string, caret: number) {
+  const left = /(?<![\p{L}\p{N}_@.+-])@([\p{L}\p{N}_@.:-]*)$/u.exec(text.slice(0, caret))
+  if (!left) return null
+  const rest = /^[\p{L}\p{N}_@-]*(?:[.:][\p{L}\p{N}_@-]+)*/u.exec(text.slice(caret))![0]
+  return { start: left.index, end: caret + rest.length, query: left[1] }
+}
+
 /** Pages arrive newest first, each oldest to newest inside: the thread is them reversed and joined. */
 export const joinPages = <L>(pages: readonly { lines: L[] }[]): L[] => pages.toReversed().flatMap((p) => p.lines)
 

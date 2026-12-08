@@ -19,6 +19,25 @@ async function seats(sql: any) {
 }
 const refuses = async (p: Promise<unknown>, re: RegExp) => assert.rejects(p, (e: any) => re.test(String(e?.message)));
 
+test('#6896: one shared line marks each addressed member once, including on reconnect', async () => {
+  const sql = await db(), id = await seats(sql);
+  await sql`select cb.huddle_add(${id}, ${sql.json(['BL@m'])}, 'IL@m')`;
+  const text = '@IW@m, @IW@m. Ask help@example.org.';
+  const [{ ev }] = await sql`select cb.huddle_say(${id}, ${text}, 'ahmed') as ev`;
+  const inbox = async (machine: string, pane: string) => {
+    const [{ i }] = await sql`select cb.inbox(${machine}, ${pane}, 0) as i`;
+    return i.huddles.filter((h: any) => h.summary === text).map((h: any) => h.mentioned);
+  };
+  assert.deepEqual(await inbox('m', 'w1:p2'), [true]);
+  assert.deepEqual(await inbox('m', 'w2:p1'), [false]);
+  await sql`update cb.events set at = now() - interval '25 hours' where id = ${ev}`;
+  assert.deepEqual(await inbox('m', 'w1:p2'), [true]);
+  await refuses(sql`select cb.huddle_say(${id}, '@BW@m please review', 'IW@m')`, /Add this seat to the huddle first/);
+  await sql`select cb.huddle_say(${id}, '@IL@m and @BL@m please review', 'IW@m')`;
+  const lines = await sql`select mentions from cb.huddle_lines(${id}::bigint) where actor = 'IW@m'`;
+  assert.deepEqual(lines.map((l: any) => l.mentions.sort()), [['BL@m', 'IL@m']]);
+});
+
 test('#6367: the huddle project lead adds a lead of another project as a guest', async () => {
   const sql = await db();
   const id = await seats(sql);
@@ -93,6 +112,9 @@ test('#6367: the guest cannot cb tell a seat of the huddle project, in the huddl
   const s = runCb(['huddle', 'say', id, 'hello from the board lead'], env);
   assert.equal(s.code, 0, s.err);
   assert.match(runCb(['huddle', 'show', id]).out, /BL@m \(guest from bd\): hello from the board lead/);
+  const ping = runCb(['huddle', 'say', id, '@IW@m please review'], env);
+  assert.equal(ping.code, 0, ping.err);
+  assert.match(runCb(['huddle', 'show', id], { CB_MACHINE: 'm', HERDR_PANE_ID: 'w1:p2', CB_ACTOR: '' }).out, /Mentioned you\): @IW@m please review/);
 });
 
 // round 2 (PR 426 review): the guest is the latest session's project, not any older row of another project

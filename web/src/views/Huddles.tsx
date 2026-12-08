@@ -4,7 +4,8 @@ import { toast } from 'sonner'
 import { ArrowDown, ArrowLeft, CornerDownLeft, ListPlus, Plus, RotateCw } from 'lucide-react'
 import { get, qs, rpc, useLiveProjects } from '@/lib/api'
 import { ago, clock, day, lineAuthor, splitActor } from '@/lib/format'
-import { after, joinPages, newDay, unread, type Seen } from '@/lib/chat'
+import { after, joinPages, mentionAt, newDay, unread, type Seen } from '@/lib/chat'
+import { useWho } from '@/components/Account'
 import { defaultRecipient } from '@/lib/asks'
 import { go, type Route } from '@/lib/route'
 import { cn } from '@/lib/utils'
@@ -23,7 +24,7 @@ interface HuddleRow {
   summary: string | null; opened_at: string; closed_at: string | null; members: string[]; messages: number
   last: { actor: string; summary: string; at: string } | null
 }
-interface Line { id: number; at: string; actor: string; summary: string; action: 'open' | 'add' | 'say' | 'close' }
+interface Line { id: number; at: string; actor: string; summary: string; action: 'open' | 'add' | 'say' | 'close'; mentions?: string[] }
 /** One page of a thread (#6851): the huddle and up to 20 of its lines, oldest to newest; `more` = older lines remain. */
 type Page = Omit<HuddleRow, 'messages' | 'last'> & { lines: Line[]; more: boolean }
 
@@ -230,6 +231,8 @@ function NewHuddle({ open, onOpenChange, project }: { open: boolean; onOpenChang
  * anchored to the bottom and holds the view still when older lines are added above.
  */
 function ThreadView({ id, count, seen, onRead }: { id: number; count?: number; seen?: Seen; onRead: (s: Seen) => void }) {
+  const { data: who } = useWho()
+  const viewer = who?.role === 'local' ? 'ahmed' : who?.role === 'admin' ? who.user.name : null
   const feed = useInfiniteQuery({
     queryKey: ['huddle', id], initialPageParam: 0,
     queryFn: ({ pageParam }) => get<Page>(`/api/huddles/${id}${qs({ before: pageParam ? String(pageParam) : undefined })}`),
@@ -267,9 +270,15 @@ function ThreadView({ id, count, seen, onRead }: { id: number; count?: number; s
       await qc.invalidateQueries({ queryKey: ['huddle', id] })
       setPending((p) => p.filter((x) => x.key !== key))
     } catch (err: any) {
+      if (err.message.includes('Add this seat to the huddle first')) {
+        setPending((p) => p.filter((x) => x.key !== key))
+        toast.error(err.message)
+        return false
+      }
       setPending((p) => p.map((x) => (x.key === key ? { ...x, failed: true } : x)))
       toast.error(err.message)
     }
+    return true
   }
   useEffect(() => { // the top of the thread in view: load the page before it
     const el = top.current
@@ -378,7 +387,8 @@ function ThreadView({ id, count, seen, onRead }: { id: number; count?: number; s
                   </div>
                 )}
                 {/* Markdown, as question bodies are; a single newline still breaks the line, as typed */}
-                <Md className={cn('mt-0.5 max-w-[70ch] text-[14.5px] leading-relaxed text-pretty [&_li]:whitespace-pre-wrap [&_p]:whitespace-pre-wrap', me && 'text-lamp-ink')}>{l.summary}</Md>
+                {viewer && l.mentions?.includes(viewer) && <span className="text-xs font-medium text-lamp-ink">Mentioned you</span>}
+                <Md mentions={l.mentions} className={cn('mt-0.5 max-w-[70ch] text-[14.5px] leading-relaxed text-pretty [&_li]:whitespace-pre-wrap [&_p]:whitespace-pre-wrap', me && 'text-lamp-ink')}>{l.summary}</Md>
                 {/* Hover-revealed with a fine pointer; always there, under the line, on touch. */}
                 <Button size="xs" variant="ghost" onClick={() => setDraft(l)} aria-label={`Create task from ${name(l.actor)}'s line at ${clock(l.at)}`}
                   className={cn('absolute top-1 right-1 text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
@@ -411,7 +421,7 @@ function ThreadView({ id, count, seen, onRead }: { id: number; count?: number; s
         </button>
       )}
       </div>
-      {live ? <Composer id={id} onSay={say} /> : h.summary && (
+      {live ? <Composer id={id} members={h.members} onSay={say} /> : h.summary && (
         <footer className="shrink-0 border-t bg-raised/50 p-5">
           <p className="text-xs font-medium text-muted-foreground">Outcome</p>
           <p className="mt-1 font-medium text-pretty">{h.summary}</p>
@@ -430,28 +440,61 @@ function ThreadView({ id, count, seen, onRead }: { id: number; count?: number; s
 const drafts = new Map<number, string>()
 
 /** Ahmed's line into the huddle. Enter sends, Shift+Enter is a new line, Esc leaves the box. It grows with the text. */
-function Composer({ id, onSay }: { id: number; onSay: (text: string) => void }) {
+function Composer({ id, members, onSay }: { id: number; members: string[]; onSay: (text: string) => Promise<boolean> }) {
   const [text, setText] = useState(() => drafts.get(id) ?? '')
+  const input = useRef<HTMLTextAreaElement>(null)
+  const [caret, setCaret] = useState<number | null>(null)
+  const [index, setIndex] = useState(0)
+  const [sending, setSending] = useState(false)
+  const token = caret === null ? null : mentionAt(text, caret)
+  const options = token ? members.filter((m) => m.toLowerCase().startsWith(token.query.toLowerCase())) : []
+  const active = Math.min(index, options.length - 1)
   const edit = (t: string) => { setText(t); drafts.set(id, t) }
-  function send() {
+  function pick(member: string) {
+    if (!token) return
+    const insert = '@' + member + ' '
+    edit(text.slice(0, token.start) + insert + text.slice(token.end).replace(/^ /, ''))
+    setCaret(null)
+    requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(token.start + insert.length, token.start + insert.length) })
+  }
+  async function send() {
     const message = text.trim()
-    if (!message) return
-    edit('')
-    onSay(message)
+    if (!message || sending) return
+    setSending(true)
+    try {
+      if (await onSay(message) && drafts.get(id) === text) edit('')
+    } finally { setSending(false) }
   }
   return (
     <form onSubmit={(e) => { e.preventDefault(); send() }} className="grid shrink-0 grid-cols-[1.75rem_minmax(0,1fr)] gap-x-3 border-t bg-background/40 p-3 sm:px-5 sm:py-4">
       <Tile actor="ahmed" className="mt-1" />
       <div className="min-w-0">
-        <Textarea value={text} onChange={(e) => edit(e.target.value)} rows={2} aria-label="Message to the huddle"
+        <Textarea ref={input} value={text} onChange={(e) => { edit(e.target.value); setCaret(e.target.selectionStart); setIndex(0) }}
+          onSelect={(e) => setCaret(e.currentTarget.selectionStart === e.currentTarget.selectionEnd ? e.currentTarget.selectionStart : null)}
+          onBlur={() => setCaret(null)} rows={2} aria-label="Message to the huddle"
+          aria-autocomplete="list" aria-controls={options.length ? 'huddle-mentions' : undefined}
+          aria-activedescendant={options.length ? `huddle-mention-${active}` : undefined}
           placeholder="Say something to the room…" className="max-h-[calc(8lh+1rem)] resize-none bg-card"
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return
+            if (options.length) {
+              if (e.key === 'Escape') { e.preventDefault(); setCaret(null); return }
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault(); setIndex((active + (e.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length); return
+              }
+              if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); pick(options[active]); return }
+            }
             if (e.key === 'Escape') e.currentTarget.blur()
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() }
           }} />
+        {options.length > 0 && <ul id="huddle-mentions" role="listbox" aria-label="Huddle members" className="max-h-40 overflow-auto rounded-md border bg-card">
+          {options.map((m, i) => <li key={m} id={`huddle-mention-${i}`} role="option" aria-selected={i === active}
+            className={cn('cursor-pointer px-3 py-1', i === active && 'bg-raised font-medium')}
+            onMouseDown={(e) => e.preventDefault()} onClick={() => pick(m)}>{m}</li>)}
+        </ul>}
         <div className="mt-2 flex items-center gap-3">
           <span className="hidden text-xs text-muted-foreground sm:inline"><Kbd>Enter</Kbd> sends, <Kbd>Shift Enter</Kbd> adds a line</span>
-          <Button type="submit" size="sm" className="ml-auto" disabled={!text.trim()}>Send <CornerDownLeft /></Button>
+          <Button type="submit" size="sm" className="ml-auto" disabled={sending || !text.trim()}>Send <CornerDownLeft /></Button>
         </div>
       </div>
     </form>

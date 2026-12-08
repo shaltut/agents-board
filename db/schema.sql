@@ -2350,12 +2350,13 @@ begin
                          and cb._live(proj)), '[]'),  -- #4559: no triage offers in a project that gets no work
     -- huddle lines for huddles I'm in; a member added later hears only from its own 'add' on
     'huddles', coalesce((select jsonb_agg(jsonb_build_object('id', e.id, 'huddle', h.id, 'topic', h.topic, 'action', e.data ->> 'action',
-                                                             'actor', e.actor, 'summary', e.summary, 'guest_project', e.data ->> 'guest_project') order by e.id)
+                                                             'actor', e.actor, 'summary', e.summary, 'guest_project', e.data ->> 'guest_project',
+                                                             'mentioned', coalesce((e.data -> 'mentions') ? me, false)) order by e.id)
                            from cb.events e
                            join cb.huddles h on h.id = (e.data ->> 'huddle')::bigint
                            join cb.huddle_members hm on hm.huddle_id = h.id and hm.actor = me
                           where e.kind = 'huddle' and e.actor <> me and e.id > seen and e.id >= hm.from_event
-                            and e.at > now() - interval '24 hours'), '[]'),
+                            and (e.at > now() - interval '24 hours' or (e.data -> 'mentions') ? me)), '[]'),
     'answers', coalesce((select jsonb_agg(jsonb_build_object('id', q.id, 'task_id', q.task_id, 'project', q.project,
                                                              'body', q.body, 'answer', q.answer, 'answered_by', q.answered_by,
                                                              'parent_id', q.parent_id, 'parent_body', pq.body, 'parent_answer', pq.answer,
@@ -2907,7 +2908,7 @@ $$;
 
 -- admin = Ahmed or the huddle project's lead (cb._is_lead: the lead role, whatever the name; #3746).
 create function cb._huddle_post(h cb.huddles, action text, message text, a text) returns bigint language plpgsql as $$
-declare new_id bigint; gp text := cb._huddle_guest(h, a);
+declare new_id bigint; gp text := cb._huddle_guest(h, a); mentions text[]; outsider text;
 begin
   if h.status = 'closed' then raise exception 'huddle #% is closed', h.id; end if;
   -- #6367: a guest only talks; adding people and closing are the huddle project's lead's and Ahmed's
@@ -2918,9 +2919,17 @@ begin
           or exists (select 1 from cb.huddle_members m where m.huddle_id = h.id and m.actor = a)) then
     raise exception '% is not in huddle #% (members can talk; cb huddle show %)', a, h.id, h.id;
   end if;
+  if action = 'say' and strpos(message, '@') > 0 then
+    select array_agg(distinct hit[1]) into mentions from regexp_matches(message,
+      '(?<![[:alnum:]_@.+-])@([[:alnum:]_][[:alnum:]_@-]*(?:[.:][[:alnum:]_@-]+)*)', 'g') as hit;
+    select n into outsider from unnest(mentions) n where not exists
+      (select 1 from cb.huddle_members m where m.huddle_id = h.id and m.actor = n) limit 1;
+    if found then raise exception '@%: Add this seat to the huddle first.', outsider; end if;
+  end if;
   insert into cb.events (actor, project, task_id, kind, summary, data)
   values (a, h.project, h.task_id, 'huddle', message,
-          jsonb_build_object('huddle', h.id, 'action', action) || case when gp is null then '{}'::jsonb else jsonb_build_object('guest_project', gp) end)
+          jsonb_build_object('huddle', h.id, 'action', action) || case when gp is null then '{}'::jsonb else jsonb_build_object('guest_project', gp) end
+          || case when mentions is null then '{}'::jsonb else jsonb_build_object('mentions', mentions) end)
   returning id into new_id;
   return new_id;
 end $$;
@@ -10581,8 +10590,8 @@ create function cb.huddle_row(id bigint) returns setof cb.huddles language sql s
   select h.* from cb.huddles h where h.id = huddle_row.id
 $$;
 
-create function cb.huddle_lines(id bigint) returns table(at timestamptz, actor text, summary text, guest_project text) language sql stable as $$
-  select e.at, e.actor, e.summary, e.data ->> 'guest_project' from cb.events e
+create function cb.huddle_lines(id bigint) returns table(at timestamptz, actor text, summary text, guest_project text, mentions jsonb) language sql stable as $$
+  select e.at, e.actor, e.summary, e.data ->> 'guest_project', coalesce(e.data -> 'mentions', '[]') from cb.events e
    where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = huddle_lines.id order by e.id
 $$;
 

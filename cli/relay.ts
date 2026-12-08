@@ -591,7 +591,7 @@ function format(raw: any): string {
   const ahmedIds = [...new Set(fromAhmed.map((h) => h.huddle))];
   const otherIds = [...new Set(huddles.filter((h) => h.action !== 'close' && !ahmedIds.includes(h.huddle)).map((h) => h.huddle))];
   for (const h of huddles) {
-    const topic = `Huddle #${h.huddle} ${quote(h.topic, 60)}`;
+    const topic = `Huddle #${h.huddle} ${quote(h.topic, 60)}${h.mentioned ? ' (Mentioned you)' : ''}`;
     if (h.actor === 'ahmed' && h.action === 'open')
       lines.push(`Ahmed opened a discussion with you about ${quote(h.topic, 120)} and is waiting for your reply in huddle #${h.huddle}.`);
     else if (h.actor === 'ahmed' && h.action === 'say') lines.push(`${topic} — Ahmed: ${h.summary}`);

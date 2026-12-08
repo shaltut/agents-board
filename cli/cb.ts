@@ -713,7 +713,7 @@ async function run(): Promise<unknown> {
         const lines: any[] = await call('huddle_lines', { id: Number(id) });
         const members: any[] = await call('huddle_member_names', { id: Number(id) });
         const head = `huddle #${h.id} [${h.status}] ${h.topic}${h.task_id ? ` (task #${h.task_id})` : ''} · ${h.project} · ${members.map((m: any) => m.actor).join(', ')}`;
-        return { out: [head, ...lines.map((l: any) => `  ${new Date(l.at).toISOString().slice(11, 16)} ${l.actor}${l.guest_project ? ` (guest from ${l.guest_project})` : ''}: ${l.summary}`)].join('\n'), json: { huddle: h, lines } };
+        return { out: [head, ...lines.map((l: any) => `  ${new Date(l.at).toISOString().slice(11, 16)} ${l.actor}${l.guest_project ? ` (guest from ${l.guest_project})` : ''}${l.mentions?.includes(actor) ? ' (Mentioned you)' : ''}: ${l.summary}`)].join('\n'), json: { huddle: h, lines } };
       }
       throw new Error(`unknown huddle command "${sub}": use open, say, add, close or show, e.g. cb huddle say ${id} "..." (cb help huddle)`);
     }

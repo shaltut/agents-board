@@ -1,4 +1,4 @@
-import ReactMarkdown, { type Components } from 'react-markdown'
+import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { cn } from '@/lib/utils'
 
@@ -13,8 +13,29 @@ const components: Components = {
 // inline: one line of text (an option's description): its paragraph is a span
 const inlineComponents: Components = { ...components, p: ({ node, ...p }) => <span {...p} /> }
 
-export function Md({ children, className, inline }: { children: string; className?: string; inline?: boolean }) {
-  const md = <ReactMarkdown remarkPlugins={[remarkGfm]} components={inline ? inlineComponents : components}>{children}</ReactMarkdown>
+type ElementChild = NonNullable<ExtraProps['node']>['children'][number]
+function markMentions(names: string[]) {
+  const mentioned = new Set(names)
+  function visit(parent: { children: (ElementChild | { type: 'doctype' })[] }) {
+    parent.children = parent.children.flatMap((child): typeof parent.children => {
+      if (child.type === 'element') visit(child)
+      if (child.type !== 'text') return [child]
+      const parts: ElementChild[] = []
+      let end = 0
+      for (const match of child.value.matchAll(/(?<![\p{L}\p{N}_@.+-])@([\p{L}\p{N}_][\p{L}\p{N}_@-]*(?:[.:][\p{L}\p{N}_@-]+)*)/gu)) {
+        if (!mentioned.has(match[1])) continue
+        parts.push({ type: 'text', value: child.value.slice(end, match.index) },
+          { type: 'element', tagName: 'mark', properties: {}, children: [{ type: 'text', value: match[0] }] })
+        end = match.index + match[0].length
+      }
+      return end ? [...parts, { type: 'text', value: child.value.slice(end) }] : [child]
+    })
+  }
+  return () => visit
+}
+
+export function Md({ children, className, inline, mentions }: { children: string; className?: string; inline?: boolean; mentions?: string[] }) {
+  const md = <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={mentions?.length ? [markMentions(mentions)] : undefined} components={inline ? inlineComponents : components}>{children}</ReactMarkdown>
   return inline ? <span className={cn('prose-cb prose-inline', className)}>{md}</span> : <div className={cn('prose-cb', className)}>{md}</div>
 }
 
