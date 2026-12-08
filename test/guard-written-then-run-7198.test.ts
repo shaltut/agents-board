@@ -241,6 +241,20 @@ test('#7198: the same writers with nothing running the file stay allowed', () =>
   assert.deepEqual(open, []);
 });
 
+test('#7198: a [ test or a { group in front of a write under a computed name is no run (#6375 20b), but a group that runs a filled-in word is', () => {
+  const doc = `cat > $S/go.md <<'EOF'\nplain words\nEOF\ncat $S/go.md | head -1`;
+  const open: string[] = [];
+  for (const role of ROLES) for (const head of [`[ "x" = abc ] && echo ok; `, `[[ x == y ]] || { echo moved; exit 1; }; `, `{ echo a; }; `, `! [ -f x ]; `, `( echo a ); `]) {
+    const c = `S=/tmp/s; ${head}${doc}`; const v = run(c, role);
+    if (!v.allow) open.push(`${role}: ${JSON.stringify(head)} -> ${v.reason?.slice(0, 60)}`);
+  }
+  assert.deepEqual(open, []);
+  // a group or negation opens the command: the filled-in word after it still runs what was written
+  for (const role of ROLES) for (const c of [`cat > $S/f.sh <<'EOF'\n${MERGE}\nEOF\n{ $R $S/f.sh; }`, `cat > $S/f.sh <<'EOF'\n${MERGE}\nEOF\n! $R $S/f.sh`, `cat > f.sh <<'EOF'\n${MERGE}\nEOF\n( $R f.sh )`]) {
+    assert.equal(run(c, role).allow, false, `${role}: ${c}`);
+  }
+});
+
 test('#7198: the verdict names what the written file holds', () => {
   const v = run(`cat > /tmp/r.md <<'EOF'\n${MERGE}\nEOF\nsh /tmp/r.md`, 'builder');
   assert.equal(v.allow, false);

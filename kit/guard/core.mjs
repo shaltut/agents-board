@@ -12139,7 +12139,7 @@ function runnerOperands(words) {
   const out = [];
   let k0 = 0;
   for (; k0 < words.length; k0++) { // leading assignments and redirects (>$f cmd) come before the command word
-    if (IS_ASSIGN.test(words[k0])) continue;
+    if (IS_ASSIGN.test(words[k0]) || /^[{(!]$/.test(words[k0])) continue; // a group or negation opens the command: { $x f; } runs $x
     if (/^[\d&]*(?:>>?|>\||<>?)$/.test(words[k0])) { k0++; continue; }
     if (/^[\d&]*(?:>>?|>\||<>?)./.test(words[k0])) continue;
     break;
@@ -12172,7 +12172,7 @@ function runnerOperands(words) {
     ops.lang = langOf(name);
     out.push(ops);
   }
-  if (k0 < words.length && COMPUTED.test(words[k0])) out.push([words[k0]]);
+  if (k0 < words.length && COMPUTED.test(words[k0]) && !/^(?:\[\[?|\}|\))$/.test(words[k0])) out.push([words[k0]]); // [ and [[ are the test, not a program filled in
   // a file fed to the stdin of a program that is no plain filter (ssh host < f, docker exec -i c < f, su < f) may be run as commands there
   const prog = stageWrites(words).cmd;
   if (!isRunName(prog) && !STDIN_PLAIN.has(prog)) {
