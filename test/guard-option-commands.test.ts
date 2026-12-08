@@ -121,6 +121,18 @@ test('ln, cp, mv, install, rsync, Copy-Item, New-Item and mklink: git, gh or az 
     'ln -s /usr/bin u && cp -a u/gh hub',
     'ln -s /usr/bin u; cp -r u/gh hub',
     'mklink /D u C:\\tools && cp -r u/gh hub',
+    // #7091: the guard reads no file system, so a last part git, gh or az with no trailing slash is the program, whatever the folder in front of it
+    // (a link made by an earlier command: ln -s /usr/bin u, then cp -a u/gh hub)
+    'cp -a u/gh hub',
+    'cp -r u/az hub',
+    'cp -R link/git /tmp/vcs',
+    'cp --recursive u/gh hub',
+    'rsync -a u/git hub',
+    'ditto u/gh hub',
+    'Copy-Item -Recurse u/gh hub',
+    'cp -r infra/az backup',
+    'cp -a deploy/gh deploy/gh-old',
+    'P=$(pwd); cp -r $P/az /tmp/x',
   ]) {
     for (const role of ['builder', 'reviewer', 'lead']) {
       const v = sh(c, role);
@@ -155,13 +167,11 @@ test('ordinary man, apt-get, ln, cp, mv and the like stay allowed', () => {
     'apt-get install git gh',
     'apt update && apt upgrade -y',
     'ln -s a b',
-    // PR 586 review (R1): a folder named az, git or gh, copied or moved as a folder (-r, -R, -a, --recursive, a trailing slash)
-    'cp -r infra/az backup',
-    'cp -a deploy/gh deploy/gh-old',
-    'cp -R src/git /tmp/vcs',
-    'cp --recursive infra/az backup',
+    // PR 586 review (R1): a folder named az, git or gh, copied as a folder: written with a trailing slash it stays one (#7091)
+    'cp -r infra/az/ backup',
+    'cp -a deploy/gh/ deploy/gh-old',
+    'Copy-Item -Recurse src/git/ /tmp/vcs',
     'rsync -a src/git/ dst/',
-    'P=$(pwd); cp -r $P/az /tmp/x',
     'ln -s /usr/bin/g? /usr/local/bin/',
     'cp /usr/bin/gh{,} /tmp/',
     'cp x y',
