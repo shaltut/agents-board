@@ -458,8 +458,8 @@ const joinLen = (text, k) => (!bashOnly || text[k] !== '\\' ? 0 : text[k + 1] ==
 function fedOf(cmd) { // F5: the whole command's verdict
   const docs = [];
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (writesText(line, startsAt) ? `${line}\n${id}` : all), docs);
-  const shifts = [];
-  return messageFed(stripMessageArgs(text, docs, false, shifts), strippedDocs(docs, shifts));
+  const shifts = [], literalMessages = new Set();
+  return messageFed(stripMessageArgs(text, docs, false, shifts, literalMessages), strippedDocs(docs, shifts), literalMessages);
 }
 function stripMessagesOnce(cmd, inner) {
   if (fedWhole) return cmd; // F5
@@ -475,12 +475,12 @@ function stripMessagesOnce(cmd, inner) {
     first = false;
     return own || drops(all, line, startsAt) ? `${line}\n${id}` : all;
   }, docs);
-  const shifts = [];
-  const out = stripMessageArgs(text, docs, inner, shifts);
+  const shifts = [], literalMessages = new Set();
+  const out = stripMessageArgs(text, docs, inner, shifts, literalMessages);
   if (out === cmd) return cmd;
   // #6276: a message command's output is not always text: git commit prints its subject line, which a shell it is piped to
   // (or eval, sh -c, source, xargs) runs. Then none of the text is dropped: it is read as the code it may be.
-  return messageFed(out, strippedDocs(docs, shifts)) ? cmd : out;
+  return messageFed(out, strippedDocs(docs, shifts), literalMessages) ? cmd : out;
 }
 
 // #6276: where the output of a message command goes. The text of a message command is dropped only when its output goes
@@ -715,7 +715,11 @@ function onlyPrinted(text, p) {
   const rest = /^[^;&\n]{0,400}/.exec(text.slice(p, p + 401))[0];
   return rest.length < 400 && !/[|<>`]|\$\(/.test(rest) && !/[|<>`]|\$\(/.test(head[0]);
 }
-function messageFed(text, docs) {
+// A literal notification may end in a display or output command. Keep parsing everything after its message.
+const BOARD_ARGS = /[ \t]+[\w@.:-]+[ \t]+/y;
+const MESSAGE_PIPE = /""(?:[ \t]+--(?:json|free))*[ \t]*\|/y;
+const BOARD_SINK = /[ \t]*(?:(?:Out-Null|Out-Host|Out-File|Where-Object|Select-Object|tee|sort|findstr|more)|Select-String(?:[ \t]+-NotMatch)?(?:[ \t]+(?:'[\w .:-]+'|[\w.:-]+))?)[ \t]*(?=$|[;\n])/iy;
+function messageFed(text, docs, literalMessages) {
   const heads = new RegExp(MESSAGE_HEAD, 'g');
   if (!heads.test(text)) return false;
   if (STAND_IN.test(text)) return true;
@@ -793,7 +797,13 @@ function messageFed(text, docs) {
       if (s.sep === 'pipe') {
         PIPE_WORD.lastIndex = s.after;
         const w = PIPE_WORD.exec(text);
-        if (!SHOWS_ONLY.test(w[1])) return true;
+        if (!SHOWS_ONLY.test(w[1])) {
+          BOARD_ARGS.lastIndex = m.index + m[0].length;
+          if (strict || depth || !/^cb[ \t]+(?:tell|log|ask)$/.test(m[0]) || !BOARD_ARGS.test(text) || !literalMessages.has(BOARD_ARGS.lastIndex)) return true;
+          MESSAGE_PIPE.lastIndex = BOARD_ARGS.lastIndex;
+          BOARD_SINK.lastIndex = s.after;
+          if (!MESSAGE_PIPE.test(text) || MESSAGE_PIPE.lastIndex !== s.after || !BOARD_SINK.test(text)) return true;
+        }
         from = PIPE_WORD.lastIndex;
         strict = true;
         continue;
@@ -919,7 +929,7 @@ function hereStringEnd(text, i) {
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
 // its text, must be code to bashReader: not in a comment, not inside a quoted word, and not past something the reader
 // cannot follow (from there the text is judged as commands). docs: the heredocs already read, which it steps over.
-function stripMessageArgs(text, docs, inner, shifts = []) {
+function stripMessageArgs(text, docs, inner, shifts, literalMessages) {
   const bash = bashReader(text);
   const cur = { k: 0 };
   const isCode = (at) => {
@@ -972,6 +982,7 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
           shown = substitutionsOf(q);
           if (shown === null) continue;
         }
+        if (q.startsWith("'")) literalMessages.add(out.length + i - done);
         out += text.slice(done, i) + shown;
         done = i + q.length;
         shifts.push([done, out.length - done]); // strippedDocs: from here a text position is this far from its place in out
