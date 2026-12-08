@@ -5208,6 +5208,22 @@ const envCleared = (text) => ENV_WORD.test(text) && (text.match(SEGMENTS) ?? [])
 // -a's), printf -v's, getopts's. A seat variable there, or a name the guard cannot read, counts
 const ENV_WORD = /env/i;
 const TAKER_WORD = /read|mapfile|printf|getopts/i;
+// In the flat segment walk a semicolon inside a printf format can separate a prose "read" from its
+// opening quote. Its operand scan then reaches beyond the format into the next argument (#7358).
+// Keep both pieces for that walk. Only split after a complete literal word whose tail is plain text.
+const PRINT_READ_FORMAT = /(?:^|[;\n])[ \t]*printf[ \t]+'([^'\r\n]*)'(?=[ \t])/g;
+function flatTakerText(text) {
+  if (!text.includes('printf') || !text.includes(';') || !text.includes('read')) return text;
+  let quoted;
+  return text.replace(PRINT_READ_FORMAT, (word, format, at) => {
+    const tail = format.slice(format.lastIndexOf(';') + 1);
+    const read = /\bread\b/.exec(tail);
+    if (tail === format || !read || !/^(?:[ A-Za-z.,:!?-]|\\n)*$/.test(tail.slice(read.index + 4))) return word;
+    const open = at + word.indexOf("'");
+    quoted ??= quoteAt(uncommented(text));
+    return quoted(open + 1) === open ? word + ';' : word;
+  });
+}
 const TAKER_ARG = { read: new Set(['-d', '-i', '-n', '-N', '-p', '-t', '-u']), mapfile: new Set(['-d', '-n', '-O', '-s', '-u', '-C', '-c']) };
 TAKER_ARG.readarray = TAKER_ARG.mapfile;
 const takenName = (t) => /[$`]/.test(t) || SEAT_VAR.test(unquote(t).split(/[<>[]/)[0]);
@@ -5611,7 +5627,8 @@ function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   if (envCleared(raw)) return SEAT_VARS_CHANGE;
   const takers = oneLineSingles(takerText === command ? raw : stripMessages(takerText));
   // #4952: and cut quote-aware too, as a quoted ; | & in an earlier value (x="a;b" read "$n") cuts the plain split inside its string
-  for (const seg of [...(takers.match(SEGMENTS) ?? []), ...(TAKER_WORD.test(takers) ? quotedSegments(takers) : [])]) {
+  const flat = !typed && bashOnly ? flatTakerText(takers) : takers;
+  for (const seg of [...(flat.match(SEGMENTS) ?? []), ...(TAKER_WORD.test(takers) ? quotedSegments(takers) : [])]) {
     if (TAKER_WORD.test(seg) && scriptPart(nameTakers, seg)) return SEAT_VARS_CHANGE;
   }
   // the Env: drive and .NET take the name as text: judged unblanked (Remove-Item ("Env:" + $n), Env:CB_*)
