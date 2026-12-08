@@ -40,10 +40,13 @@ test('#7267: the shim bounds repeated environment checks on a 13 KB Bash report'
     const result = runClaudeShim(input, { CB_ROLE: 'lead', CB_PROTECTED_BRANCHES: 'main' });
     const { result: scripts } = await session.post('Profiler.takePreciseCoverage');
     assert.deepEqual(result, {});
-    const core = scripts.find((s) => s.url === new URL('../kit/guard/core.mjs', import.meta.url).href);
+    const coreUrl = new URL('../kit/guard/core.mjs', import.meta.url).href;
+    const core = scripts.find((s) => s.url === coreUrl);
     const calls = core?.functions.find((f) => f.functionName === 'varWrites')?.ranges[0]?.count;
     assert.ok(calls !== undefined && calls > 0, 'expected coverage of varWrites in the guard');
     t.diagnostic(`varWrites calls: ${calls}`);
+    // This fixture took 92,720 calls on main and 2,256 after the repeated reads were removed.
+    assert.ok(calls <= 3000, `expected at most 3000 variable-write scans, got ${calls}`);
   } finally {
     session.disconnect();
     rmSync(dir, { recursive: true, force: true });
