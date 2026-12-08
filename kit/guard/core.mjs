@@ -11118,9 +11118,11 @@ function stageWrites(words) {
   while (k < words.length && IS_ASSIGN.test(words[k])) k++;
   const cmd = unquote(words[k] ?? '').replace(/^.*\//, '');
   const args = [];
+  let inTest = cmd === '[[' && words.includes(']]'); // inside [[ ]] a > or >= compares strings
   for (let i = 0; i < words.length; i++) {
+    if (inTest) { if (words[i] === ']]') inTest = false; if (i > k) args.push(unquote(words[i])); continue; }
     const r = WRITE_REDIRECT.exec(words[i]);
-    if (r) {
+    if (r && !r[1].startsWith('=')) {
       const t = unquote(r[1] || (words[++i] ?? ''));
       if (t && !t.startsWith('&') && t !== '/dev/null') files.push(t);
     } else if (i > k && !/^\d*</.test(words[i])) args.push(unquote(words[i]));
@@ -11132,8 +11134,9 @@ function stageWrites(words) {
   else if (cmd === 'curl' || cmd === 'wget') { for (let i = 0; i + 1 < args.length; i++) if (/^(?:-o|-O|--output|--output-document)$/.test(args[i])) files.push(args[i + 1]); }
   else if (cmd === 'sed' && args.some((a) => /^-\w*i/.test(a))) files.push(...operands.slice(1));
   // an option that names an output file, on any command (sort f -o g, --output=g)
+  const shellWord = /^(?:sh|bash|zsh|dash|ksh|ash|csh|tcsh|fish|pwsh|powershell)$/i.test(cmd); // their -o is set -o, not an output file
   for (let i = 0; i < args.length; i++) {
-    if (/^(?:-o|--output|--out|--outfile)$/.test(args[i]) && i + 1 < args.length) files.push(args[i + 1]);
+    if (/^(?:-o|--output|--out|--outfile)$/.test(args[i]) && i + 1 < args.length && !(shellWord && args[i] === '-o') && !(args[i] === '-o' && /^\w+=/.test(args[i + 1]))) files.push(args[i + 1]);
     const m = /^--(?:output|out|outfile)=(.+)$/.exec(args[i]);
     if (m) files.push(m[1]);
   }
@@ -11146,13 +11149,26 @@ const COMPUTED = /[$\x60*?[{]/;
 // left to the other rules; a command word the shell fills in is an operand of its own
 // a build tool reads a file it names by default when no -f names another (make reads Makefile)
 const IMPLICIT_FILES = { make: ['Makefile', 'makefile', 'GNUmakefile'], gmake: ['Makefile', 'makefile', 'GNUmakefile'], just: ['Justfile', 'justfile'], rake: ['Rakefile'], ninja: ['build.ninja'], npm: ['package.json'], yarn: ['package.json'], pnpm: ['package.json'], npx: ['package.json'] };
+// the text of a message the statement carries (an option -m, --message, --body, --title; the words of an echo or printf with no pipe) as blanks of the same length
+const MESSAGE_SPAN = /'[^']*'|"(?:[^"\\]|\\.)*"/g;
+const MESSAGE_OPT = /(?:^|\s)(?:-m|-b|-t|--message|--body|--title|--subject|--description)(?:=|\s+)$/;
+function blankMessages(s) {
+  if (/[\\\x60]/.test(s)) return s; // an escape or a backtick: the quotes may not pair the way the shell pairs them
+  const all = !s.includes('|') && /^\s*(?:echo|printf|cb\s+(?:tell|log|note|ask))\b/.test(s);
+  return s.replace(MESSAGE_SPAN, (m, off) => (all || MESSAGE_OPT.test(s.slice(Math.max(0, off - 12), off)) ? ' '.repeat(m.length) : m));
+}
 // the language a runner reads a written file in: a shell's text is judged as shell, the rest as the heredoc an interpreter reads (its strings that start a process)
 const langOf = (name) => (/^python[\d.]*$|^py$/.test(name) ? 'python3' : /^(?:ruby|rake)$/.test(name) ? 'ruby' : /^(?:node|nodejs|deno|bun)$/.test(name) ? 'node' : /^(?:npm|yarn|pnpm|npx)$/.test(name) ? 'package' : /^(?:perl|php|lua)$/.test(name) ? name : 'shell');
 const runName = (w) => unquote(w).replace(/^.*\//, '').replace(/\.exe$/i, '').toLowerCase();
 function runnerOperands(words) {
   const out = [];
   let k0 = 0;
-  while (k0 < words.length && IS_ASSIGN.test(words[k0])) k0++;
+  for (; k0 < words.length; k0++) { // leading assignments and redirects (>$f cmd) come before the command word
+    if (IS_ASSIGN.test(words[k0])) continue;
+    if (/^[\d&]*(?:>>?|>\||<>?)$/.test(words[k0])) { k0++; continue; }
+    if (/^[\d&]*(?:>>?|>\||<>?)./.test(words[k0])) continue;
+    break;
+  }
   // a lone . is source only where a command starts (jq . f, find . are not); each runner reads up to the next one, so the pass is linear
   const at = [];
   for (let i = 0; i < words.length; i++) if (isRunName(words[i]) && (i === k0 || unquote(words[i]) !== '.')) at.push(i);
@@ -11166,6 +11182,11 @@ function runnerOperands(words) {
       if (w === '<') { if (k + 1 < words.length) ops.push(words[++k]); continue; }
       if (/^<[^<(]/.test(w)) { ops.push(w.slice(1)); continue; }
       if (/^[\d&]*[<>]/.test(w)) { if (/^[\d&]*>>?$/.test(w)) k++; continue; }
+      if (/^(?:sed|awk|gawk|mawk)$/.test(name)) { // the files these read are data: only a program file, -f, is run
+        const f = /^(?:--file=|-f)(.+)$/.exec(w);
+        if (/^(?:-f|--file)$/.test(w)) { if (k + 1 < words.length) ops.push(words[++k]); } else if (f) ops.push(f[1]);
+        continue;
+      }
       if (name in IMPLICIT_FILES && /^(?:-f|--file|--makefile)$/.test(w)) { explicit = true; if (k + 1 < words.length) ops.push(words[++k]); continue; }
       if (name in IMPLICIT_FILES && /^(?:-f|--file=|--makefile=)./.test(w)) { explicit = true; ops.push(w.replace(/^(?:-f|--file=|--makefile=)/, '')); continue; }
       if (/^-(?:[a-z]*c|e|command|encodedcommand|ec)$/i.test(w)) { k++; continue; }
@@ -11267,11 +11288,13 @@ function writtenBodies(command) {
   });
   if (!written.size && !wild) return none;
   const runs = new Set(named);
-  for (const [at, s] of statements.entries()) {
+  for (const [at, s0] of statements.entries()) {
     let runner = null;
+    const s = blankMessages(s0); // a commit message or an echo is text: the words in it run nothing
+    const own = new Set(cutAt(s, '|').flatMap((st) => stageWrites(wordsOf(st)).files.map((f) => baseName(unquote(f))))); // what the statement writes it does not run (sed -i f)
     for (const m of s.matchAll(NAME_TOKEN)) {
       const key = baseName(m[0]);
-      if (!written.has(key)) continue;
+      if (!written.has(key) || own.has(key)) continue;
       // where it is written: after a redirect or tee, or the destination word of cp mv ln install
       if (/(?:>>?|>\||&>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?$/.test(s.slice(Math.max(0, m.index - 40), m.index))) continue;
       runner ??= RUN_WORD.test(s) || baseName(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*["']?(\S*)/.exec(s)[1].replace(/["']/g, ''));
