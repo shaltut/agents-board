@@ -144,7 +144,7 @@ test('only the GitHub watch closes a card on a merge, and it must say so: no def
   assert.equal(await status(sql, c), 'next');
   // the link is built from the repo and the number, never GitHub's own url field
   // (merged now: with no polled_at the age is measured from the database's now)
-  assert.deepEqual((await sql`select cb.github_pr_merged(${R}, 5, ${`fix/${c}-x`}, '', 'abc1234', now(), '[]', 'github') as r`)[0].r, [{ card: c, outcome: 'done' }]);
+  assert.deepEqual((await conn('cb-github/test')`select cb.github_pr_merged(${R}, 5, ${`fix/${c}-x`}, '', 'abc1234', now(), '[]', 'github') as r`)[0].r, [{ card: c, outcome: 'done' }]);
   assert.deepEqual((await sql`select links from cb.tasks where id = ${c}`)[0].links, { pr: `${WEB}/pull/5`, commit: 'abc1234' });
 });
 

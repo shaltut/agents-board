@@ -1,10 +1,14 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { freshDb, runCb } from './cb-run.ts';
+import { postgres, TEST_URL } from './helpers.ts';
 import { wantList } from '../cli/squad-up.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
+// #7314: 'github' is the poller's own name: only a cb-github connection may write as it
+let gh: any;
+const github = () => (gh ??= (clients.push(postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-github/test' } })), clients.at(-1)));
 
 // demo has the pipeline on; B1 builds (live), card 1 is staged at build and held in progress by B1
 async function setup(o: { type?: string } = {}) {
@@ -136,7 +140,7 @@ test('a restored session keeps its cards: nudged once, never freed a minute late
 // ---- the lead's digest (Task 9) ----
 async function digestSetup() {
   const { sql } = await setup();
-  const add = async (title: string, o: any = {}) => Number((await sql`select cb.task_add(project => 'demo', title => ${title}, type => ${o.type ?? null}, actor => ${o.actor ?? 'orch@pc'}) as id`)[0].id);
+  const add = async (title: string, o: any = {}) => Number((await (o.actor === 'github' ? github() : sql)`select cb.task_add(project => 'demo', title => ${title}, type => ${o.type ?? null}, actor => ${o.actor ?? 'orch@pc'}) as id`)[0].id);
   await sql`update cb.sessions set model = 'opus' where actor = 'B1@mac'`;
   const merge = await add('to merge'); await sql`update cb.tasks set stage = 'merge', status = 'next' where id = ${merge}`;
   const appr = await add('to approve'); await sql`update cb.tasks set stage = 'approval', status = 'review', stage_since = now() - interval '3 hours' where id = ${appr}`;
@@ -197,8 +201,8 @@ test('digests go every 15 minutes, at once on a P0, and never empty', async () =
   assert.equal(m[0].to_, 'orch@pc');
   assert.match(m[0].summary, /^Digest for demo:\nStages: design 2/);
   assert.equal(await due(), 0, 'again at once: nothing');
-  const [{ id: later }] = await sql`select cb.task_add(project => 'demo', title => 'turns hot', actor => 'github') as id`; // made before the next digest
-  await sql`select cb.task_add(project => 'demo', title => 'on fire', priority => 'P0', actor => 'github')`;
+  const [{ id: later }] = await github()`select cb.task_add(project => 'demo', title => 'turns hot', actor => 'github') as id`; // made before the next digest
+  await github()`select cb.task_add(project => 'demo', title => 'on fire', priority => 'P0', actor => 'github')`;
   assert.equal(await due(), 1, 'a new P0 goes out at once');
   // #3221: the lead's relay may hold a routine digest up to 10 minutes; one with a new P0 is marked urgent, never held
   assert.deepEqual((await sql`select data ->> 'urgent' as u from cb.events where data ? 'digest' order by id`).map((r: any) => r.u), [null, 'true']);
@@ -251,7 +255,7 @@ test('a new P0 in a quiet project is sent at once, and named', async () => {
   const due = async () => (await sql`select cb.digests_due() as n`)[0].n;
   await sql`delete from cb.events where data ? 'small'`;
   assert.equal(await due(), 0, 'quiet: only the stage line');
-  await sql`select cb.task_add(project => 'demo', title => 'on fire', priority => 'P0', actor => 'github')`;
+  await github()`select cb.task_add(project => 'demo', title => 'on fire', priority => 'P0', actor => 'github')`;
   assert.equal(await due(), 1);
   const [m] = await sql`select summary from cb.events where data ? 'digest' and kind = 'message' order by id desc limit 1`;
   assert.match(m.summary, /#2 is P0: "on fire": cb show 2/);
@@ -259,14 +263,14 @@ test('a new P0 in a quiet project is sent at once, and named', async () => {
 
 test('each group is capped at 5 lines and never buries a later group', async () => {
   const { sql } = await setup();
-  for (let i = 0; i < 8; i++) await sql`select cb.task_add(project => 'demo', title => ${'plain ' + i}, status => 'next', actor => 'github')`;
+  for (let i = 0; i < 8; i++) await github()`select cb.task_add(project => 'demo', title => ${'plain ' + i}, status => 'next', actor => 'github')`;
   await sql`update cb.sessions set model = 'opus' where actor = 'B1@mac'`;
   const lines: string[] = (await sql`select cb.digest('demo') as d`)[0].d;
   assert.equal(lines.filter((l) => /is not staged/.test(l)).length, 5);
   assert.equal(lines.filter((l) => /\+3 more/.test(l)).length, 1);
   assert.ok(lines.some((l) => /B1@mac is a builder on opus/.test(l)), lines.join('\n'));
   // many P0 lines: total cap with a closing line
-  for (let i = 0; i < 5; i++) await sql`select cb.task_add(project => 'demo', title => 'x', priority => 'P0', status => 'next', actor => 'github')`;
+  for (let i = 0; i < 5; i++) await github()`select cb.task_add(project => 'demo', title => 'x', priority => 'P0', status => 'next', actor => 'github')`;
   for (let i = 0; i < 5; i++) await sql`select cb.task_add(project => 'demo', title => 'm', actor => 'orch@pc')`;
   await sql`update cb.tasks set stage = 'merge', status = 'next' where title = 'm'`;
   for (let i = 0; i < 5; i++) await sql`select cb.task_add(project => 'demo', title => 'd', actor => 'orch@pc')`;
@@ -290,7 +294,7 @@ test('an identical digest is not repeated, a changed one is', async () => {
   assert.equal((await sql`select data ->> 'urgent' as u from cb.events where data ? 'digest' order by id desc limit 1`)[0].u, 'true');
   assert.equal((await sql`select data ->> 'urgent' as u from cb.events where data ? 'digest' order by id limit 1`)[0].u, null, 'a routine digest is not');
   await age();
-  await sql`select cb.task_add(project => 'demo', title => 'another', status => 'next', actor => 'github')`;
+  await github()`select cb.task_add(project => 'demo', title => 'another', status => 'next', actor => 'github')`;
   assert.equal(await due(), 1, 'a changed body goes out');
 });
 
@@ -349,12 +353,12 @@ test('a re-bound name stays down, whatever it wrote before the pane was taken ov
 
 test('cb digest --all shows what the digest caps', async () => {
   const { sql } = await setup();
-  for (let i = 0; i < 8; i++) await sql`select cb.task_add(project => 'demo', title => ${'plain ' + i}, status => 'next', actor => 'github')`;
+  for (let i = 0; i < 8; i++) await github()`select cb.task_add(project => 'demo', title => ${'plain ' + i}, status => 'next', actor => 'github')`;
   for (let i = 0; i < 7; i++) await sql`select cb.task_add(project => 'demo', title => 'm', actor => 'orch@pc')`;
   await sql`update cb.tasks set stage = 'merge', status = 'next' where title = 'm'`;
   for (let i = 0; i < 5; i++) await sql`select cb.task_add(project => 'demo', title => 'd', actor => 'orch@pc')`;
   await sql`update cb.tasks set labels = array['billing'] where title = 'd'`;
-  for (let i = 0; i < 5; i++) await sql`select cb.task_add(project => 'demo', title => 'x', priority => 'P0', actor => 'github')`;
+  for (let i = 0; i < 5; i++) await github()`select cb.task_add(project => 'demo', title => 'x', priority => 'P0', actor => 'github')`;
   const capped: string[] = (await sql`select cb.digest('demo') as d`)[0].d;
   assert.ok(capped.some((l) => /\+2 more \(cb digest demo --all\)/.test(l)));
   assert.match(capped.at(-1)!, /^\+\d+ more: cb digest demo --all$/);
