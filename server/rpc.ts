@@ -14,6 +14,8 @@ export const RPC_FUNCTIONS = [
   'squad_options', 'squad_page', 'role_text_set', 'role_text_page', 'github_watch_add', 'github_watch_remove', 'github_mute', 'github_watches',
   // the Runners page (#4527): Ahmed only from the web (server/main.ts QUEUE_OWNER); the read is GET /api/runners
   'job_cancel', 'job_retry', 'job_move', 'job_hold', 'runner_set', 'runner_limits_set',
+  // #6676: a schedule (#6648) removed from the Runners page; the list comes with the queue (cb.runner_queue)
+  'schedule_rm',
   // one project's addition and who its seats ask first; loading the release's role texts (#4525)
   'project_role_set', 'project_role_page', 'role_text_import',
   // project states (#4559): the change is Ahmed's (OWNER_ONLY in server/main.ts); the preview is the confirm dialog's read

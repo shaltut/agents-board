@@ -54,7 +54,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
   ...list({ ...never, ...rows }, 'user_show'),
   // the runner's own. Each that writes names its runner as `runner`, which the API holds to the key's: one without that
   // argument must not be listed here (test/worker-api.test.ts checks). The two reads give counts and cancelled ids.
-  ...list(runner, 'job_claim job_finish job_note job_requeue job_set_merge job_supersede runner_beat runner_docker runner_hello runner_memory runner_reconcile_held runner_settings'),
+  ...list(runner, 'job_claim job_finish job_note job_requeue job_resolved job_set_merge job_supersede runner_beat runner_docker runner_hello runner_memory runner_reconcile_held runner_settings'),
   ...list({ ...runner, ...rows }, 'jobs_cancelled'),
   // the supervisor's own (#4958); in two of its writes the actor is the session acted on
   ...list(supervisor, 'board_now lease_release lease_renew lease_take supervise_log supervise_state supervise_view_set'),

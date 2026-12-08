@@ -1,14 +1,15 @@
 import { useState, type ReactNode } from 'react'
 import { ArrowDown, ArrowUp, ChevronsDown, ChevronsUp } from 'lucide-react'
-import { clock } from '@/lib/format'
+import { clock, day } from '@/lib/format'
 import { go } from '@/lib/route'
 import {
-  duration, FINISHED_FILTERS, finishedOf, logCommand, paramsLine, result, STATE_WORDS, waitWords, who, type Finished, type Job,
+  commitLabel, duration, FINISHED_FILTERS, finishedOf, logCommand, paramsLine, result, scheduleLast, scheduleWhen, STATE_WORDS, waitWords, who,
+  type Finished, type Job, type Schedule,
 } from '@/lib/runners'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { ProjectChip, TaskId } from '@/components/Chips'
-import { ConfirmButton, CopyCommand, sha7, useAct, What } from './bits'
+import { ConfirmButton, CopyCommand, useAct, What } from './bits'
 
 /** One job as a row: what and a status on top, where, commit and who below. Wraps to two lines on a phone. */
 function Row({ j, right, children, actions }: { j: Job; right: ReactNode; children?: ReactNode; actions?: ReactNode }) {
@@ -21,7 +22,7 @@ function Row({ j, right, children, actions }: { j: Job; right: ReactNode; childr
       </div>
       <div className={cn('mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground', j.place != null && 'sm:pl-9')}>
         <ProjectChip slug={j.project} />
-        <code className="font-mono" translate="no" title={j.sha}>{sha7(j.sha)}</code>
+        <code className="font-mono" translate="no" title={j.sha}>{commitLabel(j)}</code>
         <span className="min-w-0 truncate" title={j.requester}>asked by {who(j.requester)}</span>
         {j.task_id && <button className="hover:text-foreground" onClick={() => go({ task: j.task_id! })} aria-label={`Open card ${j.task_id}`}><TaskId id={j.task_id} /></button>}
         <span className="text-muted-foreground/80">job #{j.id}</span>
@@ -125,6 +126,35 @@ export function FinishedList({ jobs, hours, owner }: { jobs: Job[]; hours: numbe
           </Row>
         )
       })}
+    </List>
+  )
+}
+
+/** The schedules (#6648, #6676): each queues its check once a day on a branch's latest commit. Ahmed may remove one here; a lead or
+ *  architect adds them with cb schedule add. */
+export function Schedules({ schedules, owner }: { schedules: Schedule[]; owner: boolean }) {
+  const { act, busy } = useAct()
+  return (
+    <List title="Scheduled" count={schedules.length} empty="No check is scheduled. A lead adds one with cb schedule add.">
+      {schedules.map((s) => (
+        <li key={s.id} className="border-t px-3 py-2.5 first:border-t-0">
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <What j={s} className="max-w-full" />
+            <span className="text-sm text-muted-foreground">{scheduleWhen(s)}</span>
+            {s.next_at && <span className="ml-auto text-sm text-muted-foreground tabular-nums">next: {day(s.next_at)} {clock(s.next_at)}</span>}
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            <ProjectChip slug={s.project} />
+            <span className="min-w-0 truncate" title={s.created_by}>set by {who(s.created_by)}</span>
+            <span>{scheduleLast(s)}</span>
+            {s.bug_id && <button className="text-destructive hover:text-foreground" onClick={() => go({ task: s.bug_id! })} aria-label={`Open failure card ${s.bug_id}`}>failing: <TaskId id={s.bug_id} /></button>}
+            <span className="text-muted-foreground/80">schedule #{s.id}</span>
+          </div>
+          {paramsLine(s.params) && <p className="mt-1 truncate font-mono text-xs text-muted-foreground" translate="no" title={paramsLine(s.params, 50)}>{paramsLine(s.params)}</p>}
+          {owner && <div className="mt-2"><ConfirmButton label="Remove" ask={`Remove schedule #${s.id}? A job it queued carries on.`} yes="Remove it" disabled={busy}
+            onYes={() => act('schedule_rm', { id: s.id }, `Schedule #${s.id} removed`)} /></div>}
+        </li>
+      ))}
     </List>
   )
 }

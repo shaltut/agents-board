@@ -376,6 +376,7 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 // recordMerge (#6652): tells the board the default branch's tip and the PR head a PR job's merge was built from, before the recipe runs. It never
 // throws (the caller logs a failure): the job runs on, and a job with none recorded is no proof for merge-on-green
 type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[];
+  resolved?: (sha: string) => Promise<void>;
   memHeld?: () => string | null;
   supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'>; recordMerge?: (base: string, head: string) => Promise<void> };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
@@ -578,6 +579,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, note: { text: string }): Pro
     if (rv.code !== 0 || !/^[0-9a-f]{40}$/.test(rv.out.trim())) return err(`error: no branch ${ref} on origin`);
     full = rv.out.trim();
     note.text = `${ref} at ${full.slice(0, 12)}. `;
+    await o.resolved?.(full);
+    if (stop.aborted) return null;
   } else if (pr === null) {
     const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
     if (stop.aborted) return null;

@@ -47,7 +47,9 @@ export function recipesNone(list: { runners: { name: string; last_seen?: string 
 const oneRepo = (m: Map<string, string>) => m.size === 1 && m.has('main');
 const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
-const sha7 = (j: any) => (Array.isArray(j.train) ? `train ${j.train.join(',')}` : j.pr ? `PR #${j.pr}` : j.ref ? String(j.ref) : String(j.sha).slice(0, 7));
+const sha7 = (j: any) => (Array.isArray(j.train) ? `train ${j.train.join(',')}` : j.pr ? `PR #${j.pr}`
+  : j.ref ? (/^0+$/.test(String(j.sha)) ? String(j.ref) : `${j.ref} (${String(j.sha).slice(0, 7)})`) // #6676: and the commit it ran
+  : String(j.sha).slice(0, 7));
 
 /** #6647: the files a pull request changes, as GitHub lists them. #6683: --repo when this train's GitHub repo is
  *  known, so a seat whose folder is another checkout does not list that folder's PR. Without it, gh uses the current
