@@ -198,6 +198,22 @@ test('--check: the installed agent shims hash-match and each wiring passes the p
   assert.ok(checkAgentWiring(w.target, { ...opts, agents: ['opencode'] }).problems.some((p: string) => /cb-guard\.js/.test(p)));
 });
 
+test('#7299: a configured hook must allow its agent-specific timeout', (t) => {
+  const w = world(t);
+  assert.ok(install(w).ok);
+  assert.ok(wire(w).ok);
+  for (const [agent, file, minimum] of [['codex', codexFile(w), 30], ['agy', agyFile(w), 15]] as const) {
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    const group = agent === 'codex' ? doc.hooks : doc['cb-guard'];
+    group.PreToolUse[0].hooks[0].timeout = minimum - 1;
+    writeFileSync(file, JSON.stringify(doc));
+    const result = checkAgentWiring(w.target, { agents: [agent], seats: [w.seat], env: w.env, home: w.home });
+    assert.equal(result.ok, false, agent);
+    assert.match(result.problems.join('\n'), new RegExp('timeout of at least ' + minimum + ' s'));
+    assert.equal(result.probes, 0);
+  }
+});
+
 test('#4817: wiring OpenCode also installs the 2.x plugin beside the 1.x one, and --check wants both', (t) => {
   const w = world(t);
   assert.ok(install(w, ['opencode']).ok);
