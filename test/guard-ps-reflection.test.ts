@@ -68,6 +68,7 @@ test('#7204: COM object creation needs merge rights regardless of the ProgID', (
     'New-Object -Com:Example.Component',
     'New-Object Example.Component -ComObject',
     'New-Object -Strict -ComObject Example.Component',
+    'New-Object Example.Component -Strict',
     "[Activator]::CreateInstance([type]::GetTypeFromProgID('Example.Component'))",
   ];
   assert.deepEqual(commands.filter(command => judge(command).allow), []);
