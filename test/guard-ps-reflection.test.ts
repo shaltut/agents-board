@@ -22,11 +22,20 @@ test('#7182: reflection invocation and computed source or type names need merge 
   assert.deepEqual(denied.filter(command => judge(command).allow), []);
 });
 
-test('#7182: literal operands, reflection inspection and ordinary messages stay allowed', () => {
+test('#7182: source compilation and computed casts need merge rights even with harmless inputs', () => {
+  for (const command of [
+    "Add-Type -TypeDefinition 'public class Example {}'",
+    "Add-Type -MemberDefinition 'public int Count;' -Name Example",
+    "Add-Type 'public class Example {}'",
+    "($prefix + 'String') -as [type]", "$name -as [System.Type]",
+  ]) assert.equal(judge(command).allow, false, command);
+});
+
+test('#7182: literal type names, assembly loads, reflection inspection and messages stay allowed', () => {
   for (const command of [
     "[string].GetMethods()", "[type]::GetType('System.String')",
     "[Activator]::CreateInstance([System.Text.StringBuilder])",
-    "Add-Type -TypeDefinition 'public class Example {}'",
+    "Add-Type -AssemblyName System.Xml", "'System.String' -as [type]",
     'New-Object System.Text.StringBuilder',
     "Write-Output 'Add-Type -TypeDefinition $source'",
   ]) assert.equal(judge(command).allow, true, command);
