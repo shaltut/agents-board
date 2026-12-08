@@ -31,7 +31,13 @@ test('a second apply re-creates no check constraint; a changed one is put back',
 });
 
 test('schema.sql drops and re-adds no check constraint by hand: cb._ensure_check does it', () => {
-  assert.doesNotMatch(readFileSync('db/schema.sql', 'utf8'), /^alter table \S+ drop constraint if exists \w+_check;/m);
+  const schema = readFileSync('db/schema.sql', 'utf8');
+  // These retired checks became a foreign key and a trigger. Older databases still need the drops.
+  const retired = ['cb.sessions sessions_role_check', 'cb.tasks tasks_stage_check'];
+  for (const [, table, name] of schema.matchAll(/^alter table (\S+) drop constraint if exists (\w+_check);/gmi)) {
+    assert.ok(retired.includes(`${table} ${name}`), `unexpected manual drop of ${table} ${name}`);
+    assert.doesNotMatch(schema, new RegExp(`\\badd\\s+constraint\\s+${name}\\s+check\\b`, 'i'));
+  }
 });
 
 test('an apply that loses a lock is tried again once the lock is free', { timeout: 60_000 }, async () => {
