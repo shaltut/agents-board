@@ -17,6 +17,8 @@ test('#7247: in bash, a name set under another letter case does not bind the var
     's=ls; eval "$S"', 'S=ls; eval "$s"', 's=ls; eval "echo $S"',
     // the carriers #7230 added
     's=ls; node -e "$S"', 's=ls; python3 -c "$S"',
+    // behind a launcher the guard already walks (R1, from PR 724; timeout 5 waits for #7240's launcher reading)
+    's=ls; command python3 -c "$S"', 's=ls; time perl -e "$S"', 's=ls; env node -e "$S"', 's=ls; nohup sh -c "$S"', 's=ls; exec bash -c "$S"',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(open, []);
 });
