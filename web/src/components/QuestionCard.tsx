@@ -56,12 +56,13 @@ export function QuestionCard({ q, onAnswered, onClearing, onCleared, guest, onCh
   const rewrote = prev && BACK_REASONS.find((r) => r.key === prev.reason)?.past
 
   /** ruled: answer "Already ruled" with that memory entry; the server writes the text, so the session gets the rule. */
-  async function send(answer: string, via = '__text', ruled?: number) {
+  // pick: the answer is an option button (or the kept option with its note), not typed text: a page approval counts only that (#6997)
+  async function send(answer: string, via = '__text', ruled?: number, pick = false) {
     if (!answer.trim() || busy) return
-    if (changing) return change(answer, via)
+    if (changing) return change(answer, via, pick)
     setBusy(via)
     try {
-      await rpc('answer', ruled ? { id: q.id, ruled_by: `M${ruled}` } : { id: q.id, answer })
+      await rpc('answer', ruled ? { id: q.id, ruled_by: `M${ruled}` } : { id: q.id, answer, picked: pick })
       onClearing?.(q)
       setCleared(true)
       toast.success(`Answered Q${q.id}`, {
@@ -76,11 +77,11 @@ export function QuestionCard({ q, onAnswered, onClearing, onCleared, guest, onCh
     }
   }
 
-  async function change(answer: string, via: string) {
+  async function change(answer: string, via: string, pick = false) {
     if (answer.trim() === (q.answer ?? '').trim()) { toast('No change: same answer'); return onChanged!() }
     setBusy(via)
     try {
-      await rpc('answer', { id: q.id, answer })
+      await rpc('answer', { id: q.id, answer, picked: pick })
       toast.success(`Changed the answer to Q${q.id}`, q.status === 'delivered' ? { description: 'The session gets it as a correction.' } : undefined)
       onChanged!()
       await qc.invalidateQueries()
@@ -115,7 +116,7 @@ export function QuestionCard({ q, onAnswered, onClearing, onCleared, guest, onCh
   }
 
   const withNote = (base: string) => (text.trim() ? `${base} — ${text.trim()}` : base)
-  const sendTyped = () => send(q.multi && picked.length ? withNote(picked.join('; ')) : kept ? withNote(kept.replace(RECOMMENDED, '')) : text)
+  const sendTyped = () => send(q.multi && picked.length ? withNote(picked.join('; ')) : kept ? withNote(kept.replace(RECOMMENDED, '')) : text, '__text', undefined, !!(q.multi ? picked.length : kept))
   const onKey = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendTyped() }
     if (e.key === 'Escape' && changing) onChanged!()
@@ -212,7 +213,7 @@ export function QuestionCard({ q, onAnswered, onClearing, onCleared, guest, onCh
               return (
                 <button key={o.label} disabled={!!busy || cleared} aria-pressed={q.multi ? on : undefined}
                   onClick={() => q.multi ? setPicked((p) => on ? p.filter((x) => x !== o.label) : [...p, o.label])
-                    : kept === o.label ? setKept(null) : send(withNote(label), o.label)}
+                    : kept === o.label ? setKept(null) : send(withNote(label), o.label, undefined, true)}
                   className={cn('group/opt flex min-h-11 items-start gap-3 rounded-md border bg-background/50 px-3 py-2.5 text-left transition-[border-color,background-color] duration-150',
                     'hover:border-foreground/35 hover:bg-background disabled:cursor-default',
                     on && 'border-foreground bg-background')}>

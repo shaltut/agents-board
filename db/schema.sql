@@ -1585,13 +1585,14 @@ $$;
 -- guest's there once it has checked the question is theirs): the told answer moves to answer_history and the question
 -- is answered again, delivered as a change. The same answer again changes nothing. ruled_by (M12): "Already ruled" (#553): the answer is that live memory entry, so the asking
 -- session gets the rule itself; questions.ruled_by keeps the link for the weekly metric. A typed answer clears it.
-create function cb.answer(id text, answer text default null, actor text default 'ahmed', ruled_by text default null)
+create function cb.answer(id text, answer text default null, actor text default 'ahmed', ruled_by text default null, picked boolean default false)
 returns void language plpgsql as $$
 #variable_conflict use_variable
 -- no cb.memories row type: it is created further down
 declare qid bigint := cb.norm_id(id); cur text; a text; par bigint; qp text; rid bigint; rst text; rp text; stale boolean; asker text; prev text; appr bigint;
 begin
   a := cb.set_actor(actor);
+  picked := coalesce(picked, false) and current_setting('application_name') = 'cb-web'; -- #6997: only the dashboard's path (Ahmed's, or Telegram's) reports a button press
   select q.status, q.parent_id, q.project, q.asked_by, q.answered_by, q.approval_for into cur, par, qp, asker, prev, appr from cb.questions q where q.id = qid for update;
   if cur is null then raise exception 'question Q% not found', qid; end if;
   -- a design approval is Ahmed's, from the dashboard (squad pipeline, #3598)
@@ -1618,12 +1619,13 @@ begin
     if not cb.ahmed_like(a) and a is distinct from prev then
       raise exception 'Q% was answered by %: only they or Ahmed can change it', qid, coalesce(prev, 'someone else');
     end if;
-    if exists (select 1 from cb.questions q where q.id = qid and q.answer = trim(answer)) then return; end if;
+    if exists (select 1 from cb.questions q where q.id = qid and q.answer = trim(answer) and q.answer_picked = coalesce(picked, false)) then return; end if;
     update cb.questions q set status = 'answered',
            answer_history = coalesce(q.answer_history, '[]') || jsonb_build_array(jsonb_build_object('answer', q.answer,
              'answered_by', q.answered_by, 'answered_at', q.answered_at, 'delivered_at', q.delivered_at,
              'delivered_to', q.delivered_to, 'changed_at', now(), 'changed_by', a)),
-           answer = trim(answer), answered_at = now(), answered_by = a, ruled_by = rid, delivered_at = null, delivered_to = null
+           answer = trim(answer), answered_at = now(), answered_by = a, ruled_by = rid, delivered_at = null, delivered_to = null,
+           answer_picked = coalesce(picked, false)
      where q.id = qid;
     perform cb._followups_route(qid);
     perform cb._approval_answered(qid);
@@ -1635,7 +1637,7 @@ begin
   if cur = 'answered' and cb.ahmed_like(prev) and not cb.ahmed_like(a) then
     raise exception 'Q% was answered by Ahmed: only he can change it', qid;
   end if;
-  update cb.questions q set status = 'answered', answer = trim(answer), answered_at = now(), answered_by = a, ruled_by = rid where q.id = qid;
+  update cb.questions q set status = 'answered', answer = trim(answer), answered_at = now(), answered_by = a, ruled_by = rid, answer_picked = coalesce(picked, false) where q.id = qid;
   perform cb._followups_route(qid);  -- first answer or a change: the follow-ups follow it
   perform cb._approval_answered(qid);
 end $$;
@@ -5016,6 +5018,8 @@ alter table cb.questions add column if not exists approval_for bigint references
 alter table cb.questions add column if not exists page_version int;
 -- #6997: an approval question the board opened for a card's page (cb page ask), not at a pipeline approval step: its answer stamps page_version
 alter table cb.questions add column if not exists page_ask boolean not null default false;
+-- #6997: the answer came from an option button (the dashboard and Telegram send picked = true for it), not from typed text; read only on cb-web
+alter table cb.questions add column if not exists answer_picked boolean not null default false;
 
 -- A card's page (task_id) or an area's page (area): one current body, older ones in page_versions.
 create table if not exists cb.pages (
@@ -5856,11 +5860,11 @@ begin
       perform cb._stage_move(t.id, nxt, t.crew ->> nxt, q.answer);
     end if;
   elsif q.page_ask then
-    -- #6997: a page question: only a picked Approve stamps the version it was asked about (a typed answer, even "Approve v2", stamps nothing);
+    -- #6997: a page question: only the Approve BUTTON stamps the version it was asked about (typed text, even exactly "Approve", stamps nothing: answer_picked);
     -- any other answer takes back what this question stamped before
     select * into pg from cb.pages g where g.task_id = t.id;
     if pg.id is not null and q.page_version is not null then
-      if 'Approve' = any (cb._picked(q.options, q.answer, false)) then
+      if q.answer_picked and 'Approve' = any (cb._picked(q.options, q.answer, false)) then
         if not exists (select 1 from cb.page_versions pv where pv.page_id = pg.id and pv.version = q.page_version and pv.approved_at is not null and pv.approved_q = q.id) then
           perform cb._page_stamp(pg, q.page_version, coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), q.id);
         end if;
@@ -5869,7 +5873,7 @@ begin
         insert into cb.events (actor, project, task_id, kind, summary, data)
         values (coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), t.project, t.id, 'note',
                 format('v%s of the page is not approved: the answer was "%s"%s', q.page_version, left(q.answer, 300),
-                       case when 'Changes needed' = any (cb._picked(q.options, q.answer, false)) then '' else ' (only the Approve button approves)' end), '{"digest": true}');
+                       case when q.answer_picked and 'Changes needed' = any (cb._picked(q.options, q.answer, false)) then '' else ' (only the Approve button approves)' end), '{"digest": true}');
       end if;
     end if;
   elsif t.status not in ('done', 'cancelled') and cb._pipeline(t.project) then

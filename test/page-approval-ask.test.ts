@@ -28,6 +28,8 @@ const ask = (c: any, task: string | number, version: number | null = null, actor
   c`select cb.page_ask_approval(task => ${String(task)}, version => ${version}, actor => ${actor}) as q`.then((r: any) => Number(r[0].q));
 const q = async (sql: any, id: number) => (await sql`select * from cb.questions where id = ${id}`)[0];
 const answer = (c: any, id: number, text: string, actor = 'ahmed') => c`select cb.answer(${String(id)}, ${text}, ${actor})`;
+/** an option button: what the dashboard and Telegram send for it; `answer` is typed text, the same words without the flag */
+const press = (c: any, id: number, text: string, actor = 'ahmed') => c`select cb.answer(${String(id)}, ${text}, ${actor}, null, true)`;
 const get = async (sql: any) => (await sql`select cb.page_get(task => '1') as g`)[0].g;
 
 test('#6997: the board words the question and fixes the version, the options and the card; the seat chooses neither', async () => {
@@ -84,7 +86,7 @@ test('#6997: Ahmed\'s picked Approve stamps exactly the version asked, as the Pa
   const { sql, seat } = await seed();
   const id = await ask(seat, 1, 1);
   await sql`select cb.page_set('a third text', task => '1', actor => 'B1@m')`; // v3 saved after the ask
-  await answer(sql, id, 'Approve');
+  await press(sql, id, 'Approve');
   const g = await get(sql);
   assert.equal(g.approved_version, 1, 'the version he saw, not the newest');
   assert.equal(g.approval.by, 'ahmed'); assert.equal(Number(g.approval.q), id); assert.ok(g.approval.at);
@@ -112,19 +114,19 @@ test('#6997: a typed answer, the other button and a typed Approve v2 stamp nothi
 test('#6997: Changes needed notes the card and approves nothing; Ahmed changing his answer approves, or takes his own approval back', async () => {
   const { sql, seat } = await seed();
   const id = await ask(seat, 1, 2);
-  await answer(sql, id, 'Changes needed — shorten it');
+  await press(sql, id, 'Changes needed — shorten it');
   assert.equal((await get(sql)).approved_version, null);
   assert.equal((await sql`select count(*)::int as n from cb.events where task_id = 1 and summary like 'v2 of the page is not approved%'`)[0].n, 1);
-  await answer(sql, id, 'Approve');
+  await press(sql, id, 'Approve');
   assert.equal((await get(sql)).approved_version, 2);
-  await answer(sql, id, 'Changes needed');
+  await press(sql, id, 'Changes needed');
   const g = await get(sql);
   assert.equal(g.approved_version, null, 'his own approval, taken back');
   assert.equal((await sql`select approved_version from cb.tasks where id = 1`)[0].approved_version, null);
   // a version approved some other way (the Pages button) is not touched by a Changes needed answer on a question that never approved it
   const other = await ask(seat, 1, 1);
   await sql`select cb.page_approve(task => '1', version => 2, actor => 'ahmed')`;
-  await answer(sql, other, 'Changes needed');
+  await press(sql, other, 'Changes needed');
   assert.equal((await get(sql)).approved_version, 2);
 });
 
@@ -146,4 +148,53 @@ test('#6997: a card that later reaches a pipeline approval step has the board\'s
   const [own] = await sql`select id, page_ask from cb.questions where approval_for = 1 and status = 'open'`;
   assert.ok(own && own.page_ask === false, 'the pipeline question is the open one');
   await assert.rejects(answer(sql, id, 'Approve'), /withdrawn/);
+});
+
+// R4's NO-GO at 5967542d: the board cannot tell Ahmed typing the word Approve from his pressing the button when only the text arrives. Q4294: buttons
+// only. The dashboard and Telegram send picked = true for an option button; typed text is picked = false, whatever it says
+test('#6997: typing exactly Approve stamps nothing; pressing the button stamps; a typed change takes a pressed approval back', async () => {
+  const { sql, seat } = await seed();
+  const id = await ask(seat, 1, 2);
+  await answer(sql, id, 'Approve'); // typed: the same word, no button
+  assert.equal((await get(sql)).approved_version, null);
+  assert.equal((await q(sql, id)).answer_picked, false);
+  assert.equal((await sql`select count(*)::int as n from cb.events where task_id = 1 and summary like 'v2 of the page is not approved: the answer was "Approve" (only the Approve button approves)'`)[0].n, 1);
+  await press(sql, id, 'Approve');
+  assert.equal((await get(sql)).approved_version, 2);
+  assert.equal((await q(sql, id)).answer_picked, true);
+  await answer(sql, id, 'Approve — looks fine'); // typed again: not a button
+  assert.equal((await get(sql)).approved_version, null, 'his own approval taken back: the typed answer is not a button press');
+  await press(sql, id, 'Approve — with a note');
+  assert.equal((await get(sql)).approved_version, 2, 'the button with a note is still the button');
+});
+
+test('#6997: the flag is the dashboard\'s alone: a seat that sends picked is refused as for any answer, and it is read only on cb-web', async () => {
+  const { sql, seat } = await seed();
+  const id = await ask(seat, 1);
+  await assert.rejects(press(seat, id, 'Approve', 'B1@m'), /only Ahmed approves designs, from the board/);
+  await assert.rejects(press(seat, id, 'Approve', 'ahmed'), /ahmed|dashboard/i);
+  assert.equal((await get(sql)).approved_version, null);
+  // an ordinary question answered with the flag from a seat's connection records no press
+  const [{ n }] = await sql`select cb.ask('demo', 'which colour?', '["red","blue"]'::jsonb, actor => 'B1@m') as n`;
+  await seat`select cb.answer(${String(n)}, 'red', 'B1@m', null, true)`.catch(() => null);
+  assert.notEqual((await q(sql, Number(n))).answer_picked, true);
+});
+
+// R2's note on PR 759: reask and question_image_add check only the asker's name, and 'board' is not reserved: a seat acting as board could change what
+// Ahmed reads before his Approve stamps the version
+test('#6997: a seat cannot rewrite the board\'s page question or add a picture to it, as board or otherwise; the dashboard can', async () => {
+  const { sql, seat } = await seed();
+  const id = await ask(seat, 1);
+  const before = await q(sql, id);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+  for (const who of ['board', 'B1@m']) {
+    await assert.rejects(seat`select cb.reask(${String(id)}, 'Approve the design of something else?', actor => ${who})`, /is the board's approval question: its words are fixed/);
+    await assert.rejects(seat`select cb.question_image_add(${String(id)}, ${png}, 'x', false, ${who})`, /is the board's approval question: its words are fixed/);
+  }
+  const after = await q(sql, id);
+  assert.equal(after.body, before.body); assert.deepEqual(after.options, before.options); assert.equal(after.context, before.context);
+  assert.equal((await sql`select count(*)::int as n from cb.question_images where question_id = ${id}`)[0].n, 0);
+  // Ahmed, on the dashboard, may still rewrite it
+  await sql`select cb.reask(${String(id)}, 'Approve the design, v1, please?', context => 'new context', actor => 'ahmed')`;
+  assert.equal((await q(sql, id)).body, 'Approve the design, v1, please?');
 });

@@ -325,7 +325,7 @@ async function onButton(cb: any, chat: number) {
   if (m.state !== 'open') return toast(refusal(id, (await sql`select *, cb._live(project) as live from cb.questions where id = ${id}`)[0]), true);
   const label = (i: string) => m.options?.[Number(i)]?.label as string | undefined;
   if (kind === 'o' && label(arg)) {
-    const r = await act(id, m.asked, 'answer', { answer: label(arg)!.replace(RECOMMENDED, '') });
+    const r = await act(id, m.asked, 'answer', { answer: label(arg)!.replace(RECOMMENDED, ''), picked: true }); // an option button (#6997)
     return toast(r ?? 'Answered.', !!r);
   }
   if (kind === 't' && label(arg)) {
