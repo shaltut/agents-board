@@ -8474,7 +8474,7 @@ const PS_BRACED = /\$\{([A-Za-z_]\w*)\}/g;
 const PS_TYPED = /\[[\w.[\]]{1,64}\][ \t]*(?=\$[A-Za-z_])/g;
 const PS_SPLAT = /(?<![\w@.])@(?=[A-Za-z_]\w*(?![\w.@]))/g;
 const PS_ITEM = String.raw`(?:'[^'\n]*'|"[^"$\x60\n]*"|[^\s,;|&()'"$\x60{}@=]+)`;
-const PS_VAR_LIST = new RegExp(String.raw`^(?:@\([ \t]*)?${PS_ITEM}(?:[ \t]*,[ \t]*${PS_ITEM})*(?:[ \t]*\))?(?=[\s;&|)}]|$)`);
+const PS_VAR_LIST = new RegExp(String.raw`^(?:@\([ \t]*)?${PS_ITEM}(?:[ \t]*,[ \t]*${PS_ITEM})*(?:[ \t]*\))?(?=[ \t]*(?:[;&|)}\r\n]|$))`); // the whole value up to the statement's end, or it is computed (R3)
 const PS_SET = /(?<![\w$])\$([A-Za-z_]\w*)((?:[ \t]*,[ \t]*\$[A-Za-z_]\w*)*)[ \t]*([-+*\/%]|\?\?)?=(?![=~])[ \t]*/g;
 const PS_SETVAR = /(?:^|[\s;&|({])(?:set-variable|new-variable|set|sv|nv)(?=[ \t])([^;&|\n]*)/gi;
 function psVarView(text) {
