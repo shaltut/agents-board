@@ -1289,7 +1289,7 @@ test('#4787: a pane that cannot be read is said once, until it reads again', asy
 
 // #7332: one network drop between the supervisor and a machine printed one line per seat (17 lines, three different ssh texts).
 // A machine is down when, across every project of the tick, no seat on it could be read and at least one could not; it is said once, and once when
-// any seat there reads again (the lead's rule on PR 785: one set of down machines, no per-seat marks)
+// any seat there reads again; the machine line replaces the seat lines. Any other failure keeps its own line for its seat, once (the lead's rule on PR 785)
 const DOWN = /not checked for a quota stop|cannot check/, BACK = /seats checked for a quota stop again/;
 const unreadLines = (out: string[]) => out.filter((l) => DOWN.test(l) || BACK.test(l));
 const fakeMachine = (bad: Set<string>) => fakeHerdr({ read: (pane) => (bad.has(pane) ? { status: 1, stdout: '', stderr: `Connection timed out ${pane}` } : { status: 0, stdout: '> ', stderr: '' }) });
@@ -1322,7 +1322,7 @@ test('#7332: more than three seats on a machine are counted, not listed', async 
   assert.deepEqual(unreadLines(out), ['macbook: 5 seats not checked for a quota stop (Connection timed out); trying again next tick']);
 });
 
-test('#7332: one seat that cannot be read while another on its machine can is no outage; staggered failures become one when none can be read; any seat reading ends it', async () => {
+test('#7332: one seat that cannot be read while another on its machine can is said for its seat, once; when none can be read it is one machine line; any seat reading ends it', async () => {
   const { sql, sup } = await stopSetup();
   await session(sql, 'sv-B2@macbook', 'builder'); await card(sql, { assignee: 'sv-B2@macbook', status: 'in_progress' });
   const bad = new Set<string>();
@@ -1330,7 +1330,8 @@ test('#7332: one seat that cannot be read while another on its machine can is no
   h.live.set('sv-b1-macbook', 'w1:p9'); h.live.set('sv-b2-macbook', 'w1:p10');
   const d = deps(sup, h.run);
   bad.add('w1:p9');
-  assert.deepEqual(unreadLines(await tick(d)), [], 'B1 fails, B2 reads: the machine answers');
+  assert.deepEqual(unreadLines(await tick(d)), ['cannot check sv-B1@macbook for a quota stop: Connection timed out w1:p9'], 'B1 fails, B2 reads: B1 is said, no outage');
+  assert.deepEqual(unreadLines(await tick(d)), [], 'said once');
   bad.add('w1:p10');
   const down = unreadLines(await tick(d));
   assert.equal(down.length, 1, 'now none reads: down');
@@ -1338,11 +1339,11 @@ test('#7332: one seat that cannot be read while another on its machine can is no
   assert.deepEqual(unreadLines(await tick(d)), [], 'still down: nothing new');
   bad.delete('w1:p10');
   assert.deepEqual(unreadLines(await tick(d)), ['macbook: seats checked for a quota stop again'], 'one seat reads: back, although B1 still fails');
-  assert.deepEqual(unreadLines(await tick(d)), [], 'B1 alone failing is no new outage');
+  assert.deepEqual(unreadLines(await tick(d)), [], 'B1 was said already');
 });
 
 // the quota check runs once per project: a machine is read across all of them
-test('#7332: a seat of one project that cannot be read and a seat of another that can, on one machine, are no outage; both failing are one, and either reading ends it', async () => {
+test('#7332: a seat of one project that cannot be read and a seat of another that can, on one machine, are no outage; both failing are one machine line, and either reading ends it', async () => {
   const { sql, sup } = await setup(['sv', 'two']);
   await session(sql, 'sv-B1@macbook', 'builder'); await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' });
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('macbook', 'two-B1@macbook', 'two-B1@macbook', 'two', 'builder')`;
@@ -1351,13 +1352,32 @@ test('#7332: a seat of one project that cannot be read and a seat of another tha
   const h = fakeMachine(bad);
   h.live.set('sv-b1-macbook', 'w1:p9'); h.live.set('two-b1-macbook', 'w1:p12');
   const d = deps(sup, h.run);
-  assert.deepEqual(unreadLines(await tick(d)), [], 'sv fails, two reads: not down, and no recovery line either');
+  assert.deepEqual(unreadLines(await tick(d)), ['cannot check sv-B1@macbook for a quota stop: Connection timed out w1:p9'], 'sv fails, two reads: not down, sv is said, no recovery line');
   bad.add('w1:p12');
   const down = unreadLines(await tick(d));
   assert.equal(down.length, 1, down.join('\n'));
   assert.deepEqual(unreadLines(await tick(d)), []);
   bad.delete('w1:p9');
-  assert.deepEqual(unreadLines(await tick(d)), ['macbook: seats checked for a quota stop again']);
+  assert.deepEqual(unreadLines(await tick(d)), ['macbook: seats checked for a quota stop again', 'cannot check two-B1@macbook for a quota stop: Connection timed out w1:p12'], 'sv reads: back; two still fails, alone: said for its seat');
+});
+
+// R4 on PR 785: a seat whose screen was read but whose board write failed is no unreachable machine, and its error is still said
+test('#7332: a board write that fails after a good read is said for its seat, once, and is no machine outage', async () => {
+  const { sql, sup } = await stopSetup();
+  const h = fakeHerdr({ read: onPane('w1:p9') });
+  running(h);
+  await sql`create function public.refuse_quota() returns trigger language plpgsql as $$ begin raise exception 'board write refused'; end $$`;
+  await sql`create trigger refuse_quota before insert on cb.events for each row when (new.data ->> 'what' = 'quota') execute function public.refuse_quota()`;
+  try {
+    const d = deps(sup, h.run);
+    const first = await tick(d);
+    assert.equal(first.filter((l) => /^cannot check sv-B1@macbook for a quota stop: .*board write refused/.test(l)).length, 1, first.join('\n'));
+    assert.deepEqual(first.filter((l) => /^macbook: /.test(l)), [], 'the machine answered');
+    assert.equal((await tick(d)).filter((l) => /cannot check sv-B1@macbook/.test(l)).length, 0, 'said once while it lasts');
+  } finally {
+    await sql`drop trigger refuse_quota on cb.events`;
+    await sql`drop function public.refuse_quota()`;
+  }
 });
 
 test('#4806: the supervisor says which projects it acts on, at its first tick and when the list changes', async () => {

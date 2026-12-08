@@ -35,7 +35,7 @@ const BOARD = join(import.meta.dirname, '..'); // the board checkout on this PC:
 // leavingTold (#3770): per leaving seat, the reason last said in the log: said again only when it changes
 // capacityTold (#660): per project, the capacity line last printed while starts or restores remain deferred
 // restartTried (#4332): per seat, the setting this run closed it to restart on, or refused: planTick's restartTried
-// unreadTold (#4787, #7332): `machine <label>`: machines whose seats could not be read for a quota stop (none of them), said once until a seat there reads;
+// unreadTold (#4787, #7332): `seat <actor>`: a seat whose check failed on a machine that answered (said once until it works); `machine <label>`: machines whose seats could not be read for a quota stop (none of them), said once until a seat there reads;
 // herdr <label> ones too (#6689)
 // sighted (#4787): per seat, the pane where this check saw its CLI's limit message at the banner spot. Every tick starts
 // it empty, so only the check just before counts: a seat working, unreadable, showing anything else or not checked at all
@@ -245,18 +245,28 @@ const READ_LINES = 40, TAIL_LINES = 15;
 export const paneTail = (text: string) => text.split(/\r?\n/).filter((l) => l.trim()).slice(-TAIL_LINES).join('\n');
 
 // #7332: a machine that cannot be reached fails every one of its seats at once, in every project that has seats there. The quota checks of all
-// projects of a tick fill one map, machine -> the seats that could not be read (and the first reason) and whether any seat was read. At the end of
-// the tick a machine where none was read and one failed is down: said once, with the seats (named up to three, then counted). A machine with a
-// seat read that is in the set leaves it, said once. The set is unreadTold's `machine <label>` entries (the lead's rule on PR 785)
-type UnreadTick = Map<string, { failed: string[]; why: string; read: boolean }>;
-const unreadAt = (q: UnreadTick, where: string) => q.get(where) ?? q.set(where, { failed: [], why: '', read: false }).get(where)!;
+// projects of a tick fill one map, machine -> the seats that failed (with their reasons) and whether any seat there was read. A machine where none
+// was read and one failed is down: one line says it once, with the seats (named up to three, then counted), and replaces the seat lines. Any other
+// failure keeps its own line for its seat, once while it lasts, with its reason (an error is never silent: a single unreadable seat, or a board write
+// that fails after a good read). A machine with a seat read that is in the down set leaves it, said once. unreadTold holds `machine <label>` and `seat <actor>`
+type UnreadTick = Map<string, { failed: { actor: string; why: string }[]; read: boolean }>;
+const unreadAt = (q: UnreadTick, where: string) => q.get(where) ?? q.set(where, { failed: [], read: false }).get(where)!;
 function reportUnread(memory: Memory, q: UnreadTick, out: string[]) {
   for (const [where, u] of q) {
     const key = `machine ${where}`;
-    if (u.read) { if (memory.unreadTold.delete(key)) out.push(`${where}: seats checked for a quota stop again`); continue; }
+    if (u.read) {
+      if (memory.unreadTold.delete(key)) out.push(`${where}: seats checked for a quota stop again`);
+      for (const f of u.failed) {
+        if (memory.unreadTold.has(`seat ${f.actor}`)) continue;
+        memory.unreadTold.add(`seat ${f.actor}`);
+        out.push(`cannot check ${f.actor} for a quota stop: ${f.why}`);
+      }
+      continue;
+    }
     if (!u.failed.length || memory.unreadTold.has(key)) continue;
     memory.unreadTold.add(key);
-    out.push(`${where}: ${u.failed.length <= 3 ? u.failed.join(', ') : `${u.failed.length} seats`} not checked for a quota stop (${u.why}); trying again next tick`);
+    const seats = u.failed.map((f) => f.actor);
+    out.push(`${where}: ${seats.length <= 3 ? seats.join(', ') : `${seats.length} seats`} not checked for a quota stop (${u.failed[0]!.why}); trying again next tick`);
   }
 }
 
@@ -275,6 +285,7 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
   for (const s of quotaChecks(state, herdr.status, herdr.down, (x) => seen(x)?.status)) {
     d.signal?.throwIfAborted();
     const m = herdrLabel(state, s, machine()) ?? null, got = seen(s)!, hn = got.name, pane = got.pane;
+    let failed = false;
     try {
       const a = getAdapter(s.agent ?? 'claude');
       if (!pane) throw new Error('herdr lists it with no pane');
@@ -349,9 +360,10 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
           : ' Nothing was switched or closed: check the pane, then restart it on another model or hand its cards over.'), out);
     } catch (e) {
       if (keyRefused(e)) throw e;
-      const at = unreadAt(q, m ?? 'this PC');
-      at.failed.push(s.actor);
-      at.why ||= msg(e);
+      failed = true;
+      unreadAt(q, m ?? 'this PC').failed.push({ actor: s.actor, why: msg(e) });
+    } finally {
+      if (!failed) d.memory.unreadTold.delete(`seat ${s.actor}`);
     }
   }
   return switches;
