@@ -55,6 +55,17 @@ create table if not exists cb.seat_backups (
   since       timestamptz not null default now(),
   primary key (project, actor)
 );
+alter table cb.seat_backups add column if not exists reset_at timestamptz;
+-- Keep completed receipts across backup clears: a second move cannot spend the same primary reset twice.
+create table if not exists cb.seat_returns (
+  project text not null references cb.projects(slug) on delete cascade,
+  actor text not null,
+  reset_at timestamptz not null,
+  backup_since timestamptz not null,
+  pane text not null,
+  phase text not null check (phase in ('claimed', 'closing', 'starting', 'done')),
+  primary key (project, actor, reset_at)
+);
 
 -- #4763: the model names one machine's agent CLI listed when it last sent them (cb models report). The settings page
 -- offers the chosen machine's list; squad_set does not depend on it, so a model typed by hand still saves.
@@ -9347,6 +9358,7 @@ drop function if exists cb._switching cascade;
 drop function if exists cb._may_switch cascade;
 drop function if exists cb.project_auto_backup cascade;
 drop function if exists cb.seat_switch cascade;
+drop function if exists cb.seat_return cascade;
 drop function if exists cb.seat_backup_clear cascade;
 drop function if exists cb.supervisor_rules_of cascade;
 drop function if exists cb.supervisor_rule_set cascade;
@@ -9571,8 +9583,12 @@ begin
         'no_backup_told', cb._quota_noted(a.actor, 'no_backup', s.started_at),
         'refused_told', cb._quota_noted(a.actor, 'refused', s.started_at),
         'refusal_menu_told', cb._quota_noted(a.actor, 'refusal_menu', s.started_at),
-        'backup', (select jsonb_strip_nulls(jsonb_build_object('n', b.n, 'agent', b.agent, 'model', b.model, 'effort', b.effort))
-                     from cb.seat_backups b where b.project = p and b.actor = a.actor),
+        'backup', (select jsonb_strip_nulls(jsonb_build_object('n', b.n, 'agent', b.agent, 'model', b.model, 'effort', b.effort,
+                       'reset_at', b.reset_at, 'due', case when b.reset_at between now() - interval '24 hours' and now()
+                         and (r.phase is null or (r.phase <> 'done' and r.backup_since = b.since)) then true end,
+                       'return_pane', r.pane, 'phase', r.phase))
+                     from cb.seat_backups b left join cb.seat_returns r using (project, actor, reset_at)
+                    where b.project = p and b.actor = a.actor),
         -- a down_again since the name last bound: no automatic restore until it binds again (no crash loop)
         'down_again_since_bind', exists (select 1 from cb.events e where e.actor = 'supervisor' and e.data ->> 'what' = 'down_again'
                                             and e.data ->> 'session' = a.actor and e.at > coalesce(s.started_at, '-infinity'))
@@ -9671,7 +9687,7 @@ end $$;
 -- list, else its role's), before it starts it there. Never the lead.
 create function cb.seat_switch(project text, actor text, n int, planned jsonb) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare p text := cb.read_project(project); s record; sq jsonb; k text; list jsonb; b jsonb;
+declare p text := cb.read_project(project); s record; sq jsonb; k text; list jsonb; b jsonb; reset_time timestamptz;
 begin
   perform cb._supervisor_only();
   -- the lock first, then every check: the switch, the squad and the project's state are all on this row. A change not yet
@@ -9685,22 +9701,63 @@ begin
   if sq is distinct from planned then
     raise exception 'the squad of % changed since the switch was planned: nothing is recorded, the next check plans again', p;
   end if;
-  select x.role, x.area, x.repo into s from cb.sessions x where x.actor = actor and x.project = p order by x.last_seen desc limit 1;
+  select x.role, x.area, x.repo, x.started_at into s from cb.sessions x where x.actor = actor and x.project = p order by x.last_seen desc limit 1;
   if not found then raise exception 'no session % in %', actor, p; end if;
   if cb._can(actor, 'lead') then raise exception 'the lead is never switched: restart it by hand'; end if;
   k := cb._seat_want(p, actor, s.role, s.area, s.repo) ->> 'seat';
   list := coalesce(sq -> 'roles' -> s.role -> 'seats' -> k -> 'fallback', sq -> 'roles' -> s.role -> 'fallback');
   if n >= 1 then b := list -> (n - 1); end if; -- below 1: -> would count from the end
   if b is null then raise exception 'the squad names no backup % for %', n, actor; end if;
-  insert into cb.seat_backups (project, actor, n, agent, model, effort)
-  values (p, actor, n, b ->> 'agent', b ->> 'model', b ->> 'effort')
+  reset_time := cb._quota_until(actor, s.started_at);
+  insert into cb.seat_backups (project, actor, n, agent, model, effort, reset_at)
+  values (p, actor, n, b ->> 'agent', b ->> 'model', b ->> 'effort', case when reset_time > now() then reset_time end)
   on conflict on constraint seat_backups_pkey do update set n = excluded.n, agent = excluded.agent, model = excluded.model,
     effort = excluded.effort, since = now();
   return jsonb_strip_nulls(jsonb_build_object('n', n, 'agent', b ->> 'agent', 'model', b ->> 'model', 'effort', b ->> 'effort'));
 end $$;
 
+-- Each step checks the current owner's settings. A squad save, manual primary, or turning backup off clears b.
+create function cb.seat_return(project text, actor text, reset_at text, step text, pane text, idle boolean)
+returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare p text := cb.read_project(project); b cb.seat_backups; r cb.seat_returns; s cb.sessions;
+        reset_time timestamptz := reset_at::timestamptz; -- text on the wire preserves microseconds through postgres.js
+begin
+  perform cb._supervisor_only();
+  if step is null or step not in ('claim', 'close', 'start', 'finish') then raise exception 'unknown quota return step'; end if;
+  perform 1 from cb.projects pr where pr.slug = p for update;
+  if not cb._switching(p) or exists (select 1 from cb.supervisor_rules v where v.project = p and v.rule = 'paused' and v.value = 'true')
+     or reset_time is null or reset_time not between clock_timestamp() - interval '24 hours' and clock_timestamp() then return false; end if;
+  select * into b from cb.seat_backups x where x.project = p and x.actor = actor and x.reset_at = reset_time for update;
+  if not found then return false; end if;
+  select * into s from cb.sessions x where x.actor = actor order by x.last_seen desc limit 1;
+  if s.project is distinct from p or cb._can(actor, 'lead') then return false; end if;
+  if step in ('claim', 'close') and (idle is not true or nullif(pane, '') is null or s.pane is distinct from pane
+      or s.agent is distinct from b.agent or s.model is distinct from b.model) then return false; end if;
+  if step = 'claim' then
+    insert into cb.seat_returns values (p, actor, reset_time, b.since, pane, 'claimed') on conflict do nothing;
+  end if;
+  select * into r from cb.seat_returns x where x.project = p and x.actor = actor and x.reset_at = reset_time
+    and x.backup_since = b.since and x.pane = pane;
+  if not found or r.phase = 'done' then return false; end if;
+  if step = 'claim' then return r.phase in ('claimed','closing'); end if;
+  if step = 'close' then
+    if r.phase not in ('claimed','closing') then return false; end if;
+    update cb.sessions x set closing_at = now() where x.actor = actor and x.pane = pane and x.project = p;
+  -- The supervisor confirms absence before start. A claimed pane can disappear before close is recorded.
+  elsif step = 'start' and (r.phase not in ('claimed','closing','starting') or s.pane is distinct from r.pane
+      or s.agent is distinct from b.agent or s.model is distinct from b.model) then return false;
+  elsif step = 'finish' then
+    if r.phase <> 'starting' then return false; end if;
+    delete from cb.seat_backups x where x.project = p and x.actor = actor;
+  end if;
+  update cb.seat_returns x set phase = case step when 'close' then 'closing' when 'start' then 'starting' else 'done' end
+    where x.project = p and x.actor = actor and x.reset_at = reset_time;
+  return true;
+end $$;
+
 -- #4787: ends a seat's backup, by the project's lead or Ahmed: it is back on its own setting at its next start, or at
--- the supervisor's idle restart. False when it was on none. There is no automatic way back.
+-- the supervisor's idle restart. False when it was on none.
 create function cb.seat_backup_clear(project text, seat text, actor text default null) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); p text := cb.read_project(project);

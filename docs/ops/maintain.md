@@ -1229,10 +1229,11 @@ new setting and wind-down work the same. The squad `count` per role is the most 
   the old choice, and a seat already closed is restored on the next check.
   A stop on the backup goes to the next entry; with none left the seat stays (`no_backup`, said once). A seat herdr
   shows `blocked` that its agent adapter will not close is not switched: its log says `skip closing` each tick. If the
-  start on the backup fails, the seat is restored on that backup, not moved to the next. **There is no automatic way
-  back**: a seat stays on its backup until a save that changes the squad, until the switch is turned off (which ends
-  every backup in the project), or until `cb squad primary <project> <seat>` (the lead or the owner). It then changes
-  at its next start or idle restart. `cb squad up` does not apply backups;
+  start on the backup fails, the seat is restored on that backup. When the primary reported a future quota reset,
+  the supervisor waits for a confirmed idle, empty backup prompt during the 24 hours after that reset. It records
+  the pane before closing it so another tick can resume the same return. A supervisor pause defers the return.
+  Disabling supervision or the project, changing the squad, turning off automatic backup, or clearing the backup
+  with `cb squad primary <project> <seat>` stops the pending return. `cb squad up` does not apply backups;
 - restarts the PC runner (herdr tab `runner`, `cb runner`) when `runner.json` exists and the runner has not beaten
   for 3 minutes, at most once per 10 minutes (first closing the runner tab it opened before, that pane only). A start that does not beat, or a log port still held by an old
   runner, is told to each supervised project's lead once an hour.
