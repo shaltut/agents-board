@@ -13,14 +13,14 @@ async function db() { const s = await freshDb(); clients.push(s); return s; }
 const SHA = '9d5e790b0a1f2c3d4e5f60718293a4b5c6d7e8f9';
 const PR = 'https://github.com/acme/app/pull/7';
 /** A project with a builder holding card 1 (PR 7) in review, a reviewer seat R1, a second builder B2 and a qa seat Q1. */
-async function board() {
+async function board(link: string = PR) {
   const sql = await db();
   await sql`select cb.ensure_project('p')`;
   await sql`select cb.iam('m', 'p1', 'B1@m', 'p', 'builder')`;
   await sql`select cb.iam('m', 'p2', 'R1@m', 'p', 'reviewer')`;
   await sql`select cb.iam('m', 'p3', 'B2@m', 'p', 'builder')`;
   await sql`select cb.iam('m', 'p4', 'Q1@m', 'p', 'qa')`;
-  await sql`select cb.task_add(project => 'p', title => 'a fix', status => 'in_progress', assignee => 'B1@m', links => ${sql.json({ pr: PR })}, actor => 'B1@m')`;
+  await sql`select cb.task_add(project => 'p', title => 'a fix', status => 'in_progress', assignee => 'B1@m', links => ${sql.json({ pr: link })}, actor => 'B1@m')`;
   await sql`select cb.task_move('1', 'review', 'PR up', 'B1@m')`;
   return sql;
 }
@@ -44,6 +44,20 @@ test('#6415: a reviewer seat\'s GO or NO-GO verdict row covers the card, by its 
     await verdict(sql, kind, 'R1@m', task);
     assert.deepEqual(await unreviewed(sql), [], `${kind} task ${task}`);
   }
+});
+
+// R3 on PR 675 (#1214): one PR, one NO-GO recorded without -t, and the same result whatever spelling the card's link has
+// (cb verdict ties a row to a card's PR by cb._is_pr_link; _pr_key reads URLs only)
+test('#6415: a PR-only verdict covers the card whichever way its link spells the PR', async () => {
+  for (const link of [PR, 'https://www.github.com/Acme/App/pull/7/files', 'acme/app#7', 'Acme/App#7', 'github.com/acme/app/pull/7']) {
+    const sql = await board(link);
+    await verdict(sql, 'NO-GO', 'R1@m', null);
+    assert.deepEqual(await unreviewed(sql), [], link);
+  }
+  // another repo's PR 7 is not it
+  const sql = await board('acme/app#7');
+  await sql`select cb.verdict_add('NO-GO', 'acme/other', 7, ${SHA}, null, 'R1@m')`;
+  assert.deepEqual(await unreviewed(sql), [1]);
 });
 
 test('#6415: a withdrawn verdict, a verdict of another kind, another PR or another card does not cover it', async () => {
