@@ -9,6 +9,15 @@ import { evaluate } from '../kit/guard/core.mjs';
 const ask = (command: string, role: string, shell: 'bash' | 'powershell', freshShell: boolean) =>
   evaluate({ tool: 'shell', command, role, shell, psTool: false, freshShell, protectedBranches: ['main', 'master'] }) as { allow: boolean; reason?: string };
 const D = '$';
+// the lead's limit on 815: in no shell kind looser than the installed guard, which refuses these in a kept shell: freed in a fresh shell only
+const columns = (rows: string[], roles: string[], shell: 'bash' | 'powershell' = 'bash', keptAllowed = false) => {
+  const wrong: string[] = [];
+  for (const role of roles) for (const c of rows) {
+    if (!ask(c, role, shell, true).allow) wrong.push(`fresh should allow, ${role}: ${c.slice(0, 70)}`);
+    if (ask(c, role, shell, false).allow !== keptAllowed) wrong.push(`kept should ${keptAllowed ? 'allow' : 'refuse'}, ${role}: ${c.slice(0, 70)}`);
+  }
+  return wrong;
+};
 
 test('#7404: a $ in the text of a perl, sed or node command is no unread variable in a fresh shell', () => {
   const rows = [
@@ -19,9 +28,9 @@ test('#7404: a $ in the text of a perl, sed or node command is no unread variabl
     `sed "s/a/${D}ID/" f.mjs`,
     `perl -pi -e 's/a/${D}1b/' a.ps1`,
   ];
-  const open: string[] = [];
-  for (const role of ['builder', 'reviewer', 'lead']) for (const c of rows) if (!ask(c, role, 'bash', true).allow) open.push(`${role}: ${c.slice(0, 70)}`);
-  assert.deepEqual(open, []);
+  assert.deepEqual(columns(rows.slice(0, 4), ['builder', 'reviewer', 'lead']), []);
+  // a lone sed or perl edit whose $ main reads as a name in a kept shell already: allowed in both columns (same as the installed guard)
+  assert.deepEqual(columns(rows.slice(4), ['builder', 'reviewer', 'lead'], 'bash', true), []);
 });
 
 // what #7101 pinned stays: where the shell is kept (not fresh) a name the line does not set may have been set earlier, and
@@ -52,9 +61,7 @@ test('#7404: an awk program, a Go template and a script file operand are text, n
     `X=true node "${D}T" --conditions=development scripts/count.ts /w/a.pdf 2>&1 | tail -3`,
     `awk -F: '{print ${D}1, ${D}NF}' f.txt; node g.mjs`,
   ];
-  const open: string[] = [];
-  for (const role of ['builder', 'lead']) for (const c of rows) if (!ask(c, role, 'bash', true).allow) open.push(`${role}: ${c.slice(0, 70)}`);
-  assert.deepEqual(open, []);
+  assert.deepEqual(columns(rows, ['builder', 'lead']), []);
 });
 
 // the lead's ruling: the code of a python program stays as main reads it, JS text in a Python string too
@@ -132,9 +139,8 @@ test('#7404: a script that sets its environment and runs a name it set stays ref
 // a perl program in a PowerShell here-string that is written, not run: its \${1} is perl's own backreference, not a filled name
 test('#7404: a perl backreference in a written PowerShell here-string is text', () => {
   const c = `${D}s = @'\nperl -pi -e "s#^(  A: .*\\n)#\\${D}{1}  B: '30'\\n#" ${D}CM\n'@\nSet-Content a.sh ${D}s`;
-  const shut: string[] = [];
-  for (const role of ['builder', 'lead']) if (!ask(c, role, 'powershell', true).allow) shut.push(role);
-  assert.deepEqual(shut, []);
+  // the one kept-shell exception of the lead's limit: allowed in both columns
+  assert.deepEqual(columns([c], ['builder', 'lead'], 'powershell', true), []);
 });
 
 // the lead on 815: a quoted script path with a variable for the folder is the same script operand as the unquoted one, never after -c, -e, -r or -p
@@ -146,9 +152,9 @@ test('#7404: a quoted script path with a variable folder is read like the unquot
     `S=/tmp/x; python3 "${D}S/w.py" a`,
     `S=/tmp/x; node ${D}S/w.mjs`,
   ];
-  const open: string[] = [];
-  for (const role of ['builder', 'reviewer', 'lead']) for (const fresh of [true, false]) for (const c of rows) if (!ask(c, role, 'bash', fresh).allow) open.push(`${role} fresh ${fresh}: ${c}`);
-  assert.deepEqual(open, []);
+  assert.deepEqual(columns(rows.slice(0, 4), ['builder', 'reviewer', 'lead']), []);
+  // the unquoted form was never refused by main for a set name: same verdict in both columns
+  for (const role of ['builder', 'lead']) for (const fresh of [true, false]) assert.equal(ask(rows[4], role, 'bash', fresh).allow, true, `${role} ${fresh}`);
 });
 
 test('#7404: an unread name as the text of -c, -e, -r or -p stays refused where the shell is kept', () => {

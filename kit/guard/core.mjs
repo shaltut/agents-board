@@ -7132,8 +7132,7 @@ const codeEscapes = (s) => decodeEscapes(s.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g,
 const INTERPOLATION = /\$\{[^}\n]{0,200}\}|#\{[^}\n]{0,200}\}/g;
 const F_FIELD = /\{[^{}\n]{0,200}\}/g;
 // a format's fields ("git push {} origin x".format("-f"), "%s push" % g) read as filled words too
-// (#7404: {{ and }} are literal braces in a format, so a Go template's {{.Repository}} holds no field)
-const FORMAT_FIELD = /(?<!\{)\{[^{}\n]{0,200}\}(?!\})|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
+const FORMAT_FIELD = /\{[^{}\n]{0,200}\}|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
 // #7404 (lead's ruling on 815: a list of process starters never closes, so the text shapes of the card are named instead): a $ is no name a script hands
 // to a shell in (1) the program of a perl or sed that is only s///, y/// or tr/// statements (no e or w flag) and the files it is given, (2) an awk program with no system, getline, pipe,
 // ENVIRON or backtick (its { } and $3 are no fields either), (3) the script file an interpreter is given as a quoted word ("$T", "$S/w.mjs": no -c, -e, -r or -p, so
@@ -7148,7 +7147,11 @@ const SED_PROGRAM = /\bsed\b(?:\s+-[\w.=:\/-]+)*\s+(?:-e\s+)?(?:'([^']*)'|"((?:[
 const AWK_PROGRAM = /\b[gm]?awk\b(?:\s+-F\S*|\s+-v\s+\S+)*\s+'([^']*)'/g;
 const SEARCH_PATTERN = /\b(?:grep|egrep|fgrep|rg)\b(?:\s+-[\w.=:-]+)*(?:\s+-e)?\s+(?:'([^']*)'|"((?:[^"\\]|\\.)*)")/g;
 const SCRIPT_OPERAND = /\b(?:node(?:js)?|deno|bun|python[\d.]*|ruby|perl|php|lua)\b((?:\s+-[^\s"'$]+)*)\s+"((?:[\w.\/~@+:{}-]|\$(?=[A-Za-z_{]))+)"/g;
-function shapeText(text) {
+// only in a fresh shell (the installed guard refuses these in a kept one); a PowerShell here-string with a perl edit is the one kept-shell exception (the lead's ruling)
+function shapeText(text, fresh, ps) {
+  if (!(fresh || ps)) return text;
+  // {{ and }} are literal braces in a format, so a Go template's {{.Repository}} holds no field (same length, so no position moves)
+  if (fresh) text = text.replace(/\{\{|\}\}/g, NO_NAME + NO_NAME);
   if (!text.includes('$')) return text;
   const inPlace = (whole, body, change) => whole.replace(body, () => change(body));
   let out = text;
@@ -7162,6 +7165,7 @@ function shapeText(text) {
       });
     }
   }
+  if (!fresh) return out;
   if (/\bawk\b/.test(out)) {
     out = out.replace(AWK_PROGRAM, (m, body) => (/system|getline|\||ENVIRON|\x60/.test(body) ? m : inPlace(m, body, (b) => b.replace(/[${}]/g, NO_NAME))));
   }
@@ -14693,7 +14697,7 @@ function evaluateOne(req) {
       // string is judged without reading its own strings again
       if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(stripMessages(command))) return block('role', REFLECTION_REASON);
       if (fromScript) return null;
-      const scripted = scriptPayloads(shapeText(command), shell); // #7404: the text shapes of the card are read with their $ as a plain character
+      const scripted = scriptPayloads(shapeText(command, freshShell === true, shell === 'powershell'), shell); // #7404: the text shapes of the card are read with their $ as a plain character
       if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
       // #7077: a JS template's field that is the program word of the string (it starts it) is the script's own program, as
