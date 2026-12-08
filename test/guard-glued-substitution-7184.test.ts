@@ -34,6 +34,9 @@ test('#7192: a program word built with a command substitution is refused for a r
     'bash"$(true)" -c "echo hi"', 'node"$(true)" -e 1', 'git"$(true)" status', 'x=1 "$(cat prog.txt)" --flag', 'cd /tmp; $(cat cmd.txt)',
     'echo "$(bas$(echo h) -c \'echo hi\')"', 'out=$(g$(echo it) status)', 'sudo $(echo bash) -c x', '$(which bash) -c "' + merge + '"',
     '"$(command -v gh)" pr merge 5',
+    // a redirect before the program word, and a heredoc a pipe hands to a shell (R1 on PR 695)
+    '>/tmp/o $(echo bash) -c "echo hi"', '2>/dev/null $(echo bash) -c "echo hi"', '>$(f) $(echo bash) -c "echo hi"', '2> err.txt $(echo gh) pr view 5',
+    "cat <<'EOF' | bash\n$(echo bash) -c \"echo hi\"\nEOF", 'cat <<EOF | bash\n$(echo bash) -c "echo hi"\nEOF',
   ]) for (const role of ['builder', 'reviewer', 'qa']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(open, []);
 });
@@ -45,6 +48,8 @@ test('#7184, #7192: a substitution in an argument, a path before the name, or $(
     'x=$(date +%s); echo "$x"', '[ -n "$(git status --porcelain)" ] && echo dirty', 'kill $(cat app.pid)',
     '$(which node) server.js', '"$(command -v python3)" -m http.server', '`which node` -v', '"$(git rev-parse --show-toplevel)/scripts/check.sh"',
     '$(dirname "$0")/run.sh --fast',
+    // a heredoc body cat reads, eval's own words, a redirect after the program, a braced parameter
+    "echo \"$(cat <<'EOF'\n- runs `git status`, then $(date)\nEOF\n)\"", 'eval "$(ssh-agent -s)"', 'ls 2>/dev/null $(date +%F)', 'echo ${PORT} $(pgrep -f vite)',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // the lead may merge, however the name is spelled, and may run a program a substitution names
   for (const shell of SHELLS) for (const c of [`bash"$(true)" -c "${merge}"`, 'bas"$(echo h)" -c "echo hi"'])
