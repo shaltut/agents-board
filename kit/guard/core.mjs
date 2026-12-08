@@ -8202,12 +8202,12 @@ const aliasMerge = (text) => {
   const filled = /[$@{(%]/.test(t);
   return (file || CB_WORD.test(t)) && (/merge-green/i.test(t) || filled) && (/--go\b/i.test(t) || filled);
 };
-function mergeGreenRun(command) {
+function mergeGreenRun(command, psForeachValue) {
   const text = String(command ?? '');
   if (aliasMerge(text)) return MERGE_GREEN;
-  return mergeGreenWords(spacedStaticAssign(text), CB_NAMES);
+  return mergeGreenWords(spacedStaticAssign(text), CB_NAMES, psForeachValue);
 }
-function mergeGreenWords(command, names) {
+function mergeGreenWords(command, names, psForeachValue) {
   // (a PowerShell escape inside a word is the word without it; R2: a ( that starts a word is a PowerShell grouping
   // expression the words split off as its own command: a filled word @G is left in its place, which is no program; round 2:
   // round 3: every brace outside a ${name} may be a placeholder xargs -I, find -exec or parallel fills in ({}, {x}, {1}), a
@@ -8234,7 +8234,7 @@ function mergeGreenWords(command, names) {
       }
     }
     return appended ? MERGE_GREEN : null;
-  }, runnerArg, (w, name, i) => names.has(name[i]) || filledCb(w, i));
+  }, runnerArg, (w, name, i) => names.has(name[i]) || (!psForeachValue && filledCb(w, i)));
 }
 
 // #4964: the board's Pi extension is loaded only by the command line cb squad up starts a seat with, so a Pi a seat starts
@@ -8999,7 +8999,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (aliased) return aliased;
   if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
   if (can(role, 'merge')) return null;
-  const green = mergeGreenRun(command); // #6681
+  const green = mergeGreenRun(command, psForeachValue); // #6681
   if (green) return green;
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
