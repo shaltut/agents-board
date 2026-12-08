@@ -33,6 +33,7 @@ test('#6938 (PR 545 review): the group is read after what the scan skips, and in
       `echo "\${y:-\${z:-$(echo "it's"; ${x})}}"`, `cat <<E\n$z\nE\n${g}`, `echo it's\n${g}`, `cat <<A <<B\nx\nA\ny\nB\n${g}`, `echo "$(echo "x" # it's\n; ${x})"`]) {
       if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 100)}`);
     }
+    if (ask(`echo it's; ${g}`, role, shell).allow) open.push(`preceding apostrophe and semicolon: ${role}/${shell}/${x}`);
   }
   assert.deepEqual(open, [], 'these are allowed');
 });
