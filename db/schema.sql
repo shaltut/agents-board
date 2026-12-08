@@ -8186,6 +8186,11 @@ begin
   -- different parameters): say so, not "no runner is live"
   if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)
+                    and (pr is null or 'localmerge' = any(r.caps))
+                    and (recipe <> 'review' or 'review' = any(r.caps))
+                    and (not coalesce(fresh, false) or 'fresh' = any(r.caps))
+                    and (not coalesce(train, false) or 'train' = any(r.caps))
+                    and (ref is null or 'ref' = any(r.caps))
                     and cb._recipe_takes(rr.params, params)) then
     -- #6208: a value a live runner's pattern refuses is named, so the filer sees which one to change
     select format(' (%s: %s does not match %s)', e.key, x.m, e.value ->> 'pattern') into why
@@ -9211,6 +9216,8 @@ begin
   params := coalesce(params, '{}'::jsonb);
   r := coalesce(nullif(trim(repo), ''), cb._repo(a, p));
   perform cb._job_check(p, r, recipe, params);
+  -- Serialize definition checks without indexing potentially large recipe parameters.
+  perform pg_advisory_xact_lock(hashtext('cb-schedule-add'), hashtext(p));
   select x.id into dup from cb.schedules x where x.project = p and x.repo = r and x.recipe = recipe and x.params = params
      and x.ref = f and x.at_time = at_time::time and x.tz = z and x.every = e;
   if found then raise exception 'already scheduled as #%: cb schedule list %', dup, p; end if;
