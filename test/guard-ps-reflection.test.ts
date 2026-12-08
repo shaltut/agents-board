@@ -31,6 +31,22 @@ test('#7182: source compilation and computed casts need merge rights even with h
   ]) assert.equal(judge(command).allow, false, command);
 });
 
+test('#7182: compiler providers, compilation methods and assembly instance calls need merge rights', () => {
+  const commands = [
+    'New-Object Microsoft.CSharp.CSharpCodeProvider',
+    "New-Object -TypeName 'Microsoft.VisualBasic.VBCodeProvider'",
+    "[System.CodeDom.Compiler.CodeDomProvider]::CreateProvider('CSharp')",
+    "[Microsoft.CodeAnalysis.CSharp.Scripting.CSharpScript]::EvaluateAsync('1')",
+    "$provider.CompileAssemblyFromSource($options, '')",
+    '$provider.CompileAssemblyFromDom($options, $unit)',
+    "$provider.CompileAssemblyFromFile($options, 'example.cs')",
+    "$assembly.CreateInstance('Example')",
+  ];
+  assert.deepEqual(commands.filter(command => judge(command).allow), []);
+  assert.equal(judge(commands[4], 'merge').allow, true);
+  assert.equal(judge("Write-Output 'CSharpCodeProvider.CompileAssemblyFromSource()'").allow, true);
+});
+
 test('#7182: literal type names, assembly loads, reflection inspection and messages stay allowed', () => {
   for (const command of [
     "[string].GetMethods()", "[type]::GetType('System.String')",
