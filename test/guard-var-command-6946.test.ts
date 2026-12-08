@@ -116,6 +116,17 @@ test('#6946: where the agent may keep a shell between calls (no freshShell), a p
   assert.deepEqual(shapes.map((c) => `read s; ${c}`).filter((c) => ask(c, 'builder', 'bash').allow), []);
 });
 
+test('#7009: top-level source inputs follow the named-variable rule and refuse caller arguments', () => {
+  for (const command of ['echo "$note" | source /dev/stdin', 'printf "%s" "$note" | source /dev/stdin',
+    'source <(echo "$note")', '. <(echo "$note")']) {
+    assert.equal(ask(command, 'builder', 'bash', true).allow, true, command);
+    assert.equal(ask(command, 'builder', 'bash', false).allow, false, command);
+    assert.equal(ask('read note; ' + command, 'builder', 'bash', true).allow, false, command);
+    const positional = command.replace('$note', '$1');
+    for (const fresh of [false, true]) assert.equal(ask(positional, 'builder', 'bash', fresh).allow, false, positional);
+  }
+});
+
 test('#6946: long runs of variables in command position are judged in linear time', () => {
   const time = (c: string) => { const t = performance.now(); ask(c, 'builder', 'bash'); return performance.now() - t; };
   for (const make of [(k: number) => `${set('ls')}; ${'$s; '.repeat(5000 * k)}`, (k: number) => `${'bash -c "$s"; '.repeat(3000 * k)}`,
