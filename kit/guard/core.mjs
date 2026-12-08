@@ -1276,6 +1276,16 @@ function unquoteShellStrings(text) {
   for (let i = 0; i < text.length; i++) if (!drop.has(i)) out += text[i];
   return out;
 }
+// #7373: a folder the text itself makes. mktemp always makes a new one (-p <dir>, --tmpdir[=<dir>], -t, a template, quoted or not), so a variable set ONCE, by one plain
+// substitution of it (no pipe, list, redirect or second command in it), as a statement of its own that runs in this shell, names a new folder: deleting it, or a plain path
+// under it (no .., no glob, no second variable), reaches no root and no temp root, and a cd to a root before it changes nothing. Any other binding of the name (a second
+// assignment, read, for, printf -v, eval, source, a += ) takes it back
+const FRESH_SET = /^\s*(?:(?:export|local|declare|typeset|readonly)[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)=(?:"?\$\([ \t]*mktemp(?:[ \t][^()\x60|;&<>\n]*)?\)"?|\x60[ \t]*mktemp(?:[ \t][^()\x60|;&<>\n$]*)?\x60)[ \t]*$/;
+const FRESH_TARGET = /^\$(?:\{(\w+)\}|(\w+))((?:\/[\w.@%+,-]+)*)\/?$/;
+const freshTarget = (w, fresh) => {
+  const m = FRESH_TARGET.exec(w);
+  return m !== null && fresh.has(m[1] ?? m[2]) && !/(?:^|\/)\.\.?(?:\/|$)/.test(m[3]);
+};
 const DELETE_HINT = /(?<![\w.-])(?:rm|remove-item|ri|rd|rmdir|del|erase)(?![\w.-])|(?<![\w-])-delete(?![\w-])/i; // and a find's -delete (#7228)
 const WORK_MAX = 20000; // words a command may hold and still be read; past it a command with a delete verb is refused (no real command is that long)
 const UNREADABLE_DELETE = { test: (text) => {
@@ -1286,6 +1296,28 @@ const UNREADABLE_DELETE = { test: (text) => {
   let work = 0;
   const parts = filled.split(/([;&|\n]+)/);
   let cd = null, cwd = null;
+  const fresh = new Set(); // #7373
+  // (eval, source, a . file, a nameref or a ${n:=} can bind any name: no folder is known then; read, for, printf -v and the rest are looked for by the name below)
+  // (in what is left of the text when its comments and quoted strings are blanked: "a source path" in an echo is no source command, and a quoted string a shell runs binds
+  // names of its own subshell only; ${n:=} binds from inside a string, so it is looked for before)
+  // R2 on PR 799 (round 2): a quoted name binds too (export 'T=/home', read -r "T", printf -v 'T'), so the name's own bindings are looked for with the quote marks taken out (a word
+  // in an echoed string then counts: the name is only not known, which refuses), and a binding command word at the start of a statement is read the same way
+  const code = blankComments(filled), bare = code.replace(BLANK_QUOTED, '""'), plain = code.replace(/["'\\]/g, ''); // (bash drops a backslash too: export T\=/home, declare T\[0]=/home)
+  // R2 on PR 799: also a trap (its quoted text runs as code), a function, alias or hash entry named mktemp, a PATH or IFS word anywhere (a mktemp that is not the tool; a split target)
+  const bound = SH_DEFAULT_SET.test(code) || /(?<![\w.-])(?:eval|source|trap|alias|hash|enable)(?![\w.-])|(?<![\w.$-])(?:IFS|PATH)\+?=|(?<![\w.$\/\\-])\.[ \t](?![ \t]*<\()|(?<![\w.-])(?:declare|typeset|local)[ \t]+-\w*n|(?<![\w.-])function[ \t]+mktemp|(?<![\w.-])mktemp[ \t]*\(/.test(bare)
+    || /(?:^|[;&|\n({]|(?<![\w.-])(?:then|do|else))[ \t]*(?:eval|source|trap|alias|hash|enable)(?![\w.-])/.test(plain);
+  // The lead's rule (on PR 799, to end the rounds): the name may stand in the text, quotes taken out, only as its one assignment and as $name or ${name}. Any other word that
+  // is the name (read T, export T, T[0]=, printf -v T, a loop, a second assignment, ${T:=x}, ${T:-x}) leaves it unknown, whatever command it is in. At most 16 are looked at
+  const nameUses = (name) => {
+    let n = 0;
+    for (const m of plain.matchAll(new RegExp(String.raw`(?<![\w.-])${name}(?!\w)`, 'g'))) {
+      const before = plain.slice(Math.max(0, m.index - 2), m.index);
+      if (before.endsWith('$') || (before === '${' && plain[m.index + name.length] === '}')) continue;
+      n++;
+    }
+    return n;
+  };
+  let candidates = 0;
   const loops = new Map(); // for t in a b c; do ...: t -> its items (a list the guard cannot read is left out: allowed, as the ruling says)
   for (const m of filled.matchAll(/(?:^|[;&|\n(]\s*)for[ \t]+(\w+)[ \t]+in[ \t]+([^;\n]{0,2000}?)[ \t]*[;\n][ \t]*do\b/g)) loops.set(m[1], m[2].match(/(?:"[^"]*"|'[^']*'|\S)+/g)?.map((w) => w.replace(/["']/g, '')) ?? []);
   const wordsOf = (seg) => { const ws = shellWords(seg); work += ws.length; return ws.map((w) => w.replace(/["']/g, '')); };
@@ -1293,6 +1325,8 @@ const UNREADABLE_DELETE = { test: (text) => {
     const words = wordsOf(parts[s]);
     if (work > WORK_MAX || words.some((w) => w.length > WORD_MAX)) return true;
     const piped = s > 0 && /\|/.test(parts[s - 1]) && !/\|\|/.test(parts[s - 1]);
+    const set = bound || piped || /(?<!\|)\|(?!\|)|(?<!&)&(?!&)/.test(parts[s + 1] ?? '') ? null : FRESH_SET.exec(parts[s]);
+    if (set !== null && !fresh.has(set[1]) && ++candidates <= 16 && nameUses(set[1]) === 1) fresh.add(set[1]);
     // a find's own -exec rm -rf {} ; and -delete are the find rule's (it reads the start path and what narrows it): not read here
     const inFind = words.some((w) => /^g?find(?:\.exe)?$/i.test(w.replace(/^[({]+/, '').split(/[\\/]/).pop()));
     if (inFind && cd !== null && findFromHere(words, cd, cwd)) return true; // #7228
@@ -1316,7 +1350,7 @@ const UNREADABLE_DELETE = { test: (text) => {
         if (!(producer && findFeeds(producer, cd, cwd))) return true;
         continue;
       }
-      if (operands.some((w) => unreadableTarget(w, cd) !== null)) return true;
+      if (operands.some((w) => !freshTarget(w, fresh) && unreadableTarget(w, cd) !== null)) return true;
       for (const w of operands) {
         const v = /^\$\{?(\w+)\}?$/.exec(w)?.[1];
         if (v !== undefined && loops.has(v) && loops.get(v).some((item) => !hasVar(item) && unreadableTarget(item, cd) !== null)) return true;
