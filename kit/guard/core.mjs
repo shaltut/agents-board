@@ -1664,7 +1664,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     w.seg = matches[k][0];
     for (let i = 0; i < w.length; i++) {
       if (!found[i]) continue;
-      const hit = fn(w, i);
+      const hit = fn(w, i, raw);
       if (hit) return hit;
     }
   }
@@ -5709,6 +5709,94 @@ function fedLines(seg, decode = false) {
 // fedLines reads). null: a printf whose output is too long to work out, which refuses
 const FED_UNREADABLE = 'a printf (or a here-string) fed into a shell makes text the guard cannot work out, so it cannot see the command the shell would run: write the command out, or run it without the pipe';
 const FED_TOO_DEEP = 'commands fed into shells, themselves fed into shells, nested deeper than the guard reads: write the command out';
+const TEXT_FILTERS = new Set(['awk', 'gawk', 'mawk', 'nawk', 'sed']);
+const FILTER_UNREAD = 'awk or sed may run a shell command the guard cannot read: write the literal command out';
+const AWK_ARGS = { val: 'Fv', code: 'ef', lval: ['--assign', '--field-separator'], lcode: ['--source', '--file'] };
+const AWK_LITERAL = /\s*\(\s*"([^"\\\n]*)"\s*\)/y;
+// Only skip slash literals where an expression can start. Ambiguous slashes stay unread.
+const AWK_STRING = /"(?:[^"\\\r\n]|\\[^\r\n])*"/y;
+const AWK_PATTERN = /\/(?:[^/\\[\r\n]|\\[^\r\n])*\//y;
+function awkPipePayload(program, out) {
+  if (!program.includes('|')) return true;
+  let prev = '', pipe = -1;
+  for (let i = 0; i < program.length; i++) {
+    const c = program[i];
+    if (/\s/.test(c)) continue;
+    if (c === '"' || c === '/') {
+      if (c === '/' && prev && !['~', '(', ',', '!', '&&', '||'].includes(prev)) return false;
+      const literal = c === '"' ? AWK_STRING : AWK_PATTERN;
+      literal.lastIndex = i;
+      if (!literal.test(program)) return false;
+      i = literal.lastIndex - 1;
+    } else if (c === '#' || c === '\\') return false;
+    else if ((c === '|' || c === '&') && program[i + 1] === c) {
+      prev = c + c;
+      i++;
+      continue;
+    } else if (c === '|') {
+      if (pipe < 0) pipe = i;
+      else return false;
+    }
+    prev = c;
+  }
+  if (pipe < 0) return true;
+  const action = program.trim().replace(/^(?:BEGIN|END)\s*/, '');
+  if (!action.startsWith('{') || !action.endsWith('}')) return false;
+  const body = action.slice(1, -1).trim().replace(/;$/, '').trimEnd();
+  const source = /^"([^"\\\r\n]+)"\s*\|&?\s*getline(?:[ \t]+[A-Za-z_]\w*)?(?:\s*;\s*print[ \t]+[A-Za-z_]\w*)?$/.exec(body);
+  if (source) {
+    if (namesShell(source[1]) || SCRIPT_LANG.test(source[1])) return false;
+    out.push(source[1]);
+    return true;
+  }
+  if (!/^printf?\b/.test(body)) return false;
+  const sink = /^\|&?\s*"([a-z]+)((?:[ \t]+-[a-zA-Z]+)*)"\s*;?\s*}\s*$/.exec(program.slice(pipe));
+  if (!sink || !(SHOWS_ONLY.test(sink[1]) || /^(?:sort|uniq)$/.test(sink[1]) && !sink[2])) return false;
+  out.push(sink[1] + sink[2]);
+  return true;
+}
+// GNU sed executes the pattern space for a bare e or an e substitution flag. Input may supply any part of it.
+function sedPayload(script, out) {
+  if (!script.includes('e')) return true;
+  const command = /^(?:\d+(?:,\d+)?|\$)?[ \t]*!?[ \t]*e[ \t]+([^\r\n]+)$/.exec(script.trim());
+  if (command) { out.push(command[1]); return true; }
+  const whole = /^s([^\\\s\w])\^\.\*\$\1((?:(?!\1)[^&\\\r\n])+)\1e$/.exec(script);
+  if (whole) { out.push(whole[2]); return true; }
+  // Only skip a whole ordinary substitution or addressed print. An unplaced e stays unread.
+  return /^(?:\d+(?:,\d+)?|\$)?s([^\\\s\w])(?:(?!\1)[^\\\n]|\\[^\n])*\1(?:(?!\1)[^\\\n]|\\[^\n])*\1[0-9gpIiMm]*$/.test(script)
+    || /^\/(?:[^/\\\n]|\\[^\n])*\/[pd]$/.test(script);
+}
+function filterPayloads(command) {
+  if (!/(?:awk|sed)/i.test(command.replace(/["'\\\x60^]/g, ''))) return [];
+  const out = [];
+  const unread = scanCommands(command, TEXT_FILTERS, (words, i, raw) => {
+    if (!isCommandWord(words, i)) return null;
+    const sed = cmdName(words[i]) === 'sed', programs = [], args = words.slice(i + 1);
+    const spec = sed ? PASS_ARGS.sed : AWK_ARGS;
+    // GNU accepts abbreviated long option names. A shortened program selector may carry its script after '='.
+    if (args.some((arg) => arg.startsWith('--') && arg !== '--' && spec.lcode.some((flag) => {
+      const name = arg.split('=', 1)[0];
+      return name !== flag && flag.startsWith(name);
+    }))) return FILTER_UNREAD;
+    const { pos, code, firstPos } = passOperands(spec, args, (flag, value, at) =>
+      programs.push([flag === 'f' || flag === '--file' ? null : value, at]));
+    if (!code && pos.length) programs.push([pos[0], firstPos]);
+    for (const [program, at] of programs) {
+      if (sed && /^\$[dp]$/.test(program) && /^(?:-[a-zA-Z]*e|--expression=)?'\$[dp]'$/.test(raw[i + 1 + at])) continue;
+      if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
+      if (sed) { if (!sedPayload(program, out)) return FILTER_UNREAD; continue; }
+      if (!awkPipePayload(program, out)) return FILTER_UNREAD;
+      for (const m of program.matchAll(/\bsystem\b/g)) {
+        AWK_LITERAL.lastIndex = m.index + m[0].length;
+        const literal = AWK_LITERAL.exec(program);
+        if (!literal) return FILTER_UNREAD;
+        out.push(literal[1]);
+      }
+    }
+    return null;
+  }, runnerArg);
+  return unread ? null : out;
+}
 // A long payload of plain commands that stand alone (no cd, assignment, group, loop, here-document or the like, which a later
 // line could depend on) is judged one line at a time, so a line that repeats is judged once: printf '%s\n' x x x ... is a hundred
 // thousand copies of one command. Linear; a payload with any such word is judged whole
@@ -10068,16 +10156,19 @@ const PASS_ARGS = {
   cut: { val: 'dfcb', code: '', lval: ['--delimiter', '--fields', '--characters', '--bytes', '--output-delimiter'], lcode: [] },
 };
 PASS_ARGS.egrep = PASS_ARGS.grep; PASS_ARGS.fgrep = PASS_ARGS.grep;
-function passOperands(spec, args) {
+function passOperands(spec, args, onCode) {
   const pos = [];
-  let code = false;
+  let code = false, firstPos = -1;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--') { pos.push(...args.slice(i + 1)); break; }
+    if (a === '--') { if (firstPos < 0) firstPos = i + 1; pos.push(...args.slice(i + 1)); break; }
     if (spec.count && /^[-+]\d+$/.test(a)) continue; // head -5, tail +5
     if (a.startsWith('--')) {
       const n = a.split('=')[0];
-      if (spec.lcode.includes(n)) code = true;
+      if (spec.lcode.includes(n)) {
+        code = true;
+        onCode?.(n, a.includes('=') ? a.slice(n.length + 1) : args[i + 1], a.includes('=') ? i : i + 1);
+      }
       if ((spec.lval.includes(n) || spec.lcode.includes(n)) && !a.includes('=')) i++;
       continue;
     }
@@ -10085,14 +10176,18 @@ function passOperands(spec, args) {
       for (let c = 1; c < a.length; c++) {
         const ch = a[c];
         if (ch === spec.suffix) break; // sed -i.bak: the rest is the suffix
-        if (spec.code.includes(ch)) code = true;
+        if (spec.code.includes(ch)) {
+          code = true;
+          onCode?.(ch, a.slice(c + 1) || args[i + 1], c + 1 < a.length ? i : i + 1);
+        }
         if (spec.val.includes(ch) || spec.code.includes(ch)) { if (c === a.length - 1) i++; break; }
       }
       continue;
     }
+    if (firstPos < 0) firstPos = i;
     pos.push(a);
   }
-  return { pos, code };
+  return { pos, code, firstPos };
 }
 function passReads(name, args) {
   if (name === 'tee' || name === 'tr') return true;
@@ -11375,6 +11470,9 @@ function evaluateOne(req) {
       if (readings(command, shell).some(unplacedRedirect)) return block('input', UNPLACED); // #7046: same as a script, bash does not also drop \"
       const fed = fedPayloads(command);
       if (fed === null) return block('input', FED_UNREADABLE);
+      const filters = filterPayloads(command);
+      if (filters === null) return block('input', FILTER_UNREAD);
+      for (const payload of filters) fed.push(payload);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
       for (const payload of fed) {
         if (--budget.left < 0) return block('input', FED_TOO_DEEP);
