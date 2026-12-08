@@ -256,7 +256,7 @@ const OWNER_ONLY = new Set(['squad_set', 'role_text_set', 'role_text_import', 'p
 // (Q2982), and an architect moves that project's waiting jobs (#6674). A lead or architect is a session (cb job ...),
 // never a signed-in admin. The SQL checks the same (cb._is_owner: exactly ahmed on the dashboard; cb._is_lead, and
 // cb._is_architect on a move); this refuses another admin before the database is asked.
-const QUEUE_OWNER = new Set(['job_cancel', 'job_retry', 'job_move', 'job_hold', 'runner_set', 'runner_limits_set']);
+const QUEUE_OWNER = new Set(['job_cancel', 'job_retry', 'job_move', 'job_hold', 'runner_set', 'runner_limits_set', 'schedule_rm']);
 const ownerRule = (admin: Who, fn: string) => admin.name === 'ahmed' ? null
   : OWNER_ONLY.has(fn) ? 'Only Ahmed changes project settings.'
   : QUEUE_OWNER.has(fn) ? 'Only Ahmed manages the runner queue on the board; a project\'s lead uses cb job.' : null;

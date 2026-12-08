@@ -8077,6 +8077,7 @@ drop function if exists cb.job_requeue cascade;
 drop function if exists cb.job_note cascade;
 drop function if exists cb._review_check cascade;
 drop function if exists cb.job_set_merge cascade;
+drop function if exists cb.job_resolved cascade;
 drop function if exists cb._job_check cascade;
 drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
@@ -8132,7 +8133,10 @@ begin
   perform set_config('cb.actor', 'runner', true);
   new_id := cb.tell(who,
     format('job #%s %s%s at %s: %s%s. %s%s', j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
-           case when j.train is not null then 'train ' || array_to_string(j.train, ',') when j.pr is not null then format('PR #%s', j.pr) when j.ref is not null then j.ref else left(j.sha, 7) end, j.state,
+           case when j.train is not null then 'train ' || array_to_string(j.train, ',')
+                when j.pr is not null then format('PR #%s', j.pr)
+                when j.ref is not null and j.sha !~ '^0+$' then format('%s (%s)', j.ref, left(j.sha, 7)) -- #6676: the commit it ran
+                when j.ref is not null then j.ref else left(j.sha, 7) end, j.state,
            case when j.exit_code is not null then format(' (exit %s)', j.exit_code) else '' end,
            case when untrusted and coalesce(j.summary, '') <> '' then '[job output · untrusted] ' else '' end, coalesce(j.summary, ''))
     || case when j.started_at is not null then E'\nLog: cb job log ' || j.id else '' end);
@@ -8951,7 +8955,8 @@ begin
   if coalesce(counted, true) and j.requeues >= 3 then return 'cap'; end if;
   -- #6652: the next run builds its own merge (main may have moved): the one this run recorded is no longer the job's
   update cb.jobs x set state = 'queued', runner = null, started_at = null, requeues = x.requeues + case when coalesce(counted, true) then 1 else 0 end,
-    summary = job_requeue.reason, merge_base = null, merge_head = null where x.id = j.id;
+    summary = job_requeue.reason, merge_base = null, merge_head = null,
+    sha = case when j.ref is null then j.sha else repeat('0', 40) end where x.id = j.id;
   perform pg_notify('cb_jobs', j.id::text);
   return 'queued';
 end $$;
@@ -8974,6 +8979,19 @@ begin
   if j.merge_base is not null or j.merge_head is not null then raise exception 'job #% already has its merge recorded (base %): a run records it once', j.id, j.merge_base; end if;
   update cb.jobs x set merge_base = base, merge_head = head where x.id = j.id;
   return true;
+end $$;
+
+-- #6676: the commit a ref job (scheduled, #6648) resolved to when its runner started it, kept as its sha so the page, cb jobs
+-- and the result say what ran. Once (only over the zeros), by the runner that holds it running. false: not this runner's
+-- running ref job, or already recorded.
+create function cb.job_resolved(id bigint, runner text, sha text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+begin
+  perform cb._runner_only();
+  if coalesce(sha, '') !~ '^[0-9a-f]{40}$' or sha = repeat('0', 40) then raise exception 'sha must be a full commit sha (40 hex characters, not all zeros)'; end if;
+  update cb.jobs x set sha = job_resolved.sha
+   where x.id = job_resolved.id and x.state = 'running' and x.runner = job_resolved.runner and x.ref is not null and x.sha ~ '^0+$';
+  return found;
 end $$;
 
 -- The runner queue page (#4527). Who manages the queue (Q2982): Ahmed, from his dashboard, and each project's lead for
@@ -9127,6 +9145,8 @@ begin
       'now', now(), 'project', p, 'hours', h, 'supervisor', cb._supervisor_up(),
       'runners', coalesce((select jsonb_agg(to_jsonb(rs) order by rs.name) from rs), '[]'::jsonb),
       'holds', coalesce((select jsonb_agg(to_jsonb(hd) order by hd.project) from cb.job_holds hd), '[]'::jsonb),
+      -- #6676: the schedules (#6648), the project's only when one is named, as cb schedule list shows them
+      'schedules', cb.schedule_list(p)->'schedules',
       'counts', jsonb_build_object(
         'waiting', (select count(*)::int from q), 'running', (select coalesce(sum(busy), 0)::int from run),
         'waiting_here', (select count(*)::int from q where p is null or q.project = p),
@@ -9160,7 +9180,7 @@ begin
   if not cb._live(j.project) then raise exception '%: no new job is queued until Ahmed enables it', cb._state_words(j.project); end if;  -- #4559, as job_add
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
   select x.id into dup from cb.jobs x where x.state in ('queued', 'running') and x.project = j.project and x.repo = j.repo
-    and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params and x.pin is not distinct from j.pin and x.pr is not distinct from j.pr and x.ref is not distinct from j.ref and x.train is not distinct from j.train and x.github is not distinct from j.github order by x.id limit 1;
+    and x.recipe = j.recipe and (j.ref is not null or x.sha = j.sha) and x.params = j.params and x.pin is not distinct from j.pin and x.pr is not distinct from j.pr and x.ref is not distinct from j.ref and x.train is not distinct from j.train and x.github is not distinct from j.github order by x.id limit 1;
   if found then raise exception 'the same check is already waiting or running as job #%', dup; end if;
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
   perform cb._review_check(j.project, j.recipe, j.pr, j.task_id);  -- #6654: a retried review counts against the daily cap
@@ -9172,7 +9192,7 @@ begin
     raise exception 'job #% was pinned to %, which cannot take it now (%): cb run it again without --runner, or on a live runner', j.id, j.pin, sqlerrm;
   end;
   insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr, fresh, train, github, low, ref)
-  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr, j.fresh, j.train, j.github, j.low, j.ref) returning * into n;
+  values (j.project, j.repo, j.recipe, j.params, case when j.ref is null then j.sha else repeat('0', 40) end, j.requester, j.task_id, j.id, j.pin, j.pr, j.fresh, j.train, j.github, j.low, j.ref) returning * into n;
   perform pg_notify('cb_jobs', n.id::text);
   return cb._job_reply(n);
 end $$;
@@ -9337,7 +9357,8 @@ $$;
 create function cb._schedule_json(s cb.schedules) returns jsonb language sql stable as $$
   select jsonb_build_object('id', s.id, 'project', s.project, 'repo', s.repo, 'recipe', s.recipe, 'params', s.params, 'ref', s.ref,
     'at', to_char(s.at_time, 'HH24:MI'), 'tz', s.tz, 'every', s.every, 'created_by', s.created_by, 'created_at', s.created_at,
-    'bug_id', s.bug_id, 'next_at', cb._schedule_next(s, now()),
+    'bug_id', (select t.id from cb.tasks t where t.id = s.bug_id and t.status not in ('done', 'cancelled')),
+    'next_at', cb._schedule_next(s, now()),
     'last', (select jsonb_build_object('period', r.period, 'job_id', r.job_id, 'state', j.state, 'note', r.note)
                from cb.schedule_runs r left join cb.jobs j on j.id = r.job_id
               where r.schedule_id = s.id order by r.period desc limit 1))
