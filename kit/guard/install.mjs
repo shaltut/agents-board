@@ -20,6 +20,7 @@ import { chmodSync, chownSync, copyFileSync, existsSync, lstatSync, mkdirSync, r
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { hookTimeoutMs } from './core.mjs';
 
 // core first: on an update the shim loads core.mjs on every run, and an old shim with a new core still blocks on error
 export const GUARD_FILES = ['core.mjs', 'shim-claude.mjs'];
@@ -60,11 +61,11 @@ function hookShell() {
 // as the agent CLI does). The env is this process's minus every CB_* the guard reads (any case: Windows env names are
 // case-insensitive), so a squad seat running the installer cannot change what the probes see, plus the probe's own.
 // { text } with the trimmed stdout, or { fail }.
-function runHook(how, raw, extraEnv, name) {
+function runHook(how, raw, extraEnv, name, shimFile) {
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (CB_ENV.includes(k.toUpperCase())) delete env[k];
   Object.assign(env, extraEnv);
-  const opts = { input: raw, encoding: 'utf8', env, timeout: 15_000, windowsHide: true };
+  const opts = { input: raw, encoding: 'utf8', env, timeout: hookTimeoutMs(shimFile), windowsHide: true };
   const bash = typeof how === 'string' || how.argv ? null : hookShell();
   // { argv }: a hook that names its program and arguments, which the agent starts with no shell (Grok's args, #6639)
   const r = typeof how === 'string' ? spawnSync(process.execPath, [how], opts) : how.argv ? spawnSync(how.argv[0], how.argv.slice(1), opts)
@@ -75,7 +76,7 @@ function runHook(how, raw, extraEnv, name) {
 
 // The Claude probe's failure, or null.
 function probe(shim, p) {
-  const r = runHook(shim, p.raw ?? JSON.stringify(p.input), p.env, p.name);
+  const r = runHook(shim, p.raw ?? JSON.stringify(p.input), p.env, p.name, 'shim-claude.mjs');
   if (r.fail) return r.fail;
   const text = r.text;
   if (p.allow) return text === '{}' ? null : `${p.name}: expected {}, got ${text.slice(0, 200)}`;
@@ -161,7 +162,7 @@ const AGENT_PROBES = {
 function agentProbeFailures(agent, how) {
   const spec = AGENT_PROBES[agent];
   return spec.cases.map((c) => {
-    const r = runHook(how, c.raw ?? JSON.stringify(c.input), { ...spec.env, ...(c.env ?? {}) }, c.name);
+    const r = runHook(how, c.raw ?? JSON.stringify(c.input), { ...spec.env, ...(c.env ?? {}) }, c.name, AGENT_SHIMS[agent]);
     if (r.fail) return r.fail;
     let o = null;
     try { o = JSON.parse(r.text); } catch {}
@@ -211,7 +212,7 @@ export function installGuard(srcDir, targetDir, { checkOnly = false, agents = []
 // through that exact command string. Several entries may run the shim: wired when one of them passes everything (a
 // hook that errors is not a block, so only a good one protects). Only this file is read: settings.local.json, project
 // settings and managed policy are other layers. Returns { ok, problems, probes }.
-const MIN_TIMEOUT_S = 35; // #6412: above the shim's 30 s start-up bound (core.mjs START_BOUND_MS), so a slow start refuses, never overruns
+const MIN_TIMEOUT_S = hookTimeoutMs('shim-claude.mjs') / 1000;
 // A path from a hook command as one comparable form (review I2): ~, $HOME and ${HOME} expanded; on Windows Git Bash's
 // /c/... read as c:/..., backslashes as slashes, case folded.
 export function hookPath(p, win, home = homedir()) {

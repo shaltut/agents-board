@@ -9,7 +9,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { scriptReader, startBound } from '../kit/guard/core.mjs';
+import { judgeBound, scriptReader, startBound } from '../kit/guard/core.mjs';
 import { checkWiring, installGuard } from '../kit/guard/install.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
@@ -194,7 +194,7 @@ for (const s of SHIMS) {
 
 // #6412 (Q4158, Ahmed: "start-up gets its own bound"): on a loaded PC starting the judge process (node and the guard's modules)
 // took 5-33 s while judging took 2-5 ms, and the 8 s bound counted both, so ordinary commands were refused. The judge says
-// when it has loaded; the 8 s bound counts from there. Start-up has its own bound, counted from the hook process's own start
+// when it has loaded; the judging bound counts from there. Start-up has its own bound, counted from the hook process's own start
 // and kept under the agent's hook timeout (a hook that overruns is skipped, which allows), and it still refuses
 for (const s of SHIMS) {
   test(`${s.name}: a judge slow to start but quick to judge is not refused by the judging bound`, (t) => {
@@ -233,10 +233,12 @@ test('each shim answers inside its agent\'s hook timeout: start-up bound plus ma
     'shim-opencode.mjs': 15_000, 'shim-pi.mjs': 15_000 };
   for (const [file, timeout] of Object.entries(hook)) {
     const bound = startBound(file);
+    assert.equal(judgeBound(file), Math.max(8_000, timeout - 10_000), file);
     assert.ok(bound >= 12_000, `${file}: a start-up bound of ${bound} ms is no better than before`);
     assert.ok(bound + 3_000 <= timeout, `${file}: ${bound} ms leaves under 3 s before the ${timeout} ms hook timeout`);
   }
   assert.equal(startBound('shim-unknown.mjs'), 12_000, 'a shim not named here gets the shortest bound');
+  assert.equal(judgeBound('shim-unknown.mjs'), 8_000);
 });
 
 test('checkWiring refuses a Claude hook timeout under 35 s: the start-up bound (30 s) must fit under it', (t) => {
