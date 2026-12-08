@@ -6586,7 +6586,7 @@ function sourcesInput(seg) {
   return /^\/(?:dev|proc)(?:\/|$)/i.test(parts.join('/'));
 }
 const PIPE_END = /(?<!\|)\|&?[\s{}]*$/;
-const PS_FILE_STAGE = /^[ \t]*(?:pwsh|powershell)(?:\.exe)?[ \t]+(?:-NoProfile[ \t]+)?-File[ \t]+[\w./\\:-]+\.ps1[ \t]*$/i;
+const PS_FILE_STAGE = /[ \t]*(?:pwsh|powershell)(?:\.exe)?[ \t]+(?:-NoProfile[ \t]+)?-File[ \t]+[\w./\\:-]+\.ps1(?:[ \t]+2>&1)?[ \t]*(?=[;|\r\n]|$)/iy;
 // #7021: ssh with a destination and no remote command runs the remote user's shell on its stdin, so a pipe or a
 // here-string into it is judged as that shell. -n and -f read /dev/null, -N runs nothing, -W forwards the stream to a
 // port; a word after the destination is the remote program (ssh host cat, ssh host bash) and is not this.
@@ -6638,7 +6638,10 @@ function stdinFed(raw, segments, psFileStage = false) {
   for (const [k, m] of segments.entries()) {
     const gap = raw.slice(end, m.index);
     // #7403: a script block's closing brace continues the stage only until the statement ends.
-    if (pending && psFileStage && /^\}[ \t\r]*[;\n][ \t\r\n]*$/.test(gap) && PS_FILE_STAGE.test(m[0])) pending = false;
+    if (pending && psFileStage && /^\}[ \t\r]*[;\n][ \t\r\n]*$/.test(gap)) {
+      PS_FILE_STAGE.lastIndex = m.index; // The segmenter splits 2>&1 at &, so read the invocation from its original text.
+      if (PS_FILE_STAGE.test(raw)) pending = false;
+    }
     pending ||= PIPE_END.test(gap);
     end = m.index + m[0].length;
     if (!pending) { pipeStart = k; added = k; }
