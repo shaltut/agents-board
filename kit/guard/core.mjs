@@ -8884,10 +8884,24 @@ const EVAL_UNREAD = 'eval runs its arguments as code, and here they hold a comma
 // the lead keeps two idioms, written exactly (a word glued after the closing quote is another word: not kept)
 const EVAL_KEPT = /(?<![\w-])(eval[ \t]+(?:--[ \t]+)?)"\$\((?:ssh-agent -s|direnv hook (?:bash|zsh))\)"(?=$|[ \t;&|\n)])/g;
 const EVAL_NAME = new Set(['eval']);
-const evalScan = (text) => !!scanCommands(text.replace(EVAL_KEPT, (m, head) => head + 'x'.repeat(m.length - head.length)),
-  EVAL_NAME, () => true, runnerArg, (w, name, i) => (name[i] === 'eval' || cmdName(w[i]) === 'eval')
-    && (isProgram(w, i) || w.slice(0, i).includes('case')) // (the scanner splits a case arm's ) off: its pattern stands before)
-    && w.slice(i + 1).some((x) => /\$(?:$|[ \t(])/.test(x)));
+const EVAL_EXPANSION = /\$(?:$|[ \t(])/;
+const evalScan = (text) => {
+  // once per word list: the last word holding an expansion, and a case word that is a command (the scanner splits a case arm's
+  // ) off, so its pattern stands before the eval). Each eval word is then one test: linear however many stand in a statement
+  let words = null, lastExpansion = -1, caseAt = -1;
+  return !!scanCommands(text.replace(EVAL_KEPT, (m, head) => head + 'x'.repeat(m.length - head.length)), EVAL_NAME, () => true, runnerArg,
+    (w, name, i) => {
+      if (name[i] !== 'eval' && cmdName(w[i]) !== 'eval') return false;
+      if (w !== words) {
+        words = w;
+        lastExpansion = -1;
+        for (let k = w.length - 1; k >= 0 && lastExpansion < 0; k--) if (EVAL_EXPANSION.test(w[k])) lastExpansion = k;
+        const c = w.indexOf('case');
+        caseAt = c >= 0 && isProgram(w, c) ? c : -1;
+      }
+      return lastExpansion > i && (isProgram(w, i) || (caseAt >= 0 && caseAt < i));
+    });
+};
 // and with each command word read bare (e\val, ev""al: bash takes the quotes and backslash off)
 const evalRunsUnread = (text) => {
   const bare = bareCommands(text);
