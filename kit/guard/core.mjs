@@ -14546,6 +14546,7 @@ function evaluateOne(req) {
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
       const spellings = readings(command, shell, shell !== 'bash').flatMap((r) => unredirected(r)); // #4776, #4803
+      const innerStrings = new Set(); // #7422: the -c strings of this line, for the fed-text reading below
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written, shell);
@@ -14577,16 +14578,21 @@ function evaluateOne(req) {
         }
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
         // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
+        // #7422: and the same for the program of a shell -c word (bash -lc 'a=$X; $a'), which is a command line the shell runs
+        const layers = HAS_C_FLAG.test(written) ? layeredCommands(written).found : [];
         if (role) {
-          const ps = psCodeStrings(written, freshShell === true && !inScript, shell !== 'powershell');
-          if (ps === PS_UNREAD || ps === PS_CALLED) unreadVar = ps;
-          else if (ps !== null && !psJudged.has(ps)) {
-            psJudged.add(ps);
-            if (depth >= 3 || --budget.left < 0) return block('input', FED_TOO_DEEP);
-            const why = judge(ps, depth + 1);
-            if (why) return why;
+          for (const text of [written, ...layers]) {
+            const ps = psCodeStrings(text, freshShell === true && !inScript, shell !== 'powershell');
+            if (ps === PS_UNREAD || ps === PS_CALLED) unreadVar = ps;
+            else if (ps !== null && !psJudged.has(ps)) {
+              psJudged.add(ps);
+              if (depth >= 3 || --budget.left < 0) return block('input', FED_TOO_DEEP);
+              const why = judge(ps, depth + 1);
+              if (why) return why;
+            }
           }
         }
+        for (const text of layers) innerStrings.add(text);
       }
       if (shell !== 'bash' && psLaunchUnread(command)) return block('input', PS_LAUNCH_UNREAD); // #7170
       if (readings(command, shell).some((r) => unplacedRedirect(r, shell))) return block('input', UNPLACED); // #7046: same as a script, bash does not also drop \"
@@ -14600,6 +14606,12 @@ function evaluateOne(req) {
       }
       const fed = fedPayloads(command, Boolean(role)); // #5253: no role, the dangerous-command rules only
       if (fed === null) return block('input', FED_UNREADABLE);
+      // #7422: text fed into a shell inside a shell -c program is read as it is on a typed line
+      for (const text of innerStrings) {
+        const more = fedPayloads(text, Boolean(role));
+        if (more === null) return block('input', FED_UNREADABLE);
+        for (const payload of more) fed.push(payload);
+      }
       const filters = filterPayloads(command);
       if (filters === null) return block('input', FILTER_UNREAD);
       for (const payload of filters) fed.push(payload);
