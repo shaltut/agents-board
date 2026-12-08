@@ -5784,7 +5784,6 @@ const BOUND_FILE_CALL = /^[ \t]*(?:export[ \t]+)?([A-Za-z_]\w{0,199})=(["']?)[\w
 // Only set aside a chain we can place completely; inline code, stdin and uncertain quoting keep the full scan.
 const FILE_PROGRAM = /^(?:node(?:js)?|python[\d.]*|pypy[\d.]*|ruby|perl)(?:\.exe)?[ \t]+[\w./][\w./-]*\.(?:[cm]?[jt]s|py|rb|pl)(?=[ \t]|$)/;
 const DATA_PROGRAM = /^(?:echo|printf|cat)(?=[ \t]|$)/;
-const PLAIN_SETUP_STEP = /^(?:cd[ \t]+[\w./][\w./-]*|git[ \t]+status|pnpm[ \t]+-s[ \t]+build)$/;
 // Other quoted argv can contain a command for the script to run; leave those to the existing role checks.
 const PLAIN_SCRIPT_ARGS = /^(?:[ \t]+(?:[\w./,:=-]+|'\{\}'|"\$[A-Za-z_]\w*"))*$/;
 const FILE_OPERAND = /[ \t]+|>>?|[\w./,:=-]+|'[\w \t{}":,./$=-]*'|"[\w \t{},./:=-]*"|"\$[A-Za-z_]\w*"/y;
@@ -5794,7 +5793,6 @@ function onlyScriptFiles(text) {
   for (const part of quotedSegments(text)) {
     const segment = part.trim();
     if (!segment) continue;
-    if (PLAIN_SETUP_STEP.test(segment)) continue;
     const entry = FILE_PROGRAM.exec(segment);
     if (entry) {
       if (!PLAIN_SCRIPT_ARGS.test(segment.slice(entry[0].length))) return false;
@@ -5802,7 +5800,11 @@ function onlyScriptFiles(text) {
       continue;
     }
     const head = DATA_PROGRAM.exec(segment);
-    if (!head) return false;
+    if (!head) {
+      // Plain words in a non-interpreter step supply no script text. Other guard rules still check the step.
+      if (SCRIPT_LANG.test(segment) || !/^[\w./~:=-]+(?:[ \t]+[\w./~:=-]+)*$/.test(segment)) return false;
+      continue;
+    }
     FILE_OPERAND.lastIndex = head[0].length;
     while (FILE_OPERAND.lastIndex < segment.length) {
       if (!FILE_OPERAND.test(segment)) return false;
