@@ -70,8 +70,19 @@ test('Ahmed\'s "created #N from X\'s line" names a session only if it looks like
 
 test('the demo seed still runs: it answers as Ahmed the way the dashboard does', async () => {
   const web = await db();
-  const r = spawnSync('node', ['db/seed.ts'], { encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL } });
-  assert.equal(r.status, 0, r.stderr);
+  const seed = (...args: string[]) => {
+    const r = spawnSync('node', ['db/seed.ts', ...args], { encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL } });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  await web`select cb.iam('macbook', 'w1', 'W1@macbook', 'existing', 'reviewer')`;
+  const original = await web`select * from cb.sessions`;
+  seed();
+  seed();
+  const [{ n }] = await web`select count(*)::int as n from cb.questions where project like 'demo-%'`;
+  assert.equal(n, 5);
   const [q] = await web`select answered_by from cb.questions where status = 'answered' and project like 'demo-%'`;
   assert.equal(q.answered_by, 'ahmed');
+  seed('--remove');
+  assert.deepEqual(await web`select * from cb.sessions`, original);
+  assert.equal((await web`select count(*)::int as n from cb.questions where project like 'demo-%'`)[0].n, 0);
 });
