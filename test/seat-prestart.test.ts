@@ -609,6 +609,7 @@ function inputBoxWorld(o: { draw?: (box: string) => string; status?: string | nu
     calls.push(args);
     const [a, b] = args;
     if (a === 'tab') return ok({ result: { pane: { pane_id: 'w9:p2' } } });
+    if (b === 'process-info') return ok({ foreground_processes: [{ name: 'pwsh' }] });
     if (a === 'agent' && b === 'prompt') { box += args[3]; if (prompted++ === 0) return STALLED; submit(); return ok({}); }
     // null: herdr cannot say
     if (a === 'agent' && b === 'get') return o.status === null ? failed : ok({ result: { agent: { agent_status: o.status ?? (submitted.length ? 'working' : 'idle') } } });
