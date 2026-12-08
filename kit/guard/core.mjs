@@ -3305,7 +3305,7 @@ const BRIDGE_NAME = String.raw`cb-relay${NAME_REST}(?:\.bridge|(?<!${OTHER_RELAY
 // a glob that starts before either name is spelled out (cb*, cb-*, cb-r*): what stands before it must be able to start
 // cb-relay or cb-seat, so cbor* and cb-job-7* are other files (PR 203 second review)
 const SHORT_NAME = String.raw`cb(?:-(?:r(?:e(?:la?)?)?|s(?:ea?)?)?)?(?=[*?[])${NAME_REST}(?:\.json|\.bridge|(?<!${OTHER_RELAY_FILE})${ENDING_STAR})`;
-const SECRET_NAME_BODY = String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.grok\.*[\\/]+(?:auth\.json|unified-install-secret)|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END;
+const SECRET_NAME_BODY = String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.grok\.*[\\/]+(?:auth\.json|unified-install-secret)|\.codex[\\/]+auth\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END;
 const SECRET_NAME = new RegExp(SECRET_LEAD + SECRET_NAME_BODY, 'i');
 const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'grep', 'egrep',
   'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'awk', 'gawk', 'sed', 'cut', 'sort', 'uniq', 'paste', 'strings',
@@ -3550,7 +3550,7 @@ function passwordRead(stripped, shell) {
   // the pid made plain first: a pipe inside its substitution would cut the reader from the path. Made plain both before
   // and after clean: the quoted cuts need it before, and the "" pairs clean takes out count against the pid's length
   const plain = (t) => t.replace(PROC_ENVIRONS, '/proc/0/environ');
-  const readsEnviron = (seg) => PROC_ENVIRON.test(seg) && SECRET_READER.test(seg);
+  const readsEnviron = (seg) => PROC_ENVIRON.test(seg) && (SECRET_READER.test(seg) || filtersSecret(seg, PROC_ENVIRON)); // (#5145: perl -ne and ruby -pe read the files after their code)
   return [plain(text).match(SEGMENTS) ?? [], ...cutsOf(plain(stripped), shell)].some((cut) => cut.some(readsEnviron) || environFromThere(cut));
 }
 // #4921: environ read by a relative name after moving into /proc or a process's folder
@@ -3702,9 +3702,9 @@ const FILTER_RUNNER = /(?<![\w.$-])(?:perl|ruby)[\d.]{0,12}(?:\.exe)?(?=[ \t])/;
 const FILTER_FLAG = /[ \t]-[0acFilnpswWX]{0,8}[np][0-9acFilnpsweEW]{0,8}(?![\w-])/;
 // the code an interpreter's flag takes, so that what is left holds only what the script is handed
 const INLINE_CODE = /([ \t](?:-[a-zA-Z0-9]{0,8}[ceEp]|eval)[ \t]*)(?:'[^']*'|"(?:\\.|[^"\\])*")/g;
-function filtersSecret(seg) {
+function filtersSecret(seg, name = SECRET_NAME) {
   const at = FILTER_RUNNER.exec(seg);
-  return !!at && FILTER_FLAG.test(seg.slice(at.index)) && SECRET_NAME.test(seg.replace(INLINE_CODE, '$1'));
+  return !!at && FILTER_FLAG.test(seg.slice(at.index)) && name.test(seg.replace(INLINE_CODE, '$1'));
 }
 
 // The fence (#4345). A squad seat runs under bypassPermissions, so the guard's hook entry in ~/.claude/settings*.json
@@ -3773,7 +3773,13 @@ const HOME_AGENT_FENCE = new RegExp(HOME + String.raw`(?:(?:\.gemini\.*|gemini~\
 // property (row.key), one beside the call is data ('.env' in open('.gitignore').read()), and a write-only open reads
 // nothing. Each call looks at a capped stretch, which keeps the pass linear
 const SCRIPT_READ = /(?<!\w)(?:open(?:Sync)?|readFile(?:Sync)?|readTextFile(?:Sync)?|createReadStream|openAsBlob|copyfile|copy2|copytree|copy|copyFile(?:Sync)?|cp(?:Sync)?|move|require|(?:File|IO)\.(?:read|readlines|binread|foreach|new)|Bun\.file|FileInput|fileinput\.input|getlines?|read_text|read_bytes)(?!\w)/g;
+// PHP names its functions in any case (FILE_GET_CONTENTS(".env") runs), so these are written out as classes of both cases, and read only in a statement of PHP code
+// (the other languages' names stay exact: File(".env") there is an in-memory file or an alias, #5145 R3)
+const anyCase = (word) => word.replace(/[a-z]/gi, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`);
+const PHP_READS = ['file_get_contents', 'readfile', 'fopen', 'fpassthru', 'parse_ini_file', 'copy', 'file'].map(anyCase).join('|');
+const SCRIPT_READ_PHP = new RegExp(`(?:${SCRIPT_READ.source})|(?<!\\w)(?:${PHP_READS})(?!\\w)`, 'g');
 const COPIES = /^(?:copy|cp|move)/;
+const COPIES_PHP = /^(?:copy|cp|move)/i;
 const NO_PARENS = /^[ \t]+(?:(?:my|local)[ \t]+)?(?:[$*]?\w+[ \t]*,|\\?[\x22\x27])/;
 const WRITE_ONLY = /[(,][ \t]*(?:mode[ \t]*=[ \t]*|flags?[ \t]*:[ \t]*)?\\?[\x22\x27](?:(?:[wax][bt]?|[bt][wax]|>>?)\\?[\x22\x27]|>)/;
 const LITERAL = /\\?([\x22\x27\x60])((?:(?!\\?\1)[^\n])*)\\?\1/g;
@@ -3823,13 +3829,14 @@ const STRING = /\\?([\x22\x27])((?:(?!\\?\1)[^\n])*)\\?\1/g;
 function* readsIn(statement) {
   const strings = statement.matchAll(STRING);
   let text = strings.next().value;
-  for (const m of statement.matchAll(SCRIPT_READ)) {
+  const php = statement.startsWith(CODE_MARK + PHP_MARK);
+  for (const m of statement.matchAll(php ? SCRIPT_READ_PHP : SCRIPT_READ)) {
     while (text && text.index + text[0].length <= m.index) text = strings.next().value;
     if (text && text.index < m.index) continue;
     const name = m[0], after = m.index + name.length;
     const method = statement[m.index - 1] === '.';
     const paren = /^[ \t]*\(/.exec(statement.slice(after, after + 8));
-    const found = paren ? argumentsAt(statement, after + paren[0].length - 1, COPIES.test(name))
+    const found = paren ? argumentsAt(statement, after + paren[0].length - 1, (php ? COPIES_PHP : COPIES).test(name))
       : /^(?:open|File\.|IO\.)/.test(name) && NO_PARENS.test(statement.slice(after, after + 80)) ? { text: statement.slice(after, after + SCRIPT_ARGS), cut: statement.length > after + SCRIPT_ARGS } : null;
     if (found === null || (name.startsWith('open') && WRITE_ONLY.test(found.text))) continue;
     const receiver = method && /^(?:open$|read_)/.test(name) ? receiverAt(statement, m.index - 1) : null;
@@ -7550,12 +7557,13 @@ const pwshToo = (check) => (raw, ...rest) => {
 // code and wrote. A further reading marks each of the script's statements as an interpreter's: a quoted string after one
 // (one a shell is handed too), and the body of a heredoc fed to one. Like the joined lines, only ever an extra reading.
 // Statement by statement: one that reads a fenced file and another that writes elsewhere stay apart
-const CODE_RUNNER = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl)(?:\.exe)?(?![\w.\\/-])/i;
+const CODE_RUNNER = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl|php[\d.]*)(?:\.exe)?(?![\w.\\/-])/i;
 const CODE_HEREDOC = /(?<!<)<<(?!<)-?[ \t]*["']?(\w+)/;
 // a quoted word that is the interpreter itself, with or without its folder (& 'node', "C:/Program Files/.../python.exe")
-const QUOTED_RUNNER = /^(?:[^\n;&|]*[\\/])?(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl)(?:\.exe)?$/i;
+const QUOTED_RUNNER = /^(?:[^\n;&|]*[\\/])?(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl|php[\d.]*)(?:\.exe)?$/i;
 // statements end at ; and at line ends outside ( ) and [ ]; & and | are the code's operators, not the shell's. What a
 // string or a / / literal holds is text: nothing there counts or ends a statement. A comment is taken out
+const PHP_MARK = '\x02'; // after CODE_MARK: the statement is PHP's
 const CODE_MARK = '\x01'; // no command line holds it: what starts with it in the further reading is one statement of code
 const CODE_MARKS = /\\[\x22\x27]|[\x22\x27\x60#\/()[\];&|\n]/g;
 // each kind of text from its opening to its close; \" and \' are the quotes of code held in a shell's double quotes
@@ -7701,14 +7709,15 @@ function readStatements(code, runner, whole) {
   const marks = new RegExp(CODE_MARKS), unclosed = {};
   let cut = false;
   // kept: how far such a comment read as code reaches, and floor the depth it began at: it closes nothing opened before it
-  let depth = 0, floor = 0, kept = 0, out = `\n${CODE_MARK} `, done = 0, unsure = false;
+  const lead = `\n${CODE_MARK}${/^php/i.test(runner) ? PHP_MARK : ''} `;
+  let depth = 0, floor = 0, kept = 0, out = lead, done = 0, unsure = false;
   const put = (from, to, text) => { out += code.slice(done, from) + text; done = to; };
   for (let m; (m = marks.exec(code));) {
     const c = m[0], i = m.index;
     if (c === '(' || c === '[') depth++;
     else if (c === ')' || c === ']') { if (depth > (i < kept ? floor : 0)) depth--; }
     else if (c === '\n' && lineGoesOn(code, i) >= 0) put(lineGoesOn(code, i), i + 1, ' '); // #5123: p = \<newline>'.claude/...', const p =<newline>'...'
-    else if (c === ';' || c === '\n') put(i, i + 1, depth || (whole && c === ';' && i < kept) ? ' ' : `\n${CODE_MARK} `);
+    else if (c === ';' || c === '\n') put(i, i + 1, depth || (whole && c === ';' && i < kept) ? ' ' : lead);
     else if (c === '&' || c === '|') put(i, i + 1, ' ');
     else {
       const note = i < kept ? i : pastComment(code, i, c, runner, unclosed);
