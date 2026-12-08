@@ -6606,7 +6606,8 @@ const BLOCK_LEAD = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until'
 function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
   if (depth > 8) throw new Error('shell commands nested deeper than the guard reads: split the command');
   const out = [];
-  const text = blankComments(stripMessages(String(command ?? '')));
+  // #7238: an unquoted ${f} is cut at its brace by the segment split: read as $f when no word character follows (the ${f}x kept cut stays unread)
+  const text = ((t) => (unread ? t.replace(/\$\{([A-Za-z_]\w*)\}(?!\w)/g, (_all, name) => `$${name}`) : t))(blankComments(stripMessages(String(command ?? ''))));
   const vars = new Map(deployHost === undefined ? [] : [['VPS', deployHost]]);
   const writes = varWrites(text);
   let cwd = base, feed = [], lastEnd = 0, written = 0, forgot = false, bareNames = null;
@@ -6628,7 +6629,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
       if (!p) return;
       if (/[$\x60]/.test(p)) {
         const filled = fillScriptWord(p, rawWord, vars, environment);
-        if (filled === null) unread?.push(p); // #7238
+        if (filled === null && !checkOnly) unread?.push(p); // #7238 (bash -n reads and runs nothing)
         if (filled === null || filled === LOOP_WORD) return;
         p = filled;
       }

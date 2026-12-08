@@ -72,7 +72,7 @@ const BOUND = [
 ];
 // not a script run: the variable is an argument, the text is a message, or the shell only checks
 const NOT_A_RUN = [
-  'bash ./build.sh "$TARGET"', 'bash x.sh $f', 'bash script.sh "$1"', 'source .venv/bin/activate', '. ./env.sh', 'source ~/.bashrc', 'bash -c "echo hi"', 'sh -c "echo $f"', 'bash --version', 'echo "bash $f"', 'echo bash "$f"',
+  'bash ./build.sh "$TARGET"', 'bash x.sh $f', 'bash script.sh "$1"', 'source .venv/bin/activate', '. ./env.sh', 'source ~/.bashrc', 'bash -c "echo hi"', "sh -c 'echo $f'", 'bash --version', 'echo "bash $f"', 'echo bash "$f"',
   'bash -n "$f"', 'sh -n $f', 'cat "$f"', 'ls "$f" > bash', 'git commit -m "run bash $f"', 'grep -r "source $f" .', "cat > f.md <<'EOF'\nbash \"$f\"\nsource $f\nEOF", "gh pr comment 5 --body-file - <<'EOF'\nrun bash \"$f\"\nEOF",
   'bashful "$f"', 'xbash "$f"', 'mybash $f', 'ssh h bash', 'echo $f | wc -c', 'cd "$f" && ls', 'test -f "$f" && echo ok',
 ];
