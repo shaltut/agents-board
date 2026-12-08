@@ -11773,7 +11773,8 @@ const dataBodyBlanked = (text) => dataHeredocs(text, undefined, (all, line, id) 
 // #7339: the end line of a heredoc is no command: bash never runs it, so PY (py, the Python launcher) or SCRIPT ended python3 - <<'PY' with a session. Taken
 // out of each heredoc the guard reads as bash does (replaceHeredocs: a quoted delimiter); what follows the end line is still read
 const withoutHeredocEnds = (text, shell) => (shell === 'powershell' || !text.includes('<<') ? text
-  : replaceHeredocs(text, (all, line, id) => (all.startsWith(line) && all.endsWith(id) ? all.slice(0, all.length - id.length) : all)));export function stdinSession(command, shell) {
+  : replaceHeredocs(text, (all, line, id) => (all.startsWith(line) && all.endsWith(id) ? all.slice(0, all.length - id.length) : all)));
+export function stdinSession(command, shell) {
   const raw = String(command ?? ''), vars = new Map();
   const cmd = withoutHeredocEnds(dataHeredocs(raw, shell, (_all, line, id) => `${line}\n${id}`), shell);
   vars.powershell = shell === 'powershell'; // read at depth 0 only: an inner string may be another shell's
@@ -13774,8 +13775,20 @@ const BOARD_READ_LOOP = /^([ \t]*for[ \t]+([a-z][a-z0-9_]*)[ \t]+in((?:[ \t]+(?:
 const PS_TELL_LITERAL = /^[ \t]*\$(?<name>m|msg|message|note|body)[ \t]*=[ \t]*(?<literal>'[^'\x00-\x1f\u2018-\u201f]*')[ \t]*(?:;|\r?\n)[ \t]*(?<tell>cb[ \t]+tell[ \t]+[A-Za-z0-9_][A-Za-z0-9_.@-]*[ \t]+)\$\k<name>[ \t]*(?![\s\S])/i;
 // #6720: the strings of pwsh and powershell -c / -Command / -EncodedCommand are PowerShell code, whatever shell the hook names: each is
 // judged again as a command typed in PowerShell, once the command itself is allowed (the state evaluateBase keeps is per call)
+// #7345: a command that is one quoted heredoc given to a script interpreter (scriptBody: python, node, deno, bun, ruby, perl on the first line, a closed body) and is refused
+// only by the unknown-subcommand rule for gh: a body line that starts with gh and an assignment operator (gh ??= load(), gh = 1, gh += 1) is that program's own variable, not a
+// command. It is read again with that one word renamed and every rule on, so a gh in a string the body hands to a shell (os.system("gh mm 5")) is still asked as ever (R1)
+const GH_VARIABLE = /^([ \t]*)gh(?=[ \t]*(?:\?\?|\|\||&&|[-+*\/%^|&]|<<|>>)?=(?!=))/gm;
+function scriptBodyGh(req, first) {
+  if (first.allow || req?.tool !== 'shell' || typeof req.command !== 'string' || req.shell === 'powershell' || !/ is not a gh command /.test(first.reason ?? '')) return first;
+  const body = scriptBody(req.command);
+  const masked = body?.body.replace(GH_VARIABLE, '$1gh_');
+  if (!body || masked === body.body) return first;
+  const at = req.command.indexOf('\n') + 1;
+  return evaluateBase({ ...req, command: req.command.slice(0, at) + masked + req.command.slice(at + body.body.length) });
+}
 export function evaluate(req) {
-  const first = evaluateBase(req);
+  const first = scriptBodyGh(req, evaluateBase(req));
   if (!first.allow || req?.tool !== 'shell' || typeof req.command !== 'string' || !/pwsh|powershell/i.test(req.command)) return first;
   const nested = nestedPowerShell(req);
   return nested === null || nested === undefined ? first : { allow: false, kind: 'role', reason: nested };
