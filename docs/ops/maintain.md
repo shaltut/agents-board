@@ -1657,11 +1657,12 @@ node scripts/guard-diff.mjs --base origin/main [--head <ref|sha|folder>] [--test
   list: line starts x wrappers x writers x continuations), or an `.mjs` whose default export is an array or a function that
   returns one. Repeat it to add more. A repeated row is judged once.
 - Counts are comparable between PRs only for the same corpus, roles and shells: put the command line and the three numbers in the PR body.
-- `--fail-looser` exits 1 when looser is more than 0 (a recipe can end red on it).
+- `--fail-looser` exits 1 when looser is more than 0 (a recipe can end red on it). A run that judged no row, or in which one side threw on any
+  ask, is incomplete: it prints INCOMPLETE and exits 3, with or without the flag, and certifies nothing.
 - The cost is per ask (row x role x shell): about 90,000 asks (the default corpus, 3 roles, 2 shells) take about 50 seconds.
 
-Proposal, not installed: a runner recipe `guard-diff` in the claude-board repo's `runner.json` (the runner machines' own file,
-with Ahmed's yes as for any recipe change), so that a reviewer can ask for the count without a worktree:
+Proposal, not installed: a runner recipe `guard-diff` in the repo's runner config (each runner machine's own file, changed with the
+owner's yes as for any recipe), so that a reviewer can ask for the count without a worktree:
 
 ```json
 "guard-diff": {
@@ -1672,7 +1673,7 @@ with Ahmed's yes as for any recipe change), so that a reviewer can ask for the c
 ```
 
 `cb run guard-diff --pr 733 --base origin/main` would then run the PR head merged on main against that base, with the default corpus.
-The Mac runner, when it is on again, takes it too (no database).
+Any runner can take it (no database).
 
 ### The password of the PC's clusters (#4946)
 

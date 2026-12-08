@@ -59,12 +59,12 @@ test('#7270: the corpus may be a product of lists, or a module', () => {
 test('#7270: --tests reads the string literals of test/guard*.test.ts and agents.test.ts, and nothing in comments or a template with ${}', () => {
   const dir = join(root, 'tests');
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'guard-x.test.ts'), "// 'git merge in a comment'\n/* \"git merge block\" */\nconst a = ['git merge one', \"git merge two\", `git merge ${three}`, `git merge\nfour`, 'x'];\nconst re = /[\"']/;\nconst b = 'git merge five';\n");
+  writeFileSync(join(dir, 'guard-x.test.ts'), "// 'git merge in a comment'\n/* \"git merge block\" */\nconst a = ['git merge one', \"git merge two\", `git merge ${three}`, `git merge\nfour`, 'x'];\nconst re = /[\"']/; const b = 'git merge five';\nconst c2 = x.replace(/[/\"]/g, ''); const d = \"git merge six\";\nconst e = (a / 2) + (b / 3); const f = 'git merge seven';\n");
   writeFileSync(join(dir, 'other.test.ts'), "const c = 'git merge not-read';\n");
   writeFileSync(join(dir, 'agents.test.ts'), "const d = 'git merge agents';\n");
   const r = json('--base', BASE, '--head', HEAD, '--tests', '--tests-dir', dir, '--roles', 'builder', '--shells', 'bash');
-  assert.deepEqual(r.looserRows.builder.map((x: string) => JSON.parse(x.slice(x.indexOf(': ') + 2))).sort(), ['git merge\nfour', 'git merge agents', 'git merge five', 'git merge one', 'git merge two']);
-  assert.equal(r.looser, 5);
+  assert.deepEqual(r.looserRows.builder.map((x: string) => JSON.parse(x.slice(x.indexOf(': ') + 2))).sort(), ['git merge\nfour', 'git merge agents', 'git merge five', 'git merge one', 'git merge seven', 'git merge six', 'git merge two']);
+  assert.equal(r.looser, 7);
 });
 
 test('#7270: a git ref is read with git show and compared: a ref against itself is 0 and 0', () => {
@@ -80,4 +80,42 @@ test('#7270: a missing base is named, not a stack trace', () => {
   assert.equal(r.status, 2);
   assert.match(r.stderr, /guard-diff: .* is no git ref and no folder holding kit\/guard\/core\.mjs/);
   assert.equal(run('--corpus', corpusFile('n2.json', ['ls'])).status, 2);
+});
+
+const stub = (name: string, body: string) => {
+  const dir = join(root, name, 'kit', 'guard');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'core.mjs'), body);
+  return join(root, name);
+};
+
+test('#7270: a run that judged nothing, or in which a side threw, is incomplete (exit 3, INCOMPLETE) with or without --fail-looser', () => {
+  const throws = stub('throws', 'export const evaluate = () => { throw new Error("x"); };\n');
+  const rows = corpusFile('t.json', ['ls', 'echo hi']);
+  for (const extra of [[], ['--fail-looser']]) {
+    const r = run('--base', throws, '--head', throws, '--corpus', rows, '--roles', 'builder', '--shells', 'bash', ...extra);
+    assert.equal(r.status, 3, r.stdout);
+    assert.match(r.stdout, /INCOMPLETE/);
+  }
+  const j = JSON.parse(run('--base', throws, '--head', throws, '--corpus', rows, '--roles', 'builder', '--shells', 'bash', '--json').stdout);
+  assert.equal(j.errors, 2);
+  assert.equal(j.same, 0, 'a throw is no same row');
+  assert.equal(j.incomplete, true);
+  // one side only
+  const one = run('--base', BASE, '--head', throws, '--corpus', rows, '--roles', 'builder', '--shells', 'bash', '--fail-looser');
+  assert.equal(one.status, 3);
+  // an empty corpus
+  const empty = run('--base', BASE, '--head', HEAD, '--corpus', corpusFile('e.json', []), '--roles', 'builder', '--shells', 'bash', '--fail-looser');
+  assert.equal(empty.status, 3);
+  assert.match(empty.stdout, /no row was judged/);
+  // a run that is complete is not
+  assert.equal(JSON.parse(run('--base', BASE, '--head', HEAD, '--corpus', rows, '--roles', 'builder', '--shells', 'bash', '--json').stdout).incomplete, false);
+});
+
+test('#7270: a folder named as base and head is two module instances: a stateful guard compared with itself is 0 and 0', () => {
+  // refuses every other ask: with one shared instance the base and the head answer alternately and every row is looser or stricter
+  const state = stub('stateful', 'let n = 0;\nexport const evaluate = () => ({ allow: ++n % 2 === 0 });\n');
+  const r = json('--base', state, '--head', state, '--corpus', corpusFile('sf.json', ['a', 'b', 'c', 'd']), '--roles', 'builder', '--shells', 'bash,none');
+  assert.equal(r.looser + r.stricter, 0);
+  assert.equal(r.same, 8);
 });

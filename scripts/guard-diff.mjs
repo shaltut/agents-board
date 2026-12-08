@@ -5,6 +5,7 @@
 //
 //   node scripts/guard-diff.mjs --base origin/main [--head .] [--tests] [--corpus rows.json ...] [--roles builder,reviewer,lead]
 //                               [--shells bash,none,powershell] [--show 10] [--json] [--fail-looser]
+// exit: 0; 1 with --fail-looser and a looser row; 2 for a bad argument; 3 when the run is incomplete (no row judged, or one side threw on any ask)
 //
 // --base, --head   a git ref or sha (its kit/ tree is read with git show, nothing is checked out), or a folder that holds kit/guard/core.mjs
 //                  (head defaults to this checkout, ".")
@@ -47,19 +48,33 @@ function kitOf(ref) {
   }
   return join(dir, 'kit');
 }
-const load = async (ref) => {
+// (a query on the URL makes each side its own module instance: two arguments that resolve to one file would otherwise share its state)
+const load = async (ref, side) => {
   const kit = ref === '.' ? join(REPO, 'kit') : kitOf(ref);
-  return import(pathToFileURL(existsSync(join(kit, 'guard', 'core.mjs')) ? join(kit, 'guard', 'core.mjs') : join(kit, 'core.mjs')).href);
+  return import(`${pathToFileURL(existsSync(join(kit, 'guard', 'core.mjs')) ? join(kit, 'guard', 'core.mjs') : join(kit, 'core.mjs')).href}?guard-diff=${side}`);
 };
 
-// every string literal of a source file (', ", and a template without ${}), comments skipped; one pass. A quote that does not close on its line
-// ends there (a regex literal such as /["']/ can open one), so the rest of the file is still read
+// every string literal of a source file (', ", and a template without ${}), comments and regex literals stepped over; one pass. A regex literal
+// starts at a / where a value can start (after = ( , : ; [ ! & | ? { } + - * % < > ~ ^ or return, typeof and the like): its quotes open nothing. A
+// quote that does not close on its line is one character, and the scan goes on after it, so a string that follows is still read
+const REGEX_AFTER = /(?:^|[=(,:;[!&|?{}+\-*%<>~^]|(?:^|[^\w$.])(?:return|typeof|case|in|of|void|delete|throw|new|yield|await))\s*$/;
 function literalsOf(src) {
   const out = [];
   for (let i = 0; i < src.length;) {
     const c = src[i];
     if (c === '/' && src[i + 1] === '/') { i = src.indexOf('\n', i); if (i < 0) break; continue; }
     if (c === '/' && src[i + 1] === '*') { i = src.indexOf('*/', i + 2); if (i < 0) break; i += 2; continue; }
+    if (c === '/' && REGEX_AFTER.test(src.slice(Math.max(0, i - 14), i))) {
+      let j = i + 1, cls = false;
+      for (; j < src.length && src[j] !== '\n'; j++) {
+        if (src[j] === '\\') j++;
+        else if (src[j] === '[') cls = true;
+        else if (src[j] === ']') cls = false;
+        else if (src[j] === '/' && !cls) break;
+      }
+      i = src[j] === '/' ? j + 1 : i + 1;
+      continue;
+    }
     if (c !== "'" && c !== '"' && c !== '`') { i++; continue; }
     let j = i + 1;
     while (j < src.length && src[j] !== c && (c === '`' || src[j] !== '\n')) j += src[j] === '\\' ? 2 : 1;
@@ -67,7 +82,7 @@ function literalsOf(src) {
       const lit = src.slice(i, j + 1);
       if (!(c === '`' && lit.includes('${'))) { try { const v = new Function(`return ${lit}`)(); if (typeof v === 'string' && v.length >= 2) out.push(v); } catch { /* not a literal */ } }
       i = j + 1;
-    } else i = j;
+    } else i = i + 1;
   }
   return out;
 }
@@ -90,7 +105,7 @@ async function corpusOf() {
   return [...new Set(rows.filter((r) => typeof r === 'string' && r.length))];
 }
 
-const [A, B, corpus] = await Promise.all([load(base), load(head), corpusOf()]);
+const [A, B, corpus] = await Promise.all([load(base, 'base'), load(head, 'head'), corpusOf()]);
 const ask = (m, command, role, shell) => {
   try { return m.evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] }).allow === true ? 'allow' : 'refuse'; } catch { return 'error'; }
 };
@@ -99,18 +114,22 @@ for (const command of corpus) for (const role of roles) for (const shell of shel
   const a = ask(A, command, role, shell), b = ask(B, command, role, shell), r = role ?? '-';
   const by = (tally.byRole[r] ??= { looser: 0, stricter: 0 });
   tally.asks++;
-  if (a === 'error' || b === 'error') tally.errors++;
+  if (a === 'error' || b === 'error') { tally.errors++; continue; }
   if (a === 'refuse' && b === 'allow') {
     tally.looser++; by.looser++;
     const list = (tally.looserRows[r] ??= []);
     if (list.length < show) list.push(`${shell ?? 'none'}: ${JSON.stringify(command).slice(0, 300)}`);
   } else if (a === 'allow' && b === 'refuse') { tally.stricter++; by.stricter++; } else tally.same++;
 }
-if (flag('json')) console.log(JSON.stringify({ base, head, ...tally }));
+// a run that judged nothing, or in which one side threw, cannot certify a zero: exit 3, with or without --fail-looser
+const incomplete = tally.asks === 0 || tally.errors > 0;
+if (flag('json')) console.log(JSON.stringify({ base, head, incomplete, ...tally }));
 else {
   console.log(`guard-diff: base ${base}, head ${head}: ${tally.rows} rows x ${roles.length} roles x ${shells.length} shells = ${tally.asks} asks`);
-  console.log(`looser ${tally.looser}, stricter ${tally.stricter}, same ${tally.same}${tally.errors ? `, errors ${tally.errors} (one side threw)` : ''}`);
+  console.log(`looser ${tally.looser}, stricter ${tally.stricter}, same ${tally.same}, errors ${tally.errors} (one side threw)`);
+  if (incomplete) console.log(`INCOMPLETE: ${tally.asks === 0 ? 'no row was judged' : `${tally.errors} asks threw`}: this run certifies nothing`);
   for (const [r, v] of Object.entries(tally.byRole)) console.log(`  ${r}: looser ${v.looser}, stricter ${v.stricter}`);
   for (const [r, list] of Object.entries(tally.looserRows)) for (const row of list) console.log(`LOOSER ${r}/${row}`);
 }
+if (incomplete) process.exit(3);
 if (flag('fail-looser') && tally.looser > 0) process.exit(1);
