@@ -2577,7 +2577,12 @@ test('long commands stay fast', () => {
   };
   // a case that sits over its budget is judged by its growth against the same case at a quarter of the size (#5227)
   const smaller = new Map(build(50));
-  for (const [name, run] of build(200)) withinBudgetOrGrowth(name, run, smaller.get(name), budget);
+  const full = build(200);
+  for (const [name, run] of full) {
+    const big = textLength.get(run), small = textLength.get(smaller.get(name)!);
+    assert.ok(big && small && small * 3 <= big, `${name}: expected a smaller registered input, got ${small} and ${big}`);
+  }
+  for (const [name, run] of full) withinBudgetOrGrowth(name, run, smaller.get(name), budget);
   // reading every git/gh/az word's arguments to the segment's end is (count x length): past 16 in one segment, block
   passes('builder', ['echo ' + 'git '.repeat(16)]);
   const many = evaluate({ tool: 'shell', command: 'echo ' + 'git '.repeat(17), role: 'builder' });
