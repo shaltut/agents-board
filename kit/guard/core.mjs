@@ -11247,6 +11247,27 @@ const SH_BARE_NAME = /(?<![\w$.:{\\/-])[A-Za-z_]\w{0,199}(?![\w.:\\/-])/g;
 const SH_VAR_HINT = /\$\{?[A-Za-z_@*?#!$0-9-]|<\(/; // (every carrier above reads a variable, or is a source of a <( ))
 const SH_SHELL = /(?<![\w.$\/\\-])(?:ba|z|da|k|mk)?sh(?:\.exe)?(?![\w.\/\\-])|(?<!\|)(\|)(?!\|)/g;
 const SH_SOURCE = /(?<![\w.$\/\\-])(?:source|\.)[ \t]+(?=<\()/g;
+// #7230: the same for an interpreter's code word (node -e, python3 -c, perl -e, ruby -e, bun --eval), and for a shell or an
+// interpreter xargs starts. Every word of the interpreter's statement is looked at
+// (an option's value may stand before the code flag), so a flag after a script's name counts too: it can only refuse more
+const SH_INTERP = /(?<![\w.$\/\\-])(node(?:js)?|bun|python[\d.]*|py|perl|ruby)(?:\.exe)?(?![\w.\/\\-])/g;
+const INTERP_CODE_FLAG = { node: /^(?:-e|-p|-pe|--eval|--print)$/, perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, python: /^-[A-Za-z]*c$/ };
+const interpCodeFlag = (name) => INTERP_CODE_FLAG[/^(?:node|bun)/.test(name) ? 'node' : /^py/.test(name) ? 'python' : name];
+// xargs, after x=1 words, with its options (and the values of those that take one) before the program it starts
+const XARGS_VALUED = new Set(['-a', '-E', '-d', '-I', '-i', '-L', '-l', '-n', '-P', '-s']);
+function afterXargs(u, i) {
+  let s = i - 1;
+  while (s >= 0 && i - s < 512 && !/[;&|(\r\n`]/.test(u[s])) s--;
+  const words = u.slice(s + 1, i).trim().split(/[ \t]+/);
+  let k = 0;
+  while (k < words.length && /^[A-Za-z_]\w*=/.test(words[k])) k++;
+  if (words[k++] !== 'xargs') return false;
+  for (; k < words.length; k++) {
+    if (!words[k].startsWith('-')) return false;
+    if (XARGS_VALUED.has(words[k])) k++;
+  }
+  return k === words.length;
+}
 // the inside of source <( ) that prints one double-quoted variable and nothing else: echo "$s", printf '%s\n' "$s", printf %s "${s}"
 // the inside of source <( ) that prints one single-quoted text: echo 'unset X', printf '%s\n' 'unset X'
 const SH_PRINTS_LIT = /^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s(?:\\n)?))[ \t]+'([^']{0,65536})'[ \t]*$/;
@@ -11506,7 +11527,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     if (remotePipe) {
       const start = m.index + 1;
       if (!sshReadsStdin(t.slice(start, stmtEnd(start)))) continue;
-    } else if (!atCommand(unmasked, m.index)) continue; // (sh as an argument runs nothing)
+    } else if (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index)) continue; // (sh as an argument runs nothing)
     let head = m.index;
     if (remotePipe) {
       head++;
@@ -11542,6 +11563,23 @@ function psCodeStrings(text, freshShell = false, bash = true) {
         break;
       }
       k = e;
+    }
+  }
+  for (const m of unmasked.matchAll(SH_INTERP)) { // #7230: node -e "$s", python3 -c $s, xargs perl -e "$s"
+    if (inBody[m.index] || (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index))) continue;
+    const flag = interpCodeFlag(m[1]), end = stmtEnd(m.index + m[0].length);
+    let carried = false;
+    for (let k = m.index + m[0].length; k < end;) {
+      while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
+      if (k >= end) break;
+      const e = wordAt(k);
+      if (e === k) { k++; continue; } // (a < > ( ) is no word)
+      const w = t.slice(k, e);
+      k = e;
+      if (!flag.test(w)) continue;
+      if (!carried) { carriers.push([m.index, m.index + m[0].length]); carried = true; } // (an interpreter with a code word only)
+      while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
+      if (!(t[k] === '$' && t[k + 1] === "'")) refsIn(k, wordAt(k), true);
     }
   }
   const shellRefs = new Set(refs.slice(shellAt).map((r) => r[0]));
