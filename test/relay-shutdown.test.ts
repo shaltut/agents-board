@@ -128,16 +128,16 @@ for (const how of ['SIGTERM', 'SIGINT', 'crash', 'restart', 'gone']) test(`#5190
 test('#5190(e): an unresponsive fresh lock holder still has a bounded PID fallback', { timeout: 15_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'cb-relay-fallback-'));
   const pane = `pi-fallback-${process.pid}`, key = seatKey('testbox', pane), lock = join(tmpdir(), `cb-relay-${key}.pid`);
-  const fake = spawn(process.execPath, ['-e', "const fs=require('node:fs'); const f=process.argv[1]; const touch=()=>fs.writeFileSync(f,String(process.pid)); touch(); setInterval(touch,100);", lock], { stdio: 'ignore' });
+  const fake = spawn(process.execPath, ['-e', "const fs=require('node:fs'); const f=process.argv[1]; fs.writeFileSync(f,String(process.pid)); setInterval(()=>{const now=new Date(); fs.utimesSync(f,now,now)},100);", lock], { stdio: 'ignore' });
   let launcher: ReturnType<typeof spawn> | undefined;
   try {
     assert.ok(await until(() => seatLockHolder(lock) === fake.pid));
     launcher = spawn(process.execPath, ['cli/relay.ts', '--restart', '--agent', 'pi'], { stdio: 'ignore', env: {
       ...process.env, CB_MACHINE: 'testbox', HERDR_PANE_ID: pane, CB_AGENT: 'pi', CB_TEST_RESTART_SHORT: '1',
       CB_TEST_RELAY_RELAUNCH: join(dir, 'relaunch'), NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/pi-shutdown.mjs')).href}` } });
-    assert.ok(await until(() => launcher!.exitCode !== null, 5000), 'bounded fallback launcher exits');
+    assert.ok(await until(() => existsSync(join(dir, 'relaunch')) && launcher!.exitCode !== null, 5000), 'bounded fallback requests replacement and exits');
+    assert.equal(launcher.exitCode, 0);
     assert.ok(await until(() => fake.exitCode !== null || fake.signalCode !== null), 'only test-owned fresh holder killed');
-    assert.ok(existsSync(join(dir, 'relaunch')), 'fallback requests replacement');
     // #5857: the replacement was only recorded: no real relay (one through startDetached included) took the seat
     await new Promise((r) => setTimeout(r, 2000));
     assert.equal(seatLockHolder(lock), 0, 'no real relay started');
