@@ -1601,6 +1601,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   const matches = lastSegments?.text === text ? lastSegments.matches : [...text.matchAll(STOP_WORD.test(text) ? STOP_SEGMENTS : SEGMENT)];
   if (nameCache && text.length >= 4096) lastSegments = { text, matches };
   const parsed = new Map();
+  let terminal; // printsToTerminal(text), read once per scan, not once per word
   const segs = matches.map((m) => {
     const cached = parsed.get(m[0]);
     if (cached) return cached;
@@ -1677,7 +1678,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         // alone to a variable the rest of the command never names (so its text is no message's argument that stripMessages left, no
         // command, no export, no child's environment), is read for its substitutions alone (the same walk as #7187's, from the word as written)
         // (not in a nested read: there the output of a print can be captured, and a variable can leave an eval)
-        if (!nested && (kind === 'expands' ? printsToTerminal(text) : kind === true && storedText(raw, i, text, String(cmd)))) runs = wordSubstitutions(raw[i]) ?? runs;
+        if (!nested && (kind === 'expands' ? (terminal ??= printsToTerminal(text)) : kind === true && storedText(raw, i, text, String(cmd)))) runs = wordSubstitutions(raw[i]) ?? runs;
         const innerFed = piped[k] || fed || feeds(k);
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
         const missed = misses[innerFed ? 1 : 0];
