@@ -217,9 +217,13 @@ test('cb sessions lists who is working on what; cb session shows one', async () 
   await sql`select cb.task_add(project => 'iris', title => 'stale port', status => 'in_progress', actor => 'worker-7@macbook')`;
   await sql`update cb.events set at = now() - interval '2 hours' where actor = 'worker-7@macbook'`;
   await sql`select cb.ask(project => 'iris', body => 'fire?', actor => 'W6@macbook')`;
+  await sql`select cb.task_add(project => 'iris', title => 'next one', status => 'next', assignee => 'W6@macbook', actor => 'W6@macbook')`;
   const r = cb(['sessions', 'iris']);
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /W6@macbook .*no relay/);
+  // #6742: the count is cards assigned in next, not undelivered messages: it says so
+  assert.match(r.out, /W6@macbook .* · 1 in next · /);
+  assert.doesNotMatch(r.out, /queued/);
   assert.match(r.out, /#1 B64 run/);
   assert.match(r.out, /1 asking Ahmed/);
   assert.match(r.out, /worker-7@macbook .*idle 2h/); // holds work but went quiet: the orchestrator should look

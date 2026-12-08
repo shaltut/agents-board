@@ -1,6 +1,9 @@
 // #5227: the guard's timing rows, shared by every guard test file that times evaluate(): CPU time, a budget from this
 // machine's own pace, the load beside a slow run, and growth against the same case at a quarter of the size.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { evaluate } from '../kit/guard/core.mjs';
 
 // A fail-closed hook has one way left to fail open: running past its timeout. Each case below is a path that reads more
@@ -145,4 +148,22 @@ export function withinBudgetOrGrowth(name: string, run: (again: number) => unkno
   if (g && !g.measurable) console.log(`over budget and not measurable by growth: ${name}: the quarter-size run took ${Math.round(g.small)} ms, under ${MIN_STEPS} steps of the CPU clock`);
   console.log(`over budget, judged by growth: ${name}: ${g ? `${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size (ratio ${g.ratio.toFixed(1)}; ceiling ${Math.round(GROWTH_CEILING * budget)} ms)` : 'no smaller form'}`);
   assert.ok(g && excused({ ms, fine: g.fine }, budget), `${said}; and it is not excused by growth${g ? ` (${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size, ratio ${g.ratio.toFixed(1)}; excused only up to ${Math.round(GROWTH_CEILING * budget)} ms and under a ratio of ${GROWTH_BOUND})` : ''}`);
+}
+
+// Seat hooks load the guard per command. Keep unrelated rows' JIT history out of this row's CPU measurements.
+export function timeFreshGuard(name: string, full: string, quarter: string, branch: string, base: number) {
+  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
+    input: JSON.stringify({ name, full, quarter, branch, base }), encoding: 'utf8',
+  });
+  if (child.error) throw child.error;
+  if (child.stdout) process.stdout.write(child.stdout);
+  assert.equal(child.status, 0, child.stderr || `${name} timing child exited with ${child.signal ?? child.status}`);
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const { name, full, quarter, branch, base } = JSON.parse(readFileSync(0, 'utf8'));
+  const run = (command: string) => sized((again: number) => evaluate({
+    tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: [branch],
+  }), command);
+  withinBudgetOrGrowth(name, run(full), run(quarter), base);
 }
