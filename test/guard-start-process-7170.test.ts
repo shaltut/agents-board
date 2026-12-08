@@ -27,9 +27,13 @@ test('#7170: a launcher handing a shell an argument string that merges or pushes
     'Start-Process cmd -ArgumentList "$a"', "Start-Process $c -ArgumentList '/c gh pr merge 5'", 'Start-Process gh -ArgumentList $a', "Start-Process bash -ArgumentList $a",
     "Start-Process -NoNewWindow:$false cmd '/c gh pr merge 5'",
     "$p = Start-Process cmd -ArgumentList '/c gh pr merge 5' -PassThru", '$p = Start-Process cmd -ArgumentList $a -PassThru',
+    // inside a PowerShell subexpression in double quotes, and after "x\" (in PowerShell a backslash escapes nothing: the string ends there)
+    'Write-Output "$(saps cmd $a)"', 'Write-Output "x\\"; Start-Process cmd -ArgumentList $a; Write-Output "y"',
     // already refused on main: they stay so
     "Start-Process gh -ArgumentList 'pr merge 5'", 'Start-Process cmd -ArgumentList "/c git push origin HEAD:main"', "Start-Process powershell -ArgumentList '-c gh pr merge 5'",
   ]) for (const role of ['reviewer', 'builder']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
+  // what the guard cannot read is refused for the lead too
+  for (const shell of SHELLS) if (ask('Start-Process pwsh -ArgumentList $args', 'lead', shell)) open.push(`lead/${shell ?? 'unnamed'}: unread launch`);
   assert.deepEqual(open, []);
 });
 
@@ -42,7 +46,9 @@ test('#7170: everyday launches stay allowed', () => {
     // a launch the reading cannot spell out, of a program that is not a shell or a guarded tool; and text that only names a launch
     "Start-Process notepad -NoNewWindow:$true", "Start-Process node -ArgumentList $a -PassThru", "Start-Process node -Environment @{PORT='3000'} -ArgumentList 'server.mjs'",
     'Start-Process "$env:LOCALAPPDATA\\app\\tool.exe" --help', 'Write-Output "Start-Process cmd -ArgumentList $a"', "Write-Output 'saps cmd $a'",
-    'Write-Output "docs: start $x; Start-Process cmd -ArgumentList $a"',
+    'Write-Output "docs: start $x; Start-Process cmd -ArgumentList $a"', "Start-Process cmd -ArgumentList '/c dir' -NoNewWindow:$true",
+    // bash: a variable named start is no launch
+    'start=$(date +%s); make; echo done', 'start=$SECONDS', 'START=$(date +%s)', 'docker run -e MODE=start bash -c x',
   ]) for (const role of ['reviewer', 'builder']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // the lead may merge, launched or typed
   for (const shell of SHELLS) if (!ask("Start-Process cmd -ArgumentList '/c gh pr merge 5'", 'lead', shell)) shut.push(`lead/${shell ?? 'unnamed'}: merge`);

@@ -10183,7 +10183,7 @@ function bashBackticksBlanked(text) {
 // that starts a statement as that program typed with those words. A launch with a parameter it does not know, or a value it cannot
 // read (a variable's list, a subexpression, a backtick), is left as written; psLaunchUnread refuses such a launch of a shell or
 // a guarded tool (R2). Each launch is read once, and the scan goes on past where it stopped, so the work is linear
-const PS_LAUNCH_WORD = String.raw`(?<=(?:^|[\n;|&({=])[ \t]*(?:\.[ \t]+)?)(?:microsoft\.powershell\.management\\)?(?:start-process|saps|start)(?![\w.-])`;
+const PS_LAUNCH_WORD = String.raw`(?<=(?:^|[\n;|&({]|\$[\w:]+[ \t]*=)[ \t]*(?:\.[ \t]+)?)(?:microsoft\.powershell\.management\\)?(?:start-process|saps|start)(?![\w.=-])`;
 const PS_LAUNCHER = new RegExp(PS_LAUNCH_WORD, 'i');
 const PS_LAUNCH_AT = new RegExp(PS_LAUNCH_WORD, 'gi');
 // one item: '..' ('' is a quote), ".." with no backtick, @(..), or a bare word; then a comma for the next item of a list
@@ -10202,7 +10202,7 @@ function psLaunch(text, at) {
   const fail = (end) => ({ end, text: null, file, dyn });
   const list = (from) => {
     const items = [];
-    let i = from;
+    let i = from, held = false;
     for (;;) {
       PS_LAUNCH_ITEM.lastIndex = i;
       const m = PS_LAUNCH_ITEM.exec(text);
@@ -10216,9 +10216,9 @@ function psLaunch(text, at) {
           items.push(q[1] !== undefined ? q[1].replaceAll("''", "'") : q[2] ?? q[3]);
         }
       } else items.push(psItemText(m));
-      if ((m[2] ?? m[4] ?? '').includes('$')) dyn = true;
+      if ((m[2] ?? m[4] ?? '').includes('$')) held = true;
       PS_LAUNCH_COMMA.lastIndex = i;
-      if (!PS_LAUNCH_COMMA.test(text)) return { items, end: i };
+      if (!PS_LAUNCH_COMMA.test(text)) return { items, end: i, held };
       i = PS_LAUNCH_COMMA.lastIndex;
     }
   };
@@ -10232,13 +10232,14 @@ function psLaunch(text, at) {
     const word = v.items.length === 1 && /^[ \t]*-/.test(text.slice(i, v.end)) ? /^-([a-z]+)(?::(.*))?$/is.exec(v.items[0]) : null;
     if (word) {
       const n = word[1].toLowerCase(), glued = word[2] || null;
-      const value = (from) => (glued === null ? list(from) : { items: [glued], end: from });
+      const value = (from) => (glued === null ? list(from) : { items: [glued], end: from, held: glued.includes('$') });
       if (n === 'args' || is('argumentlist', n) || n === 'path' || n === 'pspath' || is('filepath', n)) {
         const got = value(v.end);
         if (!got) return fail(v.end);
         if (n === 'args' || is('argumentlist', n)) args = got.items;
         else if (got.items.length === 1) file = got.items[0];
         else return fail(got.end);
+        dyn ||= got.held;
         i = got.end;
       } else if (PS_LAUNCH_SWITCH.some((s) => is(s, n))) {
         if (glued !== null && !/^\$(?:true|false)$/i.test(glued)) return fail(v.end);
@@ -10256,6 +10257,7 @@ function psLaunch(text, at) {
       file = v.items[0];
     } else if (args === null) args = v.items;
     else return fail(v.end);
+    dyn ||= v.held;
     i = v.end;
   }
   if (!file) return fail(i);
@@ -10263,17 +10265,24 @@ function psLaunch(text, at) {
   return { end: i, text: args ? `${program} ${args.join(' ')}` : program, file, dyn };
 }
 // R2 on PR 681: what the guard cannot read is refused. A launch it cannot spell out, or whose words hold a variable, is refused
-// when its program is a shell, gh, git or az, or is not known. Only launches outside quotes: text naming one is no launch
+// when its program is a shell, gh, git or az, or is not known. Only launches outside quotes: text naming one is no launch. Quotes
+// are paired the bash way and the PowerShell way, and a launch either leaves bare counts ("x\"; saps ... is one in PowerShell).
+// A double-quoted PowerShell string holding $( is code there, so it is not blanked
 const PS_LAUNCH_RISKY = /^(?:cmd|powershell|pwsh|bash|sh|wsl|gh|git|az)$/;
 const PS_LAUNCH_UNREAD = 'a Start-Process (saps, start) of a shell, gh, git or az, or of a program the guard cannot read, whose words it cannot read (a variable, a parameter it does not know): write the command out, or give the launch its program and quoted arguments';
 const psLaunchRisky = (file) => {
   const base = String(file ?? '').split(/[\\/]/).at(-1).toLowerCase().replace(/\.(?:exe|cmd|bat|com)$/, '');
   return !base || /[$\x60(]/.test(base) || PS_LAUNCH_RISKY.test(base);
 };
+const PS_QUOTED_AT = /'(?:[^']|'')*'|"(?:[^"\x60]|\x60[\s\S]|"")*"/y;
+const PS_DQ_BODY = /(?:[^"\x60]|\x60[\s\S]|"")*/y;
+const psBlankKeep = (t) => replaceQuoted(t, (s) => (s[0] === '"' && s.includes('$(') ? s : s[0] + ' '.repeat(Math.max(0, s.length - 2)) + s[s.length - 1]), PS_QUOTED_AT, PS_DQ_BODY);
 function psLaunchUnread(text) {
-  if (!PS_LAUNCHER.test(text)) return false;
+  return PS_LAUNCHER.test(text) && (launchUnreadIn(text, blankKeep(text)) || launchUnreadIn(text, psBlankKeep(text)));
+}
+function launchUnreadIn(text, bare) {
   let skip = 0;
-  for (const m of blankKeep(text).matchAll(PS_LAUNCH_AT)) {
+  for (const m of bare.matchAll(PS_LAUNCH_AT)) {
     if (m.index < skip) continue;
     const launch = psLaunch(text, m.index + m[0].length);
     skip = Math.max(launch.end, m.index + m[0].length);
