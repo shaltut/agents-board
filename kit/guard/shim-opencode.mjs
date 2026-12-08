@@ -53,7 +53,7 @@ export function parseOpencodeInput(raw) {
 }
 
 // #4669: an older core.mjs beside this shim (a hand copy, or mid-update) has no scriptReader: judge without the script read
-const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync, readdirSync, dirname, join, relative, basename, isAbsolute, realpathSync }, process.env.CB_SEAT_REPO) : null);
+const readerFor = (cwd, seatRepo) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync, readdirSync, dirname, join, relative, basename, isAbsolute, realpathSync }, seatRepo) : null);
 
 export function runOpencodeShim(raw, env = process.env) {
   try {
@@ -89,7 +89,7 @@ export function runOpencodeShim(raw, env = process.env) {
     // #5012: OpenCode's grep reads the files under its path (the cwd without one); read, glob and list name one or show names
     const searched = p.name === 'grep' ? core.editPathForms(String((isObject(p.args) && p.args.path) || '.'), cwd, FS) : undefined;
     const v = core.evaluate({ tool: p.tool, command, shell: dialect, freshShell: false, role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths: forms, cwd, searched,
-      readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
+      readScript: readerFor(cwd, env.CB_SEAT_REPO), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';
     return block(prefix + (typeof v?.reason === 'string' && v.reason ? v.reason : 'the guard gave no decision'));

@@ -44,7 +44,7 @@ test('#7002: shell definitions cannot replace a message program', () => {
 function cleanEnv(extra: Record<string, string> = {}) {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const k of Object.keys(env)) if (CB_ENV.includes(k.toUpperCase())) delete env[k];
-  return { ...env, ...extra };
+  return { ...env, CB_SEAT_REPO: process.cwd(), ...extra };
 }
 type Out = { decision?: string; reason?: string };
 // One hook run. The bulk of the rows call runClaudeShim in this process: a real run now starts a judge child process

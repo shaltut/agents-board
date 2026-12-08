@@ -15,7 +15,7 @@ const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK'];
 function cleanEnv(extra: Record<string, string> = {}) {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const k of Object.keys(env)) if (CB_ENV.includes(k.toUpperCase())) delete env[k];
-  return { ...env, ...extra };
+  return { ...env, CB_SEAT_REPO: process.cwd(), ...extra };
 }
 // One real hook run: exit 0, and stdout is the whole answer (an empty stdout would be an allow, so JSON.parse failing fails the test)
 function run(input: string, env: Record<string, string> = {}, file = SHIM) {
@@ -586,7 +586,7 @@ test('the filter grammar reads a long block in linear time (#4865)', () => {
 // #4944: on Windows a Codex seat's line is PowerShell, where $env:NAME = '<literal>' sets a variable and runs nothing.
 // Every seat needs it to point a local DB test run at its own database
 const winSeat = (command: string, platform = 'win32') =>
-  runCodexShim(call('Bash', { command }), { CB_ROLE: 'builder', CB_AGENT: 'codex' }, platform) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+  runCodexShim(call('Bash', { command }), { CB_ROLE: 'builder', CB_AGENT: 'codex', CB_SEAT_REPO: process.cwd() }, platform) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
 const ENV_SETS = [
   "$env:CB_TEST_DB='claude_board_test_r2'; node --test --test-concurrency=1 test/guard.test.ts",
   "$env:CB_TEST_DB = 'claude_board_test_r2'\n$env:NODE_OPTIONS = '--max-old-space-size=4096'\nnode --test test/x.test.ts",

@@ -88,7 +88,7 @@ export function parseCodexInput(raw) {
 // and through the real path of their nearest existing folder (review 68-I2: ./, ../ and links are judged where they land).
 const FS = { resolve, dirname, basename, join, realpathSync };
 // #4669: an older core.mjs beside this shim (a hand copy, or mid-update) has no scriptReader: judge without the script read
-const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync, readdirSync, dirname, join, relative, basename, isAbsolute, realpathSync }, process.env.CB_SEAT_REPO) : null);
+const readerFor = (cwd, seatRepo) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync, readdirSync, dirname, join, relative, basename, isAbsolute, realpathSync }, seatRepo) : null);
 export function editPaths(input, cwd) {
   return [...new Set(core.editTargets(input).flatMap((t) => core.editPathForms(t, cwd, FS)))];
 }
@@ -116,7 +116,7 @@ export function runCodexShim(raw, env = process.env, platform = process.platform
     // freshShell (#6946): each exec_command is a new process (the write_stdin session it may keep is refused, #4626)
     // shell (#4914): Codex names its one shell tool Bash everywhere; on Windows what runs the line is PowerShell
     const v = core.evaluate({ tool: p.tool, command: p.command, shell: platform === 'win32' ? 'powershell' : 'bash', freshShell: true, role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths, cwd: p.cwd,
-      readScript: readerFor(p.cwd ?? process.cwd()), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS, stdin: p.tool === 'shell' });
+      readScript: readerFor(p.cwd ?? process.cwd(), env.CB_SEAT_REPO), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS, stdin: p.tool === 'shell' });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';
     return deny(prefix + (typeof v?.reason === 'string' && v.reason ? v.reason : 'the guard gave no decision'));
