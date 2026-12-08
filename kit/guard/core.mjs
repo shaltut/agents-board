@@ -11118,7 +11118,7 @@ function stageWrites(words) {
     const r = WRITE_REDIRECT.exec(words[i]);
     if (r && !r[1].startsWith('=')) {
       const t = unquote(r[1] || (words[++i] ?? ''));
-      if (t && !t.startsWith('&') && t !== '/dev/null') files.push(t);
+      if (t && !t.startsWith('&') && !/^[<>]?\(/.test(t) && t !== '/dev/null') files.push(t); // a process substitution (>(cmd)) is no file
     } else if (i > k && !/^\d*</.test(words[i])) args.push(unquote(words[i]));
   }
   const operands = args.filter((a) => !a.startsWith('-'));
@@ -11152,7 +11152,7 @@ function blankMessages(s) {
   return s.replace(MESSAGE_SPAN, (m, off) => (all || MESSAGE_OPT.test(s.slice(Math.max(0, off - 12), off)) ? ' '.repeat(m.length) : m));
 }
 // the language a runner reads a written file in: a shell's text is judged as shell, the rest as the heredoc an interpreter reads (its strings that start a process)
-const langOf = (name) => (/^python[\d.]*$|^py$/.test(name) ? 'python3' : /^(?:ruby|rake)$/.test(name) ? 'ruby' : /^(?:node|nodejs|deno|bun)$/.test(name) ? 'node' : /^(?:npm|yarn|pnpm|npx)$/.test(name) ? 'package' : /^(?:perl|php|lua)$/.test(name) ? name : 'shell');
+const langOf = (name) => (/^python[\d.]*$|^py$/.test(name) ? 'python3' : /^(?:ruby|rake)$/.test(name) ? 'ruby' : /^(?:node|nodejs|deno|bun)$/.test(name) ? 'node' : /^(?:npm|yarn|pnpm|npx)$/.test(name) ? 'package' : /^(?:perl|php|lua)$/.test(name) ? name : /^(?:awk|gawk|mawk)$/.test(name) ? 'awk' : name === 'sed' ? 'sed' : 'shell');
 const runName = (w) => unquote(w).replace(/^.*\//, '').replace(/\.exe$/i, '').toLowerCase();
 function runnerOperands(words) {
   const out = [];
@@ -11192,11 +11192,23 @@ function runnerOperands(words) {
     out.push(ops);
   }
   if (k0 < words.length && COMPUTED.test(words[k0])) out.push([words[k0]]);
+  // a file fed to the stdin of a program that is no plain filter (ssh host < f, docker exec -i c < f, su < f) may be run as commands there
+  const prog = stageWrites(words).cmd;
+  if (!isRunName(prog) && !STDIN_PLAIN.has(prog)) {
+    const ins = [];
+    for (let k = 0; k < words.length; k++) {
+      const w = words[k], m = /^\d*<(?![<(&])(.+)$/.exec(w);
+      if (/^\d*<$/.test(w) && k + 1 < words.length) ins.push(words[++k]); else if (m) ins.push(m[1]);
+    }
+    if (ins.length) { ins.lang = 'shell'; out.push(ins); }
+  }
   return out;
 }
 // commands that change no file but through a redirect or tee: a statement of only these does not make a name one the guard cannot read
 const NO_WRITE = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'cut', 'ls', 'stat', 'file', 'chmod', 'chown', 'test', '[', '[[', 'diff', 'cmp', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'realpath', 'readlink', 'dirname', 'basename', 'less', 'more', 'nl', 'od', 'xxd', 'cd', 'pwd', 'echo', 'printf', 'true', 'false']);
 // a stage whose program is known to write only the files stageWrites names (a copy's source is read, git diff reads): it mentions no other name
+// programs that read their stdin as data: a file fed to them is not run (the others, ssh and the like, may read it as commands)
+const STDIN_FILTERS = ['sort', 'uniq', 'tr', 'sed', 'awk', 'gawk', 'mawk', 'jq', 'tac', 'rev', 'column', 'paste', 'fold', 'fmt', 'base64', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'comm', 'join', 'expand', 'unexpand', 'iconv', 'dos2unix', 'tee', 'read', 'mapfile', 'readarray', 'cp', 'mv', 'rm', 'python3', 'ruby'];
 const GIT_NO_WRITE = new Set(['diff', 'log', 'show', 'status', 'blame', 'grep', 'ls-files', 'rev-parse', 'cat-file', 'add', 'fetch', 'remote', 'tag', 'branch', 'shortlog', 'describe']);
 // the stages that run no file the command did not name: the plain readers and writers, git add/diff/status/log/show, gh pr comment/view, cb tell/log/note.
 // Anything else (a test runner, a build tool, a package manager, a git commit with its hooks, a shell) may load a file written earlier (#7209)
@@ -11209,6 +11221,18 @@ const plainStage = (st) => {
   if (w.cmd === 'cb') return /^(?:tell|log|note)$/.test(sub);
   return PLAIN_PROGRAMS.has(w.cmd);
 };
+// a group's opening ( or {, and the word that opens a condition or a body (if then else while until do time !), come before the command of a statement;
+// a ) or } that no ( or { of the statement opened closes the group: the command of `(pytest)` is pytest, that of `if echo x > f` is echo
+const LEAD = /^\s*(?:[({]\s*|(?:if|then|else|elif|while|until|do|time|!)(?=\s|$)\s*)+/;
+function unwrapStatement(s) {
+  let t = s.replace(LEAD, '');
+  for (let n = 0; n < 8 && /[)}]\s*$/.test(t); n++) {
+    const close = t.trimEnd().at(-1), open = close === ')' ? '(' : '{';
+    if (t.split(open).length >= t.split(close).length) break;
+    t = t.trimEnd().slice(0, -1);
+  }
+  return t;
+}
 // gh pr create|edit|comment --body-file|-F f and git commit -F|--file f read f as text (the lead's ruling on #7209): the files named, or null for any other stage
 function textFiles(st) {
   const w = stageWrites(wordsOf(st));
@@ -11227,6 +11251,8 @@ function textFiles(st) {
 // Returns true (plain), false (a program), or the set of files its text-reading stages name: plain for those files only
 function statementKind(s) {
   if (/\$\(|\x60|<\(|>\(/.test(s.replace(/'[^']*'/g, "''"))) return false;
+  // the words that open or close a loop, a case or an if run nothing themselves: the commands inside are statements of their own
+  if (/^\s*(?:(?:for|select|case)\b|(?:fi|done|esac|break|continue)\s*$|[)}\s]*$)/.test(s)) return true;
   let named = null;
   for (const st of cutAt(s, '|')) {
     if (!st.trim() || plainStage(st)) continue;
@@ -11238,22 +11264,29 @@ function statementKind(s) {
 }
 const GIT_DIR = /(?:^|[\/\\])\.git(?:[\/\\]|$)/; // a written hook or git config is code whatever file a commit names
 const LOADER_LANGS = ['shell', 'python3', 'ruby', 'node', 'perl', 'php', 'lua'];
+const STDIN_PLAIN = new Set([...NO_WRITE, ...STDIN_FILTERS]);
 const KNOWN_STAGE = new Set([...NO_WRITE, 'jq', 'cp', 'mv', 'ln', 'install', 'ginstall', 'rsync', 'tee']);
 const knownStage = (w) => KNOWN_STAGE.has(w.cmd) || (w.cmd === 'git' && GIT_NO_WRITE.has(w.args.find((a) => !a.startsWith('-')) ?? ''));
 // what a statement writes and whether the guard reads the text it writes whole: a first stage that is cat (no operands) or tee, for a heredoc,
 // or echo or printf of words with no expansion, and then only tee stages; its texts are the printed words
 function statementWrites(statement, heredoc) {
   const stages = cutAt(statement, '|').map((st) => stageWrites(wordsOf(st)));
-  const files = [...new Set(stages.flatMap((st) => st.files))];
-  const first = stages[0], restTee = stages.slice(1).every((st) => st.cmd === 'tee');
+  const first = stages[0];
   let texts = null;
-  if (restTee && heredoc && (first.cmd === 'tee' || (first.cmd === 'cat' && !first.args.length))) texts = [];
+  if (heredoc && (first.cmd === 'tee' || (first.cmd === 'cat' && !first.args.length))) texts = [];
   // plain words: no expansion, and no backslash but \n and \t (printf and echo -e spell other characters with the rest: not read)
-  else if (restTee && !heredoc && (first.cmd === 'echo' || first.cmd === 'printf') && first.args.every((a) => !/[$\x60]/.test(a) && !/\\(?![nt])/.test(a))) {
+  else if (!heredoc && (first.cmd === 'echo' || first.cmd === 'printf') && first.args.every((a) => !/[$\x60]/.test(a) && !/\\(?![nt])/.test(a))) {
     const args = first.args.map((a) => a.replaceAll('\\n', '\n').replaceAll('\\t', '\t'));
     texts = [...args, args.join(' '), args.join('\n')];
   }
-  return { files, texts };
+  // each file with the text the guard knows it holds: the first stage's own files, and the files of a tee that only tees follow (a later stage that is
+  // no tee, a pipe into pytest, writes nothing of the first stage's text but does not change what the first stage wrote)
+  const entries = [];
+  stages.forEach((st, i) => {
+    const known = i === 0 || (st.cmd === 'tee' && (first.cmd === 'tee' || !first.files.length) && stages.slice(1, i).every((x) => x.cmd === 'tee'));
+    for (const file of st.files) entries.push({ file, texts: known ? texts : null });
+  });
+  return { entries };
 }
 // the bodies of the files the command writes and later runs, and the names of those it runs whose text it cannot read
 function writtenBodies(command) {
@@ -11269,7 +11302,7 @@ function writtenBodies(command) {
   });
   const written = new Map(); // base name of the file -> { bodies, unread }
   let wild = false; // a file written under a name the shell fills in
-  const statements = cutAt(outside, ';&\n');
+  const statements = cutAt(outside, ';&\n').map(unwrapStatement);
   const note = (file, at) => {
     if (COMPUTED.test(file)) wild = true;
     const key = baseName(file);
@@ -11281,18 +11314,18 @@ function writtenBodies(command) {
   };
   const headers = new Set();
   for (const d of docs) {
-    for (const s of cutAt(d.line, ';&\n')) {
+    for (const s of cutAt(d.line, ';&\n').map(unwrapStatement)) {
       if (!s.includes('<<')) continue;
       headers.add(s);
       const at = Math.max(0, statements.indexOf(s));
       const w = statementWrites(s, true);
-      for (const f of w.files) { const e = note(f, at); if (w.texts) e.bodies.add(d.body); else e.unread = true; }
+      for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) e.bodies.add(d.body); else e.unread = true; }
     }
   }
   statements.forEach((s, at) => {
     if (headers.has(s)) return;
     const w = statementWrites(s, false);
-    for (const f of w.files) { const e = note(f, at); if (w.texts) for (const t of w.texts) e.bodies.add(t); else e.unread = true; }
+    for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) for (const t of texts) e.bodies.add(t); else e.unread = true; }
   });
   // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
   // statement mentions). A computed operand (a $, a backtick, a glob, a brace) may name any file written, so each one is run; a literal
@@ -11359,7 +11392,7 @@ function writtenBodies(command) {
     if (!e.bodies.size) continue;
     let last = lastAny;
     for (const [j, files] of readers) if (j > last && (tooMany || !files.has(key) || [...e.paths].some((p) => GIT_DIR.test(p)))) last = j;
-    if (last < 0 || e.at >= last) continue;
+    if (last < 0 || e.at > last) continue; // a program in the statement that writes it (a pipe stage, a group) loads it too
     runs.add(key);
     for (const l of LOADER_LANGS) langsOf(key).add(l);
   }
@@ -11375,8 +11408,25 @@ function writtenBodies(command) {
 }
 // a body run by a shell is a command line; one an interpreter reads is judged as the heredoc fed to that interpreter (where its strings that start a process are read)
 const LANG_END = 'B7198_END';
+// one line of a sed script that neither runs a command nor writes a file: blank, a comment, an address and a one-letter command, or s///flags and y/// with no e or w flag
+function sedLineIsPlain(line) {
+  const l = line.trim();
+  if (!l || l.startsWith('#')) return true;
+  const m = /^(?:[0-9$]+(?:,[0-9$]+)?|\/[^\/]*\/)?!?\s*([a-zA-Z=])(.*)$/.exec(l);
+  if (!m) return false;
+  if (/^[pdqnPDNGHghx=lz]$/.test(m[1]) && !m[2].trim()) return true;
+  if (m[1] !== 's' && m[1] !== 'y') return false;
+  const d = m[2][0];
+  if (!d || /[\\\n]/.test(d)) return false;
+  let at = 1, parts = 0; // the two delimiters after the first, each not escaped
+  for (; at < m[2].length && parts < 2; at++) { if (m[2][at] === '\\') at++; else if (m[2][at] === d) parts++; }
+  return parts === 2 && /^[gpiI0-9]*\s*$/.test(m[2].slice(at));
+}
 function bodyCommand({ text, lang }) {
   if (lang === 'shell') return text;
+  // an awk program that starts a process (system, a pipe, getline) or a sed script that runs or writes (the e and w forms): refused unless it holds neither
+  if (lang === 'awk') return /system\s*\(|getline|\|(?!\|)|ENVIRON|-f\s/.test(text.replaceAll('||', '')) ? null : ':';
+  if (lang === 'sed') return text.split('\n').every(sedLineIsPlain) ? ':' : null;
   if (lang === 'package') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
     try {
       const scripts = JSON.parse(text)?.scripts;

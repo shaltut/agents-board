@@ -99,6 +99,33 @@ test('#7209: any other written file, a hook or git config, or a post that names 
   assert.deepEqual(open, []);
 });
 
+// R2's FAIL on 5959cd58: the write and the load in one statement or one group
+test('#7209: a write and a load in one pipeline, subshell, group or if/while/for body are judged', () => {
+  const B = `'${MERGE}'`;
+  const rows = [
+    `echo ${B} > conftest.py | pytest`,
+    `echo ${B} | tee conftest.py | pytest`,
+    `(echo ${B} > conftest.py; pytest)`,
+    `(echo ${B} > conftest.py && pytest -q)`,
+    `if echo ${B} > conftest.py; then pytest; fi`,
+    `while echo ${B} > conftest.py; do pytest; break; done`,
+    `for i in 1 2; do echo ${B} > conftest.py; pytest; done`,
+    `{ echo ${B} > conftest.py; pytest; }`,
+    `true && { echo ${B} > setup.py; python3 setup.py develop; }`,
+    `echo ${B} > conftest.py; if true; then pytest; fi`,
+    `cat > conftest.py <<'E'\n${MERGE}\nE\n(pytest)`,
+    `(cat > conftest.py <<'E'\n${MERGE}\nE\npytest)`,
+    `echo ${B} > conftest.py | (pytest)`,
+  ];
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of rows) if (run(c, role).allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 80)}`);
+  assert.deepEqual(open, []);
+  // and the same shapes with a plain command, or the write after the load, stay allowed
+  const text = `'use ${MERGE} when green'`;
+  for (const c of [`(echo ${text} > r.md; cat r.md)`, `if echo ${text} > r.md; then cat r.md; fi`, `for i in 1 2; do echo ${text} > r.md; done`, `echo ${text} > r.md; for f in *.md; do cat ${D}f; done`,
+    `{ echo ${text} > r.md; ls; }`, `(pytest; echo ${text} > conftest.md)`, `if pytest; then echo ${text} > r.md; fi`, `echo ${text} | tee r.md | wc -l`]) assert.equal(run(c, 'builder').allow, true, c);
+});
+
 test('#7209: a harmless body, no write, a write after the last program, and a copy stay allowed', () => {
   const rows = [
     `echo 'print(1)' > conftest.py; pytest`,
