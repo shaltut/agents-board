@@ -13920,9 +13920,6 @@ function statementKind(s) {
 }
 const GIT_DIR = /(?:^|[\/\\])\.git(?:[\/\\]|$)/; // a written hook or git config is code whatever file a commit names
 const LOADER_LANGS = ['shell', 'python3', 'ruby', 'node', 'perl', 'php', 'lua'];
-// a file a loader may load is code only in the languages its extension can be (a .py is Python, not Node); a name with no known extension may be any
-const EXT_LANG = new Map(Object.entries({ py: 'python3', pyw: 'python3', rb: 'ruby', js: 'node', mjs: 'node', cjs: 'node', ts: 'node', mts: 'node', cts: 'node', pl: 'perl', pm: 'perl', php: 'php', lua: 'lua', sh: 'shell', bash: 'shell', zsh: 'shell', ksh: 'shell' }));
-const loaderLangs = (key) => { const l = EXT_LANG.get(/\.([A-Za-z0-9]+)$/.exec(key)?.[1].toLowerCase()); return l ? [l] : LOADER_LANGS; };
 const STDIN_PLAIN = new Set([...NO_WRITE, ...STDIN_FILTERS]);
 // what a statement writes and whether the guard reads the text it writes whole: a first stage that is cat (no operands) or tee, for a heredoc,
 // or echo or printf of words with no expansion, and then only tee stages; its texts are the printed words
@@ -14071,7 +14068,7 @@ function writtenBodies(command) {
     if (last < 0 || e.at > last) continue; // a program in the statement that writes it (a pipe stage, a group) loads it too
     runs.add(key);
     if (e.lost) lostRun.push(key); // a program loads a file whose heredoc was not read: refused
-    for (const l of loaderLangs(key)) langsOf(key).add(l);
+    for (const l of LOADER_LANGS) langsOf(key).add(l);
   }
   const bodies = new Map(), seen = new Set(), expanded = new Set();
   for (const key of runs) {
