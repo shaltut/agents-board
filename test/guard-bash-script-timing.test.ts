@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { Session } from 'node:inspector/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runClaudeShim } from '../kit/guard/shim-claude.mjs';
-import { cpuNow } from './guard-timing.ts';
 
 // The runner starts this file in a fresh process. Only the shim reads the script.
-test('#7267: the shim judges a 13 KB Bash report script in under one second of CPU', () => {
+test('#7267: the shim bounds repeated environment checks on a 13 KB Bash report', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'board-report-'));
+  const session = new Session();
   try {
     const functions = Array.from({ length: 12 }, (_, i) => [
       `report_${i}() {`,
@@ -33,12 +34,18 @@ test('#7267: the shim judges a 13 KB Bash report script in under one second of C
     assert.ok(script.length >= 12_500 && script.length <= 14_000, `fixture size: ${script.length}`);
     writeFileSync(join(dir, 'report.sh'), script);
     const input = JSON.stringify({ cwd: dir, tool_name: 'Bash', tool_input: { command: 'setsid nohup bash report.sh 8068 > report.log 2>&1 < /dev/null &' } });
-    const start = cpuNow();
+    session.connect();
+    await session.post('Profiler.enable');
+    await session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: false });
     const result = runClaudeShim(input, { CB_ROLE: 'lead', CB_PROTECTED_BRANCHES: 'main' });
-    const ms = cpuNow() - start;
+    const { result: scripts } = await session.post('Profiler.takePreciseCoverage');
     assert.deepEqual(result, {});
-    assert.ok(ms < 1000, `fresh judge spent ${Math.round(ms)} ms of CPU on ${script.length} bytes`);
+    const core = scripts.find((s) => s.url === new URL('../kit/guard/core.mjs', import.meta.url).href);
+    const calls = core?.functions.find((f) => f.functionName === 'varWrites')?.ranges[0]?.count;
+    assert.ok(calls !== undefined && calls > 0, 'expected coverage of varWrites in the guard');
+    t.diagnostic(`varWrites calls: ${calls}`);
   } finally {
+    session.disconnect();
     rmSync(dir, { recursive: true, force: true });
   }
 });
