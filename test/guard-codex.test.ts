@@ -328,8 +328,8 @@ test('one-shot commands, input redirects and plain text naming a shell stay allo
 test('#7175: a recipe path pattern in a quoted Node heredoc is data', () => {
   const recipe = { scripts: { params: { files: { pattern: '^scripts/[A-Za-z0-9._/-]+\\.test\\.mjs$', min: 1, max: 20 } } } };
   const command = ["node --input-type=module <<'JS'", `const recipes = ${JSON.stringify(recipe)};`, 'console.log(recipes.scripts.params.files.min);', 'JS'].join('\n');
-  assert.deepEqual(seat(command), {});
-  assert.match(seat(command + '\n$selectedProgram').hookSpecificOutput?.permissionDecisionReason ?? '', /command named by a variable/);
+  assert.deepEqual(winSeat(command, 'linux'), {});
+  assert.match(winSeat(command + '\n$selectedProgram', 'linux').hookSpecificOutput?.permissionDecisionReason ?? '', /command named by a variable/);
 });
 
 test('the session rule ignores a tty field (the hook never sees one) and leaves a hand-started Codex alone (#4626)', () => {
