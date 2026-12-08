@@ -88,3 +88,14 @@ test('#5252: a long body of quotes, and many heredocs, are judged in linear time
   const base = Math.min(time(2000), time(2000)), double = Math.min(time(4000), time(4000));
   assert.ok(double < Math.max(base * 4, 800), `2000 -> ${base.toFixed(0)} ms, 4000 -> ${double.toFixed(0)} ms`);
 });
+
+test('#5252 (R3 on PR 733): a large benign heredoc, a quote after it, is still allowed (no argument-limit failure on a long body)', () => {
+  for (const lines of [50000, 200000]) {
+    for (const body of ['\n'.repeat(lines), "it's\n" + '\n'.repeat(lines)]) {
+      const c = `cat <<'EOF'\n${body}EOF\necho 'x'`;
+      for (const role of NO_MERGE) assert.equal(ask(c, role), true, `${role}: ${lines} lines`);
+    }
+  }
+  // and what follows a large body is still read
+  assert.equal(ask(`cat <<'EOF'\nit's\n${'\n'.repeat(200000)}EOF\n${SEAT}\necho 'x'`, 'builder'), false);
+});

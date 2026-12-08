@@ -11056,7 +11056,7 @@ function withoutQuotedBodies(text) {
       // quote is no shell quote either, and would pair with a later one
       const gone = j < lines.length && quoted[j + 1] && /["']/.test(lines[j]);
       if (j < lines.length && quoted[j + 1] && (gone || body.some((b) => /["']/.test(b)))) { changed = true; if (!gone) out.push(lines[j]); j++; }
-      else { out.push(...body); if (j < lines.length) out.push(lines[j++]); }
+      else { for (const b of body) out.push(b); if (j < lines.length) out.push(lines[j++]); } // (not push(...body): a large body passes the argument limit, R3 on PR 733)
     }
     i = j - 1;
   }
