@@ -38,6 +38,8 @@ const IGNORES_PIPE = ['bash x.sh', 'sh script.sh', 'zsh ./x.sh', 'bash -e x.sh',
 // a -c word that is one substitution of a plain echo or printf of a quoted literal is read as before (main's #6303 row)
 const ALLOWED = [
   'bash -c "$(echo "git status")"', "sh -c \"$(echo 'ls')\"", 'bash -c "$(printf "date")"',
+  // R3 #1633 (#7049's control): a printer of plain literal words, with a printf format or an unquoted word, is read as on main
+  'sh -c "$(printf %s pwd)"', 'sh -c "$(echo pwd)"', "sh -c \"$(printf '%s\\n' 'git status')\"", 'bash -c "$(echo -n pwd)"', 'bash -c "$(echo pwd) x"', 'bash -c "$(printf %s pwd marker)"',
   // R3: a long fixed list in the literal (past any fixed window) reads the same
   `bash -c "$(echo "${Array.from({ length: 400 }, (_, i) => `file${i}.txt`).join(' ')}")"`, `sh -c "$(printf '${Array.from({ length: 400 }, (_, i) => `dir/file${i}`).join(' ')}')"`,
   'echo ls | bash', "echo 'ls -la' | sh", 'bash <<< "ls"', "bash <<< 'ls'", 'echo hi | tr a b', 'echo eA== | base64 -d', 'base64 -d f | cat', 'base64 -d f > out.bin', 'base64 -d < f | wc -c', 'gzip -dc f.gz | wc -l', 'zcat f.gz | grep x', 'xxd -r -p f | cat',

@@ -12105,9 +12105,9 @@ function psReflectionIn(text) {
 // a text psCodeStrings returned -> where its Creates stood, so its own reading of that text still knows them (one evaluate)
 const createdIn = new Map();
 // the text the carriers run, with what the command sets put in (null: no carrier, or nothing to put in), or PS_UNREAD
-// #5253 (R3): a -c word that is one substitution of a plain echo or printf of a quoted literal, matched where the word stands (sticky: no slice, so a
-// long literal is no different from a short one)
-const ECHO_LITERAL_C = /"?\$\([ \t]*(?:echo|printf)[ \t]+(?:"[^"$\x60\\]*"|'[^']*')[ \t]*\)"?(?![\w$\x60])/y;
+// #5253 (R3): a -c word that is one substitution of a plain echo or printf whose every word is a literal (quoted, or plain letters, digits and . / : = , @ % + -: no
+// expansion, glob, tilde or escape), matched where the word stands (sticky: no slice, so a long literal is no different from a short one). Its output is fixed text, read as on main
+const ECHO_LITERAL_C = /"?\$\([ \t]*(?:echo|printf)(?:[ \t]+(?:"[^"$\x60\\]*"|'[^']*'|[\w.\/:=,@%+-]+))+[ \t]*\)"?(?![\w$\x60])/y;
 export function psCodeStrings(text, freshShell = false, bash = true) {
   if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*[$("]|[ \t]-[A-Za-z]*c[ \t]+"?(?:\$\(|\x60)/i.test(text) && !SH_VAR_HINT.test(text)) return null; // (#5253: a shell -c word that begins with a substitution too)
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
