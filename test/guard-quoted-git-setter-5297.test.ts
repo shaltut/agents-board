@@ -48,3 +48,10 @@ test('#5297: a 200 KB run of quote pieces in a setter is read in linear time', (
   const pieces = (kb: number) => `export "GIT_EDITOR=` + `a\\"b'c'`.repeat(Math.ceil(kb * 1000 / 7)) + `"; git commit`;
   timeFreshGuard('#5297, 200 KB of quote pieces in one setter', pieces(200), pieces(50), 'main', machineBudget());
 });
+
+test('#5297: 200 KB of setters glued into one word are read in linear time', () => {
+  const glued = (kb: number, unit: string) => 'export ' + unit.repeat(Math.ceil(kb * 1000 / unit.length)) + '; git commit';
+  for (const unit of ['GIT_EDITOR=', 'GIT_EDITOR="', '"GIT_EDITOR=']) {
+    timeFreshGuard(`#5297, 200 KB of ${unit} glued`, glued(200, unit), glued(50, unit), 'main', machineBudget());
+  }
+});
