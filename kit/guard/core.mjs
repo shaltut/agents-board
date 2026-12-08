@@ -9140,7 +9140,14 @@ function psUnticked(command, shell) {
   return text === command || !/gh|az/i.test(text.replace(/[\x22\x27\\^]/g, '')) ? null : text;
 }
 // fromScript: command is a string a script may hand to a shell (#6629), not a line the seat typed
-export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false, freshShell = false } = {}) {
+// #7238 comes last: a rule that names the command (cb merge-green --go, gh pr merge, a push) says so first, and a script the guard cannot read is
+// refused only when no other rule had a better reason. PowerShell's . $c is no bash source: its own rules read it
+export function checkRole(command, role, options = {}) {
+  const why = checkRoleRules(command, role, options);
+  if (why || !role || options.fromScript || options.shell === 'powershell' || can(role, 'merge')) return why;
+  return unreadScriptFile(String(command ?? ''), options.deployHost, options.freshShell === true);
+}
+function checkRoleRules(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -9151,10 +9158,6 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (seatVars) return seatVars;
   const rgConfig = ripgrepConfigSet(String(command ?? '')); // #6956
   if (rgConfig) return rgConfig;
-  if (!fromScript && shell !== 'powershell' && !can(role, 'merge')) { // (PowerShell's . $c is no bash source: its own rules read it)
-    const unreadScript = unreadScriptFile(String(command ?? ''), deployHost, freshShell); // #7238
-    if (unreadScript) return unreadScript;
-  }
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
     let bytes = 0;
