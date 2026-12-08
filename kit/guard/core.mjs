@@ -8831,7 +8831,9 @@ const PARAM_MARK = '\x07';
 const PARAM_NAMES = new Set(['parameter-built']);
 const PARAM_NEIGHBOR = /[\w.$`-]/;
 const METHOD_AFTER = /\.(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\(/y;
-function parameterBuildsCommand(text, read, closeBrace) {
+function parameterBuildsCommand(text) {
+  const read = maskLiteral(dataBodyBlanked(text));
+  const closeBrace = read.includes('${') ? substitutionEnds(read).closeBrace : null;
   let marked = '', from = 0;
   for (const m of read.matchAll(PARAMETER)) {
     if (m.index < from) continue;
@@ -8880,7 +8882,6 @@ function dropGlued(text, ps = false) {
   // at its own length so the offsets still match text: a JS template's ${T} there is no name the shell builds.
   // A cat or tee with no file is not data (ruling B): that body stays read
   const read = maskLiteral(ps ? text : dataBodyBlanked(text), ps), { closeParen, closeBrace } = substitutionEnds(read);
-  if (!ps && parameterBuildsCommand(text, read, closeBrace)) throw new Refusal(GLUE_NAME_BUILT);
   let out = '', last = 0, removedTo = -1;
   const ranges = new Map();
   for (let i = 0; i < read.length;) {
@@ -10887,7 +10888,9 @@ function evaluateOne(req) {
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
+      const parameterCommands = new Set();
       const judge = (command, depth, fromScript = false) => {
+      if (shell !== 'powershell' && command.includes('$')) parameterCommands.add(command);
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
       const spellings = readings(command, shell, shell !== 'bash').flatMap((r) => unredirected(r)); // #4776, #4803
@@ -10965,7 +10968,14 @@ function evaluateOne(req) {
       // #4626: only where the tool keeps a stdin open (Codex's exec_command) and only in a role seat
       const typed = stdin === true && role ? readings(command).flatMap((r) => unredirected(r, outputOnly)) : [];
       const session = typed.map((text) => stdinSession(text, shell)).find(Boolean) ?? null;
-      return session ? block('role', SESSION(session)) : unreadVar ? block('role', unreadVar) : { allow: true };
+      if (session) return block('role', SESSION(session));
+      if (unreadVar) return block('role', unreadVar);
+      // Check the Bash source after the existing verdicts; PowerShell's extra readings are not Bash commands.
+      for (const text of parameterCommands) {
+        const joined = text.replace(/\\\r?\n/g, '');
+        if (parameterBuildsCommand(text) || (joined !== text && parameterBuildsCommand(joined))) return block('role', GLUE_NAME_BUILT);
+      }
+      return { allow: true };
     }
     // a plan update (Codex update_plan) changes nothing outside the session, like Claude's own plan tool
     if (tool === 'plan') return { allow: true };
