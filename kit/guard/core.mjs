@@ -1088,6 +1088,18 @@ function pathOf(t) { // a literal or emptied text as a normalised path
 const rootStart = (p) => p !== '' && (isRootPath(p) || isRootPath(p.replace(/\/+$/, '') || '/'));
 const isRootPath = (p) => p === '/' || p === '~' || /^~\/+$/.test(p) || /^[a-z]:\/?$/i.test(p) || TEMP_WORD.test(p) || /^\$env:userprofile[\\/]?$/i.test(p);
 const GLOB_ALL = /^\/+(?:private\/)?(?:var\/)?tmp\/+\.?[*?[{]|^\/+\.?[*?[{]/i; // every entry of the temp root or of /
+// does a target that starts with a variable climb above it: the components after the variable, with each .. taking one back, go below zero
+function climbs(t) {
+  if (!dotdot.test(t)) return false;
+  const m = new RegExp(`^(?:${VAR_PART})`).exec(t);
+  if (!m) return dotdot.test(t.replace(VAR_ANY, ''));
+  let depth = 0;
+  for (const c of t.slice(m[0].length).split(/[\\/]+/)) {
+    if (c === '' || c === '.') continue;
+    if (c === '..') { if (--depth < 0) return true; } else depth++;
+  }
+  return false;
+}
 // why a target can reach a root: a text, or null when it cannot
 function unreadableTarget(raw, cd) {
   const t = raw.replace(/["']/g, '');
@@ -1101,7 +1113,7 @@ function unreadableTarget(raw, cd) {
     return null;
   }
   if (hasVar(t)) {
-    if (dotdot.test(t)) return 'a .. after a variable';
+    if (climbs(t)) return 'a .. that climbs out of a variable'; // $x/.. and $d/../x climb above what $x names; $HOME/work/../tmp-build stays below it
     const emptied = pathOf(t.replace(VAR_ANY, ''));
     const raw2 = t.replace(VAR_ANY, '').replace(/\\/g, '/');
     if (emptied === '' ? /(?:^|\/)$/.test(raw2) && /^[\\/]/.test(t.replace(VAR_ANY, '')) : isRootPath(emptied.replace(/\/+$/, '') || '/') || isRootPath(emptied) || GLOB_ALL.test(raw2)) return 'a variable that can be empty or root-like';

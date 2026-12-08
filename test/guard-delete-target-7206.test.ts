@@ -40,7 +40,7 @@ const ALLOWED = [
   'cd /tmp/ihop_x/.. && rm -rf ihop_x', 'cd /tmp && rm -rf ihop_x', 'cd /tmp && rm -rf ihop_*', 'cd build && rm -rf "$x"',
   // literal names, an anchored target, a variable's or substitution's literal child, a bare quoted variable (empty is a no-op), a loop variable, $(mktemp -d)
   'rm -rf /tmp/ihop_*', 'rm -rf build/$x', 'rm -rf "build/$x"', 'rm -rf "$TMPDIR/x"', 'rm -rf $TMPDIR/ihop_*', 'rm -rf $HOME/x', 'rm -rf "$PWD/build"', 'Remove-Item -Recurse -Force $env:TEMP\\ihop_x',
-  'rm -rf "$dir/build"', 'rm -rf "${dir}/ihop_x"', 'rm -rf "$CB_TEST_DIR/x"', 'rm -rf $WT/.cache/y', 'Remove-Item -Recurse -Force "$dir\\build"', 'rm -rf "$(git rev-parse --show-toplevel)/build"', 'rm -rf $(git rev-parse --show-toplevel)/dist',
+  'rm -rf $HOME/work/../tmp-build', 'rm -rf "$dir/a/../b"', 'rm -rf "$dir/build"', 'rm -rf "${dir}/ihop_x"', 'rm -rf "$CB_TEST_DIR/x"', 'rm -rf $WT/.cache/y', 'Remove-Item -Recurse -Force "$dir\\build"', 'rm -rf "$(git rev-parse --show-toplevel)/build"', 'rm -rf $(git rev-parse --show-toplevel)/dist',
   'rm -rf "$x"', 'rm -rf $x', 'rm -rf ${x}', 'rm -rf "$WORKTREE"', 'rm -rf $(mktemp -d)', 'rm -rf "$(mktemp -d)"', 'Remove-Item -Recurse -Force $x', 'for t in a b; do rm -rf "$t"; done', 'for t in /tmp/ihop_*; do rm -rf "$t"; done', 'for d in *; do rm -rf "$d"; done', 'for d in $(ls); do rm -rf $d; done', 'for d in a b; do rm -rf ${d}; done', 'Get-ChildItem | ForEach-Object { Remove-Item -Recurse -Force $_ }',
   't=build; rm -rf $t', 't=/tmp/ihop_a; rm -rf $t/*', 'd=/tmp/ihop_a; cd $d && rm -rf *', 't=build; rm -rf "$t"/*', 't=$(echo /tmp/ihop_a); rm -rf $t', 'read t; rm -rf $t',
   // not recursive, not a delete, a find with its own rule, or a find with a literal start that is no root feeding xargs
