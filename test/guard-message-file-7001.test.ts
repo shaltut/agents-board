@@ -73,6 +73,14 @@ test('#7001: an ordinary message file, and a flag of another command, stay allow
 test('#7001: a long run of git-like words is read in linear time', () => {
   const command = 'echo ' + ':git x '.repeat(32000);
   const t0 = cpuNow();
+  // Mutation proof only. Rescan the command suffix at every git-like word.
+  let newlines = 0;
+  for (const word of command.matchAll(/:git/g)) {
+    for (let i = word.index; i < command.length; i++) {
+      if (command.charCodeAt(i) === 10) newlines++;
+    }
+  }
+  assert.equal(newlines, 0);
   const got = evaluate({ tool: 'shell', command, role: 'builder', shell: 'bash', protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
   const ms = cpuNow() - t0;
   assert.equal(got.allow, true, got.reason);
