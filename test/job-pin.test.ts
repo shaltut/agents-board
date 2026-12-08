@@ -59,6 +59,7 @@ test('#7147: a runner takes its pinned work before work another live runner can 
   const shareable = await add(null);
   const macOnly = await add(null, 'itest');
   const pinned = await add('mac');
+  assert.equal(pinned.ahead, 1, 'only the mac-exclusive recipe is ahead on mac');
   assert.equal((await mac`select cb.job_claim('mac', true) as j`)[0].j.id, macOnly.id, 'the earlier exclusive recipe keeps its place');
   assert.equal((await mac`select cb.job_claim('mac', true) as j`)[0].j.id, pinned.id);
   assert.equal((await pc`select cb.job_claim('pc', true) as j`)[0].j.id, shareable.id);
