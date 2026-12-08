@@ -7,8 +7,8 @@ import test from 'node:test';
 
 test('#7376: public code and tests use neutral example names', () => {
   const root = resolve(import.meta.dirname, '..');
-  const files = execFileSync('git', ['ls-files', '-z', '--', 'test', '*.ts', '*.tsx', '*.js', '*.mjs', '*.cjs',
-    '*.sql', '*.sh', '*.ps1', '*.py', '*.cs'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
+  const files = execFileSync('git', ['ls-files', '-z', '--', 'test', 'bin', 'Dockerfile', '*.ts', '*.tsx', '*.js',
+    '*.mjs', '*.cjs', '*.sql', '*.sh', '*.ps1', '*.cmd', '*.css', '*.html'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
   const refused = new Set(['2b54971bb79ed11e8aa567875e1d0ddb4f312ea61170f4e2a1bb992e65ffa52a']);
   const safe = new Set<string>();
   const hits: string[] = [];

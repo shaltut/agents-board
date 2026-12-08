@@ -40,7 +40,7 @@ test('plans every role with its name, model, machine, settings and prompt', () =
   assert.deepEqual(p.refused, []);
   const b = p.start.find((l) => l.name === 'demo-B1@mac1')!;
   assert.equal(b.model, 'sonnet');
-  assert.equal(b.herdr, 'mac1');
+  assert.equal(b.herdr, 'macbook');
   assert.equal(b.cwd, '/Users/me/Work/demo');
   assert.equal(b.settings, '/Users/me/board/kit/permissions/builder.json');
   assert.equal(b.prompt, 'cb iam demo-B1@mac1 demo --role builder --model sonnet --effort default, then cb role builder, then cb next');
@@ -246,10 +246,10 @@ test('#660: a dry-run capacity refusal counts planned starts and preserves dry-r
 test('#5212: squad planning allows twelve Mac sessions and refuses a thirteenth', () => {
   const sq = { ...squad, roles: { ...squad.roles, builder: { ...squad.roles.builder, count: 8 },
     reviewer: { ...squad.roles.reviewer, count: 3 } } };
-  assert.equal(planSquad('demo', sq, [], {}).start.filter((l) => l.herdr === 'mac1').length, 12);
+  assert.equal(planSquad('demo', sq, [], {}).start.filter((l) => l.herdr === 'macbook').length, 12);
   const over = { ...sq, roles: { ...sq.roles, reviewer: { ...sq.roles.reviewer, count: 4 } } };
   const p = planSquad('demo', over, [], {});
-  assert.equal(p.start.filter((l) => l.herdr === 'mac1').length, 12);
+  assert.equal(p.start.filter((l) => l.herdr === 'macbook').length, 12);
   assert.equal(p.refused.length, 1);
 });
 
@@ -463,7 +463,7 @@ test('startOne: a Claude seat starts with exactly today\'s herdr argv', () => {
   const f = fake((c) => { if (c.args[0] === 'tab') return paneOut('w2:p5'); });
   assert.ok(startOne(b1, f.run).ok);
   const start = f.calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'start');
-  assert.deepEqual(start.map((c) => [c.m, ...c.args]), [['macbook', 'agent', 'start', 'iris-b1-macbook', '--kind', 'claude', '--pane', 'w2:p5',
+  assert.deepEqual(start.map((c) => [c.m, ...c.args]), [['macbook', 'agent', 'start', 'iris-b1-mac1', '--kind', 'claude', '--pane', 'w2:p5',
     '--timeout', '120000', '--', '--model', 'sonnet', '--permission-mode', 'bypassPermissions', '--settings',
     `${IRIS.machines.mac1.board}/kit/permissions/builder.json`,
     '--strict-mcp-config', '--mcp-config', `${IRIS.machines.mac1.board}/kit/mcp/none.json`]]);

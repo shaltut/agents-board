@@ -94,7 +94,7 @@ test('checkParams refuses flag- and path-shaped values and the pattern', () => {
   assert.equal(checkParams(test_, { app: ['claims-api'] }), 'error: bad parameter files: needs at least 1');
 });
 
-// #6208: demo-app builders guessed wrong four times in 30 minutes from "bad parameter ws: claims-api": the words now say what the
+// #6208: builders guessed wrong four times in 30 minutes from "bad parameter ws: claims-api": the words now say what the
 // recipe expects, and the same ones come from the board at submit time
 test('checkParams names the pattern a value does not match, and the plain-path rule a value breaks', () => {
   const r = example().projects.iris!.repos.main!.recipes.check!;

@@ -1,5 +1,5 @@
 // #6688: cb tick's review_stale: a reviewer seat (reviewer, qa, investigator) that holds a review card in progress or in review and has
-// posted nothing on it (a log, a note, a move, a verdict row of its PR) for 45 minutes. demo-app, 5 Dec: four reviewers sat 1 to 22 h on
+// posted nothing on it (a log, a note, a move, a verdict row of its PR) for 45 minutes. On 5 Dec four reviewers sat 1 to 22 h on
 // delivered PRs while the review queue was the bottleneck. silent covers a seat that wrote nothing anywhere; this one is per card.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';

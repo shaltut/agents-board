@@ -149,7 +149,7 @@ test('cb job log fetches only plain http://<tailscale ip>/ addresses', async () 
   for (const odd of ['a'.repeat(65), 'my runner', '-pc', 'pc;x', 'pc\nx=1']) assert.ok(!refusedWords(odd, true).includes(odd), odd);
 });
 
-// #6326: a runner that serves its log on 127.0.0.1 (vps1 did, before it joined the tailnet). A seat on that same machine may read it; the
+// #6326: a runner that serves its log on 127.0.0.1 (for example, before it joins the tailnet). A seat on that same machine may read it; the
 // board row is writable by anyone with a database connection, so a loopback address on any OTHER runner's row is still refused
 test('cb job log reads a loopback log address only for a job that ran on this machine\'s own runner (#6326)', async () => {
   const srv = createServer((_req, res) => res.end('1 failed\nAssertionError: expected 1 to equal 2\n'));
