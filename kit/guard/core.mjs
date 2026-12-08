@@ -5272,6 +5272,7 @@ const OPENS_BLOCK = /^(?:if|while|until|for|select|case|function|\{)$|^\(|\(\)/;
 // #7238: the value a for loop over literal words (for f in tests/*.sh) gives its name: one of those words. #7242: the words follow the mark
 // (LOOP_WORD, then each word unquoted, each after \x01), so a word with no glob character is read like a named script
 const LOOP_WORD = '\0loop';
+const LOOP_READ_MAX = 33;
 function varWrites(text) {
   const out = [];
   let nameref = false, compound = false, before = '';
@@ -5303,7 +5304,14 @@ function varWrites(text) {
       }
     } else if (unquote(words[first] ?? '').replace(/^[({]+/, '') === 'for' && /^[A-Za-z_]\w*$/.test(words[first + 1] ?? '') && words[first + 2] === 'in'
       && words.slice(first + 3).every((word) => !/[$\x60]/.test(word.replace(/'[^']*'/g, '')))) {
-      set(words[first + 1], words.slice(first + 3).reduce((all, word) => `${all}\x01${unquote(word)}`, LOOP_WORD));
+      // (R1 on PR 723: once per loop, only the words that can be read, each once, and at most one more than the guard reads in all: a
+      // thousand globs or repeats cost nothing per use of the name)
+      const readable = new Set();
+      for (let k = first + 3; k < words.length && readable.size <= LOOP_READ_MAX; k++) {
+        const word = unquote(words[k]);
+        if (!/[*?[{]/.test(word)) readable.add(word);
+      }
+      set(words[first + 1], [LOOP_WORD, ...readable].join('\x01'));
     } else {
       const printsInto = words.includes('-v');
       let writes = false;

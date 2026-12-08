@@ -66,3 +66,23 @@ test('#7242: a long list of words and many loops are judged in linear time', () 
   const base = Math.min(time(20), time(20)), more = Math.min(time(40), time(40));
   assert.ok(more < Math.max(base * 4, 400), `20 -> ${base.toFixed(0)} ms, 40 -> ${more.toFixed(0)} ms`);
 });
+
+test('#7242 (R1 on PR 723): many glob words times many uses of the name is judged in linear time, and the words are read once per loop', () => {
+  const time = (n: number) => {
+    const globs = Array.from({ length: n }, (_, i) => `x${i}*`).join(' ');
+    const uses = Array.from({ length: n }, () => 'bash $f').join('; ');
+    const t0 = process.hrtime.bigint();
+    ask(`for f in ${globs}; do ${uses}; done`, 'builder', reader);
+    return Number(process.hrtime.bigint() - t0) / 1e6;
+  };
+  time(500); // (warm)
+  const base = Math.min(time(1000), time(1000)), double = Math.min(time(2000), time(2000));
+  assert.ok(double < Math.max(base * 5, 600), `1000 -> ${base.toFixed(0)} ms, 2000 -> ${double.toFixed(0)} ms`);
+});
+
+test('#7242: the same word many times is one script; more than the guard reads in all is refused', () => {
+  const same = Array.from({ length: 200 }, () => 'ok.sh').join(' ');
+  assert.equal(ask(`for f in ${same}; do bash "$f"; done`, 'builder', reader), true);
+  const many = Array.from({ length: 40 }, (_, i) => `ok${i}.sh`).join(' ');
+  assert.equal(ask(`for f in ${many}; do bash "$f"; done`, 'builder', reader), false);
+});
