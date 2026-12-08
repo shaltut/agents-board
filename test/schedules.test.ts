@@ -101,6 +101,30 @@ test('due once per period: not before its time, once after it, again the next da
   void s;
 });
 
+test('concurrent adds of the same schedule leave one definition', async () => {
+  const { session, add, sql } = await setup();
+  let duplicate: Promise<unknown>;
+  await session.begin(async (tx: any) => {
+    await tx`select cb.schedule_add('demo', 'test', '02:00', actor => 'L1@mac')`;
+    duplicate = add('A1@mac').then(() => null, (err: Error) => err.message);
+    await sleep(300);
+  });
+  assert.match(String(await duplicate!), /already scheduled as #/);
+  assert.equal((await sql`select id from cb.schedules`).length, 1);
+});
+
+test('a single live runner must accept both the job parameters and its ref or train capability', async () => {
+  const { sql } = await setup(['ref', 'train']);
+  const other = conn('cb-runner/other');
+  await other`select cb.runner_hello('other', 'http://127.0.0.1:2', '[{"project":"demo","recipe":"test","params":{"files":{"max":4}},"db":false}]'::jsonb)`;
+  for (const train of [true, false]) {
+    const need = (n: number) => sql`select cb._need_runner('demo', 'main', 'test',
+      ${sql.json({ files: Array(n).fill('a.ts') })}::jsonb, train => ${train}, ref => ${train ? null : 'main'})`;
+    await assert.rejects(need(4), refusal(/parameters/));
+    await need(3);
+  }
+});
+
 test('two ticks at once queue the period once', async () => {
   const { made, due, jobs } = await setup();
   await made();
