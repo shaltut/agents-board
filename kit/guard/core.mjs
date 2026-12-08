@@ -4918,12 +4918,8 @@ function messageReadback(command, judge) {
   if (!bodies.size) return null;
   const blocked = { allow: false, kind: 'role', reason: READBACK_REASON };
   if (COMMAND_SOURCE.test(outside)) return blocked;
-  const consumer = READBACK_RUNNER.test(outside) || scanCommands(outside, READBACK_TOOLS, (words, i) => {
-    const name = cmdName(words[i]);
-    if (name === 'ps') return words.slice(i + 1).some(w => /^-\w*[ofFwWeEaA]|^[auxfwe]+$/.test(w)) || null;
-    if (name === 'top' || name === 'pstree' || name === 'pgrep') return words.slice(i + 1).some(w => /^-\w*[acf]/.test(w)) || null;
-    return true;
-  }, EVERY_QUOTED, (_w, names, i) => READBACK_TOOLS.has(names[i]) || INTERPRETER_NAME.test(names[i]) || POSIX_SHELLS.has(names[i]));
+  const consumer = READBACK_RUNNER.test(outside) || scanCommands(outside, READBACK_TOOLS, () => true,
+    EVERY_QUOTED, (_w, names, i) => READBACK_TOOLS.has(names[i]) || INTERPRETER_NAME.test(names[i]) || POSIX_SHELLS.has(names[i]));
   if (!consumer) return null;
   if (bodies.size > 32) return blocked;
   for (const body of bodies) {
