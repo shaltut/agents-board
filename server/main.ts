@@ -393,7 +393,7 @@ app.get('/healthz', async (c) => {
 app.route('/', releaseApp);
 
 // Live updates: one LISTEN connection fanned out to every open page.
-type Client = (table: string, event?: 'change' | 'queue') => void;
+type Client = (table: string, event?: 'change' | 'queue' | 'view') => void;
 const clients = new Set<Client>();
 let listening: Promise<unknown> | null = null, retry: ReturnType<typeof setTimeout> | null = null, wait = 1000;
 const fan = (table: string) => clients.forEach((send) => send(table));
@@ -411,6 +411,8 @@ export const fanQueue = (every = 1000) => {
 export function ensureListen(listen = () => Promise.all([
   sql.listen('cb', (payload) => { fan(tableOf(payload)); notify('cb', payload); }, () => { fan('listen'); notify('listen'); }),
   sql.listen('cb_queue', () => fanQueue()),
+  // #6903: a project's supervisor view changed (cb.supervise_view_set): its own event name, as for cb_queue
+  sql.listen('cb_view', () => clients.forEach((send) => send('supervisor_view', 'view'))),
   // the workers' own channels (server/worker.ts): a seat's binding changed ("machine:pane"), a job moved
   sql.listen('cb_bind', (seat) => notify('cb_bind', seat)),
   sql.listen('cb_jobs', (job) => notify('cb_jobs', job)),
