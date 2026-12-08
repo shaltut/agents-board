@@ -342,6 +342,31 @@ test('a PR whose head is on no branch of origin (a fork) is refused, and one wit
   assert.equal(n.state, 'error');
   assert.match(n.summary, /^error: PR #9 has no head on origin/);
 });
+
+// #6648: a scheduled job holds a branch (ref) and a sha of zeros: the runner runs the branch's commit as the job starts
+const addRef = async (ref: string, recipe = 'ok', params: object = {}) => {
+  const [row] = await sql`insert into cb.jobs (project, recipe, params, sha, requester, ref) values ('demo', ${recipe}, ${sql.json(params as any)}, ${'0'.repeat(40)}, 'B1@mac', ${ref}) returning id`;
+  await poke();
+  return Number(row!.id);
+};
+test('a ref job runs the branch\'s current commit and its result names it; a branch origin lacks is an error (#6648)', async () => {
+  git('checkout', '-q', '-b', 'nightly', 'main');
+  const tip = commit('nightly tip', { 'nightly.txt': 'x\n' });
+  git('push', '-q', 'origin', 'nightly');
+  git('checkout', '-q', 'main');
+  const j = await ended(await addRef('nightly'));
+  assert.equal(j.state, 'passed', j.summary);
+  assert.ok(j.summary.startsWith(`nightly at ${tip.slice(0, 12)}. `), j.summary);
+  assert.equal(j.sha, tip, 'the job row holds the commit it ran (#6676)');
+  const n = await ended(await addRef('no-such-branch'));
+  assert.equal(n.state, 'error');
+  assert.equal(n.summary, 'error: no branch no-such-branch on origin');
+  const bad = await ended(await addRef('../main'));
+  assert.equal(bad.summary, 'error: bad job row');
+  // rv444: a path missing at the branch's commit names that commit, not the zeros
+  const gone = await ended(await addRef('nightly', 'named', { files: ['made-up.mjs'] }));
+  assert.match(gone.summary, new RegExp(`^nightly at ${tip.slice(0, 12)}\\. error: not in the repo at ${tip.slice(0, 12)}: made-up\\.mjs`), gone.summary);
+});
 // round 2 (PR 428 review): "on a branch of origin" is refs/remotes/origin/ alone; a ref an earlier job's code planted under another
 // remote's name in the slot clone (git fetch --prune cleans origin only) must not count, on the sha path or the PR path
 const plant = (sha: string) => {

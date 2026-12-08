@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  actionError, capacity, dockerWords, duration, logCommand, modeWords, paramsLine, recipeLabel, result, STATE_WORDS, waitWords, who, type JobState, type Runner, type Why,
+  actionError, capacity, commitLabel, dockerWords, duration, logCommand, modeWords, paramsLine, recipeLabel, result, scheduleLast, scheduleWhen, STATE_WORDS, waitWords, who,
+  type JobState, type Runner, type Schedule, type Why,
 } from '../web/src/lib/runners.ts';
 import { PAGES, visiblePages } from '../web/src/lib/route.ts';
 import { NO_ACTOR } from '../web/src/lib/api.ts';
@@ -199,4 +200,36 @@ test('a job\'s own output never speaks as the board: exact runner phrases, on th
     const w = nothingRan(s)!;
     assert.deepEqual(result({ ...diagnostic, summary: `${w} tail` }), { said: 'N' + w.slice(1), output: 'tail' }, w);
   }
+});
+
+// #6676: a scheduled job holds a branch until the runner starts it; then the commit it ran (cb.job_resolved). Schedules are listed
+// on the page, and Ahmed may remove one there.
+test('what a job runs: a commit, a pull request, or a branch and the commit it resolved to', () => {
+  const z = '0'.repeat(40), full = 'abcdef1234567890abcdef1234567890abcdef12';
+  assert.equal(commitLabel({ sha: full, ref: null, pr: null }), 'abcdef1');
+  assert.equal(commitLabel({ sha: z, pr: 7 }), 'PR #7');
+  assert.equal(commitLabel({ sha: z, ref: 'main' }), 'main (its commit is read when it starts)');
+  assert.equal(commitLabel({ sha: full, ref: 'release/2' }), 'release/2 at abcdef123456');
+  assert.match(result({ state: 'error', summary: 'error: no branch nightly on origin' }).said, /^The branch nightly is not on GitHub/);
+  assert.ok(readFileSync(join(root, 'cli', 'runner-job.ts'), 'utf8').includes('error: no branch ${ref} on origin'), 'the runner still writes it');
+});
+
+test('a schedule reads as words: when, on what, its next run, its maker, its last day and its failure card', () => {
+  const s: Schedule = { id: 4, project: 'demo', repo: 'main', recipe: 'test', params: { files: ['a.test.ts'] }, ref: 'main', at: '02:00', tz: 'Asia/Riyadh',
+    every: 'day', created_by: 'L1@mac', created_at: 'x', bug_id: null, next_at: '2026-12-05T23:00:00Z', last: null };
+  assert.equal(scheduleWhen(s), 'Every day at 02:00 Asia/Riyadh, on main');
+  assert.equal(scheduleLast(s), 'Not run yet');
+  assert.equal(scheduleLast({ ...s, last: { period: '2026-12-05', job_id: 9, state: 'passed', note: null } }), 'Last run 2026-12-05: job #9, passed');
+  assert.equal(scheduleLast({ ...s, last: { period: '2026-12-05', job_id: 9, state: 'running', note: null } }), 'Last run 2026-12-05: job #9, running');
+  assert.equal(scheduleLast({ ...s, last: { period: '2026-12-05', job_id: null, state: null, note: 'skipped: demo is disabled' } }), 'Last run 2026-12-05: no job (skipped: demo is disabled)');
+  assert.ok(!RAW.test(scheduleWhen(s)));
+  assert.match(actionError(new Error('no schedule #4: cb schedule list shows them')), /already gone/);
+});
+
+test('removing a schedule from the page is Ahmed\'s: on the allowlist, owner-only on the server, and it takes an actor', () => {
+  const rpcList = readFileSync(join(root, 'server', 'rpc.ts'), 'utf8');
+  assert.ok(rpcList.includes("'schedule_rm'"));
+  assert.match(readFileSync(join(root, 'server', 'main.ts'), 'utf8'), /const QUEUE_OWNER = new Set\(\[[^\]]*'schedule_rm'/);
+  assert.match(schema, /create function cb\.schedule_rm\([^)]*\bactor\b/);
+  assert.ok(!NO_ACTOR.has('schedule_rm'));
 });
