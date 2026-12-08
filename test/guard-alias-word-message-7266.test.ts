@@ -9,7 +9,7 @@ import { evaluate } from '../kit/guard/core.mjs';
 
 const run = (role: string, command: string, shell?: string) => evaluate({ tool: 'shell', role, command, shell } as never) as { allow: boolean; reason?: string };
 const AL = ['ali', 'as'].join(''), SAL = ['Set', 'Alias'].join('-'), NAL = ['New', 'Alias'].join('-');
-const GO = ['--', 'go'].join(''), MG = ['merge', 'green'].join('-');
+const GO = ['--', 'go'].join(''), MG = ['merge', 'green'].join('-'), STR = ['i', 'ex'].join('');
 
 test('#7266: message text that names an alias maker is text, to a seat address too', () => {
   const shut: string[] = [];
@@ -31,6 +31,9 @@ test('#7266: an alias the shell makes, beside a message or inside a substitution
     `cb tell orch@pc "hi"; ${AL} m=cb; m ${MG} x ${GO}`, `${SAL} m cb; cb log 1 "note"; m ${MG} x ${GO}`,
     `cb tell orch@pc "$(${AL} m=cb; m ${MG} x ${GO})"`, `cb log 1 "$(sal m cb; m ${MG} x ${GO})"`,
     `${AL} m='cb ${MG} x ${GO}'; cb tell orch@pc "done"; m`, `cb log 1 "x"\n${NAL} m cb\nm @a`,
-  ]) for (const role of ['builder', 'reviewer']) for (const shell of ['bash', undefined]) if (run(role, c, shell).allow) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
+    // (R2 on 9aef8f5a) cb bound to the string runner outside the message makes the message code, so its text is read whole
+    `${SAL} cb ${STR}; cb tell lead '${SAL} m cb; m ${MG} x ${GO}'`, `sal cb ${STR}; cb log 1 'sal m cb; m ${MG} x ${GO}'`,
+    `${NAL} cb ${STR}; cb tell lead 'nal m cb; m ${MG} x ${GO}'`,
+  ]) for (const role of ['builder', 'reviewer']) for (const shell of ['bash', undefined, 'powershell']) if (run(role, c, shell).allow) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(open, []);
 });
