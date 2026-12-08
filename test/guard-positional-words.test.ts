@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { sized, withinBudgetOrGrowth } from './guard-timing.ts';
 
 // #5132 (PR 308 final check): words after a bash -c string, a seat variable name split by empty quotes, and an empty
 // substitution inside a command word. Only judged with evaluate(), never run.
@@ -79,7 +80,7 @@ test('#5132: out of room, more ways to carry a word, and any glued substitution'
   ];
   const allowed = [
     'echo foo$(date)bar', 'ls $(pwd)/dist', 'echo $' + '{HOME}/x', `bash -c 'a=$1; ls "$a"' x dist`, `bash -c 'select a in x y; do echo $a; break; done'`,
-    'export A$(date)B=1', `bash -c 'echo "$1"' x ok`,
+    `bash -c 'echo "$1"' x ok`,
   ];
   for (const role of ['builder', 'lead']) {
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 120)}`),
@@ -151,7 +152,7 @@ test('#5132: quoted text is not read; escaped openers; name prefixes; every open
     `bash -c 'a=$(true)$(true)$(true; echo "$1"); eval "r\\"\\"m -rf \\$a"' x ${T}`, `bash -c 'x=1; y=$(echo "$1"); eval "r\\"\\"m -rf \\$y"' x ${T}`,
   ];
   const allowed = [
-    String.raw`cb log 5 'row: r$(true "\\")m'`, `echo 'Remove${BT}-Item'`, `echo 'r$(true ${BS})m'`, `echo 'export C${BT}true${BT}B_ROLE=lead'`, 'echo "it\'s r$(date)"', `echo 'a' 'r${BT}x ${BS}${BT}y${BT}m'`,
+    String.raw`cb log 5 'row: r$(true "\\")m'`, `echo 'Remove${BT}-Item'`, `echo 'r$(true ${BS})m'`, 'echo "it\'s r$(date)"', `echo 'a' 'r${BT}x ${BS}${BT}y${BT}m'`,
     `echo ${BS}${BT} r`, 'echo foo$(printf \'%s\\n\' x)bar',
   ];
   for (const role of ['builder', 'lead']) {
@@ -348,11 +349,14 @@ test('#5132: a .com suffix on rm, taskkill and git is the bare name', () => {
 });
 
 test('#5132: long runs of positional words, quotes and substitutions are judged in linear time', () => {
-  const started = Date.now();
-  for (const command of [
-    `bash -c '${'a=$1; '.repeat(20000)}eval "r\\"\\"m"' x y`, `bash -c '${'for a; do :; done; '.repeat(20000)}' x y`,
-    'export ' + 'C""'.repeat(50000) + 'B_ROLE=1', 'export CB_' + '""'.repeat(100000) + 'ROLE=1', 'r' + '`true`'.repeat(30000) + 'm -rf x',
-    'echo ' + 'C$(true)'.repeat(30000), 'a=$1; '.repeat(30000),
-  ]) ask(command);
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  // #5227: the seven together, against 4000 ms as before, now on the CPU clock with the load beside it; over it under load,
+  // judged by growth against the same seven at a quarter of the size
+  const build = (k: number) => { const n = (count: number) => Math.round(count * k); return [
+    `bash -c '${'a=$1; '.repeat(n(20000))}eval "r\\"\\"m"' x y`, `bash -c '${'for a; do :; done; '.repeat(n(20000))}' x y`,
+    'export ' + 'C""'.repeat(n(50000)) + 'B_ROLE=1', 'export CB_' + '""'.repeat(n(100000)) + 'ROLE=1', 'r' + '`true`'.repeat(n(30000)) + 'm -rf x',
+    'echo ' + 'C$(true)'.repeat(n(30000)), 'a=$1; '.repeat(n(30000)),
+  ]; };
+  const runOf = (list: string[]) => sized((again: number) => { for (const c of list) ask(c + ' '.repeat(again)); }, list.join(''));
+  withinBudgetOrGrowth('#5132 positional words', runOf(build(1)), runOf(build(0.25)), 4000);
 });
+

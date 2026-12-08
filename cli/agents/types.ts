@@ -1,8 +1,8 @@
-// The contract every agent CLI (Claude, Codex, OpenCode, Antigravity, Pi) meets. Pure types: no runtime code.
+// The contract every agent CLI (Claude, Codex, OpenCode, Antigravity, Pi, Cursor's Grok build) meets. Pure types: no runtime code.
 import type { Runner } from '../squad-up.ts';
 
 export type { Runner };
-export type AgentKind = 'claude' | 'codex' | 'opencode' | 'opencode2' | 'agy' | 'pi';
+export type AgentKind = 'claude' | 'codex' | 'opencode' | 'opencode2' | 'agy' | 'pi' | 'cursor';
 export type AgentState = 'idle' | 'working' | 'blocked' | 'done' | 'refused' | 'unknown';
 export type SeatHandle = { machine: string; pane: string; actor?: string; herdr?: string | null; herdrName?: string; agent: AgentKind };
 /** Input was submitted, but activity was not confirmed. The relay records a fault and acknowledges it without retrying. */
@@ -40,7 +40,13 @@ export interface AgentAdapter {
   /** The agent session serving the seat now (#4379), handed to cb.inbox: another id than the pane's row has means a new
    *  session in a reused pane, and the row starts again. Optional: an agent without one keeps the row as it is. */
   sessionId?(seat: SeatHandle): string | null;
+  /** #6651: who this process's agent is, from the env it gave its own commands: its process id and its session id as herdr
+   *  reports them for its pane (pane process-info, pane list agent_session). cb iam and cb relay check the env's HERDR_PANE_ID
+   *  against them. Null or absent: the agent says neither, and the env pane is taken as it is. */
+  selfInPane?(env: NodeJS.ProcessEnv): { pid?: number; session?: string } | null;
   readStatus(seat: SeatHandle, herdrAgent: { agent_status?: string } | null, paneTail?: string): Promise<AgentStatus>;
+  /** Positive screen evidence that an input dialog has returned to the ordinary prompt. */
+  atInputPrompt?(paneTail: string): boolean;
   close(seat: SeatHandle, run: Runner): Promise<'sent' | 'failed'>;
   detectQuotaStop(seat: SeatHandle, herdrAgent: { agent_status?: string } | null, paneTail?: string): QuotaSignal | null;
   /** #4787: whether the quota words stand where this CLI prints its own limit message (cli/agents/screen.ts). Only then

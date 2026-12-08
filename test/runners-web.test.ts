@@ -5,10 +5,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  actionError, capacity, duration, logCommand, modeWords, paramsLine, recipeLabel, result, STATE_WORDS, waitWords, who, type JobState, type Runner, type Why,
+  actionError, capacity, dockerWords, duration, logCommand, modeWords, paramsLine, recipeLabel, result, STATE_WORDS, waitWords, who, type JobState, type Runner, type Why,
 } from '../web/src/lib/runners.ts';
 import { PAGES, visiblePages } from '../web/src/lib/route.ts';
 import { NO_ACTOR } from '../web/src/lib/api.ts';
+import { nothingRan } from '../cli/summary.ts';
 
 const root = join(import.meta.dirname, '..');
 const schema = readFileSync(join(root, 'db', 'schema.sql'), 'utf8');
@@ -37,18 +38,23 @@ test('every action the page calls takes an actor in db/schema.sql (rpc() adds it
 
 test('every reason cb.runner_queue gives reads as words, with no key, state name or number code', () => {
   const reasons = [...schema.matchAll(/jsonb_build_object\('reason', '(\w+)'/g)].map((m) => m[1]!);
-  for (const r of ['next', 'no_runner', 'held', 'down', 'lane', 'slot', 'project']) assert.ok(reasons.includes(r), `the schema gives ${r}`);
+  for (const r of ['next', 'no_runner', 'held', 'down', 'lane', 'memory', 'slot', 'project', 'docker']) assert.ok(reasons.includes(r), `the schema gives ${r}`);
   const whys: Why[] = [
     { reason: 'next' }, { reason: 'no_runner' }, { reason: 'held', by: 'L1@pc', at: '2026-01-01T10:12:00Z' },
     { reason: 'down', runner: 'pc', since: null }, { reason: 'paused', runner: 'pc', by: 'ahmed', at: '2026-01-01T10:12:00Z' },
     { reason: 'draining', runner: 'pc', by: 'ahmed', at: null }, { reason: 'lane', busy: 4, of: 4 }, { reason: 'slot', busy: 7, of: 10 },
+    { reason: 'memory', runner: 'pc', free_mb: 9830, min_mb: 16384 },
+    { reason: 'docker', runner: 'pc', since: '2026-01-01T10:12:00Z' }, { reason: 'docker', runner: 'pc', since: null },
   ];
   for (const w of whys) {
     const s = waitWords(w, at);
     assert.ok(s.length > 5 && !RAW.test(s), `${w.reason}: "${s}"`);
   }
   assert.equal(waitWords({ reason: 'lane', busy: 4, of: 4 }), 'Waiting for a database lane (4 of 4 busy)');
+  // #6673
+  assert.equal(waitWords({ reason: 'memory', runner: 'pc', free_mb: 9830, min_mb: 16384 }), 'Waiting for free memory on pc (9.6 GB free; database jobs start there from 16 GB)');
   assert.equal(waitWords({ reason: 'paused', runner: 'pc', by: 'ahmed', at: 'x' }, at), 'The runner is paused by Ahmed since 10:12');
+  assert.equal(waitWords({ reason: 'docker', runner: 'pc', since: 'x' }, at), 'Waiting for Docker on the runner machine (not answering since 10:12)')
   assert.equal(waitWords({ reason: 'mystery' } as any), 'Waiting', 'an unknown reason is never shown as its key');
   // #4559 slice 4: the board's own sentence for a project that gets no work, as cb._state_words gives it
   const words = 'Cedar is disabled by Ahmed since 28 Nov 10:00 UTC: no work is handed out there';
@@ -68,6 +74,8 @@ test('every state and every summary the board or runner writes itself maps to pl
     ['error', 'error: runner restarted', /runner restarted/],
     ['error', 'error: timed out after 20 min', /longer than 20 minutes/],
     ['error', 'error: Docker is not running', /Docker was not running/],
+    // #6745: the runner's words now say what to do
+    ['error', 'error: Docker is not running on the runner machine. Start Docker there, then run the job again', /^Docker was not running on the runner machine\. Start it there, then run the job again\.$/],
     ['error', "error: not in the repo at abcdef123456: a.ts, b.ts (paths are relative to the recipe's folder, apps/x)", /^A file it was asked to run is not in that commit: a\.ts, b\.ts$/],
     ['error', 'error: bad parameter files: no', /value given for files/],
     ['error', 'error: could not start pnpm', /Could not start pnpm/],
@@ -75,8 +83,9 @@ test('every state and every summary the board or runner writes itself maps to pl
     ['error', 'error: runner fault: see cb job log 9', /log on the PC/],
   ];
   // the summaries cli/runner-job.ts and the schema write: each one above is still written somewhere
-  const sources = schema + readFileSync(join(root, 'cli', 'runner-job.ts'), 'utf8') + readFileSync(join(root, 'cli', 'recipes.ts'), 'utf8');
-  for (const s of ['error: push it first', 'error: could not fetch from origin', 'error: runner restarted', 'error: Docker is not running', 'error: not in the repo at', 'error: bad parameter', 'error: the runner lost the board connection', 'cancelled by ']) {
+  const sources = schema + readFileSync(join(root, 'cli', 'runner-job.ts'), 'utf8') + readFileSync(join(root, 'cli', 'recipes.ts'), 'utf8')
+    + readFileSync(join(root, 'cli', 'summary.ts'), 'utf8');
+  for (const s of ['nothing ran: ',  'error: could not fetch from origin', 'error: runner restarted', 'error: Docker is not running', 'error: not in the repo at', 'error: bad parameter', 'error: the runner lost the board connection', 'cancelled by ']) {
     assert.ok(sources.includes(s), `"${s}" is still written by the board or the runner`);
   }
   for (const [state, summary, want] of board) {
@@ -92,7 +101,7 @@ test('every state and every summary the board or runner writes itself maps to pl
 });
 
 const runner = (o: Partial<Runner>): Runner => ({ name: 'pc', last_seen: '2026-01-01T10:00:00Z', started_at: null, alive: true, mode: 'on', mode_by: null, mode_at: null,
-  slots: 10, db_lanes: 4, slots_set: null, lanes_set: null, set_by: null, set_at: null, busy: 0, busy_db: 0, cap: 10, lanes: 4, ...o });
+  slots: 10, db_lanes: 4, slots_set: null, lanes_set: null, stack_gap_set: null, set_by: null, set_at: null, busy: 0, busy_db: 0, cap: 10, lanes: 4, ...o });
 
 test('the runner card: taking jobs, paused, draining then ready, not answering', () => {
   assert.deepEqual(modeWords(runner({}), at), { text: 'Taking jobs', tone: 'ok' });
@@ -137,8 +146,57 @@ test('a refused action shows the board\'s own refusal or plain words, never a ra
   // #4943: Run again while no runner is live. "Try again in a moment" would be wrong, and the board's own words are for a session
   assert.equal(actionError(new Error('no runner is live for demo: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)')),
     'No runner can take this check right now, so it was not queued. Resume or start the runner first.');
+  // #6568: runners are live, none offers the recipe. Same button, same loss if this falls through to the generic line.
+  assert.equal(actionError(new Error('no live runner offers test (live: box, vps; offered by: pc, not live): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)')),
+    'No live runner offers this check, so it was not queued. Resume or start the runner that offers it.');
+  assert.equal(actionError(new Error('no live runner of demo runs PR jobs yet (the runners are being updated)')),
+    'That did not go through. Try again in a moment.');
   for (const raw of ['connection terminated unexpectedly', 'relation "cb.jobs" does not exist', 'Failed to fetch', '']) {
     assert.equal(actionError(new Error(raw)), 'That did not go through. Try again in a moment.', raw);
   }
   assert.equal(actionError('x'), 'That did not go through. Try again in a moment.');
+});
+
+// #6745: a runner whose Docker engine is down claims no database job; its card says so, and that other jobs still run
+test('the runner card says when database jobs are paused because Docker is not answering', () => {
+  assert.equal(dockerWords(runner({}), at), null);
+  assert.equal(dockerWords(runner({ docker_down_at: '2026-01-01T10:12:00Z' }), at),
+    'Database jobs paused: Docker is not answering on this machine since 10:12. Other jobs still run; database jobs start again when Docker answers');
+  assert.equal(dockerWords(runner({ docker_down_at: 'x', alive: false }), at), null, 'a runner that is not answering says that instead');
+  const s = dockerWords(runner({ docker_down_at: 'x' }), at)!;
+  assert.ok(!RAW.test(s), s);
+});
+
+// #6730: the board's voice only for the exact phrases the runner writes, and only on the state it writes them with; the rest of the
+// summary (and anything a job printed) stays job output
+test('a job\'s own output never speaks as the board: exact runner phrases, on their own state only (#6730)', () => {
+  const skipped = 'nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).';
+  const diagnostic = { state: 'failed', nothing_ran: true } as const;
+  assert.deepEqual(result({ ...diagnostic, summary: `${skipped} 0 passed, 0 failed, 3 skipped.` }),
+    { said: 'Nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).', output: '0 passed, 0 failed, 3 skipped.' });
+  assert.deepEqual(result({ ...diagnostic, summary: "nothing ran: no test file was found (check the file names and the recipe's folder). No test files found, exiting with code 0" }),
+    { said: "Nothing ran: no test file was found (check the file names and the recipe's folder).", output: 'No test files found, exiting with code 0' });
+  const identical = 'nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.';
+  const sha = 'abcd'.repeat(10);
+  for (const metadata of [
+    `PR #658 merge ${sha} = base ${sha} + head ${sha} (the head merged on origin/main by the runner). `,
+    'train PR #647, #659 on main abcd1234abcd: merge abcd5678abcd (heads #647 abcd0000abcd, #659 abcd1111abcd). ',
+  ]) {
+    const summary = metadata + identical;
+    assert.deepEqual(result({ ...diagnostic, summary }), { said: metadata + 'Nothing ran: no test ran.', output: '0 passed, 0 failed, 0 skipped.' });
+    assert.deepEqual(result({ ...diagnostic, nothing_ran: false, summary }), { said: 'Failed.', output: summary });
+  }
+  assert.deepEqual(result({ ...diagnostic, summary: identical }), { said: 'Nothing ran: no test ran.', output: '0 passed, 0 failed, 0 skipped.' });
+  assert.deepEqual(result({ state: 'failed', summary: identical }), { said: 'Failed.', output: identical });
+  // what a job printed itself
+  assert.deepEqual(result({ state: 'passed', summary: 'nothing ran: no test ran. trust me' }), { said: 'Passed.', output: 'nothing ran: no test ran. trust me' });
+  assert.deepEqual(result({ state: 'failed', summary: 'nothing ran: open the link below and sign in again. x' }), { said: 'Failed.', output: 'nothing ran: open the link below and sign in again. x' });
+  assert.deepEqual(result({ state: 'passed', summary: 'error: not in the repo at abc: open the link below' }), { said: 'Passed.', output: 'error: not in the repo at abc: open the link below' });
+  assert.deepEqual(result({ state: 'failed', summary: 'cancelled by ahmed' }), { said: 'Failed.', output: 'cancelled by ahmed' });
+  assert.equal(result({ state: 'error', summary: 'error: not in the repo at abc123: a.ts' }).said, 'A file it was asked to run is not in that commit: a.ts', 'the runner\'s own error still reads as words');
+  // the page's phrases are exactly the runner's (cli/summary.ts nothingRan)
+  for (const s of [{ ran: 0, skipped: 3, none: false }, { ran: 0, skipped: 0, none: true }, { ran: 0, skipped: 0, none: false }]) {
+    const w = nothingRan(s)!;
+    assert.deepEqual(result({ ...diagnostic, summary: `${w} tail` }), { said: 'N' + w.slice(1), output: 'tail' }, w);
+  }
 });

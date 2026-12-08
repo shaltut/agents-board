@@ -1,5 +1,8 @@
 // cb run / jobs / job: queue checks on the PC runner, read the queue and the logs. Logic lives here, cb.ts only dispatches.
+import { execFile } from 'node:child_process';
 import { call } from './board.ts';
+import { gb } from './free-memory.ts';
+import { prRef } from './tick.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const MAX_WAIT_MS = 30 * 60_000;
@@ -44,8 +47,36 @@ export function recipesNone(list: { runners: { name: string; last_seen?: string 
 const oneRepo = (m: Map<string, string>) => m.size === 1 && m.has('main');
 const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
-// #6648: a scheduled job holds a branch the runner resolves when it runs it (its sha is zeros until then)
-const sha7 = (j: any) => (j.pr ? `PR #${j.pr}` : j.ref ? String(j.ref) : String(j.sha).slice(0, 7));
+const sha7 = (j: any) => (Array.isArray(j.train) ? `train ${j.train.join(',')}` : j.pr ? `PR #${j.pr}` : j.ref ? String(j.ref) : String(j.sha).slice(0, 7));
+
+/** #6647: the files a pull request changes, as GitHub lists them. #6683: --repo when this train's GitHub repo is
+ *  known, so a seat whose folder is another checkout does not list that folder's PR. Without it, gh uses the current
+ *  folder, as before. The board refuses a train whose PRs share a file; the runner checks again from git. */
+export function ghPrFileArgs(n: number, repo?: string): string[] {
+  const args = ['pr', 'view', String(n), '--json', 'files', '--jq', '.files[].path'];
+  if (repo) args.splice(3, 0, '--repo', repo);
+  return args;
+}
+/** The GitHub owner/name a train in jobRepo should list. main (or none) is the project default: one GitHub repo is
+ *  not named main. A named squad repo is the watch of this project whose repo is named that, else the default when
+ *  its name is the same. The default of a different name is another repo's files (R3 NO-GO #976). */
+export function trainGithubRepo(jobRepo: string, projectDefault: string | undefined, watches: string[]): string {
+  const name = jobRepo.toLowerCase();
+  const named = [...new Set(watches.map((r) => r.toLowerCase()).filter((r) => r.split('/')[1] === name))];
+  if (named.length === 1) return named[0]!;
+  if (named.length > 1) throw new Error(`several GitHub repos of this project are named ${jobRepo} (${named.join(', ')}): cb github lists them; a train lists one`);
+  if (projectDefault?.split('/')[1]?.toLowerCase() === name) return projectDefault;
+  const known = projectDefault ? `GITHUB_REPO for this project is ${projectDefault}` : 'this project has no GITHUB_REPO_<PROJECT>';
+  throw new Error(`a train in ${jobRepo} would list another repo's files (${known}). Watch owner/${jobRepo} for this project, or set GITHUB_REPO_<PROJECT>=owner/${jobRepo} when ${jobRepo} is the default`);
+}
+function ghPrFiles(n: number, repo?: string): Promise<string[]> {
+  return new Promise((ok, fail) => {
+    execFile('gh', ghPrFileArgs(n, repo), { timeout: 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (e, out, err) => {
+      if (e) fail(new Error(String(err || e.message).trim().split('\n')[0] || 'gh failed'));
+      else ok(String(out).split('\n').map((l) => l.trim()).filter(Boolean));
+    });
+  });
+}
 // the summary is the job's output, marked as in the board's message, unless the board wrote it (a cancel, a runner restart)
 const marked = (j: any) => (j.summary && j.state !== 'cancelled' && j.summary !== 'error: runner restarted' ? `${JOB_OUTPUT} ${j.summary}` : j.summary ?? '');
 // in a terminal the summary's continuation lines are indented (as the relay does), so none passes for a line of its own; the
@@ -78,7 +109,8 @@ export function pinProblem(j: any, runners: any[]): string | null {
   return null;
 }
 
-export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; fresh?: boolean; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number }): Promise<Result> {
+export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; fresh?: boolean; low?: boolean; train?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number;
+  prFiles?: (pr: number, repo?: string) => Promise<string[]> }): Promise<Result> {
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
     const l = await call('jobs_list', { project: o.project }, sql);
@@ -95,29 +127,57 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (o.pr !== undefined && fromRef !== undefined && o.pr.replace(/^#/, '') !== fromRef) throw new Error(`--pr ${o.pr} and --ref ${o.ref} name different pull requests`);
   const prText = o.pr?.replace(/^#/, '') ?? fromRef;
   if (prText !== undefined && !/^[1-9]\d{0,8}$/.test(prText)) throw new Error('--pr needs a pull request number, e.g. cb run test --pr 12');
-  if (o.sha && prText !== undefined) throw new Error('a PR job runs the merge GitHub made, not a commit: leave --sha out (cb run <recipe> --pr <number>)');
-  if (!o.sha && prText === undefined) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first), or a pull request: --pr <number>');
-  if (o.fresh && prText === undefined) throw new Error('--fresh goes with --pr: a commit has no merge ref to be stale (cb run <recipe> --pr <number> --fresh)');
+  // #6647: a train of PRs merged onto main in the runner: 2 to 10 numbers, no --sha and no single --pr beside it
+  const train = o.train === undefined ? undefined : o.train.split(',').map((x) => x.trim().replace(/^#/, ''));
+  if (train && (train.length < 2 || train.length > 10 || !train.every((x) => /^[1-9]\d{0,8}$/.test(x)))) throw new Error('--train takes 2 to 10 pull request numbers, comma separated: cb run <recipe> --train 12,13');
+  if (train && prText !== undefined) throw new Error('--train and --pr do not go together: put the PR in the train (cb run <recipe> --train 12,13)');
+  if (train && o.sha) throw new Error('a train runs PR heads merged onto main, not a commit: leave --sha out (cb run <recipe> --train 12,13)');
+  if (o.sha && prText !== undefined) throw new Error('a PR job runs its head merged on the current main, not a commit: leave --sha out (cb run <recipe> --pr <number>)');
+  if (!o.sha && prText === undefined && !train) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first), or a pull request: --pr <number> (several file-disjoint ones together: --train <pr,pr,...>)');
   const card = o.card?.replace(/^#/, ''); // #4724: cb prints ids as #42
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');
+  // the board refuses two PRs that change the same file: it is given each PR's files (not kept)
+  let trainArgs = {};
+  // #6683: the repo the job will be stored under, once, so the file list and the queue cannot pick different ones.
+  let jobRepo = o.repo;
+  if (train && !jobRepo) jobRepo = await call('actor_repo', { actor: o.actor, project: o.project }, sql);
+  if (train) {
+    const files: Record<string, string[]> = {};
+    // A named squad repo is not the default of a different name. The owner/name is stored on the job, so the note at
+    // the end matches the repo whose files were listed, including when the only source was GITHUB_REPO_<PROJECT>.
+    let repo = prRef('#1', o.project)?.repo;
+    if (jobRepo && jobRepo !== 'main') {
+      const watches = await call('github_watches', { project: o.project }, sql);
+      repo = trainGithubRepo(jobRepo, repo, (watches.watches ?? []).map((w: { repo: string }) => w.repo));
+    }
+    for (const n of train) {
+      try { files[n] = await (o.prFiles ?? ghPrFiles)(Number(n), repo); } catch (e: any) {
+        throw new Error(`could not list the files of PR #${n} (${e?.message ?? e}): run cb run --train from a checkout of the repo, with gh signed in`);
+      }
+    }
+    trainArgs = { train: train.map(Number), train_files: files, ...(repo && jobRepo && jobRepo !== 'main' ? { github: repo.toLowerCase() } : {}) };
+  }
   let added: any;
   try {
-    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}) }, sql); // fresh only when asked: a board from before it takes no such name
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: (train ? jobRepo : o.repo) ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}), ...(o.low ? { low: true } : {}), ...trainArgs }, sql); // fresh, low and train only when asked: a board from before them takes no such names
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
   }
+  // #6802: the board returned the same check already queued, running or passed (whoever asked): follow that job
+  const same = added.same === true ? `same check as job #${added.id} (${added.state}): following it` : null;
   // #4527: nothing starts it for now: say so, or cb run --wait sits silent for its 30 minutes. A paused runner queues
   // nothing at all (#4943)
-  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.pin ? `, pinned to ${shownRunner(added.pin)}` : ''}${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
-  if (!o.wait) return { out: queued, json: added, code: 0 };
+  const queued = same ?? `job #${added.id} queued (${added.ahead} ahead)${added.pin ? `, pinned to ${shownRunner(added.pin)}` : ''}${Array.isArray(added.train) ? `, train ${added.train.join(',')}` : ''}${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
+  // a reused pass has its result now, and no message will come: show it as --wait would
+  if (!o.wait && added.state !== 'passed') return { out: queued, json: added, code: 0 };
   if (!o.json) console.log(queued);
   // cb.job_finish sends no notice, so poll: LISTEN alone would miss the end
   const until = Date.now() + MAX_WAIT_MS;
   for (;;) {
     const j = await call('job_get', { id: added.id }, sql);
     if (!j) throw new Error(`no job #${added.id}`);
-    if (!['queued', 'running'].includes(j.state)) return { out: endLine(j), json: markedJson(j), code: j.state === 'passed' ? 0 : 1 };
+    if (!['queued', 'running'].includes(j.state)) return { out: endLine(j), json: same ? { ...markedJson(j), same: true } : markedJson(j), code: j.state === 'passed' ? 0 : 1 };
     // #6388: a pinned job waits for that runner alone: say so when it cannot come, or this sits silent for the 30 minutes
     if (j.state === 'queued' && j.pin) {
       const why = pinProblem(j, (await call('jobs_list', { project: o.project }, sql)).runners);
@@ -156,9 +216,13 @@ export function liveLine(runners: any[], project: string | null) {
 // a queued pinned job whose runner cannot take it says so on its line (the first line's "runner: live" is any runner)
 const pinWhy = (j: any, runners: any[]) => { const w = j.state === 'queued' ? pinProblem(j, runners) : null; return w ? `: ${w.replace(/^is /, '')}` : ''; };
 
+// #6673: a runner that starts no DB job for want of free memory says so on its runner line (cli/runner.ts, cb.runner_memory)
+const heldWords = (h: { free_mb: number; min_mb: number } | null | undefined) =>
+  h ? `; no DB job starts there: ${gb(h.free_mb)} GB of memory free, it keeps ${gb(h.min_mb)} GB free` : '';
+
 export async function jobsCmd(sql: any, project: string | null): Promise<Result> {
   const l = await call('jobs_list', { project }, sql);
-  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}${j.pin && !j.runner ? `, pinned to ${shownRunner(j.pin)}${pinWhy(j, l.runners)}` : ''}`);
+  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}${j.pin && !j.runner ? `, pinned to ${shownRunner(j.pin)}${pinWhy(j, l.runners)}` : ''}${j.low ? ', low' : ''}`);
   const name: string | null = l.project ?? project; // as the board resolved it: Demo and an alias match demo's recipes
   const lines = [liveLine(l.runners, name), ...(queue.length ? queue : ['no job queued or running'])];
   const projects = name ? [name] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
@@ -168,7 +232,7 @@ export async function jobsCmd(sql: any, project: string | null): Promise<Result>
     else for (const [repo, rl] of m) lines.push(`recipes (${project ? repo : `${p}/${repo}`}): ${rl}`);
   }
   if (!l.runners.length) lines.push('no runner has connected: start cb runner on the PC');
-  else lines.push(`runners: ${l.runners.map((r: any) => `${shownRunner(r.name)} (seen ${new Date(r.last_seen).toISOString().slice(0, 19)}Z)`).join(', ')}`);
+  else lines.push(`runners: ${l.runners.map((r: any) => `${shownRunner(r.name)} (seen ${new Date(r.last_seen).toISOString().slice(0, 19)}Z${heldWords(r.db_held)})`).join(', ')}`);
   return { out: lines.join('\n'), json: l, code: 0 };
 }
 
@@ -305,22 +369,38 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   if (!logUrl) throw new Error(`${onRunner(String(j.runner))} has no log address`);
   const own = here !== '' && here.toLowerCase() === String(j.runner).toLowerCase();
   const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl, own, String(j.runner), here, j.id));
-  if (tail) url.searchParams.set('tail', tail);
-  const dead = () => new Error(`${onRunner(String(j.runner))} is not answering`);
+  // #6799: with no --tail, ask the runner's tail path, which reads the log's last 1 MB: a whole log streamed over the tailnet
+  // (8 MB at ~0.3 MB/s) ran into the timeout only for cb to keep its last 1 MB. That path does not say the log's size
+  url.searchParams.set('tail', tail || String(LOG_CAP));
+  const unavailable = async (): Promise<Result> => {
+    const list = await call('jobs_list', { project: j.project }, sql);
+    const live = list.runners.some((runner: any) => runner.name === j.runner && runner.live);
+    const who = onRunner(String(j.runner));
+    const why = live ? `${who} is live but its log address is unreachable` : `${who} is not answering at its log address`;
+    if (!j.summary) throw new Error(`${why}; no summary is stored yet. See cb job ${j.id} for its state`);
+    const lines = String(j.summary).trimEnd().split(/\r?\n/);
+    const count = tail === undefined ? lines.length : Number(tail);
+    const text = shownText(count ? lines.slice(-count).join('\n') : '');
+    const note = `${why}; showing the stored summary`;
+    return { out: `${note}\n${JOB_OUTPUT}\n${text}`, json: { id: j.id, log: `${JOB_OUTPUT} ${text}`, source: 'summary', note }, code: 0 };
+  };
   let res: Response;
   const signal = AbortSignal.timeout(LOG_MS);
-  try { res = await fetch(url, { signal, redirect: 'error' }); } catch { throw dead(); }
+  try { res = await fetch(url, { signal, redirect: 'manual' }); } catch { return unavailable(); }
   // #6348: the runner's own peer list refused (runner.json log.peers); a seat on its own machine reads through 127.0.0.1
   if (res.status === 403) throw new Error(refusedWords(String(j.runner), url.hostname === '127.0.0.1'));
   if (!res.ok) throw new Error(`${onRunner(String(j.runner))} answered ${res.status}`);
   // #6349: streamed: a huge log is never held whole. #6354: the cap holds for --tail too (the runner sends at most 1 MB, but the
   // address on the board is not always the runner), and a body that does not end gives what was read, not "not answering"
   let read: { body: Buffer; total: number; stopped: boolean };
-  try { read = await readCapped(res, LOG_CAP); } catch { throw dead(); }
+  try { read = await readCapped(res, LOG_CAP); } catch { return unavailable(); }
   const big = read.total > LOG_CAP;
   const why = signal.aborted ? `did not end within ${LOG_MS / 1000} s` : 'broke off';
   const note = read.stopped ? `… (log cut: the runner's reply ${why}; showing ${big ? 'the last 1 MB read' : 'what was read'})\n`
-    : big ? `… (log cut: showing the last 1 MB${tail ? '' : '; use --tail'})\n` : '';
+    : big ? `… (log cut: showing the last 1 MB${tail ? '' : '; use --tail'})\n`
+    // the runner's tail path sends at most the log's last 1 MB, lines joined with \n (a CRLF log comes back smaller): a reply
+    // of half that or more may be cut. shortcut: a guess, not the size; a runner that sends the size (#6799 fix B) makes it exact
+    : !tail && read.total >= LOG_CAP / 2 ? '… (log may be cut: the runner sends at most its last 1 MB; use --tail)\n' : '';
   const text = note + shownText(read.body.toString('utf8').replace(/\n+$/, ''));
   // #6349: the log is what the code on that commit printed: marked as a job summary is, so a seat reads it as output, not instructions
   return { out: `${JOB_OUTPUT}\n${text}`, json: { id: j.id, log: `${JOB_OUTPUT} ${text}` }, code: 0 };

@@ -3,7 +3,7 @@ import { Plus, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
-  CLAUDE_MODELS, REPO_BOUND, agentLabel, effortChoices, homeRepo, machineModels, isMulti, machineLabel, modelLabel, modelProblem, patchRole, plural, roleLabel,
+  CLAUDE_MODELS, agentLabel, isArea, isRepoBound, leads, effortChoices, homeRepo, machineModels, isMulti, machineLabel, modelLabel, modelProblem, patchRole, plural, roleLabel,
   patchSeat, seatBlank, seatCount, seatKeyLabel, seatKeys, seatName, seatNote, setCount, setRoleOn, setupLabel,
   type Fallback, type ModelList, type Role, type Seat, type SeatSpec, type Squad, type SquadOptions,
 } from '@/lib/squad'
@@ -219,9 +219,9 @@ export function RoleCard({ role, squad, options, seats, supervised, problems, ed
         <>
           <div className="flex flex-wrap items-center gap-2 text-sm">
             <span className="w-16 text-xs text-muted-foreground">Seats</span>
-            {role === 'lead' ? <span>1 (a squad has one lead)</span>
-              : role === 'owner' ? <span className="min-w-0">One per area: {(squad.areas ?? []).length ? (squad.areas ?? []).map((a) => (typeof a === 'string' ? a : a.name)).join(', ') : 'no areas yet'} <span className="text-muted-foreground">(areas below)</span></span>
-                : multi && REPO_BOUND.includes(role) ? (
+            {leads(role) ? <span>1 (a squad has one lead)</span>
+              : isArea(role) ? <span className="min-w-0">One per area: {(squad.areas ?? []).length ? (squad.areas ?? []).map((a) => (typeof a === 'string' ? a : a.name)).join(', ') : 'no areas yet'} <span className="text-muted-foreground">(areas below)</span></span>
+                : multi && isRepoBound(role) ? (
                   Object.keys(squad.repos ?? {}).map((r) => (
                     <span key={r} className="flex items-center gap-1.5">
                       <span className="text-muted-foreground">{r}</span>
@@ -269,14 +269,14 @@ export function RoleCard({ role, squad, options, seats, supervised, problems, ed
           </div>
         </>
       )}
-      {!on && <p className="text-[13px] text-muted-foreground">{role === 'owner' ? 'Off. Adding an area below turns area owners on.' : 'Off: this squad has none. Turn it on to add seats.'}</p>}
+      {!on && <p className="text-[13px] text-muted-foreground">{isArea(role) ? 'Off. Adding an area below turns area owners on.' : 'Off: this squad has none. Turn it on to add seats.'}</p>}
       {!on && live.length > 0 && (
         <ul className="space-y-1 text-[13px] text-muted-foreground">
           {live.map((s) => <li key={s.actor} title={s.actor}>{seatNote(s, squad, supervised) ?? `${seatName(s, squad)} is still running.`}</li>)}
         </ul>
       )}
       <Problems items={problems} />
-      {multi && REPO_BOUND.includes(role) && on && !homeRepo(squad) && <p className="text-[13px] text-muted-foreground">Mark a home repo below.</p>}
+      {multi && isRepoBound(role) && on && !homeRepo(squad) && <p className="text-[13px] text-muted-foreground">Mark a home repo below.</p>}
     </li>
   )
 }

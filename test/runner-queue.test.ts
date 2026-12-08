@@ -4,6 +4,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
+import { jobsCmd } from '../cli/jobs.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -112,6 +113,16 @@ test('an architect of the project moves its jobs (next, up, down, back), never a
   await move(d1.id, 'next', 'L1@pc');
   await sql`select cb.job_move(${d2.id}, 'next', 'ahmed')`;
   assert.equal((await order())[0], d2.id);
+});
+
+// #6623: the lead's pin above, for an architect. The other project's job sits between the project's own, so a move
+// among them cannot put the project's jobs ahead of it.
+test('an architect moves only among its own project\'s jobs when another project\'s job sits between them (#6623)', async () => {
+  const { sql, session, add, order } = await setup();
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p8','A1@pc','demo','architect')`;
+  const d1 = await add('B1@mac'), o1 = await add('B2@mac', 'test', 'other'), d2 = await add('B1@mac', 'test', 'demo', 'b.ts');
+  await session`select cb.job_move(${d2.id}, 'next', 'A1@pc')`;
+  assert.deepEqual(await order(), [d2.id, o1.id, d1.id], 'd2 takes d1\'s place; the other project\'s job stays second');
 });
 
 test('a moved job no longer waiting is refused; a DB job moved to the front waits for a lane while plain jobs start', async () => {
@@ -223,7 +234,9 @@ test('slot and lane settings: Ahmed only, a range, a lower number applies at the
   const got = [await claim(), await claim(), await claim()];
   assert.deepEqual(got.map((j: any) => j?.recipe ?? null), ['test', 'itest', null], 'one lane set: the second DB job waits; then the slots are full');
   await assert.rejects(sql`select cb.runner_limits_set('pc', 0, null, 'ahmed')`, /slots must be 1 to 64/);
-  await assert.rejects(sql`select cb.runner_limits_set('pc', 4, 10, 'ahmed')`, /lanes must be 1 to 9/);
+  await assert.rejects(sql`select cb.runner_limits_set('pc', 64, 65, 'ahmed')`, /lanes must be 1 to 64/); // #6424: past one digit
+  await assert.rejects(sql`select cb.runner_limits_set('pc', 4, 10, 'ahmed')`, /cannot be more than slots/);
+  await sql`select cb.runner_limits_set('pc', 16, 16, 'ahmed')`; // #6424: a lane a slot
   await assert.rejects(sql`select cb.runner_limits_set('pc', 2, 3, 'ahmed')`, /cannot be more than slots/);
   await sql`select cb.runner_limits_set('pc', 20, 6, 'ahmed')`; // beyond the old code cap of 10
   assert.deepEqual({ ...(await sql`select slots_set, lanes_set, set_by from cb.runners`)[0] }, { slots_set: 20, lanes_set: 6, set_by: 'ahmed' });
@@ -236,6 +249,7 @@ test('slot and lane settings: Ahmed only, a range, a lower number applies at the
   // review M1: the range holds on the row itself, whatever writes it
   await assert.rejects(sql`update cb.runners set slots_set = 1000`, /runners_slots_set_check/);
   await assert.rejects(sql`update cb.runners set lanes_set = 0`, /runners_lanes_set_check/);
+  await assert.rejects(sql`update cb.runners set lanes_set = 65`, /runners_lanes_set_check/);
   await assert.rejects(sql`select cb.runner_limits_set('pc', 65, null, 'ahmed')`, /slots must be 1 to 64/);
   await assert.rejects(session`select cb.runner_limits_set('pc', 2, 1, 'L1@pc')`, /only Ahmed/);
   await assert.rejects(sql`select cb.runner_limits_set('pc', 2, 1, 'cai')`, /only Ahmed/);
@@ -313,4 +327,64 @@ test('the page\'s channel: adding, claiming and finishing a job notify cb_queue;
   await runner`select cb.job_finish(${j.id}, 'pc', 'passed', 0, 'ok')`;
   await settle();
   assert.ok(heard.length >= 2);
+});
+
+// #6673: a runner short of free memory claims no DB job (cli/runner.ts) and tells the board, so the page and cb jobs say why a DB job waits
+test('a runner short of free memory: its DB jobs wait for memory, plain jobs do not; cb jobs names it; cleared, and a restart clears it', async () => {
+  const { sql, runner, session, add, queue } = await setup();
+  const it = await add('B1@mac', 'itest'), t = await add('B1@mac', 'test', 'demo', 'b.ts');
+  const why = async (id: number) => (await queue()).waiting.find((w: any) => w.id === id).why;
+  const heard: string[] = [];
+  const listener = conn('listener');
+  await listener.listen('cb_queue', (x: string) => heard.push(x));
+  const settle = () => new Promise((r) => setTimeout(r, 150));
+  await runner`select cb.runner_memory('pc', 9830, 16384)`;
+  await settle();
+  assert.deepEqual(heard, ['runners'], 'the page refreshes');
+  assert.deepEqual(await why(it.id), { reason: 'memory', runner: 'pc', free_mb: 9830, min_mb: 16384 });
+  assert.equal((await why(t.id)).reason, 'next', 'a plain job is not held by memory');
+  const pc = (await queue()).runners.find((r: any) => r.name === 'pc');
+  assert.deepEqual([pc.db_held_free_mb, pc.db_held_min_mb], [9830, 16384]);
+  const listed = (await sql`select cb.jobs_list('demo') as l`)[0].l.runners.find((r: any) => r.name === 'pc');
+  assert.deepEqual(listed.db_held, { free_mb: 9830, min_mb: 16384 });
+  assert.match((await jobsCmd(sql, 'demo')).out, /^runners: pc \(seen [^)]*; no DB job starts there: 9\.6 GB of memory free, it keeps 16 GB free\)$/m);
+  heard.length = 0;
+  await runner`select cb.runner_memory('pc', 9830, 16384)`;
+  await settle();
+  assert.deepEqual(heard, [], 'the same report again changes nothing');
+  await runner`select cb.runner_memory('pc', null, null)`;
+  assert.equal((await why(it.id)).reason, 'next');
+  assert.doesNotMatch((await jobsCmd(sql, 'demo')).out, /no DB job starts/);
+  await runner`select cb.runner_memory('pc', 100, 16384)`;
+  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json(RECIPES as any)}, 4, 2)`;
+  assert.equal((await why(it.id)).reason, 'next', 'a restarted runner reads its memory afresh');
+  await assert.rejects(session`select cb.runner_memory('pc', 1, 2)`, /only the runner can do this/);
+  await assert.rejects(runner`select cb.runner_memory('pc', -1, 2)`, /free_mb and min_mb are whole MB, 0 or more/);
+  await assert.rejects(runner`select cb.runner_memory('pc', 1, null)`, /free_mb and min_mb are whole MB, 0 or more/);
+});
+// #6673 review (rv455): a machine that stays under its minimum, and is the only live runner for a DB job, would leave it waiting with no
+// word to the session that queued it: after 30 minutes held, the requester is told once
+test('a DB job waiting 30 minutes on a runner short of memory, with no other live runner for it, tells its requester once', async () => {
+  const { sql, runner, add } = await setup();
+  const it = await add('B1@mac', 'itest');
+  await add('B1@mac', 'test', 'demo', 'b.ts');
+  const told = async () => [...await sql`select actor, summary from cb.events where kind = 'message' and data->>'to' = 'B1@mac'`];
+  await runner`select cb.runner_memory('pc', 9830, 16384)`;
+  await runner`select cb.runner_beat('pc')`;
+  assert.deepEqual(await told(), [], 'not before 30 minutes');
+  await sql`update cb.runners set db_held_since = now() - interval '31 minutes'`;
+  await sql`update cb.jobs set created_at = now() - interval '31 minutes'`;
+  await runner`select cb.runner_beat('pc')`;
+  await runner`select cb.runner_beat('pc')`;
+  const msgs = await told();
+  assert.equal(msgs.length, 1, 'once, and only for the DB job');
+  assert.equal(msgs[0].actor, 'runner');
+  assert.equal(msgs[0].summary, `job #${it.id} itest is still waiting: pc has had too little free memory to start a DB job for over 30 min (9.6 GB free, it keeps 16 GB free), and no other live runner offers it. It starts when memory frees; or cb job cancel ${it.id} and run it yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)`);
+  // memory freed: the stretch ends, and a new one starts its own 30 minutes
+  await runner`select cb.runner_memory('pc', null, null)`;
+  assert.equal((await sql`select db_held_since from cb.runners where name = 'pc'`)[0].db_held_since, null);
+  await runner`select cb.runner_memory('pc', 9000, 16384)`;
+  await runner`select cb.runner_memory('pc', 9500, 16384)`;
+  const [r] = await sql`select db_held_since > now() - interval '1 minute' as fresh from cb.runners where name = 'pc'`;
+  assert.equal(r.fresh, true, 'a new stretch; a new number within it keeps its start');
 });

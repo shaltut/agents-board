@@ -156,8 +156,10 @@ async function digestSetup() {
 
 test('the digest names what needs the lead, each with its command', async () => {
   const { sql, merge, appr, plain, freed, design, research, rebound, gone, tagged } = await digestSetup();
-  await sql`select cb.ask(project => 'demo', body => 'Which one?', actor => 'orch@pc')`;
-  await sql`select cb.answer('1', 'this one')`;
+  // the question answered is this one, by its id: a card set to approval with its status review opens its own approval question
+  // (cb.tasks_open_approval, #6857 5b-1), so Q1 is no longer the first question asked here
+  const [{ q }] = await sql`select cb.ask(project => 'demo', body => 'Which one?', actor => 'orch@pc') as q`;
+  await sql`select cb.answer(${String(q)}, 'this one')`;
   const lines: string[] = (await sql`select cb.digest('demo') as d`)[0].d;
   assert.ok(lines.length <= 20);
   assert.match(lines[0], /^Stages: design 2 · waiting for Ahmed 1 · build \d · review 0 · merge 1 · QA on dev 0$/);
@@ -165,7 +167,7 @@ test('the digest names what needs the lead, each with its command', async () => 
   has(new RegExp(`^#${freed} freed from B1@mac \\(held for 1h 40m with no activity\\): cb session B1@mac$`));
   has(/^1 designs wait for Ahmed's approval, oldest 3h \(#\d+\)/);
   has(new RegExp(`^#${merge} reviewed: merge it, then cb pass ${merge} "<what merged>" --commit <sha>$`));
-  has(/^Q1 answered for orch@pc \(.*\): cb pending$/);
+  has(new RegExp(`^Q${q} answered for orch@pc \\(.*\\): cb pending$`));
   has(new RegExp(`^#${tagged} has no area owner \\(tags: billing\\): an architect takes it after 15 min, or cb tag ${tagged} <area>`));
   has(/small work, skipped design: tiny: cb show 1$/);
   has(new RegExp(`^#${plain} is not staged: cb edit ${plain} --assignee <session>$`));
@@ -441,4 +443,38 @@ test('digest group 10 uses cb._expected_model and matches wantList seat keys (#4
   await sql`insert into cb.sessions (machine, pane, actor, project, role, model, agent) values
     ('mac','q1','W1@mac','plain','builder','gpt-6.1-sol','codex'), ('mac','q2','W2@mac','plain','builder','opus','claude')`;
   assert.deepEqual(await wrong('plain'), ['W2@mac is a builder on opus; the role runs sonnet: restart it with --model sonnet']);
+});
+
+// #6857 slice 1b: the nudge, the release and the PR grace follow the project's rules (defaults: 30, 90, 24 h)
+test('#6857: Ahmed\'s nudge and release minutes move the timers; the nudge says when it goes back', async () => {
+  const { sql, age, nudges, due } = await setup();
+  const rule = (k: string, v: number) => sql`select cb.supervisor_rule_set('demo', ${k}, ${String(v)}::text::jsonb, 'ahmed')`;
+  await rule('nudge_after_min', 60); await rule('release_after_min', 180);
+  await age(45);
+  assert.equal(await due(), 0, 'not yet: nudge at 60');
+  await age(61);
+  assert.equal(await due(), 1);
+  assert.match((await nudges())[0].summary, /no update for 1h 1m at Building\. .* or it goes back to the queue in 2 hours\./);
+  await age(150);
+  await sql`update cb.stage_nudges set nudged_at = now() - interval '119 minutes'`;
+  assert.equal(await due(), 0, 'the nudge waits release - nudge = 120 minutes');
+  await sql`update cb.stage_nudges set nudged_at = now() - interval '121 minutes'`;
+  assert.equal(await due(), 0, 'and the card is quiet only 150 of 180');
+  await age(181);
+  await sql`update cb.stage_nudges set nudged_at = now() - interval '121 minutes'`;
+  assert.equal(await due(), 2);
+  assert.equal((await sql`select assignee from cb.tasks where id = 1`)[0].assignee, null);
+});
+
+test('#6857: a shorter PR grace lets a build with a PR be nudged and freed sooner', async () => {
+  const { sql, age, nudges, due } = await setup();
+  await sql`update cb.tasks set links = links || '{"pr": "https://github.com/o/r/pull/7"}' where id = 1`;
+  await sql`select cb.supervisor_rule_set('demo', 'pr_grace_min', '120'::jsonb, 'ahmed')`;
+  await age(100);
+  assert.equal(await due(), 1, 'the mild PR nudge, inside the grace');
+  assert.match((await nudges())[0].summary, /has PR #7 linked/);
+  await age(130);
+  await sql`update cb.stage_nudges set nudged_at = now() - interval '30 minutes'`; // the PR nudge was sent at 100
+  assert.equal(await due(), 1, 'past the 2 h grace: the real nudge');
+  assert.match((await nudges())[1].summary, /goes back to the queue in an hour/);
 });

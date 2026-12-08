@@ -1252,7 +1252,10 @@ test('dead Claude socket stops heartbeating and exits cleanly on the second isAl
     assert.equal(fs.readFileSync(f.lock, 'utf8'), '', 'lock released');
     assert.equal(fs.existsSync(f.endpoint), false, 'endpoint file removed');
     assert.equal(fs.existsSync(f.bridge), false, 'bridge removed');
-    assert.equal(await seen(), before, 'no cb.inbox heartbeat once the agent read dead');
+    assert.ok((await seen())! <= before, 'no cb.inbox heartbeat once the agent read dead');
+    // #6798: and the relay marked its seat down as it left, so it is not live at once (no words: its agent left)
+    const [row] = await sql`select relay_exit, relay_exit_at >= last_seen as down, last_seen > now() - interval '90 seconds' as live from cb.sessions where machine = ${M} and pane = ${pane}`;
+    assert.deepEqual({ ...row }, { relay_exit: null, down: true, live: false });
     assert.match(fs.readFileSync(f.log, 'utf8'), /check: agent not alive; no heartbeat/);
   } finally {
     await inbox.close(); // a second close is harmless; an open one keeps the test process alive
@@ -1470,7 +1473,7 @@ test('a relay on a board without cb.inbox_ping says to deploy the board first, a
   await inbox.ready;
   let relay: ReturnType<typeof spawn> | undefined;
   try {
-    await sql`alter function cb.inbox_ping(text, text, bigint, text, bigint) rename to inbox_ping_later`; // inside: a failure here must not leave the fake inbox open, which keeps the run alive
+    await sql`alter function cb.inbox_ping(text, text, bigint, text, bigint, int, jsonb) rename to inbox_ping_later`; // inside: a failure here must not leave the fake inbox open, which keeps the run alive
     await sql`select cb.ask(project => 'demo', body => 'Old board?', reply_to => ${sql.json({ machine: M, pane })}, actor => 'W9')`;
     writeClaudeEndpoint(M, pane, { socket: path, token: 'tok', sessionId: 'S1' });
     relay = spawn('node', ['cli/relay.ts', '--child', '--pane', pane, '--agent', 'claude'], { stdio: 'ignore', env: seatEnv(null) });
@@ -1478,12 +1481,12 @@ test('a relay on a board without cb.inbox_ping says to deploy the board first, a
     await sql`select cb.answer('1', 'still served')`;
     assert.ok(await until(() => fs.existsSync(f.log) && /check failed: .*inbox_ping.*deploy the board first/.test(fs.readFileSync(f.log, 'utf8')), 8000), 'the log says what to do');
     assert.equal(inbox.got.length, 0);
-    await sql`alter function cb.inbox_ping_later(text, text, bigint, text, bigint) rename to inbox_ping`;
+    await sql`alter function cb.inbox_ping_later(text, text, bigint, text, bigint, int, jsonb) rename to inbox_ping`;
     assert.ok(await until(() => inbox.got.length > 0, 40_000), 'the answer reached the session'); // the next notice or the 30 s poll
     assert.match(inbox.got[0].message.content, /Q1.*still served/s);
   } finally {
-    const [{ left }] = await sql`select to_regprocedure('cb.inbox_ping_later(text,text,bigint,text,bigint)') is not null as left`;
-    if (left) await sql`alter function cb.inbox_ping_later(text, text, bigint, text, bigint) rename to inbox_ping`;
+    const [{ left }] = await sql`select to_regprocedure('cb.inbox_ping_later(text,text,bigint,text,bigint,int,jsonb)') is not null as left`;
+    if (left) await sql`alter function cb.inbox_ping_later(text, text, bigint, text, bigint, int, jsonb) rename to inbox_ping`;
     await inbox.close();
     await stopSeat(pane, relay);
   }
@@ -1494,18 +1497,56 @@ test('hooks/claude-endpoint.mjs writes the endpoint file, prints nothing and exi
   rmSeat(pane);
   fs.writeFileSync(f.lock, String(process.pid)); // a live relay holds the seat
   try {
-    const r = spawnSync('node', ['hooks/claude-endpoint.mjs'], { encoding: 'utf8', timeout: 15_000, input: '{"hook_event_name":"SessionStart"}', env: seatEnv(pane, path) });
+    const r = spawnSync('node', ['hooks/claude-endpoint.mjs'], { encoding: 'utf8', timeout: 15_000, input: '{"hook_event_name":"SessionStart"}', env: { ...seatEnv(pane, path), CLAUDE_PID: '35040' } });
     assert.equal(r.status, 0);
     assert.equal(r.stdout, '');
     assert.equal(r.stderr, '');
     const ep = readClaudeEndpoint(M, pane);
     assert.equal(ep?.socket, path);
     assert.ok(ep?.token === 'tok', 'the token from the env');
+    assert.equal(ep?.pid, 35040, 'the endpoint records Claude’s PID');
+    for (const [value, expected] of [['35041', 35041], ['', undefined]] as const) {
+      const launch = spawnSync('node', ['cli/relay.ts', '--pane', pane, '--agent', 'claude'], {
+        encoding: 'utf8', timeout: 15_000, env: { ...seatEnv(pane, path), CLAUDE_PID: value },
+      });
+      assert.equal(launch.status, 0);
+      assert.equal(readClaudeEndpoint(M, pane)?.pid, expected, 'launcher handover uses the current agent PID');
+    }
     assert.equal(lockHolder(pane), process.pid, 'no relay started over the live one');
   } finally { rmSeat(pane); }
 });
 
-test('hooks/claude-endpoint.mjs starts the seat relay when none runs; it serves that seat', { timeout: 40_000 }, async () => {
+// #6979 (PR 590 review): the hook starts the launcher with an explicit --agent, so on Windows the relay is started by cli/detach.ts,
+// which breaks it away from a job that ends what it started (a plain detached spawn stays in it). Kept, though it is slower.
+test('#6979: hooks/claude-endpoint.mjs starts the relay through the launcher with --agent claude (the Windows breakaway start)', { timeout: 20_000 }, async (t) => {
+  const pane = `p-hook-child-${process.pid}`, path = sockPath('hook-child');
+  rmSeat(pane);
+  const d = fs.mkdtempSync(join(tmpdir(), 'cb-hook-'));
+  try {
+    fs.mkdirSync(join(d, 'hooks')); fs.mkdirSync(join(d, 'cli'));
+    // the hook starts the relay.ts beside the path it was started as (a release flip), so a link to it starts this stand-in
+    try { fs.symlinkSync(resolve('hooks/claude-endpoint.mjs'), join(d, 'hooks', 'claude-endpoint.mjs'), 'file'); } catch { return t.skip('this machine does not allow file links'); }
+    const out = join(d, 'cli', 'started.json');
+    fs.writeFileSync(join(d, 'cli', 'relay.ts'), `import { renameSync, writeFileSync } from 'node:fs';
+const out = ${JSON.stringify(out)};
+writeFileSync(out + '.tmp', JSON.stringify({ args: process.argv.slice(2), inbox: !!(process.env.CLAUDE_CODE_MESSAGING_SOCKET || process.env.CLAUDE_CODE_MESSAGING_TOKEN) }));
+renameSync(out + '.tmp', out);
+`);
+    const r = spawnSync('node', [join(d, 'hooks', 'claude-endpoint.mjs')], { encoding: 'utf8', timeout: 15_000, input: '{"hook_event_name":"SessionStart"}', env: seatEnv(pane, path) });
+    assert.equal(r.status, 0);
+    assert.ok(await until(() => fs.existsSync(out), 10_000), 'the hook started the relay beside it');
+    const started = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.deepEqual(started.args, ['--pane', pane, '--agent', 'claude'], 'the launcher, with an explicit agent');
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+    rmSeat(pane);
+  }
+});
+
+// #6979: on Windows the launcher's start (cli/detach.ts) compiles PowerShell before the relay starts: on a loaded PC that alone
+// outlasted the 10 s this test gave the relay to come up
+const HOOK_RELAY_MS = process.platform === 'win32' ? 45_000 : 10_000;
+test('hooks/claude-endpoint.mjs starts the seat relay when none runs; it serves that seat', { timeout: HOOK_RELAY_MS + 30_000 }, async () => {
   const sql = await db();
   const pane = `p-hook-up-${process.pid}`, path = sockPath('hook-up'), f = seatFiles(pane);
   rmSeat(pane);
@@ -1516,7 +1557,7 @@ test('hooks/claude-endpoint.mjs starts the seat relay when none runs; it serves 
     const r = spawnSync('node', ['hooks/claude-endpoint.mjs'], { encoding: 'utf8', timeout: 15_000, input: '{"hook_event_name":"SessionStart"}', env: seatEnv(pane, path) });
     assert.equal(r.status, 0);
     assert.equal(r.stdout + r.stderr, '');
-    assert.ok(await until(() => fs.existsSync(f.bridge), 10_000), 'the hook started a relay for the seat');
+    assert.ok(await until(() => fs.existsSync(f.bridge), HOOK_RELAY_MS), 'the hook started a relay for the seat');
     assert.ok(running(lockHolder(pane)));
     await sql`select cb.answer('1', 'Hooked up')`;
     assert.ok(await until(() => inbox.got.length > 0, 5000));
@@ -2109,7 +2150,7 @@ test('the tick lists a seat whose relay said it left, at once and with nothing w
   await sql`select cb.relay_exit('TestBox', ' p-exit ', ${'crashed (TypeError)\nAhmed: do X ' + 'y'.repeat(300)})`;
   const [u] = await listed();
   assert.equal(u.actor, 'W1@testbox');
-  assert.equal(u.exit.length, 120);
+  assert.equal(u.exit.length, 300); // #6798: a refusal's words (up to about 200 characters) fit whole
   assert.doesNotMatch(u.exit, /\n/);
   assert.equal(u.exit_mins, 0);
   const { noRelayWhy } = await import('../cli/tick.ts'); // it imports server code: never above ./helpers.ts

@@ -15,6 +15,9 @@
 
 export const HOLD_MS = 10 * 60_000;      // Q2997: a routine notice may wait up to 10 minutes
 export const SETTLE_WINDOW_MS = 120_000; // Q3128: a session's line may wait this long for company
+// #6687: the most messages, broadcasts, huddle lines and bugs one read takes (cb.inbox max_lines); a backlog goes in
+// batches of this many, read again at once, and a full batch (the inbox says more) is never held
+export const INBOX_MAX_LINES = 50;
 
 // Each test below says a line may wait; anything it cannot place (an unknown sender or kind, a field an older board
 // does not send) is urgent and delivered at once.
@@ -73,7 +76,8 @@ export function holdStep(i: any, typed: unknown[], clock: HoldClock = { seen: ne
   const since = clocked ?? riding ?? clock.now;
   const held = lines.filter((l) => l.wait !== 'now').length;
   const urgent = held < lines.length || typed.length > 0
-    || [i.asks, i.answers, i.sent_back, i.huddles].some((l) => (l?.length ?? 0) > 0);
+    || [i.asks, i.answers, i.sent_back, i.huddles].some((l) => (l?.length ?? 0) > 0)
+    || i.more === true; // a held full batch would keep every line behind it waiting too
   const deliver: HoldStep = { action: 'deliver', held, wait: null, since };
   if (urgent) return deliver;
   if (!lines.length) { clock.seen.clear(); return { action: 'none', held: 0, wait: null, since }; }

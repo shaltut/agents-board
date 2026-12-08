@@ -250,10 +250,12 @@ async function signInRule(admin: Who, fn: string, args: Record<string, unknown>)
 // call them. The pipeline switch and the reminders keep their guard (any admin, as on Board and Backlog).
 // #4559: a project's state (enabled, disabled, archived) is Ahmed's alone too
 const OWNER_ONLY = new Set(['squad_set', 'role_text_set', 'role_text_import', 'project_role_set', 'github_watch_add', 'github_watch_remove', 'github_mute',
-  'project_state', 'project_auto_backup']);
+  'project_state', 'project_auto_backup', 'project_wip_set', 'project_close_on_merge', 'merge_green_set', 'host_health_set', 'supervisor_rule_set',
+  'role_set', 'role_drop']); // #6854: the role library
 // The Runners page (#4527) is for every admin to read (Q2978); managing the queue is Ahmed's and each project's lead's
-// (Q2982), and a lead is a session (cb job ...), never a signed-in admin. The SQL checks the same (cb._is_owner: exactly
-// ahmed on the dashboard; cb._is_lead); this refuses another admin before the database is asked.
+// (Q2982), and an architect moves that project's waiting jobs (#6674). A lead or architect is a session (cb job ...),
+// never a signed-in admin. The SQL checks the same (cb._is_owner: exactly ahmed on the dashboard; cb._is_lead, and
+// cb._is_architect on a move); this refuses another admin before the database is asked.
 const QUEUE_OWNER = new Set(['job_cancel', 'job_retry', 'job_move', 'job_hold', 'runner_set', 'runner_limits_set']);
 const ownerRule = (admin: Who, fn: string) => admin.name === 'ahmed' ? null
   : OWNER_ONLY.has(fn) ? 'Only Ahmed changes project settings.'
@@ -339,6 +341,7 @@ app.post('/api/telegram/connect', async (c) => {
 });
 app.post('/api/telegram/disconnect', async (c) => pageOnly(c) ?? (await telegramDisconnect(), c.json({ ok: true })));
 app.get('/api/sessions', async (c) => c.json(await q.sessions(opt(c.req.query('project')))));
+app.get('/api/hosts', async (c) => c.json(await q.hosts())); // #6867
 // The Runners page (#4527): every admin and the PC's own screen (guests never get here: default-deny above).
 app.get('/api/runners', async (c) => c.json(await q.runners(opt(c.req.query('project')))));
 app.get('/api/huddles', async (c) => c.json(await q.huddles(opt(c.req.query('project')))));
@@ -372,7 +375,12 @@ app.get('/api/goals/:id', async (c) => {
 // Ahmed's asks (#936): open threads and those closed in the last day. Guests never reach it (default-deny above).
 app.get('/api/asks', async (c) => c.json(await callFn('asks_list', { project: opt(c.req.query('project')) ?? null })));
 app.get('/api/huddles/:id', async (c) => {
-  const r = await q.huddle(Number(c.req.param('id')));
+  // #6851: ?before=<line id>&limit=<n> page the thread; the newest 20 by default, at most 200
+  const whole = (k: string) => { const v = c.req.query(k); return v === undefined ? null : /^[1-9]\d{0,15}$/.test(v) ? Number(v) : NaN; };
+  const before = whole('before'), limit = whole('limit');
+  if (Number.isNaN(before) || Number.isNaN(limit))
+    return c.json({ ok: false, error: 'before and limit must each be a positive whole number, e.g. ?before=120&limit=20' }, 400);
+  const r = await q.huddle(Number(c.req.param('id')), before, Math.min(limit ?? 20, 200));
   return r ? c.json(r) : c.json({ ok: false, error: 'not found' }, 404);
 });
 
@@ -385,7 +393,7 @@ app.get('/healthz', async (c) => {
 app.route('/', releaseApp);
 
 // Live updates: one LISTEN connection fanned out to every open page.
-type Client = (table: string, event?: 'change' | 'queue') => void;
+type Client = (table: string, event?: 'change' | 'queue' | 'view') => void;
 const clients = new Set<Client>();
 let listening: Promise<unknown> | null = null, retry: ReturnType<typeof setTimeout> | null = null, wait = 1000;
 const fan = (table: string) => clients.forEach((send) => send(table));
@@ -403,6 +411,8 @@ export const fanQueue = (every = 1000) => {
 export function ensureListen(listen = () => Promise.all([
   sql.listen('cb', (payload) => { fan(tableOf(payload)); notify('cb', payload); }, () => { fan('listen'); notify('listen'); }),
   sql.listen('cb_queue', () => fanQueue()),
+  // #6903: a project's supervisor view changed (cb.supervise_view_set): its own event name, as for cb_queue
+  sql.listen('cb_view', () => clients.forEach((send) => send('supervisor_view', 'view'))),
   // the workers' own channels (server/worker.ts): a seat's binding changed ("machine:pane"), a job moved
   sql.listen('cb_bind', (seat) => notify('cb_bind', seat)),
   sql.listen('cb_jobs', (job) => notify('cb_jobs', job)),
@@ -452,7 +462,7 @@ app.get('*', (c) =>
  *  sends one too: a project's questions leave or come back, #4559). */
 export async function startBot(token: string, api: string) {
   startTelegram({ token, api });
-  clients.add((table) => { if (table === 'questions' || table === 'listen') reconcile(); });
+  clients.add((table) => { if (table === 'questions' || table === 'telegram_notes' || table === 'listen') reconcile(); });
   await ensureListen();
 }
 
@@ -488,6 +498,8 @@ export async function start() {
     setInterval(() => { void sql`select cb.pings_due()`.catch((e) => console.error(`pings: ${e?.message}`)) }, 60_000).unref()
     // #6648: scheduled runner jobs come due; the (schedule, period) key keeps a second server or a repeated tick from queuing twice
     setInterval(() => { void sql`select cb.schedules_due()`.catch((e) => console.error(`schedules: ${e?.message}`)) }, 60_000).unref()
+    // #6411: a pinned job whose runner went away or dropped the recipe: its requester is told once
+    setInterval(() => { void sql`select cb.job_pins_due()`.catch((e) => console.error(`pins: ${e?.message}`)) }, 60_000).unref()
     // the digest runs after the stalls resolve: a freed card committed on this tick is in the same tick's digest
     setInterval(() => { void sql`select cb.stage_stalls_due()`.catch((e) => console.error(`stalls: ${e?.message}`)).then(() => sql`select cb.digests_due()`).catch((e) => console.error(`digest: ${e?.message}`)) }, 60_000).unref()
   });

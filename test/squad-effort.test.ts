@@ -113,7 +113,9 @@ test('squad show names the effort each line runs at', () => {
     'builder  3 × sonnet effort high on pc',
     '  seat 2: sonnet effort low',
     '  seat 3: gpt-6.1-sol (codex)',
-    'areas: none'].join('\n'));
+    'areas: none',
+    // #6701: seats 1 and 2 stop together on one claude quota
+    '⚠ builder: 2 of 3 seats run on claude with no fallback off it, so one claude quota stops 2 builders at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.'].join('\n'));
   const fb: any = mod((s) => { s.roles.builder.fallback = [{ agent: 'codex', model: 'gpt-6.1-sol', effort: 'max' }]; });
   assert.match(squadShow(fb), /fallback gpt-6\.1-sol effort max \(codex\)/);
 });

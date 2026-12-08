@@ -28,6 +28,8 @@ async function setup() {
   return { sql, sup: conn('cb-supervisor/test') };
 }
 const row = async (sql: any) => (await sql`select holder, token, expires_at, extract(epoch from expires_at - now())::int as left_s from cb.leases where name = 'supervisor'`)[0];
+/** #6704: a lease given back stays as a row, run out (cb.supervisor_down says since when) */
+const givenBack = async (sql: any) => { const r = await row(sql); return !!r && r.left_s <= 0; };
 const expire = (sql: any) => sql`update cb.leases set expires_at = now() - interval '1 second'`;
 const take = async (sup: any, holder: string) => (await sup`select cb.lease_take('supervisor', ${holder}) as r`)[0].r;
 const renew = async (sup: any, token: string) => (await sup`select cb.lease_renew('supervisor', ${token}) as ok`)[0].ok;
@@ -78,7 +80,10 @@ test('renew keeps its own lease, also one that ran out and nobody took; release 
   const other = '00000000-0000-0000-0000-000000000000';
   assert.equal((await sup`select cb.lease_release('supervisor', ${other}) as ok`)[0].ok, false);
   assert.equal((await sup`select cb.lease_release('supervisor', ${a.token}) as ok`)[0].ok, true);
-  assert.equal(await row(sql), undefined);
+  // #6704: the row stays, run out, under a token nobody holds: since when it is down is on the board
+  const gone = await row(sql);
+  assert.ok(gone.left_s <= 0 && gone.token !== a.token, JSON.stringify(gone));
+  assert.equal(await renew(sup, a.token), false);
 });
 
 test('the same holder takes it again: a take whose answer was lost does not refuse the one that asked', async () => {
@@ -142,7 +147,8 @@ test('a dry run takes no lease; --once takes it and gives it back', async () => 
     const once = supervise('--once');
     assert.equal(once.code, 0, once.out);
     assert.equal((await sql`select count(*)::int as n from public.lease_seen`)[0].n, 1, 'it took the lease');
-    assert.equal(await row(sql), undefined, 'and released it at exit: the next start need not wait');
+    const left = await row(sql);
+    assert.ok(left && left.left_s <= 0, 'and released it at exit (run out now, #6704): the next start need not wait');
   } finally {
     await sql.unsafe('drop trigger if exists lease_note on cb.leases; drop function if exists public.lease_note(); drop table if exists public.lease_seen');
   }
@@ -243,7 +249,7 @@ function heldStart(renewal: ReturnType<typeof keepAliveApart>, ms: number) {
     return { status: 0, stdout: JSON.stringify({ result: { pane_id: 'p1' } }), stderr: '' } as ReturnType<Runner>;
   };
   const run = fenced(herdr, () => renewal); // as one tick's
-  return { calls, run, herdr, r: startOne(LAUNCH, run, {}, () => {}) };
+  return { calls, run, herdr, r: startOne(LAUNCH, run, () => {}) };
 }
 /** sends the query now, so that the database acts on it while this thread is held */
 async function meanwhile(sql: any, text: string) {
@@ -325,7 +331,7 @@ test('a lease being given back is not renewed or taken again', async () => {
   assert.equal(mine.holds(), false, 'the timer asks nothing');
   await assert.rejects(mine.keep(), /given back/);
   await going;
-  assert.equal(await row(sql), undefined);
+  assert.ok(await givenBack(sql), 'given back: run out now (#6704)');
 });
 
 test('a board that does not answer is no refusal: the tick is aborted only once the lease cannot be counted on', async () => {
@@ -407,7 +413,7 @@ test('release says why it could not give the lease back, and nothing when it did
   const ok = lease('pc pid 11');
   assert.equal(await ok.keep(), null);
   assert.equal(await ok.release(), null);
-  assert.equal(await row(sql), undefined);
+  assert.ok(await givenBack(sql), 'given back: run out now (#6704)');
   let down = false;
   const broken = supervisorLease({ connect: () => ({ ...client(), }), holder: 'pc pid 12' });
   assert.equal(await broken.keep(), null);

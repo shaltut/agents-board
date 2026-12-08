@@ -37,9 +37,40 @@ export function faultsOn(env = process.env) {
   return !env.NODE_TEST_CONTEXT && !/\/claude_board_test\w*(?:\?|$)/.test(env.CB_DATABASE_URL ?? '');
 }
 
+// #5260: the words are read tolerantly (the file merges by union, .gitattributes, which can leave a comma missing or doubled).
+// The file as a JSON array when it is one. Otherwise (a union merge can leave a comma missing or doubled at the end of the
+// list) line by line: a line trimmed of one trailing comma and given to JSON.parse alone; one that parses to a string is a
+// word, any other line is skipped. A line is never split or rescanned, so there is no restart in the middle of a line (an
+// escaped quote cannot open a word) and the work is linear. An entry that is not letters alone is no word.
+const isWord = (w) => typeof w === 'string' && /^[A-Za-z]{2,}$/.test(w);
+export const parseWords = (text) => {
+  const src = String(text);
+  try {
+    const all = JSON.parse(src);
+    if (Array.isArray(all)) return all.filter(isWord);
+  } catch {}
+  const out = [];
+  for (const line of src.split('\n')) {
+    let w;
+    try { w = JSON.parse(line.trim().replace(/,$/, '')); } catch { continue; }
+    if (isWord(w)) out.push(w);
+  }
+  return out;
+};
 let WORDS = null;
 function words() {
-  if (!WORDS) WORDS = new Set(JSON.parse(readFileSync(join(ROOT, 'kit', 'fault-words.json'), 'utf8')));
+  if (!WORDS) {
+    let list = [], why = '';
+    // (CB_FAULT_WORDS_FILE: only the tests set it, to read a damaged file)
+    try { list = parseWords(readFileSync(process.env.CB_FAULT_WORDS_FILE || join(ROOT, 'kit', 'fault-words.json'), 'utf8')); } catch (e) { why = String(e?.code ?? 'unreadable'); }
+    if (!list.length) {
+      // #5260: an unreadable or empty vocabulary used to throw here, and writeFault swallowed it: every fault line was lost
+      // without a word. Now each message is masked whole (no word is known, so none can leak), the line is still written,
+      // and this says so once. The command goes on.
+      try { process.stderr.write(`cb: kit/fault-words.json holds no words (${why || 'empty'}): fault lines keep only the masked shape of a message; regenerate it with node kit/fault-line.mjs --words` + String.fromCharCode(10)); } catch {}
+    }
+    WORDS = new Set(list);
+  }
   return WORDS;
 }
 
@@ -208,39 +239,106 @@ export function readFaults(sinceMs, env = process.env) {
 
 export const WORD_SOURCES = ['cli', 'hooks', 'kit', 'db/schema.sql'];
 
-/** The text of every string literal in a JS/TS (or, with sql, SQL) source: comments skipped, template parts kept. */
-export function literals(src, sql = false) {
+// the words after which a / starts a regex literal, not a division (#6659, #6716)
+const REGEX_AFTER = new Set(['default', 'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+// the words whose ( ) header is followed by a statement, so a / after the ) starts a regex (#6716)
+const CONTROL = new Set(['if', 'while', 'for', 'with']);
+// a longer "word" is never vocabulary: a hash, a base64 run or code glued together (#6659)
+const MAX_WORD = 32;
+
+/** The text of every string literal in a JS/TS (or, with sql, SQL) source: comments and regex literals skipped,
+ *  template parts kept. bad, when given, gets the index and kind of each quote string the line or file ends inside
+ *  and each template (or ${ part) the file ends inside: in working code, only a / read the wrong way leaves one. */
+export function literals(src, sql = false, bad = null) {
   const out = [];
-  let i = 0, depth = [];
-  const n = src.length;
+  let i = 0, depth = [], opens = [];
+  // last: the last code char read (comments, spaces skipped; a string, template or regex counts as its end), so what
+  // comes before a / is known across a comment; ws, wb, pw: the word being read starts at ws, wb is the code char before it
+  // (a . makes it a property, comments between them skipped) and pw the word before it; parens: per open (, whether it
+  // ends an if/while/for/with header
+  let last = -1, ctlClose = -1, ws = 0, wb = -1, pw = '';
+  const parens = [], n = src.length;
   while (i < n) {
     const c = src[i], d = src[i + 1];
     if (sql ? c === '-' && d === '-' : c === '/' && d === '/') { while (i < n && src[i] !== '\n') i++; continue; }
     if (c === '/' && d === '*') { const e = src.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; continue; }
-    if (!sql && c === '}' && depth.length && depth[depth.length - 1] === 0) { depth.pop(); i++; i = tpl(i); continue; }
-    if (!sql && depth.length && (c === '{' || c === '}')) { depth[depth.length - 1] += c === '{' ? 1 : -1; i++; continue; }
+    if (!sql && c === '}' && depth.length && depth[depth.length - 1] === 0) { depth.pop(); opens.pop(); i++; i = tpl(i); last = i - 1; continue; }
+    if (!sql && depth.length && (c === '{' || c === '}')) { depth[depth.length - 1] += c === '{' ? 1 : -1; last = i++; continue; }
     if (c === "'" || (!sql && c === '"')) {
       let j = i + 1, s = '';
       while (j < n && src[j] !== c && src[j] !== '\n') { if (src[j] === '\\') j++; s += src[j] ?? ''; j++; }
-      out.push(s); i = j + 1; continue;
+      if (bad && src[j] !== c) bad.push({ at: i, kind: 'string' });
+      out.push(s); i = j + 1; last = j; continue;
     }
-    if (!sql && c === '`') { i = tpl(i + 1); continue; }
+    if (!sql && c === '`') { i = tpl(i + 1); last = i - 1; continue; }
+    // #6659: a regex literal is skipped whole, so a quote or backtick inside it opens no string
+    if (!sql && c === '/' && regexStarts()) { const e = regexEnd(i + 1); if (e > 0) { i = e; last = e - 1; continue; } }
+    if (!sql && c === '(') { const x = word(); parens.push(CONTROL.has(x) || (x === 'await' && pw === 'for')); }
+    else if (!sql && c === ')' && parens.pop()) ctlClose = i;
+    if (/[\w$]/.test(c) && (last !== i - 1 || !/[\w$]/.test(src[last]))) { pw = word(); ws = i; wb = last; } // a new word starts
+    if (!/\s/.test(c)) last = i;
     i++;
   }
+  if (bad) for (const at of opens) bad.push({ at, kind: 'template' }); // a ${ part the file ends inside
   return out;
+  // a / opens a regex where an expression can start: after an operator or opening punctuation, a keyword such as
+  // return, the ) of an if/while/for/with header, or at the start; after a name, a number, a closing quote, a ) or ]
+  // or a postfix ++/-- it divides
+  function regexStarts() {
+    if (last < 0) return true;
+    const p = src[last];
+    if (p === ')') return last === ctlClose;
+    if (p === '+' || p === '-') { // a run of ++ pairs ends in a postfix operator (divides); an odd run ends in a plain + or - (i+++ /re/)
+      let run = 1;
+      while (src[last - run] === p) run++;
+      return run % 2 === 1;
+    }
+    if (/[(,=:[!&|?{};+\-*%<>~^]/.test(p)) return true;
+    return REGEX_AFTER.has(word());
+  }
+  // the name ending at last, '' when it is a property (a . before it, across comments) or no name
+  function word() {
+    if (last < ws || !/[\w$]/.test(src[last])) return '';
+    const t = src.slice(ws, last + 1);
+    return /^[A-Za-z_$][\w$]*$/.test(t) && src[wb] !== '.' && src[wb] !== '#' ? t : ''; // a . or # (this.#if) makes it a name, not a keyword
+  }
+  // the index after the regex body and its flags, or -1 when the line ends first (then it was a division after all)
+  function regexEnd(j) {
+    let cls = false;
+    for (; j < n; j++) {
+      const ch = src[j];
+      if (ch === '\n' || ch === '\r') return -1;
+      if (ch === '\\') { j++; continue; }
+      if (cls) { if (ch === ']') cls = false; continue; }
+      if (ch === '[') cls = true;
+      else if (ch === '/') { j++; while (j < n && /[a-z]/i.test(src[j])) j++; return j; }
+    }
+    return -1;
+  }
   function tpl(j) { // inside a template literal: up to its end, or into a ${ … } part
     let s = '';
+    const from = j;
     while (j < n && src[j] !== '`') {
       if (src[j] === '\\') { s += src[j + 1] ?? ''; j += 2; continue; }
-      if (src[j] === '$' && src[j + 1] === '{') { out.push(s); depth.push(0); return j + 2; }
+      if (src[j] === '$' && src[j + 1] === '{') { out.push(s); depth.push(0); opens.push(j); return j + 2; }
       s += src[j]; j++;
     }
+    if (bad && j >= n) bad.push({ at: Math.max(0, from - 1), kind: 'template' });
     out.push(s);
     return j + 1;
   }
 }
 
-function sourceFiles(root) {
+/** rv457's net (#6659): where literals() leaves a quote string or template unterminated in a JS/TS source, as
+ *  [{line, kind}]; [] for code it reads right. */
+export function unterminated(src) {
+  const bad = [];
+  literals(src, false, bad);
+  return bad.sort((a, b) => a.at - b.at).map((b) => ({ line: src.slice(0, b.at).split('\n').length, kind: b.kind }));
+}
+
+/** The words sources under root: every .ts and .mjs file in WORD_SOURCES' folders (no node_modules), and the schema. */
+export function sourceFiles(root = ROOT) {
   const files = [];
   const walk = (d) => {
     let es = [];
@@ -260,7 +358,7 @@ export function buildWords(root = ROOT) {
   for (const f of sourceFiles(root)) {
     let src = '';
     try { src = readFileSync(f, 'utf8'); } catch { continue; }
-    for (const s of literals(src, f.endsWith('.sql'))) for (const w of s.match(/[A-Za-z]{2,}/g) ?? []) set.add(w.toLowerCase());
+    for (const s of literals(src, f.endsWith('.sql'))) for (const w of s.match(/[A-Za-z]{2,}/g) ?? []) if (w.length <= MAX_WORD) set.add(w.toLowerCase());
   }
   return [...set].sort();
 }
@@ -272,7 +370,7 @@ export const wordsText = (list) => '[\n' + list.map((w) => JSON.stringify(w)).jo
 export function wordsDrift(root = ROOT) {
   const now = new Set(buildWords(root));
   let file = [];
-  try { file = JSON.parse(readFileSync(join(root, 'kit', 'fault-words.json'), 'utf8')); } catch {}
+  try { file = parseWords(readFileSync(join(root, 'kit', 'fault-words.json'), 'utf8')); } catch {}
   const have = new Set(file);
   return { missing: [...now].filter((w) => !have.has(w)), extra: file.filter((w) => !now.has(w)) };
 }

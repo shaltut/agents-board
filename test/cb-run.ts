@@ -22,7 +22,7 @@ const WAIT_MS = 120_000;
 export const dbOnly = (why: string) => ({ skip: API ? `database only: ${why}` : false });
 
 /** A key opens one machine, so API mode holds one for each machine the suites write as. */
-const MACHINES = ['test', 'mac', 'macbook', 'pc', 'vps', 'shaltoot', 'testbox', 'm', 'x', 'otherbox', 'boxa', 'boxb'];
+const MACHINES = ['test', 'mac', 'macbook', 'pc', 'vps', 'dev-vps', 'shaltoot', 'testbox', 'm', 'x', 'otherbox', 'boxa', 'boxb'];
 /** Nothing listens on port 1 of this machine. */
 const NOBODY = 'http://127.0.0.1:1';
 
@@ -115,7 +115,8 @@ export function machineFor(args: string[], name: string | undefined, pane: strin
 /** What a call's cb gets: W1@test with no pane unless env says otherwise, and in API mode the board and the key of
  *  its machine (CB_MACHINE, else machineFor). */
 function envOf(args: string[], env: Record<string, string>) {
-  const asked = { CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env };
+  // #6651: no agent identity from the session running the tests, or cb iam would check a test's pane against this machine's herdr
+  const asked = { CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', CLAUDE_PID: '', CLAUDE_CODE_SESSION_ID: '', CB_ROLE: '', ...env };
   if (!api) return { ...process.env, CB_DATABASE_URL: TEST_URL, ...asked };
   return toBoard(args, asked);
 }

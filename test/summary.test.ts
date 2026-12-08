@@ -34,7 +34,7 @@ test('failed counts what did not pass, null without counts (#4417)', () => {
 test('named counts failing names across the whole output: an earlier block that failed is not lost (#4417 review I2)', () => {
   // two count blocks in one step (lefthook running several commands): the first failed, the last passed
   const r = summarize(['✖ x (1ms)', 'ℹ pass 1', 'ℹ fail 1', 'ok', 'ℹ pass 3', 'ℹ fail 0'].join('\n'));
-  assert.equal(r.failed, 0); // counts are last-wins
+  assert.equal(r.failed, 1); // #6730: the blocks add up (they were last-wins: the first block's failure showed only in named)
   assert.equal(r.named, 1); // so "no test failed" needs named 0 too
   assert.equal(summarize('ℹ pass 542\nℹ fail 0').named, 0);
   assert.equal(summarize('just some text').named, null);
@@ -162,4 +162,92 @@ test('a huge whitespace line is linear', () => {
   summarize(' '.repeat(1_000_000) + 'x');
   summarize('FAIL' + ' '.repeat(1_000_000) + 'x');
   assert.ok(Date.now() - t < 1000);
+});
+
+// #6697: a test run that skipped every test, or found no test file, is "nothing ran" whatever the tool
+test('nothing ran: all skipped and no test file found, for node:test, vitest and jest (#6697)', () => {
+  const vAll = ' Test Files  1 skipped (1)\n      Tests  3 skipped (3)\n   Start at  10:00:00\n   Duration  1.2s';
+  assert.deepEqual([summarize(vAll).ran, summarize(vAll).skipped, summarize(vAll).none], [0, 3, false]);
+  assert.equal(summarize('ℹ tests 4\nℹ pass 0\nℹ fail 0\nℹ skipped 4').skipped, 4);
+  const vNone = 'filter: tests/nope.test.ts\ninclude: tests/**/*.test.ts\nNo test files found, exiting with code 0';
+  assert.equal(summarize(vNone).none, true);
+  assert.equal(summarize(vNone).ran, 0);
+  const jNone = 'No tests found, exiting with code 0\nRun with `--passWithNoTests` to exit with code 0';
+  assert.equal(summarize(jNone).none, true);
+  const jAll = 'Test Suites: 1 skipped, 0 of 1 total\nTests:       3 skipped, 3 total\nSnapshots:   0 total\nTime:        0.5 s';
+  assert.deepEqual([summarize(jAll).ran, summarize(jAll).skipped, summarize(jAll).text], [0, 3, '0 passed, 0 failed, 3 skipped.']);
+  const jSome = 'Tests:       1 failed, 2 skipped, 4 passed, 7 total';
+  assert.deepEqual([summarize(jSome).ran, summarize(jSome).failed, summarize(jSome).text], [5, 1, '4 passed, 1 failed, 2 skipped. Failing: ']);
+  assert.equal(summarize(' Tests  2 passed | 3 skipped (5)').ran, 2, 'some ran: not nothing');
+  assert.equal(summarize('lint: all good').none, false, 'output with no counts is not a test run');
+});
+
+test('the words for a run where nothing ran (#6697)', () => {
+  assert.equal(summary.nothingRan({ ran: 0, skipped: 3, none: false }), 'nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).');
+  assert.equal(summary.nothingRan({ ran: 0, skipped: 1, none: false }), 'nothing ran: all 1 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).');
+  assert.equal(summary.nothingRan({ ran: 0, skipped: 0, none: true }), 'nothing ran: no test file was found (check the file names and the recipe\'s folder).');
+  assert.equal(summary.nothingRan({ ran: 0, skipped: 0, none: false }), 'nothing ran: no test ran.');
+  assert.equal(summary.nothingRan({ ran: 2, skipped: 3, none: false }), null);
+  assert.equal(summary.nothingRan({ ran: null, skipped: 0, none: false }), null, 'no counts: not a test run');
+});
+// #6697 (lead): a workspace run (pnpm -r) where one package ran tests and another found no test file is a pass
+test('one package with counts and another with no test file is not "nothing ran" (#6697)', () => {
+  const plain = ' RUN  v3.2.4 packages/a\n ✓ a.test.ts (5 tests)\n Test Files  1 passed (1)\n      Tests  5 passed (5)\n\n RUN  v3.2.4 packages/b\nNo test files found, exiting with code 0';
+  assert.equal(summary.nothingRan(summarize(plain)), null);
+  assert.equal(summarize(plain).text, '5 passed, 0 failed, 0 skipped.');
+  const noneFirst = 'No test files found, exiting with code 0\n Test Files  1 passed (1)\n      Tests  5 passed (5)';
+  assert.equal(summary.nothingRan(summarize(noneFirst)), null);
+  // The counted package takes precedence over a workspace package with no files.
+  const prefixed = 'packages/a test:       Tests  5 passed (5)\npackages/b test: No test files found, exiting with code 0\npackages/b test: Done';
+  assert.equal(summary.nothingRan(summarize(prefixed)), null);
+  const node = 'ℹ tests 5\nℹ pass 5\nℹ fail 0\nNo test files found, exiting with code 0';
+  assert.equal(summary.nothingRan(summarize(node)), null);
+});
+
+// Reporter lines captured from pnpm 10.32.1 -r run test and Turbo 2.5.8 run test --ui=stream.
+for (const [runner, lines] of Object.entries({
+  pnpm: ['packages/a test:       Tests  2 passed (2)', 'packages/b test:       Tests  3 skipped (3)', 'packages/c test: No test files found, exiting with code 0'],
+  turbo: ['@fixture/c:test: No test files found, exiting with code 0', '@fixture/b:test:       Tests  3 skipped (3)', '@fixture/a:test:       Tests  2 passed (2)'],
+})) {
+  test(`#6737: ${runner} counts packages and recognizes a standalone no-files result`, () => {
+    assert.equal(summarize(lines.join('\n')).text, '2 passed, 0 failed, 3 skipped.');
+    assert.equal(summarize(lines.find(l => l.includes('No test files'))!).none, true);
+  });
+}
+
+test('#6737: interleaved node:test totals keep both packages’ cancelled and todo counts', () => {
+  const lines = ['a:test: # pass 1', 'b:test: # pass 2', 'a:test: # fail 0', 'b:test: # fail 0',
+    'a:test: # cancelled 1', 'b:test: # cancelled 2', 'a:test: # skipped 0', 'b:test: # skipped 0',
+    'a:test: # todo 3', 'b:test: # todo 4'];
+  const result = summarize(lines.join('\n'));
+  assert.equal(result.ran, 3);
+  assert.equal(result.failed, 3);
+  assert.match(result.text, /7 todo/);
+});
+
+test('#6737: keep the package name on an error after its counts', () => {
+  const text = 'packages/a test:       Tests  2 passed (2)\npackages/a test: post-test failed';
+  assert.equal(summary.afterCounts(text), 'packages/a test: post-test failed');
+  assert.equal(summarize('app:lint: no matching files').text, 'app:lint: no matching files');
+});
+// #6730: the count blocks add up, within a tool and across tools, so mixed output never reads as "nothing ran"
+test('count blocks add up: two node:test blocks, two vitest runs, node:test then vitest, vitest then jest (#6730)', () => {
+  const node2 = 'ℹ pass 2\nℹ fail 0\nℹ skipped 0\nok\nℹ pass 0\nℹ fail 0\nℹ skipped 3';
+  assert.deepEqual([summarize(node2).ran, summarize(node2).skipped, summary.nothingRan(summarize(node2))], [2, 3, null]);
+  const vit2 = '      Tests  4 passed (4)\n RUN  v3 packages/kb\n      Tests  3 skipped (3)';
+  assert.equal(summarize(vit2).text, '4 passed, 0 failed, 3 skipped.');
+  const mixed = 'ℹ pass 5\nℹ fail 0\nℹ skipped 0\n      Tests  3 skipped (3)';
+  assert.equal(summarize(mixed).text, '5 passed, 0 failed, 3 skipped.');
+  assert.equal(summary.nothingRan(summarize(mixed)), null, 'node:test ran 5: not "nothing ran: all 3 skipped"');
+  const vj = '      Tests  1 failed | 2 passed (3)\n FAIL  a.test.ts > breaks\nTests:       4 passed, 4 total';
+  assert.deepEqual([summarize(vj).ran, summarize(vj).failed, summarize(vj).text], [7, 1, '6 passed, 1 failed, 0 skipped. Failing: a.test.ts > breaks']);
+  const allSkipped = 'ℹ pass 0\nℹ fail 0\nℹ skipped 1\n      Tests  2 skipped (2)';
+  assert.equal(summary.nothingRan(summarize(allSkipped)), 'nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).');
+});
+
+test('jest warning headers are not failing test names (#6730)', () => {
+  assert.match(summarize('✖ Validation Warning: example (1ms)\nℹ pass 0\nℹ fail 1').text, /Failing: Validation Warning: example/);
+  const out = ['● Validation Warning:', '  Unknown option "foo"', '● Deprecation Warning:', '  old option', '● suite › breaks', 'Tests:       1 failed, 2 passed, 3 total'].join('\n');
+  assert.equal(summarize(out).text, '2 passed, 1 failed, 0 skipped. Failing: suite › breaks');
+  assert.equal(summarize(['● Validation Warning:', 'Tests:       2 passed, 2 total'].join('\n')).named, 0);
 });

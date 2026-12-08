@@ -202,7 +202,11 @@ test('squad up: a seat whose folder is not trusted for its agent stops before an
   try {
     put(h, CLAUDE, JSON.stringify({ projects: {} }));
     const calls: string[][] = [];
-    const run: Runner = (_m, args) => { calls.push(args); return args[1] === 'get' ? { status: 1, stdout: '', stderr: 'agent_not_found' } : { status: 0, stdout: '{"pane_id":"p1"}', stderr: '' }; };
+    const run: Runner = (_m, args) => {
+      calls.push(args);
+      if (args[0] === 'workspace') return { status: 0, stdout: '{"workspaces":[{"label":"demo-claude-builder-default","workspace_id":"w1"}]}' };
+      return args[1] === 'get' ? { status: 1, stdout: '', stderr: 'agent_not_found' } : { status: 0, stdout: '{"pane_id":"p1"}', stderr: '' };
+    };
     const sq = { machines: { pc: { herdr: null, repo: 'C:/w/demo', board: 'C:/b' } }, roles: { builder: { count: 1, model: 'sonnet', machine: 'pc' } }, areas: [] };
     const out = await squadUp('demo', false, async (fn: string) => (fn === 'squad_get' ? sq : []), run, homeTrust(h, 'win32'));
     assert.match(out, /failed demo-B1@pc: C:\/w\/demo is not trusted for claude yet \(.*\.claude\.json\): run once in your own terminal: cb squad trust demo/);

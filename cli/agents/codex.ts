@@ -11,6 +11,7 @@ import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { codexPreseed } from './trust.ts';
 import { join } from 'node:path';
 import { checkedEffort } from './effort.ts';
+import { partResume, refuseTooBig, sendInParts } from './herdr-prompt.ts';
 
 /** Never a Claude model name: spec section 3 (catches a copy-paste when `agent` changes but `model` does not). */
 export const CLAUDE_MODEL_NAMES = ['opus', 'sonnet', 'haiku', 'fable'] as const;
@@ -43,6 +44,19 @@ const REFUSAL_ERROR = /^[ \t]*■[ \t]*/;
 const REFUSAL_BODY = /This content can[’']t be shown|violat(?:e|ing) our usage polic|limited access to this content|apply for Daybreak/i;
 const isCodexRefusal = (paneTail: string) =>
   atBannerBlock(paneTail, (block) => REFUSAL_LINE.test(block) || (REFUSAL_ERROR.test(block) && REFUSAL_BODY.test(block)));
+// #7186: the notice can stand alone while input is blocked, and stays in scrollback after Escape.
+function refusalMenu(tail: string): boolean {
+  const lines = tail.split(/\r?\n/).filter((line) => line.trim()).slice(-15);
+  const title = lines.findLastIndex((line) => /^ⓘ\s+This content can[’']t be shown\.?\s*$/i.test(line));
+  if (title < 0) return false;
+  const body = lines.slice(title + 1);
+  if (!body.length || (body[0]!.trimStart().startsWith('We take extra caution when content could enable ') &&
+      body.every((line) => /^[ \t]+[^\s›❯>■•●]/.test(line)))) return true;
+  const below = body.map((line) => line.trim());
+  const choices = below.indexOf('You can choose a rewrite to start a new chat with your earlier context:');
+  return choices >= 0 && /^enter select\s*·\s*esc back$/i.test(below.at(-1) ?? '')
+    && below.slice(choices + 1).some((line) => /^›\s*\d+\.\s+\S/.test(line));
+}
 const RETRY_IN = /try again in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m)\b\s*,?\s*(?:and\s+)?)+)/i;
 const UNIT_SEC: Record<string, number> = { d: 86400, h: 3600, m: 60 };
 /** #4002: Codex opens its skill ($) or mention (@) popup while the last word starts with one, and the Enter that submits
@@ -61,6 +75,7 @@ function retryAfterSec(text: string): number | undefined {
 
 // realRun is read when a call is made, never at import: squad-up.ts imports the registry that imports this file.
 export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): AgentAdapter {
+  const resume = partResume(); // #6702: a retry after a failed part goes on from that part
   const adapter: AgentAdapter = {
     kind: 'codex',
     // No SessionStart hook hands the relay anything: the seat's relay is started by the pane before the agent runs.
@@ -105,11 +120,16 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
     promptText: codexPromptText,
 
     // herdr types the text and submits it; it refuses with agent_blocked before sending a byte while a dialog is open, and a
-    // busy turn takes it as a steer. Any failure throws, so the relay does not advance and the message retries.
-    async deliver(seat, text) {
+    // busy turn takes it as a steer. Any failure throws, so the relay does not advance and the message retries. #6667: a
+    // long text goes in parts (one herdr argument has a size limit), each submitted on its own.
+    async deliver(seat, text, opts) {
       if (!seat.herdrName) throw new Error('no herdr name for this codex seat');
-      const r = run(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, codexPromptText(text)], 15_000);
-      if (r.error || r.status !== 0) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
+      const name = seat.herdrName;
+      return sendInParts(text, opts?.raw, (part) => {
+        const r = run(seat.herdr ?? null, ['agent', 'prompt', name, codexPromptText(part)], 15_000);
+        refuseTooBig(r);
+        if (r.error || r.status !== 0) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
+      }, { state: resume, seat: seat.machine + '/' + name });
     },
 
     // The pane's agent is the only liveness signal Codex gives. Unknown outcomes count as alive (as for Claude), so a
@@ -125,10 +145,20 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
     async readStatus(_seat, herdrAgent, paneTail) {
       const s = herdrAgent?.agent_status ?? '';
       const state: AgentState = STATES.has(s) ? (s as AgentState) : 'unknown';
+      if (state !== 'working' && paneTail && refusalMenu(paneTail)) {
+        return { state: 'blocked', safeToClose: false, detail: 'provider refusal menu' };
+      }
       if (state !== 'working' && paneTail && isCodexRefusal(paneTail)) {
         return { state: 'refused', safeToClose: false, detail: 'provider refusal' };
       }
       return { state, safeToClose: state === 'idle' || state === 'done' };
+    },
+
+    atInputPrompt(tail) {
+      const lines = tail.trimEnd().split(/\r?\n/).filter((line) => line.trim());
+      const at = lines.findLastIndex((line) => /^›(?:\s|$)/.test(line));
+      return at >= 0 && !/^›\s*\d+\.\s/.test(lines[at]!) &&
+        lines.slice(at + 1).every((line) => /^\s*(?:[─━]+$|gpt-[\w.-]+\b)/i.test(line));
     },
 
     // `/exit` is a Codex slash command ("Exit Codex" in the binary). A busy turn queues it, so the supervisor checks

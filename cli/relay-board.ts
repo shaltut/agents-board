@@ -2,7 +2,7 @@
 // worker API with this machine's key, where it opens no database connection and never falls back to one. A file of its
 // own: relay.ts runs on import.
 import { apiBoard } from './board.ts';
-import { withConnectRetry, type RetryOpts } from './connect-retry.ts';
+import { afterRefusal, withConnectRetry, type RetryOpts } from './connect-retry.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { connect, databaseUrl } from '../server/db.ts';
 
@@ -14,7 +14,7 @@ export const RELAY_QUERY_TIMEOUT_MS = 20_000;
 /** board: what the relay's own calls run on. marks: the calls that record a push. forward: where the bridge sends cb's
  *  calls, with no retry of its own (cb has one). url: the address cb names to the bridge, so the two are on one board.
  *  db or api, never both. */
-export function openRelayBoard(via: Transport, o: { app: string; code: string; queryTimeoutMs?: number; statementTimeoutMs?: number } & Pick<RetryOpts, 'sleep' | 'now'>) {
+export function openRelayBoard(via: Transport, o: { app: string; code: string; queryTimeoutMs?: number; statementTimeoutMs?: number } & Pick<RetryOpts, 'sleep' | 'now' | 'random'>) {
   if (via.mode === 'db') {
     const listener = connect(undefined, { app: o.app, max: 1 });
     let queryDb: ReturnType<typeof connect> | undefined;
@@ -40,8 +40,45 @@ export function openRelayBoard(via: Transport, o: { app: string; code: string; q
   const api = apiBoard({ url: via.url, keyFile: via.keyFile, code: o.code, replyTimeoutMs: RELAY_QUERY_TIMEOUT_MS });
   // a call the board did not take (too many at once from this machine's key, a restart) is sent again. A mark that is
   // lost has the same lines pushed again, so it is tried past the per-minute limit's window
-  const again = (budgetMs: number) => withConnectRetry(api, { budgetMs, sleep: o.sleep, now: o.now });
+  // (#6669: after its Retry-After plus a random spread, so a machine's relays refused together do not come back together)
+  const again = (budgetMs: number) => withConnectRetry(api, { budgetMs, sleep: o.sleep, now: o.now, random: o.random });
   return { board: again(10_000), marks: again(75_000), forward: api as any, url: via.url, db: null, api };
+}
+
+/** #6669: when a check that failed reads again. A 429 that said when (Retry-After): then, plus the spread of afterRefusal;
+ *  anything else 2, 4, 8 or 16 s after the 1st to 4th failure in a row (#4942). */
+export function nextRead(e: any, failed: number, random: () => number = Math.random): number {
+  return e?.code === 'CB_NOT_RUN' && e.retryAfter > 0 ? afterRefusal(e.retryAfter, random) : 1000 * 2 ** failed;
+}
+
+/** #6713: the board's "come back at" for a delivery receipt's marks, kept across flushes. A 429 that said when (Retry-After)
+ *  closes the gate until then plus the spread of afterRefusal; every wakeup asks left() before its first call to the board, so
+ *  a timer that fires sooner (check's 2 s retry) makes no call. close() is false for any other error. */
+export function busyGate(now: () => number = Date.now, random: () => number = Math.random) {
+  let until = 0;
+  const left = () => Math.max(0, until - now());
+  return {
+    close(e: any): boolean {
+      if (e?.code !== 'CB_NOT_RUN' || !(e.retryAfter > 0)) return false;
+      until = Math.max(until, now() + afterRefusal(e.retryAfter, random));
+      return true;
+    },
+    left,
+    /** True while closed, after running save: the local write of a pending receipt needs no board, so it is never held back. */
+    hold(save: () => void): boolean {
+      if (left() <= 0) return false;
+      save();
+      return true;
+    },
+  };
+}
+
+/** #6669: the log line for a check the worker API refused for load (a 429): the board is busy, which is not a failure of the
+ *  relay. null for any other error (logged as a failed check). */
+export function refusedWords(e: any, waitMs: number): string | null {
+  if (e?.code !== 'CB_NOT_RUN' || !(e.retryAfter > 0)) return null;
+  const why = /\(429: ([^:)]+)/.exec(String(e.message))?.[1]?.trim();
+  return `board busy (429${why ? `, ${why}` : ''}): reading again in ${Math.round(waitMs / 1000)} s`;
 }
 
 /** Why the running relay should restart, why it must not although new code waits, or null. It restarts for new code or

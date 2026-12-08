@@ -8,7 +8,7 @@
  *  function (epics_list, goals_list, sessions_overview, huddles_list, asks_list, mem_stats). When a read starts using
  *  another table, add its key here. A table missing from this map re-fetches everything. */
 export const TABLE_KEYS: Record<string, string[]> = {
-  tasks: ['tasks', 'task', 'page', 'epics', 'epic', 'goals', 'goal', 'goal-preview', 'today', 'me', 'projects', 'people', 'sessions', 'squad-page'],
+  tasks: ['tasks', 'task', 'page', 'pages', 'epics', 'epic', 'goals', 'goal', 'goal-preview', 'today', 'me', 'projects', 'people', 'sessions', 'squad-page'],
   task_blockers: ['tasks', 'task', 'epic'],
   epics: ['epics', 'epic', 'task'],
   goals: ['goals', 'goal', 'goal-preview', 'tasks'],
@@ -16,7 +16,7 @@ export const TABLE_KEYS: Record<string, string[]> = {
   questions: ['questions', 'task', 'goal', 'me', 'projects', 'people', 'sessions', 'memories'],
   // every write's history line: what shows activity, never the board's lists
   // (a squad save writes one too: the settings page re-reads)
-  events: ['events', 'today', 'task', 'page', 'me', 'people', 'sessions', 'asks', 'huddles', 'huddle', 'memories', 'squad-page'],
+  events: ['events', 'today', 'task', 'page', 'pages', 'me', 'people', 'sessions', 'asks', 'huddles', 'huddle', 'memories', 'squad-page'],
   // the role texts (up to 8 of 8000 characters, with their edits): only when one changes, not on every history line
   role_texts: ['role-texts'],
   asks: ['asks'],
@@ -27,6 +27,10 @@ export const TABLE_KEYS: Record<string, string[]> = {
   memories: ['memories'],
   // the Runners page (#4527): the stream's own queue event (channel cb_queue), never a change event; a hidden tab waits
   jobs: ['runners'],
+  // #6903: the Supervisor section (its own stream event, view, sent only when what it shows changes)
+  supervisor_view: ['supervisor-view'],
+  // the server's Telegram outbox (host alerts, #6966): its notify wakes the poller (server/main.ts); no page shows it
+  telegram_notes: [],
 }
 
 /** The query keys to re-fetch for a batch of changed tables, or 'all' ('listen' = the stream reconnected). */
