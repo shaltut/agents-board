@@ -21,10 +21,19 @@ test('#7106: sed write destinations use the redirection fence', () => {
 test('#7106: sed may read fenced inputs and write ordinary outputs', () => {
   for (const command of [
     "sed -n '1p' .claude/settings.json",
-    "sed -n 'w result.txt' .claude/settings.json",
-    "sed -n 'r .claude/settings.json' input.txt",
-    "sed -n '/word/p; r .claude/settings.json' input.txt",
     "sed -i.bak '1p' result.txt",
     "sed -n -e '/word/p' -- .git/config",
   ]) assert.equal(verdict(command).allow, true, command);
+});
+
+test('#7106: the existing shell-command rule still applies to sed filename operands', () => {
+  for (const command of [
+    "sed -n 'w result.txt' .claude/settings.json",
+    "sed -n 'r .claude/settings.json' input.txt",
+    "sed -n '/word/p; r .claude/settings.json' input.txt",
+  ]) {
+    const result = verdict(command);
+    assert.equal(result.allow, false, command);
+    assert.match(result.reason ?? '', /may run a shell command/, command);
+  }
 });
