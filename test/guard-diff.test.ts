@@ -1,0 +1,83 @@
+// #7270: scripts/guard-diff.mjs judges a corpus with two copies of kit/ and counts looser and stricter rows. Pure: stub guards in temp folders, no database.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const SCRIPT = join(import.meta.dirname, '..', 'scripts', 'guard-diff.mjs');
+const root = mkdtempSync(join(tmpdir(), `cb-guard-diff-${process.pid}-`));
+// a guard that refuses a command holding any of the words (a reviewer is also refused anything holding "push")
+const guard = (name: string, words: string[]) => {
+  const dir = join(root, name, 'kit', 'guard');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'core.mjs'), `export const evaluate = (r) => ({ allow: !${JSON.stringify(words)}.some((w) => r.command.includes(w)) && !(r.role === 'reviewer' && r.command.includes('push')) });\n`);
+  return join(root, name);
+};
+const BASE = guard('base', ['rm', 'merge']);
+const HEAD = guard('head', ['rm', 'sudo']); // allows merge (looser), refuses sudo (stricter)
+const run = (...a: string[]) => spawnSync(process.execPath, [SCRIPT, ...a], { encoding: 'utf8' });
+const json = (...a: string[]) => { const r = run(...a, '--json'); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
+const corpusFile = (name: string, content: unknown) => { const f = join(root, name); writeFileSync(f, typeof content === 'string' ? content : JSON.stringify(content)); return f; };
+
+test('#7270: looser and stricter rows are counted per role and shell, and the first looser rows are shown', () => {
+  const rows = corpusFile('rows.json', ['ls', 'rm -rf x', 'git merge b', 'sudo ls', 'git push', 'echo merge and sudo']);
+  const r = json('--base', BASE, '--head', HEAD, '--corpus', rows, '--roles', 'builder,reviewer,-', '--shells', 'bash,none');
+  assert.equal(r.rows, 6);
+  assert.equal(r.asks, 6 * 3 * 2);
+  // merge (looser): "git merge b" only; "echo merge and sudo" is refused by both; sudo (stricter): "sudo ls"
+  assert.equal(r.looser, 3 * 2);
+  assert.equal(r.stricter, 3 * 2);
+  assert.deepEqual(Object.keys(r.byRole).sort(), ['-', 'builder', 'reviewer']);
+  assert.equal(r.byRole.builder.looser, 2);
+  assert.ok(r.looserRows.builder.every((x: string) => x.includes('git merge b')));
+  assert.equal(r.looserRows.builder.length, 2);
+});
+
+test('#7270: --show caps the looser rows per role, --fail-looser exits 1 on a looser row and 0 on none', () => {
+  const rows = corpusFile('many.json', Array.from({ length: 30 }, (_, i) => `git merge b${i}`));
+  const r = json('--base', BASE, '--head', HEAD, '--corpus', rows, '--roles', 'builder', '--shells', 'bash', '--show', '4');
+  assert.equal(r.looser, 30);
+  assert.equal(r.looserRows.builder.length, 4);
+  assert.equal(run('--base', BASE, '--head', HEAD, '--corpus', rows, '--roles', 'builder', '--shells', 'bash', '--fail-looser').status, 1);
+  assert.equal(run('--base', HEAD, '--head', BASE, '--corpus', corpusFile('s.json', ['sudo ls']), '--roles', 'builder', '--shells', 'bash', '--fail-looser').status, 0);
+  assert.equal(run('--base', BASE, '--head', BASE, '--corpus', rows, '--roles', 'builder', '--shells', 'bash', '--fail-looser').status, 0);
+});
+
+test('#7270: the corpus may be a product of lists, or a module', () => {
+  const product = corpusFile('p.json', { product: [['cd /tmp && ', ''], ['git merge', 'ls'], [' b']], join: '' });
+  const r = json('--base', BASE, '--head', HEAD, '--corpus', product, '--roles', 'builder', '--shells', 'bash');
+  assert.equal(r.rows, 4);
+  assert.equal(r.looser, 2);
+  const mod = corpusFile('m.mjs', "export default () => ['git merge x', 'ls', 'git merge x'];\n");
+  const m = json('--base', BASE, '--head', HEAD, '--corpus', mod, '--roles', 'builder', '--shells', 'bash');
+  assert.equal(m.rows, 2); // (a repeated row is judged once)
+  assert.equal(m.looser, 1);
+});
+
+test('#7270: --tests reads the string literals of test/guard*.test.ts and agents.test.ts, and nothing in comments or a template with ${}', () => {
+  const dir = join(root, 'tests');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'guard-x.test.ts'), "// 'git merge in a comment'\n/* \"git merge block\" */\nconst a = ['git merge one', \"git merge two\", `git merge ${three}`, `git merge\nfour`, 'x'];\nconst re = /[\"']/; const b = 'git merge five';\n");
+  writeFileSync(join(dir, 'other.test.ts'), "const c = 'git merge not-read';\n");
+  writeFileSync(join(dir, 'agents.test.ts'), "const d = 'git merge agents';\n");
+  const r = json('--base', BASE, '--head', HEAD, '--tests', '--tests-dir', dir, '--roles', 'builder', '--shells', 'bash');
+  assert.deepEqual(r.looserRows.builder.map((x: string) => JSON.parse(x.slice(x.indexOf(': ') + 2))).sort(), ['git merge\nfour', 'git merge agents', 'git merge five', 'git merge one', 'git merge two']);
+  assert.equal(r.looser, 5);
+});
+
+test('#7270: a git ref is read with git show and compared: a ref against itself is 0 and 0', () => {
+  const git = spawnSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf8', cwd: join(import.meta.dirname, '..') });
+  if (git.status !== 0) return; // not a git checkout (an exported tree): nothing to read
+  const r = json('--base', 'HEAD', '--head', '.', '--corpus', corpusFile('g.json', ['ls', 'git status']), '--roles', 'builder', '--shells', 'bash');
+  assert.equal(r.looser + r.stricter, 0);
+  assert.equal(r.asks, 2);
+});
+
+test('#7270: a missing base is named, not a stack trace', () => {
+  const r = run('--base', join(root, 'nope'), '--corpus', corpusFile('n.json', ['ls']));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /guard-diff: .* is no git ref and no folder holding kit\/guard\/core\.mjs/);
+  assert.equal(run('--corpus', corpusFile('n2.json', ['ls'])).status, 2);
+});
