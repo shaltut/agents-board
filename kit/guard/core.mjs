@@ -3682,6 +3682,17 @@ const GH_READ_VERBS = new Map(Object.entries({ pr: /^(?:view|list|ls|diff|checks
   label: /^(?:list|ls)$/, auth: /^status$/, event: /^listen$/, alias: /^(?:list|ls)$/, extension: /^(?:list|ls|search)$/,
   extensions: /^(?:list|ls|search)$/, ext: /^(?:list|ls|search)$/ })); // alias and extension lists read this machine's own setup
 const GH_READ_COMMANDS = /^(?:search|api|co|status|help|version|completion|accessibility|actions|environment)$/; // co: gh pr checkout, which changes nothing on GitHub
+// #7450: seats without capabilities use only the named reads within the existing command/verb pairs.
+function ghSeatRead(w, i, j) {
+  const sub = w[j];
+  if (ghStrayOpt(w, i + 1) >= 0 || w.grouped?.has(j)) return false;
+  if (sub === 'status') return true;
+  if (ghStrayOpt(w, j + 1) >= 0) return false;
+  const at = pastOpts(w, j + 1, GH_OPT_ARG), verb = w[at];
+  if (w.grouped?.has(at)) return false;
+  if (sub === 'search') return /^(?:code|commits|issues|prs|repos)$/.test(verb);
+  return /^(?:view|list|diff|checks|status|search)$/.test(verb) && GH_READ_VERBS.get(sub)?.test(verb);
+}
 // gh's commands that have verbs: where gh is not plainly a command (an assignment, a wrapper the guard does not know, a case arm) one of
 // these followed by a verb is judged too; any other word after gh there is a name or a search (which gh, grep gh docs/)
 const GH_WITH_VERBS = /^(?:pr|co|issue|run|workflow|release|repo|label|auth|secret|variable|gist|cache|ruleset|rs|project|codespace|cs|config|extension|extensions|ext|alias|ssh-key|gpg-key|org|attestation|at|agent-task|copilot|preview)$/;
@@ -11308,6 +11319,9 @@ function leadOnlyRules(command, role, shell, psForeachValue = false) {
     let j = pastOpts(w, i + 1, GH_OPT_ARG);
     const runs = ghRuns(w, i, j); // #4661 L2
     if (runs) return runs;
+    if (role && capsOf(role).length === 0 && ghMayRun(w, i) && !ghSeatRead(w, i, j)) {
+      return 'a seat with no capabilities may use gh only to view, list, diff, check status or checks, and search';
+    }
     if (w[j] === 'api') return ghApiWrites(w, j) ? GH_WRITES : null; // #4638
     if (w[j] === 'alias' && /^(?:set|import)$/.test(w[pastOpts(w, j + 1, GH_OPT_ARG)] ?? '')) return `gh alias ${w[pastOpts(w, j + 1, GH_OPT_ARG)]} renames a gh command past the merge rule: ${LEAD_MERGES}`;
     // #6928 (R2): a word the shell fills in where pr or merge stands, a PowerShell expression (gh pr ('mer'+'ge') 5, $('merge'),
