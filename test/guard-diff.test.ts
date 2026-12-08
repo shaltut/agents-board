@@ -106,19 +106,28 @@ test('#7397: transcript comparison keeps shell and cwd, filters by call time, an
   const call = (name: string, args: object) => ({ timestamp, type: 'response_item',
     payload: { type: 'function_call', name, arguments: JSON.stringify(args) } });
   save('.codex/sessions', [{ timestamp: '2000-01-01T00:00:00Z', type: 'session_meta', payload: { cwd: home } },
-    call('exec_command', { cmd: privateText }), call('unrelated', { command: 'ignore' }),
+    call('exec_command', { cmd: privateText, shell: 'overridden' }), call('unrelated', { command: 'ignore' }),
     call('exec_command', { cmd: 'echo previously blocked' })]);
   const guard = (name: string, expression: string) => stub(name,
-    'export const scriptReader = () => () => null; export const evaluate = r => ({allow: ' + expression +
-    ', kind: "role", reason: r.command + r.cwd});');
+    `export const localHosts = () => ['fixture-host'];
+    export const scriptReader = () => () => null;
+    export function evaluate(r) {
+      if (!r.freshShell || !r.hosts.includes('fixture-host') || r.protectedBranches.join() !== 'fixture-branch' ||
+          r.caps !== 'fixture-caps' || r.deployHost !== 'fixture-host' || r.allowAsk !== true) throw Error();
+      if (r.stdin === true) {
+        if ('psTool' in r || r.agent !== 'fixture-agent' || r.shell !== (process.platform === 'win32' ? 'powershell' : 'bash')) throw Error();
+      } else if (r.psTool !== (r.shell === 'powershell') || 'stdin' in r || 'agent' in r) throw Error();
+      return {allow: ${expression}, kind: "role", reason: r.command + r.cwd};
+    }`);
   const old = guard('typed-old', '!r.command.endsWith("blocked")');
-  const fresh = guard('typed-new', 'r.shell !== "powershell"');
+  const fresh = guard('typed-new', 'r.psTool !== true');
   const go = (...flags: string[]) => spawnSync(process.execPath, [SCRIPT, '--transcripts', '8', '--base', old,
-    '--head', fresh, '--json', ...flags], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } });
+    '--head', fresh, '--json', ...flags], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home,
+      CB_PROTECTED_BRANCHES: 'fixture-branch', CB_CAPS: 'fixture-caps', CB_AGENT: 'fixture-agent', VPS: 'fixture-host', CB_ALLOW_ASK: '1' } });
   const quiet = go();
   assert.equal(quiet.status, 1, quiet.stderr);
   const out = JSON.parse(quiet.stdout);
-  assert.deepEqual([out.same, out.looser, out.stricter, out.errors, out.slow], [2, 1, 1, 0, 0]);
+  assert.deepEqual([out.same, out.looser, out.stricter, out.errors, out.slow], [3, 1, 1, 0, 0]);
   assert.deepEqual(out.byReason, { role: 1 });
   assert.ok(!quiet.stdout.includes(home) && !quiet.stdout.includes(privateText));
   assert.ok(go('--show-commands').stdout.includes(privateText));
@@ -132,9 +141,9 @@ test('#7397: transcript comparison keeps shell and cwd, filters by call time, an
     call('exec_command', { cmd: privateText, workdir: join(home, 'relative') }),
   ]);
   const mixed = go();
-  assert.equal(mixed.status, 3, mixed.stderr);
+  assert.equal(mixed.status, 0, mixed.stderr);
   const partial = JSON.parse(mixed.stdout);
-  assert.deepEqual([partial.commands, partial.same, partial.errors], [2, 2, 4]);
+  assert.deepEqual([partial.commands, partial.same, partial.missingCwd, partial.errors], [2, 2, 4, 0]);
   assert.ok(!mixed.stdout.includes(home) && !mixed.stdout.includes(privateText));
 });
 
