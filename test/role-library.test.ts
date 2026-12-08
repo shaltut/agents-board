@@ -4,11 +4,15 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { freshDb } from './cb-run.ts';
+import { postgres, TEST_URL } from './helpers.ts';
 import { resolve } from 'node:path';
 import { applySchema } from '../db/apply.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
+// #7314: 'github' is the poller's own name: a fixture that writes as it uses a cb-github connection
+let gh: any;
+const github = () => (gh ??= (clients.push(postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-github/test' } })), clients.at(-1)));
 
 async function setup(pipeline = true) {
   const sql = await freshDb(); clients.push(sql);
@@ -83,7 +87,7 @@ test('a role with no capabilities reads and reports: it takes no card that is no
   const sql = await setup();
   await sql`insert into cb.roles (name, caps, scope, letter) values ('watcher', '{}', 'project', 'W')`;
   await seat(sql, 'p1', 'W1@mac', 'watcher');
-  const plain = Number((await sql`select cb.task_add(project => 'demo', title => 'pr', type => 'feature', status => 'next', actor => 'github') as id`)[0].id);
+  const plain = Number((await github()`select cb.task_add(project => 'demo', title => 'pr', type => 'feature', status => 'next', actor => 'github') as id`)[0].id);
   for (const st of ['design', 'build', 'review', 'merge', 'qa']) { const id = await addCard(sql); await toStage(sql, id, st); }
   await addCard(sql, { type: 'research' });
   assert.deepEqual(await take(sql, 'W1@mac'), []);
