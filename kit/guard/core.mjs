@@ -10569,6 +10569,12 @@ function bareWord(word) {
 // words, when given, takes each word where a command may stand, as typed and as read
 export function bareCommands(text, words = null) {
   if (!words && !SPLITTERS.test(text)) return text;
+  // A standalone literal note has no command words in its body. Unquoting a body line can manufacture an early terminator.
+  if (!words && bashOnly && text.includes('<<')) {
+    const nl = text.indexOf('\n');
+    const note = nl >= 0 && NOTE_HEADER.exec(text.slice(0, nl));
+    if (note && stripMessages(text).trimEnd() === note[0] + '\n' + note[3].replace(/['"\\]/g, '')) return text;
+  }
   let start = true, launched = false, shell = false, runs = false;
   return text.replace(COMMAND_TOKEN, (token, at) => {
     if (token.length === 1 && ';&|\n(){}'.includes(token)) {
