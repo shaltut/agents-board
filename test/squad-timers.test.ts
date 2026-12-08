@@ -156,8 +156,10 @@ async function digestSetup() {
 
 test('the digest names what needs the lead, each with its command', async () => {
   const { sql, merge, appr, plain, freed, design, research, rebound, gone, tagged } = await digestSetup();
-  await sql`select cb.ask(project => 'demo', body => 'Which one?', actor => 'orch@pc')`;
-  await sql`select cb.answer('1', 'this one')`;
+  // the question answered is this one, by its id: a card set to approval with its status review opens its own approval question
+  // (cb.tasks_open_approval, #6857 5b-1), so Q1 is no longer the first question asked here
+  const [{ q }] = await sql`select cb.ask(project => 'demo', body => 'Which one?', actor => 'orch@pc') as q`;
+  await sql`select cb.answer(${String(q)}, 'this one')`;
   const lines: string[] = (await sql`select cb.digest('demo') as d`)[0].d;
   assert.ok(lines.length <= 20);
   assert.match(lines[0], /^Stages: design 2 · waiting for Ahmed 1 · build \d · review 0 · merge 1 · QA on dev 0$/);
@@ -165,7 +167,7 @@ test('the digest names what needs the lead, each with its command', async () => 
   has(new RegExp(`^#${freed} freed from B1@mac \\(held for 1h 40m with no activity\\): cb session B1@mac$`));
   has(/^1 designs wait for Ahmed's approval, oldest 3h \(#\d+\)/);
   has(new RegExp(`^#${merge} reviewed: merge it, then cb pass ${merge} "<what merged>" --commit <sha>$`));
-  has(/^Q1 answered for orch@pc \(.*\): cb pending$/);
+  has(new RegExp(`^Q${q} answered for orch@pc \\(.*\\): cb pending$`));
   has(new RegExp(`^#${tagged} has no area owner \\(tags: billing\\): an architect takes it after 15 min, or cb tag ${tagged} <area>`));
   has(/small work, skipped design: tiny: cb show 1$/);
   has(new RegExp(`^#${plain} is not staged: cb edit ${plain} --assignee <session>$`));
