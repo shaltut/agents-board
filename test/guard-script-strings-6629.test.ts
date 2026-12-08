@@ -14,6 +14,16 @@ const misjudged = (allowed: string[], refused: string[], roles: string[], shell?
 ]);
 const PUSH_F = 'git push -f origin feat';
 
+test('#7157: a redirect before a Node script file is not inline interpreter code', () => {
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const shell of [undefined, 'bash', 'powershell']) {
+      for (const command of [`echo '{}' > c.json; node app.mjs c.json`, 'echo hi > "$log"; node a.mjs']) {
+        assert.deepEqual(ask(command, role, shell), { allow: true }, `${role} ${shell}: ${command}`);
+      }
+    }
+  }
+});
+
 test('#6629: exec and spawn judge the actual executable independently of argv zero', () => {
   const args = PUSH_F.split(' ').map((s) => JSON.stringify(s)).join(', ');
   assert.equal(ask(`python -c 'import os; execl = lambda *a: os.system(" ".join(a)); execl(${args})'`).allow, false);
