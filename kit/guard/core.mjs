@@ -3721,8 +3721,12 @@ const HOME_AGENT_FENCE = new RegExp(HOME + String.raw`(?:(?:\.gemini\.*|gemini~\
 // or in the receiver of a reading method, or in a name an earlier statement set to one. A name outside quotes is a
 // property (row.key), one beside the call is data ('.env' in open('.gitignore').read()), and a write-only open reads
 // nothing. Each call looks at a capped stretch, which keeps the pass linear
-const SCRIPT_READ = /(?<!\w)(?:open(?:Sync)?|readFile(?:Sync)?|readTextFile(?:Sync)?|createReadStream|openAsBlob|file_get_contents|readfile|fopen|fpassthru|parse_ini_file|copyfile|copy2|copytree|copy|copyFile(?:Sync)?|cp(?:Sync)?|move|require|(?:File|IO)\.(?:read|readlines|binread|foreach|new)|Bun\.file|FileInput|fileinput\.input|getlines?|read_text|read_bytes)(?!\w)/g;
-const COPIES = /^(?:copy|cp|move)/;
+const SCRIPT_READ_OTHER = /(?<!\w)(?:open(?:Sync)?|readFile(?:Sync)?|readTextFile(?:Sync)?|createReadStream|openAsBlob|copyfile|copy2|copytree|copy|copyFile(?:Sync)?|cp(?:Sync)?|move|require|(?:File|IO)\.(?:read|readlines|binread|foreach|new)|Bun\.file|FileInput|fileinput\.input|getlines?|read_text|read_bytes)(?!\w)/g;
+// PHP names its functions in any case (FILE_GET_CONTENTS(".env") runs), so these are written out as classes of both cases; the other languages' names stay exact (#5145, R3)
+const anyCase = (word) => word.replace(/[a-z]/gi, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`);
+const PHP_READS = ['file_get_contents', 'readfile', 'fopen', 'fpassthru', 'parse_ini_file', 'copy', 'file'].map(anyCase).join('|');
+const SCRIPT_READ = new RegExp(`(?:${SCRIPT_READ_OTHER.source})|(?<!\\w)(?:${PHP_READS})(?!\\w)`, 'g');
+const COPIES = /^(?:copy|cp|move)/i;
 const NO_PARENS = /^[ \t]+(?:(?:my|local)[ \t]+)?(?:[$*]?\w+[ \t]*,|\\?[\x22\x27])/;
 const WRITE_ONLY = /[(,][ \t]*(?:mode[ \t]*=[ \t]*|flags?[ \t]*:[ \t]*)?\\?[\x22\x27](?:(?:[wax][bt]?|[bt][wax]|>>?)\\?[\x22\x27]|>)/;
 const LITERAL = /\\?([\x22\x27\x60])((?:(?!\\?\1)[^\n])*)\\?\1/g;
