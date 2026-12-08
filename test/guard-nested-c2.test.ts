@@ -1,4 +1,5 @@
 // #5142 (PR 323 review): the five shapes the -c reading missed, each a real write in the shell that runs it.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -56,9 +57,9 @@ test('the same reads and other files stay allowed', () => {
 test('many small -c commands, long argument lists and long caret runs are judged in time', () => {
   for (const c of ['bash -c "x y" ; '.repeat(20000) + 'ls .claude', 'bash -c ' + 'a '.repeat(100000) + '.claude', 'eval ' + 'echo '.repeat(60000) + '.claude',
     'cmd /c "' + 'e^'.repeat(100000) + '"', "bash -c 'echo $1 $2' " + '_ .claude/x '.repeat(15000)]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 
@@ -108,9 +109,9 @@ test('many $@ and many words are bounded, not expanded: 32 KB and 800 KB rows', 
   for (const [n, words] of [[300, 120], [4000, 400], [20000, 600]] as const) {
     const str = 'echo ' + '"$@" '.repeat(n) + '> x';
     const c = `bash -c '${str}' _ ${'a '.repeat(words)}.claude/settings.json`;
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     const r = run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, `${c.length} bytes`);
+    assert.ok(cpuNow() - t < 5000, `${c.length} bytes`);
     assert.equal(typeof r.allow, 'boolean');
   }
   // a clearly over-bound string that names a fenced file is refused, not passed
@@ -140,9 +141,9 @@ test('loop words with a shift and set -- with $@ are judged in linear time', () 
     const loop = `bash -c '${'while '.repeat(kb * 170)}echo x > ".co$1"' _ dex/hooks.json`;
     const setrow = `bash -c '${'set -- a ; '.repeat(kb * 90)}echo "$@"' _ .claude/settings.json`;
     for (const c of [loop, setrow, `bash -c 'set -- ${'a '.repeat(kb * 200)}; echo $@'`, `bash -c '${'for '.repeat(kb * 200)}shift'`]) {
-      const t = process.hrtime.bigint();
+      const t = cpuNow();
       run('builder', c);
-      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 3000, `${kb} KB ${c.slice(0, 30)}`);
+      assert.ok(cpuNow() - t < 3000, `${kb} KB ${c.slice(0, 30)}`);
     }
   }
 });

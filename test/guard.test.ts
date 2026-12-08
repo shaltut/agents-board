@@ -1085,9 +1085,9 @@ test('#5067: linking a secret file counts as reading it; links between ordinary 
   assert.match(shell('ln -s .env x', { CB_ROLE: 'builder' }).reason!, /#4347.*model provider.*cb ask/s);
   for (const long of ['ln -s ' + 'a'.repeat(200000) + ' x', 'ni '.repeat(60000) + 'x', 'ln ' + '-s '.repeat(60000) + '.env', 'mklink '.repeat(40000), 'ni -i' + ' '.repeat(80000) + 'x -Target .env',
     'ni -Type' + ' '.repeat(80000) + '- x', 'ni ' + '-i '.repeat(30000) + 'x']) {
-    const t0 = Date.now();
+    const t0 = cpuNow();
     shell(long, { CB_ROLE: 'builder' });
-    assert.ok(Date.now() - t0 < 3000, `${long.slice(0, 20)}: ${Date.now() - t0} ms`);
+    assert.ok(cpuNow() - t0 < 3000, `${long.slice(0, 20)}: ${cpuNow() - t0} ms`);
   }
 });
 
@@ -3799,9 +3799,9 @@ test('a find that deletes under a root, drive or home folder is a dangerous comm
     // PR 294 re-review: each del after a switch's colon started the whole run again (26 s at 400 KB)
     `${'del/a:'.repeat(60000)}. x`, `${'rd/a:'.repeat(60000)}. x`, `${'erase/a:'.repeat(40000)}. C:`, `${'del/a-'.repeat(60000)}. x`, `${'rmdir//a:'.repeat(40000)}! x`,
     `find / ${'-exec pwsh '.repeat(20000)}`, `find / -exec cmd ${'del/q'.repeat(40000)}x`, `find / -exec cmd ${'/del'.repeat(50000)}`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     check(c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 60));
   }
 });
 
@@ -4495,9 +4495,9 @@ test('#6945: a quoted script path before a message command does not make the mes
 
 test('#6945: a quoted program word of many variables is read in linear time', () => {
   for (const word of ['"' + '$ab'.repeat(28) + '$1"', '"' + '$ab'.repeat(20000) + '/x"']) {
-    const t = Date.now();
+    const t = cpuNow();
     evaluate({ tool: 'shell', command: `${word}; cb tell B x`, role: 'reviewer' });
-    assert.ok(Date.now() - t < 2000, `took ${Date.now() - t} ms`);
+    assert.ok(cpuNow() - t < 2000, `took ${cpuNow() - t} ms`);
   }
 });
 
