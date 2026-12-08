@@ -7685,7 +7685,8 @@ const FIND_EXEC = /(?<![\w-])-(?:exec|execdir|ok|okdir)(?![\w-])/i;
 const FIND_ENDS = /(?<!\\)\\;|';'|";"/g;
 const fenceReadings = (t, cwd) => {
   const whole = FIND_EXEC.test(t) ? t.replace(FIND_ENDS, ' ') : t;
-  return fenceWriteOne(t, false, cwd) ?? (whole === t ? null : fenceWriteOne(whole, false, cwd));
+  const ps = psVarView(t); // #5171
+  return fenceWriteOne(t, false, cwd) ?? (whole === t ? null : fenceWriteOne(whole, false, cwd)) ?? (ps === t ? null : fenceWriteOne(ps, false, cwd));
 };
 // PR 300 re-review: how PowerShell reads what the others do not, for the fence and git config rules: a lone CR ends a
 // line, <# #> is a blank, and blanks, line ends and comments may stand between :: (or a . after ] ) }) and the
@@ -8871,6 +8872,45 @@ function fillVars(text) {
     out = next;
   }
   return out;
+}
+// #5171: PowerShell sets a variable as $a = value, typed ([string[]]$a), scoped ($script:a), braced (${a}), with += and the
+// like, several at once ($x, $y = ...), or with Set-Variable (set, sv, New-Variable, nv), and reads one case-blind ($A is $a),
+// also by splatting (@a). This view spells those the way #7010 reads bash: one quoted string or number that ends the statement
+// is its text (a='x'), anything else (a list too) a value read at run time (a=$_), Set-Variable's words and the names of a
+// several-at-once assignment are all taken as set at run time, which fails closed. Judged beside the plain text, never
+// instead of it, so it only adds refusals; one linear pass per pattern
+const PS_SCOPED = /\$(?:script|global|local|private|using):(?=[A-Za-z_])/gi;
+const PS_BRACED = /\$\{([A-Za-z_]\w*)\}/g;
+const PS_TYPED = /\[[\w.[\]]{1,64}\][ \t]*(?=\$[A-Za-z_])/g;
+const PS_SPLAT = /(?<![\w@.])@(?=[A-Za-z_]\w*(?![\w.@]))/g;
+// (a quoted string or a number: a bare word on the right of = is a command PowerShell runs, R3 on 14516cf0)
+const PS_ITEM = String.raw`(?:'[^'\n]*'|"[^"$\x60\n]*"|-?\d+(?:\.\d+)?)`;
+// one item, then the statement ends, or it is computed: a pipe or a chain goes on with the value, and a list (or @(...)) is
+// not read as its words at all (R3 on 75a5f170, the lead's ruling)
+const PS_VAR_LIST = new RegExp(String.raw`${PS_ITEM}(?=[ \t]*(?:[;)}\r\n]|$))`, 'y');
+const PS_SET = /(?<![\w$])\$([A-Za-z_]\w*)((?:[ \t]*,[ \t]*\$[A-Za-z_]\w*)*)[ \t]*([-+*\/%]|\?\?)?=(?![=~])[ \t]*/g;
+const PS_SETVAR = /(?:^|[\s;&|({])(?:set-variable|new-variable|set|sv|nv)(?=[ \t])([^;&|\n]*)/gi;
+function psVarView(text) {
+  if (!/\$\{?[A-Za-z_]|@[A-Za-z_]|(?:variable|\bs[ev]t?|\bnv)[ \t]/i.test(text)) return text;
+  let out = text.replace(PS_SCOPED, '$').replace(PS_BRACED, '$$$1').replace(PS_TYPED, '').replace(PS_SPLAT, '$');
+  out = out.replace(/\$([A-Za-z_]\w*)/g, (all, name) => '$' + name.toLowerCase());
+  // a literal is spelled in place; any other assignment keeps its text (its value is judged as written) and its names are
+  // taken as set at run time
+  const names = [];
+  let view = '', from = 0;
+  PS_SET.lastIndex = 0;
+  for (let m; (m = PS_SET.exec(out)); ) {
+    const [all, name, more, op] = m;
+    PS_VAR_LIST.lastIndex = m.index + all.length;
+    const lit = op || more ? null : PS_VAR_LIST.exec(out);
+    if (!lit) { for (const n of (more ? more.match(/[A-Za-z_]\w*/g) : []).concat(name)) names.push(`${n}=$_; `); continue; }
+    view += out.slice(from, m.index) + `${name}='${lit[0].replace(/^(['"])([^]*)\1$/, '$2')}'`;
+    from = m.index + all.length + lit[0].length;
+    PS_SET.lastIndex = from;
+  }
+  out = view + out.slice(from);
+  for (const m of out.matchAll(PS_SETVAR)) for (const w of m[1].match(/(?<![\w$-])[A-Za-z_]\w*/g) ?? []) names.push(`${w.toLowerCase()}=$_; `);
+  return names.join('') + out;
 }
 function redirectsUnsafe(text) {
   const { unsafe } = literalAssignments(text);
