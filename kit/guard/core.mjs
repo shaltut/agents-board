@@ -4465,6 +4465,9 @@ const builtName = (raw, bare = false) => {
   // backtick before that is a piece of a substitution the blank split cut (export A=`echo a`; ...). The expansions come
   // out before the quotes do: "$R"ROLE unquoted is $RROLE, one parameter (R2 on PR 563)
   if (eq < 0) {
+    // #7205: a lone { or } is a brace group's own word ('export {' in a quoted search is a signature), no name: the shell builds a name from
+    // a brace with other characters glued to it ({CB_ROLE,X})
+    if (word === '{' || word === '}') return false;
     const head = raw.split(/[();|&<>]/)[0];
     if (head.split('\x60').length % 2 === 0 || !/[$\x60{]/.test(head)) return false;
     return /[\w{]/.test(unquote(head.replace(/\$\{[^{}]*\}|\x60[^\x60]*\x60|\$\w+/g, '')));
