@@ -1503,11 +1503,10 @@ function scannedName(raw, names) {
 const SHELL_PARTS = new RegExp(String.raw`\\.|(>[ \t]*)?(${QUOTED})`, 'g');
 const DOT_TARGET = /^"[\w.:\\/-]*\$(?:env:)?\w+`\.[\w.-]*"$/;
 const TARGET_END = /^(?:[\s;|&)]|$)/;
-// #7187: the substitutions ($( ), backtick pairs) of a word that is one double-quoted string (also name="..."), read from the word as written: a
-// single quote there is a plain character, so '$(gh pr merge 5)' inside "..." is run by the shell, while the same text read one layer deeper
+// #7187: the substitutions ($( ), backtick pairs) of a word that has a double-quoted string in it, whole or a part (a"..", --x="..", "a"'b'".."),
+// read from the word as written: a single quote in a string is a plain character, so '$(gh pr merge 5)' inside "..." is run by the shell, while the same text read one layer deeper
 // as a command line takes the apostrophes for quotes. One pass; a body is followed by counting parentheses past quotes, strings and backticks
 // (to DQ_DEPTH levels, then the rest of the word is one body: fail closed). Only a word that holds an apostrophe and a substitution is read
-const DQ_WORD = /^(?:[A-Za-z_][\w.-]*=)?"(?:[^"\\]|\\[\s\S])*"$/;
 const DQ_DEPTH = 32;
 const backtickEnd = (t, k) => { for (k++; k < t.length; k++) { if (t[k] === '\\') k++; else if (t[k] === '`') return k + 1; } return t.length; };
 function dqEnd(t, k, depth) {
@@ -1533,13 +1532,18 @@ function substEnd(t, k, depth) {
   return t.length;
 }
 function dqSubstitutions(raw, value) {
-  if (!value.includes("'") || !/\$\(| \$ /.test(value) || !DQ_WORD.test(raw)) return null;
+  if (!value.includes("'") || !/\$\(| \$ /.test(value) || !raw.includes('"')) return null;
+  // one walk over the word's quote state (the part of a word that is a double-quoted string too, a--x="..", "a"'b'"c"): a single-quoted part
+  // is skipped whole, a substitution outside it is collected, in a string or not
   const spans = [];
-  for (let k = raw.indexOf('"') + 1; k < raw.length; k++) {
-    if (raw[k] === '\\') k++;
+  for (let k = 0, dq = false; k < raw.length; k++) {
+    const c = raw[k];
+    if (c === '\\') k++;
+    else if (c === '"') dq = !dq;
+    else if (c === "'" && !dq) { const e = raw.indexOf("'", k + 1); if (e < 0) break; k = e; }
     // scanCommands has turned every backtick into " $ " by now: a pair of them is one backtick substitution
-    else if (raw.startsWith(' $ ', k)) { const e = raw.indexOf(' $ ', k + 3); spans.push(`$(${raw.slice(k + 3, e < 0 ? raw.length : e)})`); if (e < 0) break; k = e + 2; }
-    else if (raw[k] === '$' && raw[k + 1] === '(') { const e = substEnd(raw, k + 2, 1); spans.push(raw.slice(k, e)); k = e - 1; }
+    else if (c === ' ' && raw.startsWith(' $ ', k)) { const e = raw.indexOf(' $ ', k + 3); spans.push(`$(${raw.slice(k + 3, e < 0 ? raw.length : e)})`); if (e < 0) break; k = e + 2; }
+    else if (c === '$' && raw[k + 1] === '(') { const e = substEnd(raw, k + 2, 1); spans.push(raw.slice(k, e)); k = e - 1; }
   }
   return spans.length ? spans.join('\n') : null;
 }
