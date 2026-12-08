@@ -7099,7 +7099,8 @@ const F_FIELD = /\{[^{}\n]{0,200}\}/g;
 const FORMAT_FIELD = /(?<!\{)\{[^{}\n]{0,200}\}(?!\})|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
 const FORMAT_CALL = /format|\b[rR]?[fF][rR]?["']/; // (or an f-string, whose same-quote fields the fence rules read: #5123)
 // #7404 (R2 on 815): a script that sets its own environment may run a name it set, which no fresh shell's allowance covers
-const SETS_ENV = /process\.env|os\.environ|\$ENV\s*\{|\benv\s*[\[:,}]|putenv|setenv|SetEnvironmentVariable/i;
+// (and, at the lead's ruling on 815, a script that starts a process: os.system("$P"), system(q{$G a}), execSync('$G a'): a name handed to a shell is no text)
+const SETS_ENV = new RegExp(String.raw`process\.env|os\.environ|\$ENV\s*\{|\benv\s*[\[:,}]|putenv|setenv|SetEnvironmentVariable|\b(?:system|exec\w*|popen\w*|spawn\w*|shell_exec|passthru|proc_open)\s*(?:\(|["']|q[{(\/])|\b(?:subprocess|Popen|check_output|check_call|child_process|Open3)\b`, 'i');
 const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
 function emitArgList(list, executables, out) {
   if (list.some((r) => r.words)) list = list.flatMap((r) => r.words ? r.words.map((decoded) => ({ decoded })) : [r]);

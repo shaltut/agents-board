@@ -81,6 +81,16 @@ test('#7404: a script that sets its environment and runs a name it set stays ref
     `node -e "require('child_process').execSync('${D}G a', {env: {G: 'sh'}})"`,
     `python3 -c "import os; os.putenv('G','sh'); os.system('${D}G a')"`,
     `node <<'EOF'\nprocess.env.G = 'sh';\nrequire('child_process').execSync('${D}G a');\nEOF`,
+    // the lead's ruling on 815: a script that starts a process hands the name to a shell, whatever sets it
+    `python3 -c "import os; os.system('${D}P')"`,
+    `python3 -c "import os; os.system(\\"${D}P\\")"`,
+    `perl -e 'system("${D}P")'`,
+    `perl -e 'system(q{${D}G a})'`,
+    `ruby -e "system('${D}G a')"`,
+    `node -e "require('child_process').execSync('${D}G a')"`,
+    `node -e "require('child_process').exec('${D}G a')"`,
+    `python3 -c "import subprocess; subprocess.run('${D}G a', shell=True)"`,
+    `php -r 'shell_exec("${D}G a");'`,
   ];
   const allowed: string[] = [];
   for (const role of ['builder', 'reviewer']) for (const c of rows) if (ask(c, role, 'bash', true).allow) allowed.push(`${role}: ${c}`);
