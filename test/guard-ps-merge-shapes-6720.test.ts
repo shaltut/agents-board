@@ -37,9 +37,13 @@ test('#6720: -EncodedCommand holds code the guard cannot read, so it is read dec
 });
 
 test('#6720: the backtick-apostrophe is an apostrophe to PowerShell, so what follows it is a command, not quoted text', () => {
-  mustBlock([`Write-Output ${BT}'x; gh pr merge 5 ${BT}'`, `echo "a${BT}'" ; gh pr merge 5`, `gh pr merge${BT}' 5`, `gh ${BT}'pr${BT}' merge 5`], ['builder']);
+  // (only where PowerShell is the shell: from bash a backtick is a substitution, and these are no PowerShell commands; the same words in a
+  // nested pwsh -c string are judged as PowerShell above)
+  for (const c of [`Write-Output ${BT}'x; gh pr merge 5 ${BT}'`, `echo "a${BT}'" ; gh pr merge 5`, `gh pr merge${BT}' 5`, `gh ${BT}'pr${BT}' merge 5`]) {
+    assert.equal(allowed(c, 'builder', 'powershell'), false, c);
+  }
   // a real quoted string that holds the same words stays text
-  mustAllow([`Write-Output 'x; gh pr merge 5'`, `echo "see gh pr merge 5"`, `Write-Output ${BT}'hello${BT}'`], ['builder']);
+  for (const c of [`Write-Output 'x; gh pr merge 5'`, `echo "see gh pr merge 5"`, `Write-Output ${BT}'hello${BT}'`]) assert.equal(allowed(c, 'builder', 'powershell'), true, c);
 });
 
 test('#6720: az devops invoke with a writing method on pullRequests merges or abandons one', () => {
