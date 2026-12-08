@@ -11489,7 +11489,7 @@ const PS_SETS_NAME = /(?<![\w-])(?:set-variable|sv|new-variable|nv|set-item|si|-
 const PS_CONSTS = new Set(['true', 'false', 'null']);
 const PS_TAIL = /^[ \t]*(?:$|[;\r\n})#])/;
 const SH_TAIL = /^[ \t]*(?:$|&&|[;\r\n})#])/;
-export const PS_UNREAD = 'eval, a trap action, Invoke-Expression, iex or [scriptblock]::Create runs a string as code, and here that string is a variable the command does not set to one quoted string, so the guard cannot read what it runs: run the command itself, or set the variable to a quoted string in the same command';
+export const PS_UNREAD = 'eval, a trap action, Invoke-Expression, iex or [scriptblock]::Create runs a string as code, and here that string is a variable the command does not set to one quoted string, so the guard cannot read what it runs: run the command itself, or set the variable to a quoted string in the same command. A trap action goes in single quotes, so the variable is read when the trap fires: trap \'rm -f "$tmp"\' EXIT';
 // the quoted spans of t as PowerShell pairs them: [start, end) by start index
 function psSpans(t) {
   const at = new Map();
@@ -11720,11 +11720,15 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
         if (w === '--') { while (k < t.length && (t[k] === ' ' || t[k] === '\t')) k++; break; }
       }
       const e = wordAt(k);
-      if (e > k && t.slice(k, e) !== '-' && t[k] !== "'" && !(t[k] === '$' && t[k + 1] === "'")) {
+      // (R2 on PR 728: only a word that is ONE single-quoted string, or one $'..', is text read when the trap fires; a quote glued to anything
+      // else ('x;'$M, $'x'"$M", 'a'$(cat b)) is a word the shell fills in, read with its single-quoted pieces as text)
+      const word = t.slice(k, e), wholeSingle = /^'[^']*'$/.test(word) || /^\$'(?:[^'\\]|\\[\s\S])*'$/.test(word);
+      if (e > k && word !== '-' && !wholeSingle) {
         carriers.push([m.index, m.index + m[0].length]);
-        refsIn(k, e);
+        refsIn(k, e, true);
         // a substitution's output is part of the action text, run as code when the trap fires: unread (the body is read as typed)
-        if (/\$\(|\x60/.test(unmasked.slice(k, e)) || /\$\(|\x60/.test(t.slice(k, e).replace(/'[^']*'/g, ''))) unread = true;
+        // (the word ends at a bare "(", so a $( that opens right after it is the substitution's start)
+        if (/\$\(|\x60/.test(unmasked.slice(k, e)) || /\$\(|\x60/.test(t.slice(k, e).replace(/'[^']*'/g, '')) || (t[e - 1] === '$' && t[e] === '(')) unread = true;
       }
     }
   }

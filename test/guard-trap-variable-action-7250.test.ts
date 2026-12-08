@@ -28,6 +28,9 @@ const UNREAD = [
   'trap "$M" EXIT', 'trap "${M}" EXIT', 'trap "$1" EXIT', 'trap "$@" EXIT', 'trap "$(cat x)" EXIT', 'read M; trap "$M" EXIT', 'M=$(cat x); trap "$M" EXIT', 'M=`cat x`; trap "$M" EXIT',
   'for M in a b; do trap "$M" EXIT; done', 'M=x; M=$(cat y); trap "$M" EXIT', 'trap "${M:-true}" EXIT', 'trap "$HOME/x" EXIT', 'trap "rm -f $TMP" EXIT', 'tmp=$(mktemp); trap "rm -f $tmp" EXIT',
   'trap "cleanup $x" EXIT', 'trap "echo $(date)" EXIT', 'trap "`cat x`" EXIT', 'trap "rm -f $(mktemp)" EXIT', 'trap -- "$(cat x)" EXIT', 'trap -- "$M" EXIT', 'M=$X; trap "$M" EXIT', 'mapfile M < f; trap "${M[0]}" EXIT', 'printf -v M x; trap "$M" EXIT', 'M+=x; trap "$M" EXIT', 'declare M; trap "$M" EXIT',
+  // R2 on PR 728: a single-quoted piece glued to something the shell fills in is no single-quoted word
+  "trap 'x;'$M EXIT", "trap 'x;'\"$M\" EXIT", "trap $'x;'$M EXIT", "trap $'x;'\"$M\" EXIT", "trap 'a'$(cat b) EXIT", "trap 'a'\"$(cat b)\" EXIT", "trap 'a'`cat b` EXIT", "trap $M'x' EXIT", "trap \"$M\"'x' EXIT",
+  "M='" + MERGE + "'; trap 'x;'$M EXIT", "M='" + MERGE + "'; trap 'x;'\"$M\" EXIT", "M='" + MERGE + "'; trap ';'\"$M\" EXIT", "trap 'rm -f \"$tmp\"'\"$M\" EXIT",
 ];
 // text, a literal action, an action read when the trap runs, and a set variable that holds harmless text
 const ALLOWED = [
@@ -43,6 +46,15 @@ test('#7250: a variable the line sets to a merge or push, handed to trap in doub
     if (ask(c, role, shell, fresh)) open.push(`${role}/${shell ?? 'unnamed'}/fresh=${fresh}: ${c}`);
   }
   assert.deepEqual(open, []);
+});
+
+test('#7250: the refusal names the fix: the action in single quotes, so the variable is read when the trap fires (the lead)', () => {
+  for (const c of ['tmp=$(mktemp); trap "rm -f $tmp" EXIT', 'trap "$M" EXIT']) {
+    const r = evaluate({ tool: 'shell', command: c, role: 'builder', shell: 'bash', protectedBranches: ['main'] } as never) as { allow: boolean; reason?: string };
+    assert.equal(r.allow, false, c);
+    assert.match(String(r.reason), /trap action goes in single quotes/, c);
+    assert.match(String(r.reason), /trap 'rm -f "\$tmp"' EXIT/, c);
+  }
 });
 
 test('#7250: a variable the guard cannot read as a trap action is refused, in a fresh shell too (as eval "$M" is)', () => {
