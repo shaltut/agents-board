@@ -1628,7 +1628,8 @@ const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|sc
 let lastSegments;
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
   const typed = dropEmptyTicks(dotTargets(stripMessages(String(cmd ?? ''), nested)));
-  const quiet = substitutionsQuoted(typed); // #6375 review: read before backticks become $
+  // Only runnerArg's double-quoted operand check uses quiet. Read before backticks become $.
+  const quiet = quoted === runnerArg && typed.includes('"') && substitutionsQuoted(typed);
   const text = typed.replace(EOL_JOIN, '$1 ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
   // #6937: after PowerShell's --% a quote opens nothing, so the lines after it are statements of their own: a text with the word is cut at every
   // ; & | and newline, quotes or not, as the flat reading of the fresh-environment rules does
