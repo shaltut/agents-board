@@ -4926,7 +4926,8 @@ function writesMember(text, object) {
 // GIT_ASKPASS, GIT_EDITOR or a pager (but cat, less, more) assigned earlier in the segment.
 const GIT_READS = new Set(['diff', 'log', 'show', 'blame', 'annotate', 'grep', 'status', 'ls-files', 'ls-tree', 'cat-file', 'rev-parse',
   'rev-list', 'describe', 'shortlog', 'whatchanged', 'diff-tree', 'diff-files', 'diff-index', 'show-ref', 'name-rev', 'help', 'version',
-  'check-ignore', 'check-attr']); // #6910: they print the rule that matches a path and write nothing
+  'check-ignore', 'check-attr', // #6910: they print the rule that matches a path and write nothing
+  'merge-base']); // #7383: it prints a commit and writes nothing
 // a segment's words, quote-aware (an unclosed quote runs to the end), with ( ) { } and a backtick as words of their own
 const GIT_TOKEN = /(?:"(?:\\.|[^"\\])*"?|'[^']*'?|\\.|[^\s(){}`"'\\])+|[(){}`]/g;
 const GIT_OPENER = /^[(){}`]$/;
