@@ -13920,6 +13920,20 @@ function statementKind(s) {
 }
 const GIT_DIR = /(?:^|[\/\\])\.git(?:[\/\\]|$)/; // a written hook or git config is code whatever file a commit names
 const LOADER_LANGS = ['shell', 'python3', 'ruby', 'node', 'perl', 'php', 'lua'];
+// #7209 (lead's ruling): a file written in the command, that no later word names, is code only when the tool that runs later loads it by a fixed name;
+// any other name is data (#6954 ruling B). [the name, the languages the tool reads it in, the words of the tool that load it]
+const PYTHON_START = /\b(?:python[\d.]*|py|pytest|py\.test|pip3?|pipx|uv|tox|nox)\b/;
+const FIXED_LOADERS = [
+  [/^conftest\.py$/i, ['python3'], /\b(?:pytest|py\.test|tox|nox)\b/],
+  [/^setup\.py$/i, ['python3'], /\b(?:pip3?|pipx|uv|tox|poetry|easy_install)\b|-m\s+build\b/],
+  [/^noxfile\.py$/i, ['python3'], /\bnox\b/],
+  [/^tox\.ini$/i, ['shell'], /\b(?:tox|pytest|py\.test)\b/],
+  [/^pytest\.ini$/i, ['shell'], /\b(?:pytest|py\.test|tox)\b/],
+  [/^setup\.cfg$/i, ['shell'], /\b(?:pytest|py\.test|tox|pip3?|pipx|uv)\b|-m\s+build\b/],
+  [/^(?:site|user)customize\.py$/i, ['python3'], PYTHON_START],
+  [/^(?:gulpfile|gruntfile)(?:\.babel)?\.(?:js|mjs|cjs|ts|coffee)$/i, ['node'], /\b(?:gulp|grunt)\b/],
+  [/^\.envrc$/i, ['shell'], /\bdirenv\b/],
+];
 const STDIN_PLAIN = new Set([...NO_WRITE, ...STDIN_FILTERS]);
 // what a statement writes and whether the guard reads the text it writes whole: a first stage that is cat (no operands) or tee, for a heredoc,
 // or echo or printf of words with no expansion, and then only tee stages; its texts are the printed words
@@ -14061,14 +14075,24 @@ function writtenBodies(command) {
     if (kind === false) lastAny = j; else if (kind !== true) readers.push([j, kind]);
   });
   const tooMany = readers.length * written.size > 1e6; // fail closed past a million key/statement pairs
+  const toolAt = new Map(); // the last statement whose words are a tool that loads a fixed name, by the tool's pattern
+  const lastTool = (re, key) => { // the file's own name is no tool word (tox.ini, pytest.ini, sitecustomize.py hold one)
+    const id = re.source + '\0' + key;
+    if (!toolAt.has(id)) { let last = -1; statements.forEach((s, j) => { if (!ids.has(s) && !bodyAt.has(j) && re.test(blankMessages(s).split(key).join(' '))) last = j; }); toolAt.set(id, last); }
+    return toolAt.get(id);
+  };
   for (const [key, e] of written) {
     if (!e.bodies.size && !e.lost) continue;
-    let last = lastAny;
-    for (const [j, files] of readers) if (j > last && (tooMany || !files.has(key) || [...e.paths].some((p) => GIT_DIR.test(p)))) last = j;
+    const git = [...e.paths].some((p) => GIT_DIR.test(p));
+    const fixed = git ? null : FIXED_LOADERS.find(([name]) => name.test(key));
+    if (!git && !fixed) continue; // no fixed name a tool loads: the file is data unless a later word names it (the runners above)
+    let last = -1;
+    if (fixed) last = lastTool(fixed[2], key);
+    else { last = lastAny; for (const [j, files] of readers) if (j > last && (tooMany || !files.has(key) || git)) last = j; }
     if (last < 0 || e.at > last) continue; // a program in the statement that writes it (a pipe stage, a group) loads it too
     runs.add(key);
     if (e.lost) lostRun.push(key); // a program loads a file whose heredoc was not read: refused
-    for (const l of LOADER_LANGS) langsOf(key).add(l);
+    for (const l of fixed ? fixed[1] : LOADER_LANGS) langsOf(key).add(l);
   }
   const bodies = new Map(), seen = new Set(), expanded = new Set();
   for (const key of runs) {

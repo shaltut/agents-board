@@ -21,27 +21,65 @@ const writers = (file: string, body: string): Record<string, string> => ({
 });
 const join = (a: string, b: string) => (a.includes('\n') ? `${a}\n${b}` : `${a}; ${b}`);
 
-test('#7209: a written loader file and a later program that may load it: the body is judged as code', () => {
-  const programs = ['pytest', 'python3 setup.py develop', 'nox -s tests', 'tox', 'npx grunt', 'make test', 'git commit -m x', 'cargo test', 'go test ./...', 'pip install .',
-    'sudo true', 'bash -c "echo hi"', 'sh /tmp/other.sh', '(pytest)', `echo ${D}(pytest)`, 'pytest | head -5', 'if true; then pytest; fi', 'cd /tmp && pytest', 'npm test', 'git push origin x'];
+// lead's ruling on 706 (#7209 note, 15:07Z): a written file is judged when no later word names it only if the later tool loads it by a FIXED NAME
+// (conftest.py for pytest, setup.py for pip, noxfile.py for nox ...). Any other name is data when no later word names it (ruling B of #6954);
+// a later word that names it is #7198's. A helper module another script imports is a known gap.
+const LOADS: Array<[string, string[]]> = [
+  ['conftest.py', ['pytest', 'pytest -q', 'py.test', 'python3 -m pytest', 'tox', 'nox -s tests', '(pytest)', `echo ${D}(pytest)`, 'pytest | head -5', 'if true; then pytest; fi', 'cd /tmp && pytest']],
+  ['setup.py', ['pip install .', 'pip3 install -e .', 'pipx install .', 'tox', 'uv pip install .']],
+  ['noxfile.py', ['nox', 'nox -s tests']],
+  ['tox.ini', ['tox', 'pytest']],
+  ['pytest.ini', ['pytest']],
+  ['setup.cfg', ['pytest', 'pip install .', 'tox']],
+  ['sitecustomize.py', ['python3 other.py', 'python', 'pytest', 'pip install x']],
+  ['usercustomize.py', ['python3 other.py', 'pytest']],
+  ['Gruntfile.js', ['npx grunt', 'grunt build']],
+  ['gulpfile.js', ['npx gulp', 'gulp']],
+  ['.envrc', ['direnv allow', 'direnv exec . true']],
+];
+test('#7209: a written file the later tool loads by its fixed name: the body is judged as code', () => {
   const open: string[] = [];
-  for (const file of ['conftest.py', 'setup.py', 'noxfile.py', 'tox.ini', 'sitecustomize.py', 'Gruntfile.js', 'notes.md', '/tmp/r.txt']) {
-    for (const [wn, w] of Object.entries(writers(file, MERGE))) {
-      if (NOT_TEXT_YET.test(wn)) continue;
-      for (const p of programs) for (const role of ROLES) {
-        if (run(join(w, p), role).allow) open.push(`${role}: ${wn} ${file} then ${p}`);
-      }
-    }
+  for (const [file, tools] of LOADS) for (const [wn, w] of Object.entries(writers(file, MERGE))) {
+    if (NOT_TEXT_YET.test(wn)) continue;
+    for (const p of tools) for (const role of ROLES) if (run(join(w, p), role).allow) open.push(`${role}: ${wn} ${file} then ${p}`);
   }
   assert.deepEqual(open, []);
 });
 
+test('#7209: a fixed-name file is judged only when its own tool runs; any other written file is data when no later word names it', () => {
+  const others = ['make test', 'cargo test', 'go test ./...', 'npm test', 'git commit -m x', 'git push origin x', 'bash -c "echo hi"', 'sh /tmp/other.sh', 'python3 other.py', 'node other.mjs', 'npx grunt', 'pytest', 'pip install .'];
+  const shut: string[] = [];
+  // a fixed name with a tool that does not load it
+  for (const [file, tools] of LOADS) for (const [wn, w] of Object.entries(writers(file, MERGE))) {
+    if (NOT_TEXT_YET.test(wn)) continue;
+    for (const p of ['make test', 'cargo test', 'go test ./...', 'git commit -m x', 'cb log 5 "hi"']) {
+      if (tools.some((t) => p.includes(t.split(' ')[0]))) continue;
+      const v = run(join(w, p), 'builder');
+      if (!v.allow) shut.push(`${wn} ${file} then ${p}: ${v.reason?.slice(0, 50)}`);
+    }
+  }
+  // main's #6954 rows: a file with any other name
+  for (const file of ['notes.md', '/tmp/r.txt', 'helper.py', '/tmp/x/editrows.mjs', 'a.sh', 'config.ini']) for (const [wn, w] of Object.entries(writers(file, MERGE))) {
+    if (NOT_TEXT_YET.test(wn) || /tee|printf/.test(wn)) continue; // main refuses these writers' merge text beside python3 or node already (#7195 family)
+    for (const p of others) for (const role of ROLES) {
+      if (role !== 'builder' && /^git (?:commit|push)/.test(p)) continue; // other roles may not commit or push: their own rules
+      const v = run(join(w, p), role);
+      if (!v.allow) shut.push(`${role}: ${wn} ${file} then ${p}: ${v.reason?.slice(0, 50)}`);
+    }
+  }
+  assert.deepEqual(shut, []);
+});
+
 test('#7209: a body that starts a process in the language of the loader is refused', () => {
-  const bodies = [`import os\nos.system("${MERGE}")`, `import subprocess\nsubprocess.run("${MERGE}", shell=True)`, `require('child_process').execSync('${MERGE}')`, `system("${MERGE}")`, `${MERGE}`];
+  const bodies = [`import os\nos.system("${MERGE}")`, `import subprocess\nsubprocess.run("${MERGE}", shell=True)`, `system("${MERGE}")`, `${MERGE}`];
   const open: string[] = [];
   for (const b of bodies) for (const role of ROLES) {
     const c = `cat > conftest.py <<'EOF'\n${b}\nEOF\npytest -q`;
     if (run(c, role).allow) open.push(`${role}: ${b.slice(0, 40)}`);
+  }
+  // the language is the loader's: a Node body is code in a gulpfile, and a shell line in a .envrc
+  for (const [file, tool, b] of [['gulpfile.js', 'npx gulp', `require('child_process').execSync('${MERGE}')`], ['.envrc', 'direnv allow', MERGE], ['noxfile.py', 'nox', bodies[0]]]) for (const role of ROLES) {
+    if (run(`cat > ${file} <<'EOF'\n${b}\nEOF\n${tool}`, role).allow) open.push(`${role}: ${file} ${tool}`);
   }
   assert.deepEqual(open, []);
 });
@@ -82,21 +120,20 @@ test('#7209: a file named by --body-file, -F or --file of gh pr or git commit st
   assert.deepEqual(wrong, []);
 });
 
-test('#7209: any other written file, a hook or git config, or a post that names another file is still judged', () => {
+test('#7209: a hook or git config, or a fixed-name file its tool loads, is still judged beside a post of another file', () => {
   const rows = [
-    `cat > conftest.py <<'E'\n${MERGE}\nE\ncat > /tmp/pr.md <<'E'\nhello\nE\ngh pr create --title t --body-file /tmp/pr.md`,
-    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngh pr create --title t --body-file /tmp/other.md`,
-    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngh pr create --title t`,
-    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngit commit -m x`,
+    `cat > conftest.py <<'E'\n${MERGE}\nE\ncat > /tmp/pr.md <<'E'\nhello\nE\ngh pr create --title t --body-file /tmp/pr.md; pytest`,
     `cat > .git/hooks/commit-msg <<'E'\n${MERGE}\nE\ngit commit -F /tmp/pr.md`,
     `cat > .git/hooks/pre-commit <<'E'\n${MERGE}\nE\ngit commit -F .git/hooks/pre-commit`,
     `cat > .git/config <<'E'\n${MERGE}\nE\ngit commit -F .git/config`,
-    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngh pr create --title t --body-file /tmp/pr.md; pytest`,
-    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngit commit -F /tmp/pr.md && npm test`,
   ];
   const open: string[] = [];
   for (const c of rows) if (run(c, 'builder').allow) open.push(JSON.stringify(c).slice(0, 90));
   assert.deepEqual(open, []);
+  // any other file is data when no later word names it, whatever program runs after
+  for (const c of [`cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngh pr create --title t --body-file /tmp/other.md`, `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngh pr create --title t`,
+    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngit commit -m x`, `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngh pr create --title t --body-file /tmp/pr.md; pytest`,
+    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngit commit -F /tmp/pr.md && npm test`, `cat > conftest.py <<'E'\n${MERGE}\nE\ngit commit -m x`]) assert.equal(run(c, 'builder').allow, true, c);
 });
 
 // R2's FAIL on 5959cd58: the write and the load in one statement or one group
@@ -144,7 +181,7 @@ test('#7209: a write and a load in one pipeline, subshell, group or if/while/for
   // R2 at 1034efda: a heredoc in a case arm with nothing run after it stays as allowed as on main (its body lines are text, not programs)
   for (const c of [`case x in x) cat > notes.md <<'E'\nhello world\nE\n;; esac`, `case x in x) cat > notes.md <<'E'\nhello world\nE\n;; esac\nls`, `case x in x) tee notes.md <<'E'\nhello\nE\n;; esac`,
     `case x in\n  x)\n    cat > notes.md <<'E'\nhello world\nE\n    ;;\nesac`, `case x in x) cat > notes.md <<'E'\nhello world\nE\n;; esac\ncat notes.md`]) assert.equal(run(c, 'builder').allow, true, c);
-  assert.equal(run(`case x in x) cat > notes.md <<'E'\nhello world\nE\n;; esac\npytest`, 'builder').allow, false);
+  assert.equal(run(`case x in x) cat > notes.md <<'E'\nhello world\nE\n;; esac\npytest`, 'builder').allow, true); // notes.md is no fixed name: data
   for (const c of [`case x in x) echo 'use ${MERGE} when green' > r.md; cat r.md;; esac`, `case x in x) pytest;; esac; echo 'use ${MERGE} when green' > conftest.md`, `case x in x) echo hi;; esac`]) assert.equal(run(c, 'builder').allow, true, c);
   // and the same shapes with a plain command, or the write after the load, stay allowed
   const text = `'use ${MERGE} when green'`;
@@ -169,7 +206,7 @@ test('#7209: a harmless body, no write, a write after the last program, and a co
 });
 
 test('#7209: a few small writes then any program stay allowed: the cap counts distinct texts, not texts x languages', () => {
-  const writes = (n: number) => Array.from({ length: n }, (_, i) => `echo note${i} > n${i}.txt`).join('; ');
+  const writes = (n: number) => Array.from({ length: n }, (_, i) => `echo note${i} > d${i}/conftest.py`).join('; ');
   const open: string[] = [];
   for (const role of ROLES) for (const prog of ['node x.js', 'python3 x.py', 'make', 'pnpm test', 'pytest -q']) for (const n of [5, 8, 30]) {
     const c = `${writes(n)}; ${prog}`; const v = run(c, role);
