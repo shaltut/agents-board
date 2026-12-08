@@ -1079,7 +1079,12 @@ test('#6865: a done Codex backup returns at its empty placeholder; a draft and d
   await tick(returning);
   assert.equal(exits(backup.calls).length, 0, 'the quote marker continues a multiline draft');
   assert.equal((await sql`select count(*)::int as n from cb.seat_returns`)[0].n, 0);
-  screen = dismissedMenu;
+  const footer = '  gpt-6.1-sol high · 95% left';
+  screen = '›\n  gpt-6.1-sol needs release notes before rollout\n' + footer;
+  await tick(returning);
+  assert.equal(exits(backup.calls).length, 0, 'a draft continuation can start with the model name');
+  assert.equal((await sql`select count(*)::int as n from cb.seat_returns`)[0].n, 0);
+  screen = dismissedMenu + '\n' + footer;
   await tick(returning); // identical words typed into the input field
   assert.equal(exits(backup.calls).length, 0);
   placeholder = true;
