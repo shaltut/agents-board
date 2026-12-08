@@ -62,10 +62,13 @@ export function ebusyFiles(lines: Iterable<string>, files: string[], cwd: string
 
 const KEYS = ['pass', 'fail', 'cancelled', 'skipped', 'todo'] as const;
 type Counts = Record<typeof KEYS[number], number>;
+const COUNT_LINE = /^(?:ℹ|#)?\s*(pass|fail|cancelled|skipped|todo)\s+(\d+)$/;
+// #6730: summaries add every count block up, so the retried output keeps only the totals block appended below
+const withoutCounts = (output: string) => output.split('\n').filter((raw) => !COUNT_LINE.test(clean(raw).trim())).join('\n');
 function counts(output: string): Counts | null {
   const c: Partial<Counts> = {};
   for (const raw of output.split('\n')) {
-    const m = /^(?:ℹ|#)?\s*(pass|fail|cancelled|skipped|todo)\s+(\d+)$/.exec(clean(raw).trim());
+    const m = COUNT_LINE.exec(clean(raw).trim());
     if (m) c[m[1] as keyof Counts] = Number(m[2]);
   }
   return c.pass === undefined || c.fail === undefined || c.skipped === undefined ? null
@@ -87,7 +90,7 @@ export async function retryEbusy<R extends Step>(first: Attempt<R>, argv: string
   const { inputs, prefix } = operands;
   const candidates = ebusyFiles(lines, inputs, cwd);
   if (!candidates.length || total.fail < candidates.length) return { ...first, retried: [] as string[] };
-  let output = first.out, failure: R | undefined;
+  let output = withoutCounts(first.out), failure: R | undefined;
   const retried: string[] = [];
   for (const file of candidates) {
     if (stopped()) return { r: { ...first.r, stopped: true }, out: output, retried };
@@ -106,7 +109,7 @@ export async function retryEbusy<R extends Step>(first: Attempt<R>, argv: string
       for (const key of KEYS) total[key] += c[key];
       if (!passed && c.fail === 0 && c.cancelled === 0) total.fail++; // exit 0 with no tests is no recovery
     }
-    output += `\n${next.out}`;
+    output += `\n${withoutCounts(next.out)}`;
     if (next.r.stopped || next.r.timedOut || next.r.startFailed) { failure = next.r; break; }
   }
   output += '\n' + KEYS.map((key) => `ℹ ${key} ${total[key]}`).join('\n');

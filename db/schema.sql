@@ -2080,7 +2080,10 @@ begin
   -- #4559: no new seat binds to a project that gets no work; the same name on a pane already bound to it keeps its
   -- binding (a re-bind after a compaction included), and a call that names no project keeps the pane's. Another name
   -- there is a new seat (#4621)
-  select s.project, s.actor, s.prev_actor, s.prev_project, s.prev_at into held from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane);
+  -- #6762: locked, so the restore flag and the upsert below read the same row (a reset by another connection between them
+  -- made the flag read the row before it and the upsert the row after it)
+  select s.project, s.actor, s.prev_actor, s.prev_project, s.prev_at into held from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane)
+     for update;
   -- #6729: the binding a reset by another session id cleared (cb.inbox) comes back to the same name binding to that project
   -- or naming none, within 6 hours of the reset, while that project still exists
   rb := coalesce(held.prev_actor = trim(actor) and held.actor is distinct from trim(actor)
@@ -2576,12 +2579,8 @@ begin
       -- #6798: why the relay is not there, in its own words ("refused: ..." for a refusal), while no relay has checked in since
       'relay_down', case when s.relay_exit_at >= s.last_seen and s.relay_exit_at > now() - interval '24 hours' then s.relay_exit end,
       'unreachable', cb._unreachable(a.actor),  -- #4860
-      'stuck', case
-        -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen
-        when s.delivery_fault is not null and s.last_seen > now() - interval '90 seconds' then 'delivery fails: ' || s.delivery_fault
-        when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal'
-        when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota'
-      end,  -- #5008
+      'stuck', st.causes[1],  -- #5008: the first cause
+      'stuck_all', to_jsonb(st.causes),  -- #6721: every cause that applies, in that order; null when none
       'quota_until', cb._quota_until(a.actor, s.started_at),  -- #6689
       'role', case when cb._pipeline(s.project) then cb._role(a.actor) else s.role end, 'area', s.area, 'model', s.model,
       'running_model', cb._running_model(s.machine, s.pane),  -- #4786
@@ -2610,6 +2609,12 @@ begin
       union select h.assignee from cb._held_parts() h join cb.tasks t on t.id = h.task_id where p is null or t.project = p
     ) a
     left join lateral (select * from cb.sessions s3 where s3.actor = a.actor order by s3.last_seen desc limit 1) s on true
+    -- why the seat is stuck, each cause once (a live relay that cannot deliver hid a standing refusal or quota stop, #6721)
+    left join lateral (select nullif(array_remove(array[
+        -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen
+        case when s.delivery_fault is not null and s.last_seen > now() - interval '90 seconds' then 'delivery fails: ' || s.delivery_fault end,
+        case when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal' end,
+        case when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota' end], null), '{}') as causes) st on true
     where a.actor is not null and a.actor not in ('ahmed', 'relay', 'unknown', 'board', 'supervisor', 'runner') and a.actor not in (select u.name from cb.users u)
     offset 0  -- #4353: a fence. Without it the planner copies r, every subquery above with it, into both sort keys
   ) x), '[]');
@@ -3436,6 +3441,15 @@ begin
        and not (t.stage is not null and cb._pipeline(t.project))
        -- #6739: cb._reviewed_ids once, not cb._has_reviewer per card (a scan of the project's cards each: 4 of tick's 6 s)
        and not cb._is_review(t.labels, t.title) and t.id not in (select i.id from cb._reviewed_ids(p) i(id))
+       -- #6415: a GO or NO-GO verdict row (cb verdict; only a reviewer seat or the owner can record one) of the card, or of its PR,
+       -- since the card last moved into review covers it (a squad that routes reviews by its review lead has no reviewer task).
+       -- A note never counts: "Waiting for GO at <sha>" is no verdict (R3 on PR 675). A withdrawn row is not counted
+       and not exists (select 1 from cb.verdicts v where v.kind in ('GO', 'NO-GO') and v.withdrawn_at is null
+             -- the card's PR as cb verdict ties a row to it (cb._is_pr_link: any spelling, a part's PR too), not a second parser
+             and (v.task_id = t.id or (v.project = t.project
+                  and (cb._is_pr_link(t.links ->> 'pr', v.repo, v.pr, v.project, t.project)
+                       or exists (select 1 from cb.task_parts tp where tp.task_id = t.id and cb._is_pr_link(tp.pr, v.repo, v.pr, v.project, t.project)))))
+             and v.at > coalesce((select max(m.at) from cb.events m where m.task_id = t.id and m.kind = 'moved' and m.data ->> 'to' = 'review'), '-infinity'))
        -- held by Ahmed, a user or a lead, "review" means waiting on a person, not on a code review. Any lead (cb._role, as
        -- misheld below, #3746 C10): a lead holds cards of the projects it led before it was bound to another one. "is
        -- distinct from": cb._role is null for a worker with no role, and that row must stay
@@ -3903,6 +3917,7 @@ drop function if exists cb._mem_used cascade;
 drop function if exists cb._memory_cited cascade;
 drop function if exists cb.mem_list cascade;
 drop function if exists cb.mem_show cascade;
+drop function if exists cb.question_show cascade;
 drop function if exists cb.mem_pack cascade;
 drop function if exists cb.mem_stats cascade;
 
@@ -4218,6 +4233,29 @@ begin
   -- why it was retired: the relay leaves an order-shaped reason out and points here
   return cb._mem_json(m) || jsonb_build_object('retired_why', (select e.data ->> 'why' from cb.events e
     where e.kind = 'memory' and e.data ->> 'memory' = m.id::text and e.data ->> 'action' in ('retire', 'reject') order by e.id desc limit 1));
+end $$;
+
+-- #6795: cb mem show Q12 reads one question: it, its answer, the option labels the answer picked, who answered and when, and the
+-- memory the answer made. Only a seat of the question's project reads it (a question may hold anything) or the dashboard; a
+-- session cannot read as ahmed (cb.not_ahmed), and a name with no session reads nothing (the coalesce: a null must not pass).
+-- VOLATILE on purpose, though it writes nothing: the worker API (server/worker.ts bind) holds the actor to the key's own
+-- machine only for a volatile function, and this read authorizes by that actor. A stable one would take any actor string.
+create function cb.question_show(id text, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare q cb.questions; a text := nullif(trim(actor), '');
+begin
+  if trim(coalesce(id, '')) !~* '^q?[0-9]+$' then raise exception 'bad question id "%"; use one like Q12', id; end if;
+  select * into q from cb.questions x where x.id = regexp_replace(trim(id), '^[qQ]', '')::bigint;
+  if q.id is null then raise exception 'question Q% not found', regexp_replace(trim(id), '^[qQ]', '')::bigint; end if;
+  if not (cb._is_dashboard() or (a is not null and not cb.ahmed_like(a) and coalesce(cb.session_project_of(a) = q.project, false))) then
+    raise exception 'question Q% is not in your project: cb mem show Q<n> reads the questions of the project your session is bound to', q.id;
+  end if;
+  return jsonb_build_object('id', q.id, 'project', q.project, 'task_id', q.task_id, 'asked_by', q.asked_by, 'body', q.body,
+    'context', q.context, 'options', q.options, 'multi', q.multi, 'status', q.status, 'answer', q.answer,
+    'answered_by', q.answered_by, 'answered_at', q.answered_at, 'created_at', q.created_at,
+    'picked', case when q.answer is null then '[]'::jsonb else to_jsonb(cb._picked(q.options, q.answer, q.multi)) end,
+    'memories', coalesce((select jsonb_agg(jsonb_build_object('id', x.id, 'kind', x.kind, 'status', x.status, 'title', x.title) order by x.id)
+                            from cb.memories x where x.source ->> 'question_id' = q.id::text and cb._mem_visible(x)), '[]'));
 end $$;
 
 -- What a session is told when it binds (cb iam) and in cb brief: Ahmed's rules and rulings (global first), then live
@@ -7807,6 +7845,8 @@ alter table cb.jobs add column if not exists low boolean not null default false;
 -- #6802: the sessions that asked for this same check while it waited or ran (cb.job_add returned this job instead of a duplicate):
 -- each is told its end, as the requester is. Never the requester itself
 alter table cb.jobs add column if not exists followers text[] not null default '{}';
+-- Set by the runner when it generates a nothing-ran diagnostic. Existing summaries have no such provenance.
+alter table cb.jobs add column if not exists nothing_ran boolean not null default false;
 create index if not exists jobs_finished_idx on cb.jobs (finished_at desc) where finished_at is not null;
 -- mode: on, paused (stays until resumed) or draining (a pause before a restart: runner_hello ends it). slots/db_lanes:
 -- what the runner reported at start (null: a runner from before #4527). slots_set/lanes_set: Ahmed's board setting, the
@@ -8623,7 +8663,7 @@ create function cb._train_link(link text, part_repo text, job_repo text, train i
     from (select cb._pr_ref(link) as ref, substring(cb._pr_ref(link) from '#([0-9]{1,9})$')::int as n) ref
 $$;
 
-create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text) returns boolean language plpgsql as $$
+create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text, nothing_ran boolean default false) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; hit text; gh text;
 begin
@@ -8632,7 +8672,8 @@ begin
   if length(coalesce(summary, '')) > 1000 then raise exception 'summary is over 1000 characters'; end if;
   hit := cb._sensitive(summary);
   if hit is not null then raise exception 'the summary looks like %; the board keeps no such text', hit; end if;
-  update cb.jobs x set state = job_finish.state, exit_code = job_finish.exit_code, summary = job_finish.summary, finished_at = now()
+  update cb.jobs x set state = job_finish.state, exit_code = job_finish.exit_code, summary = job_finish.summary,
+    nothing_ran = (job_finish.state = 'failed' and job_finish.nothing_ran is true), finished_at = now()
   where x.id = job_finish.id and x.state = 'running' and x.runner = job_finish.runner returning x.* into j;
   if not found then return false; end if;
   perform cb._job_tell(j, true);
