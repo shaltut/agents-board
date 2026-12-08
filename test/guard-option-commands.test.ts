@@ -210,6 +210,96 @@ test('a lead may merge, so a pager that merges is no refusal for it; the push ru
   assert.equal(sh('man -P "git push origin main" ls', 'lead').allow, false, 'a push to main is refused for the lead too');
 });
 
+test('MANPAGER, PAGER, BROWSER, GIT_PAGER set before a command hold a command, read as that command (#6980)', () => {
+  for (const c of [
+    `MANPAGER='${MERGE}' man ls`,
+    `MANPAGER="${MERGE}" man ls`,
+    `PAGER='${MERGE}' man ls`,
+    `BROWSER='${MERGE}' man -H x ls`,
+    `GIT_PAGER='${MERGE}' git log`,
+    `env MANPAGER='${MERGE}' man ls`,
+    `env -u FOO MANPAGER='${MERGE}' man ls`,
+    `FOO=1 MANPAGER='${MERGE}' man ls`,
+    `MANPAGER=gh\\ pr\\ merge\\ 5 man ls`,
+    `bash -c "MANPAGER='${MERGE}' man ls"`,
+  ]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /gh pr merge/, c);
+  }
+  assert.equal(sh(`MANPAGER='git push origin main' man ls`).allow, false);
+  for (const c of [`MANPAGER='less -s' man ls`, `PAGER=cat man ls`, `BROWSER=firefox man -H ls`, `echo MANPAGER='${MERGE}'`]) {
+    assert.equal(sh(c).allow, true, `${c} stays allowed: ${sh(c).reason}`);
+  }
+  assert.equal(sh(`MANPAGER='${MERGE}' man ls`, 'lead').allow, true, 'a lead merges');
+});
+
+// #6980 rework: export, declare -x and typeset -x set the same variables the prefix form does, and the value lasts for a later command
+test('export, declare -x and typeset -x of a pager or browser are read as that command (#6980)', () => {
+  for (const c of [
+    `export MANPAGER='${MERGE}'; man ls`,
+    `export PAGER='${MERGE}' && git log`,
+    `declare -x MANPAGER='${MERGE}'; man ls`,
+    `declare -r -x MANPAGER='${MERGE}'; man ls`,
+    `declare -x -r MANPAGER='${MERGE}'; man ls`,
+    `export -- MANPAGER='${MERGE}'; man ls`,
+    `f() { local -x MANPAGER='${MERGE}'; man ls; }; f`,
+    `readonly MANPAGER='${MERGE}'; export MANPAGER; man ls`,
+    `typeset -x GIT_PAGER='${MERGE}'; git log`,
+  ]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /gh pr merge/, c);
+  }
+  for (const c of [`export MANPAGER=less; man ls`, `export PAGER=cat && git log`, `export FOO=1; man ls`]) {
+    assert.equal(sh(c).allow, true, `${c} stays allowed: ${sh(c).reason}`);
+  }
+});
+
+// #7028, folded into #6980: less runs LESSOPEN and LESSCLOSE, pipe or not; systemctl runs SYSTEMD_PAGER
+test('LESSOPEN, LESSCLOSE and SYSTEMD_PAGER are read as that command (#7028)', () => {
+  for (const c of [
+    `LESSOPEN='|${MERGE}' less ls`,
+    `export LESSOPEN='|${MERGE}'; less /etc/hostname`,
+    `SYSTEMD_PAGER='${MERGE}' systemctl status`,
+    `export SYSTEMD_PAGER='${MERGE}'; systemctl status`,
+    // PR 587 review (R1 at 625bce91): less runs every LESSOPEN (lesspipe.sh %s, no pipe) and every LESSCLOSE
+    `LESSOPEN='${MERGE} %s' less x`,
+    `export LESSOPEN='${MERGE} %s'; less x`,
+    `export LESSOPEN=' |${MERGE} %s'; less x`,
+    `LESSOPEN='||${MERGE} %s' less x`,
+    `export LESSCLOSE='${MERGE} %s %s'; less x`,
+  ]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /gh pr merge/, c);
+  }
+  for (const c of [`LESSOPEN=/usr/bin/lesspipe less ls`, `SYSTEMD_PAGER=cat systemctl status`, `echo LESSOPEN='|${MERGE}'`]) {
+    assert.equal(sh(c).allow, true, `${c} stays allowed: ${sh(c).reason}`);
+  }
+  assert.equal(sh(`SYSTEMD_PAGER='${MERGE}' systemctl status`, 'lead').allow, true, 'a lead merges');
+});
+
+test('apt: -c and APT_CONFIG name a config file the guard cannot read, refused for a role that cannot merge (#6980)', () => {
+  for (const c of [`APT_CONFIG=/tmp/a.conf apt-get update`, `env APT_CONFIG=/tmp/a.conf apt update`, `apt-get -c /tmp/a.conf update`, `apt-get --config-file=/tmp/a.conf update`, `apt -c/tmp/a.conf update`]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /APT_CONFIG|config file/i, c);
+  }
+  assert.equal(sh('apt-get update').allow, true);
+  assert.equal(sh('apt-get -c /tmp/a.conf update', 'lead').allow, true, 'a lead merges');
+  for (const c of [
+    `export APT_CONFIG=/tmp/x; apt-get update`,
+    `declare -x APT_CONFIG=/tmp/x; apt-get update`,
+    `typeset -x APT_CONFIG=/tmp/x && apt-get update`,
+    `apt-get -o Dir::Etc::Parts=/tmp/d update`,
+    `apt-get -o Dir::Etc::main=/tmp/x update`,
+    `apt-get -oDir::Etc::Parts=/tmp/d update`,
+  ]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /config file/i, c);
+  }
+  assert.equal(sh('apt-get -o APT::Get::Assume-Yes=true update').allow, true, sh('apt-get -o APT::Get::Assume-Yes=true update').reason);
+  assert.equal(sh('apt-get update; export APT_CONFIG=/tmp/x').allow, true);
+  assert.equal(sh('apt-get -o Dir::Etc::Parts=/tmp/d update', 'lead').allow, true, 'a lead merges');
+});
+
 // PR 586 review: a run of { closed by one } must stay near plain text of the same size. Brace expansion runs only for a copy, link or move.
 test('a long run of braces is read in linear time, like plain text of the same size', () => {
   const n = 800000;
