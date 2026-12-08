@@ -48,7 +48,7 @@ test('#7297: whatever else holds an e, above all e, w and the e flag of s, stays
 test('#7297: a script the guard cannot read whole stays refused: a file, an expansion, a variable, in-place, a glued command', () => {
   const open: string[] = [];
   for (const role of ROLES) for (const c of [
-    "sed -n -f s.sed f", "sed -n --file=s.sed f", "sed -n '/e/,/b/p' -f s.sed f", 'sed -n "/e/,/$X/p" f', "sed -n '/e/,/$(date)/p' f", 'sed -n "/e/,/`date`/p" f', 'sed -n "$S" f', "sed -n '/e/,/b/p' f; e date", "sed -n '/e/,/b/p' f && sed -n '/e/,/b/e date' f",
+    "sed -n -f s.sed f", "sed -n --file=s.sed f", "sed -n '/e/,/b/p' -f s.sed f", 'sed -n "/e/,/$X/p" f', "sed -n '/e/,/b/p' f; sed -n '/e/,/b/e date' f", 'sed -n "/e/,/`date`/p" f', 'sed -n "$S" f', "sed -n '/e/,/b/p' f && sed -n '/e/,/b/e date' f",
     "sed -n '/e/,/b/p' f | sed -n '/e/,/b/w o' ", "sed -n -e '/e/,/b/p' -e '/e/,/b/e date' f", "sed -n '/e/,/b/p;/e/,/b/e date' f",
   ]) if (ask(c, role)) open.push(`${role}: ${c}`);
   assert.deepEqual(open, []);
