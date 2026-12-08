@@ -2973,6 +2973,54 @@ function valueRuns(setting, value, role, text) {
   const why = checkRole(value, role);
   return why ? `${setting} runs a command git starts: ${why}` : null;
 }
+// #4948: the same variables set by an assignment anywhere in the command, not only in front of a git call: each value is judged as
+// the command git will run, as the prefix form is. Fail closed (PR 373 review): every assignment of one of these names counts,
+// whatever stands in front of it (an export or declare word, a quote, a backslash in the name, a brace group, builtin, eval, set -a,
+// a name exported earlier or later, a re-assignment), so no export word has to be recognised. Names may be written split (G\IT_EDITOR,
+// "GIT_EDITOR"=) and the whole assignment may be quoted ('GIT_EDITOR=...'). Linear: each regex is anchored at a name, the values are
+// de-duplicated, and more than MAX_RUN_VALUES of them are refused.
+const RUNS_NAMES = 'GIT_EXTERNAL_DIFF|GIT_SSH_COMMAND|GIT_SSH|GIT_EXEC_PATH|GIT_ASKPASS|SSH_ASKPASS|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PROXY_COMMAND|EDITOR|VISUAL|GIT_PAGER|PAGER';
+const RUN_VALUE = String.raw`((?:${QUOTED}|\\.|[^\s;&|)"'\\])*)`;
+const RUN_ANY = new RegExp(String.raw`(?<![\w.$-])["']?(${RUNS_NAMES})["']?\+?=` + RUN_VALUE, 'gi');
+// a whole assignment in quotes ('GIT_EDITOR=...'): found at its name (one anchored match each), the value read to the next quote of
+// the same kind within MAX_QUOTED_VALUE characters, so no opener scans to the end of the text (PR 373 round two: quadratic)
+const RUN_QUOTED_AT = new RegExp(String.raw`(["'])(${RUNS_NAMES})\+?=`, 'gi');
+const MAX_QUOTED_VALUE = 2000;
+const PS_RUN_SET = new RegExp(String.raw`\$\{?env:(${RUNS_NAMES})\}?[ \t]*=[ \t]*` + RUN_VALUE + String.raw`|\b(?:Set-Item|New-Item|Set-Content|si|ni|sc)[ \t]+(?:-Path[ \t]+)?env:(${RUNS_NAMES})[ \t]+(?:-Value[ \t]+)?` + RUN_VALUE, 'gi');
+const runValue = (v) => unquote(v).replace(/\\([ \t"'])/g, '$1'); // (a backslash before a blank or quote only: a Windows path keeps its own)
+const MAX_RUN_VALUES = 64;
+// [[NAME, value]] of every such assignment in the typed text, de-duplicated
+function lastingRunValues(command) {
+  const raw = String(command ?? '');
+  if (!/(?:GIT_|EDITOR|VISUAL|PAGER)/i.test(raw)) return [];
+  const text = unhide(stripMessages(raw));
+  const seen = new Map();
+  const add = (name, value) => {
+    // Bound the downstream command scan even when adjacent quoted fragments form one enormous word.
+    const v = value.length > MAX_QUOTED_VALUE ? '$UNREAD_GIT_SETTER_VALUE' : runValue(value);
+    if (v && !(/PAGER$/i.test(name) && PAGER_OK.test(v))) seen.set(`${name.toUpperCase()}\n${v}`, [name.toUpperCase(), v]);
+  };
+  for (const m of text.matchAll(RUN_ANY)) add(m[1], m[2]);
+  for (const m of text.matchAll(RUN_QUOTED_AT)) {
+    const from = m.index + m[0].length, window = text.slice(from, from + MAX_QUOTED_VALUE + 1);
+    const end = window.indexOf(m[1]);
+    // no closing quote in reach: what lies past the window is not judged, so the setter is refused as a value the guard cannot read
+    // (a stand-in with a $, which valueRuns refuses as one the shell fills in)
+    add(m[2], end < 0 ? `$QUOTED_VALUE_TOO_LONG_FOR_THE_GUARD_TO_READ(${window.slice(0, 40)})` : window.slice(0, end));
+  }
+  for (const m of text.matchAll(PS_RUN_SET)) add(m[1] ?? m[3], m[2] ?? m[4]);
+  return [...seen.values()];
+}
+function lastingRunsEnv(command, role) {
+  const values = lastingRunValues(command);
+  if (values.length > MAX_RUN_VALUES) return `more than ${MAX_RUN_VALUES} different values of the variables whose value git runs as a command (GIT_EDITOR, GIT_PAGER, GIT_SSH_COMMAND and the like) in one command: set them in separate commands (#4948)`;
+  const text = String(command ?? '');
+  for (const [name, value] of values) {
+    const why = valueRuns(`${name} (set in the command)`, value, role, text);
+    if (why) return why;
+  }
+  return null;
+}
 // git's words w, git at i, its subcommand at j: why a setting or variable that runs a command (or a read-only role's
 // subtree write) may not run, or null
 function gitRuns(w, i, j, role, text) {
@@ -10212,6 +10260,8 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   if (gitConfig) return gitConfig;
   const gitSettings = gitEnv(String(command ?? '')) ?? peeledGitEnv(String(command ?? '')); // #5141, and the layers of -c strings
   if (gitSettings) return gitSettings;
+  const lastingRuns = lastingRunsEnv(command, role); // #4948
+  if (lastingRuns) return lastingRuns;
   const trust = squadTrustRun(command);
   if (trust) return trust;
   const pi = piRun(command);
@@ -13480,6 +13530,10 @@ function evaluateOne(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
+          for (const [, value] of lastingRunValues(text)) { // #4948: and the seat's own list, for a value git runs
+            const lastingBranch = protectedPush(value, Array.isArray(protectedBranches) ? protectedBranches : []);
+            if (lastingBranch) return block('dangerous', pushReason(lastingBranch));
+          }
           const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript, freshShell: freshShell === true });
           if (byRole) return block('role', byRole);
         }
