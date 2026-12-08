@@ -34,6 +34,9 @@ const REFUSED = [
   'T=$(mktemp -d); T[0]=/home; cd /; rm -rf $T', "T=$(mktemp -d); trap 'T=/home' DEBUG; cd /; rm -rf $T", 'mktemp() { echo /home; }; T=$(mktemp -d); cd /; rm -rf $T', 'function mktemp { echo /home; }; T=$(mktemp -d); cd /; rm -rf $T',
   'IFS=/; T=$(mktemp -d); cd /; rm -rf $T', "T=$(mktemp -d); read -rp 'x: ' T; cd /; rm -rf $T", "T=$(mktemp -d); read -d '' T; cd /; rm -rf $T", "T=$(mktemp -d); read -r -n 5 -p 'x' T; cd /; rm -rf $T", "T=$(mktemp -d); mapfile -t T < f; cd /; rm -rf $T",
   'alias mktemp=echo; T=$(mktemp -d); cd /; rm -rf $T', 'PATH=./bin:$PATH; T=$(mktemp -d); cd /; rm -rf $T', 'hash -p ./x mktemp; T=$(mktemp -d); cd /; rm -rf $T', "T=$(mktemp -d); trap 'T=/home' EXIT; cd /; rm -rf $T", 'T=$(mktemp -d); set -- /home; T=$1; cd /; rm -rf $T',
+  // R2 on 4d0ebfb8: quoted names bind too
+  "T=$(mktemp -d); export 'T=/home'; cd /; rm -rf $T", 'T=$(mktemp -d); declare "T=/home"; cd /; rm -rf $T', "T=$(mktemp -d); local 'T=/home'; cd /; rm -rf $T", "T=$(mktemp -d); readonly 'T=/home'; cd /; rm -rf $T", "T=$(mktemp -d); declare 'T[0]=/home'; cd /; rm -rf $T",
+  'T=$(mktemp -d); read -r "T"; cd /; rm -rf $T', "T=$(mktemp -d); printf -v 'T' %s /home; cd /; rm -rf $T", "T=$(mktemp -d); mapfile -t 'T' < f; cd /; rm -rf $T", "'eval' 'T=/home'; T=$(mktemp -d); cd /; rm -rf $T", '"trap" "T=/home" EXIT; T=$(mktemp -d); cd /; rm -rf $T',
   // mktemp behind a pipe, in a longer substitution or a command list, or the assignment behind a pipe or in the background
   'T=$(mktemp -d | cat); cd /; rm -rf $T', 'T=$(mktemp -d; echo /tmp); cd /; rm -rf $T', 'T=$(mktemp -d && echo /); cd /; rm -rf $T', 'T=$(cat x | mktemp -d); cd /; rm -rf $T',
   'echo | T=$(mktemp -d); cd /; rm -rf $T', 'T=$(mktemp -d) & cd /; rm -rf $T', 'T=$(mktemp -d) | cat; cd /; rm -rf $T',
