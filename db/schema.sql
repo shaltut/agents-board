@@ -2550,8 +2550,9 @@ end $$;
 create function cb._quota_noted(who text, what text, bound timestamptz) returns boolean language sql stable as $$
   select exists (select 1 from cb.events e where e.actor = 'supervisor' and e.data ->> 'what' = what and e.data ->> 'session' = who
      and e.at > greatest(coalesce(bound, '-infinity'),
-                         coalesce((select max(x.at) from cb.events x where x.actor = who), '-infinity'),
-                         coalesce((select max(x.at) from cb.events x where x.actor = 'supervisor' and x.data ->> 'what' = 'switch'
+                         coalesce((select max(x.at) from cb.events x where x.actor = who and what <> 'refusal_menu'), '-infinity'),
+                         coalesce((select max(x.at) from cb.events x where x.actor = 'supervisor'
+                                     and (x.data ->> 'what' = 'switch' or (what = 'refusal_menu' and x.data ->> 'what' = 'menu_cleared'))
                                      and x.data ->> 'session' = who), '-infinity')))
 $$;
 
@@ -2614,6 +2615,7 @@ begin
         -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen
         case when s.delivery_fault is not null and s.last_seen > now() - interval '90 seconds' then 'delivery fails: ' || s.delivery_fault end,
         case when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal' end,
+        case when cb._quota_noted(a.actor, 'refusal_menu', s.started_at) then 'provider refusal menu' end,
         case when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota' end], null), '{}') as causes) st on true
     where a.actor is not null and a.actor not in ('ahmed', 'relay', 'unknown', 'board', 'supervisor', 'runner') and a.actor not in (select u.name from cb.users u)
     offset 0  -- #4353: a fence. Without it the planner copies r, every subquery above with it, into both sort keys
@@ -2685,6 +2687,14 @@ create table if not exists cb.task_pings (
   last_ping_at timestamptz
 );
 
+-- Older silent ticks also stamped last_ping_at. Restore the last message from the current opt-in period.
+update cb.task_pings p set last_ping_at = (
+  select max(e.at) from cb.events e where e.task_id = p.task_id and e.at between p.since and p.last_ping_at
+    and e.actor = 'board' and e.kind = 'message' and e.data ? 'nudge' and not (e.data ? 'stall'))
+where p.last_ping_at is not null and not exists (
+  select 1 from cb.events e where e.task_id = p.task_id and e.at = p.last_ping_at
+    and e.actor = 'board' and e.kind = 'message' and e.data ? 'nudge' and not (e.data ? 'stall'));
+
 create function cb.task_ping_set(id text, enabled boolean, actor text default null) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare tid bigint := cb.norm_id(id);
@@ -2732,7 +2742,7 @@ end $$;
 -- Sends what is due, returns how many messages. A worker whose session has not checked in for 10 minutes is not pinged
 -- (its messages would pile up and arrive in a heap): its orchestrator is, and told so.
 create function cb.pings_due() returns int language plpgsql as $$
-declare r record; o text; n int := 0; mins int; idle text; live boolean;
+declare r record; o text; n int := 0; before_card int; mins int; idle text; live boolean;
 begin
   for r in
     select t.id, t.project, left(t.title, 80) as title, nullif(trim(t.assignee), '') as assignee, t.status,  -- unassigned cards hold '' as well as null; a title is cut: GitHub cards carry strangers' text
@@ -2761,12 +2771,12 @@ begin
        and not exists (select 1 from cb.questions q where q.task_id = t.id and q.status = 'open')  -- waiting on a person is not silence (Q2357)
   loop
     continue when r.last_at > now() - interval '1 hour';
-    -- #4665: an in_progress card nobody holds is asked about once per quiet stretch (the fix is to move it back), not
-    -- every 30 minutes; an update starts a new stretch. #4679: and again each day, so it is not forgotten
+    -- #7229: after the first ask, give the lead a full day from the latest reminder or update.
     continue when r.status = 'in_progress' and r.assignee is null
-              and r.last_ping_at >= r.last_at and r.last_ping_at > now() - interval '24 hours';
+              and r.last_ping_at is not null and greatest(r.last_ping_at, r.last_at) > now() - interval '24 hours';
     mins := floor(extract(epoch from now() - r.last_at) / 60);
     idle := (mins / 60) || 'h ' || (mins % 60) || 'm';
+    before_card := n;
     live := r.assignee is not null and exists (select 1 from cb.sessions s where s.actor = r.assignee and s.last_seen > now() - interval '10 minutes');
     if live then
       insert into cb.events (actor, project, task_id, kind, summary, data)
@@ -2790,7 +2800,9 @@ begin
               jsonb_build_object('to', o, 'nudge', true));
       n := n + 1;
     end loop;
-    update cb.task_pings p set last_ping_at = now() where p.task_id = r.id;
+    if n > before_card then
+      update cb.task_pings p set last_ping_at = now() where p.task_id = r.id;
+    end if;
   end loop;
   return n;
 end $$;
@@ -3441,6 +3453,15 @@ begin
        and not (t.stage is not null and cb._pipeline(t.project))
        -- #6739: cb._reviewed_ids once, not cb._has_reviewer per card (a scan of the project's cards each: 4 of tick's 6 s)
        and not cb._is_review(t.labels, t.title) and t.id not in (select i.id from cb._reviewed_ids(p) i(id))
+       -- #6415: a GO or NO-GO verdict row (cb verdict; only a reviewer seat or the owner can record one) of the card, or of its PR,
+       -- since the card last moved into review covers it (a squad that routes reviews by its review lead has no reviewer task).
+       -- A note never counts: "Waiting for GO at <sha>" is no verdict (R3 on PR 675). A withdrawn row is not counted
+       and not exists (select 1 from cb.verdicts v where v.kind in ('GO', 'NO-GO') and v.withdrawn_at is null
+             -- the card's PR as cb verdict ties a row to it (cb._is_pr_link: any spelling, a part's PR too), not a second parser
+             and (v.task_id = t.id or (v.project = t.project
+                  and (cb._is_pr_link(t.links ->> 'pr', v.repo, v.pr, v.project, t.project)
+                       or exists (select 1 from cb.task_parts tp where tp.task_id = t.id and cb._is_pr_link(tp.pr, v.repo, v.pr, v.project, t.project)))))
+             and v.at > coalesce((select max(m.at) from cb.events m where m.task_id = t.id and m.kind = 'moved' and m.data ->> 'to' = 'review'), '-infinity'))
        -- held by Ahmed, a user or a lead, "review" means waiting on a person, not on a code review. Any lead (cb._role, as
        -- misheld below, #3746 C10): a lead holds cards of the projects it led before it was bound to another one. "is
        -- distinct from": cb._role is null for a worker with no role, and that row must stay
@@ -7836,6 +7857,8 @@ alter table cb.jobs add column if not exists low boolean not null default false;
 -- #6802: the sessions that asked for this same check while it waited or ran (cb.job_add returned this job instead of a duplicate):
 -- each is told its end, as the requester is. Never the requester itself
 alter table cb.jobs add column if not exists followers text[] not null default '{}';
+-- Set by the runner when it generates a nothing-ran diagnostic. Existing summaries have no such provenance.
+alter table cb.jobs add column if not exists nothing_ran boolean not null default false;
 create index if not exists jobs_finished_idx on cb.jobs (finished_at desc) where finished_at is not null;
 -- mode: on, paused (stays until resumed) or draining (a pause before a restart: runner_hello ends it). slots/db_lanes:
 -- what the runner reported at start (null: a runner from before #4527). slots_set/lanes_set: Ahmed's board setting, the
@@ -7914,6 +7937,8 @@ drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
 drop function if exists cb._job_deferred cascade;
 drop function if exists cb._job_place cascade;
+drop function if exists cb._job_claim_key cascade;
+drop function if exists cb._job_wait_key cascade;
 drop function if exists cb._job_reply cascade;
 drop function if exists cb._lead_by_role cascade;
 drop function if exists cb._is_owner cascade;
@@ -8175,14 +8200,37 @@ create function cb._job_place(j cb.jobs) returns bigint language sql stable as $
   else coalesce(j.pos, j.id) end
 $$;
 
--- What a new job is told about the queue (#4527): how many wait ahead of it in claim order (cb.job_claim: the lowest
--- coalesce(pos, id), then id; #6841 a low job after its project's normal jobs, cb._job_place), and whether its project's jobs are held.
+-- #7147: can another live runner take this work? Busy peers still share work as their slots turn over.
+create function cb._job_claim_key(j cb.jobs, claimant text) returns bigint[] language sql stable as $$
+  select array[(j.pin is null and exists (
+    select 1 from cb.runner_recipes o join cb.runners peer on peer.name = o.runner
+    where o.runner <> claimant and o.project = j.project and o.repo = j.repo and o.recipe = j.recipe
+      and cb._runner_live(peer) and cb._recipe_takes(o.params, j.params)
+      and (j.pr is null or 'localmerge' = any(peer.caps))
+      and (not j.fresh or 'fresh' = any(peer.caps))
+      and (j.train is null or 'train' = any(peer.caps))
+      and (j.recipe <> 'review' or 'review' = any(peer.caps))
+      and (not o.db or (peer.docker_down_at is null and peer.db_held_free_mb is null
+                        and coalesce(least(peer.db_lanes, peer.lanes_set), 1) > 0))))::int, coalesce(j.pos,j.id), j.id]
+$$;
+
+-- A low job becomes eligible just after its last normal blocker. Low jobs released together use their own claim keys.
+create function cb._job_wait_key(j cb.jobs, claimant text) returns bigint[] language sql stable as $$
+  select case when claimant is null then array[cb._job_place(j), j.low::int, coalesce(j.pos,j.id), j.id]
+    else greatest(own, case when j.low and j.state = 'queued' then (
+      select max(cb._job_claim_key(n, claimant)) from cb.jobs n
+      where n.state = 'queued' and n.project = j.project and not n.low) end)
+      || array[j.low::int::bigint] || own end
+  from (select cb._job_claim_key(j, claimant) as own) k
+$$;
+
+-- A pinned job has a known claimant, so its ahead count can use that runner's order.
 create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
   select jsonb_build_object('id', j.id, 'pin', j.pin, 'pr', j.pr, 'train', j.train,
     -- #6388: a job pinned to another runner goes before a pinned job on its own runner, not on this one.
     -- #6841: except a normal job of a low job's project, wherever it is pinned: it is what the low job waits for
     'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued'
-                 and (cb._job_place(x), x.low, coalesce(x.pos, x.id), x.id) < (cb._job_place(j), j.low, coalesce(j.pos, j.id), j.id)
+                 and cb._job_wait_key(x, j.pin) < (select cb._job_wait_key(j, j.pin))
                  and (j.pin is null or x.pin is null or x.pin = j.pin or (j.low and not x.low and x.project = j.project))),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
@@ -8586,7 +8634,7 @@ end $$;
 
 -- #4527: nothing while the runner is paused or draining; nothing past Ahmed's slot setting, and no DB job past his lane
 -- setting, counted from this runner's running jobs (a lower setting applies here at once; a higher one needs the runner
--- to restart, as it read its slots at start); never a held project's job; the lowest key first (a moved job's pos).
+-- to restart, as it read its slots at start); never a held project's job.
 -- A DB job at the front is still passed over while no lane is free, and the plain jobs behind it start.
 create function cb.job_claim(runner text, allow_db boolean) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
@@ -8629,7 +8677,7 @@ begin
     and not exists (select 1 from cb.projects pr where pr.slug = x.project and pr.state <> 'enabled')
     -- #6841: a low job waits while any normal job of its project is queued, even one only another runner can take
     and not cb._job_deferred(x)
-  order by coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;
+  order by cb._job_claim_key(x, job_claim.runner) limit 1 for update of x skip locked;
   if not found then return null; end if;
   update cb.jobs x set state = 'running', runner = job_claim.runner, started_at = now() where x.id = jid returning x.* into j;
   return to_jsonb(j) || jsonb_build_object('db', d);
@@ -8652,7 +8700,7 @@ create function cb._train_link(link text, part_repo text, job_repo text, train i
     from (select cb._pr_ref(link) as ref, substring(cb._pr_ref(link) from '#([0-9]{1,9})$')::int as n) ref
 $$;
 
-create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text) returns boolean language plpgsql as $$
+create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text, nothing_ran boolean default false) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; hit text; gh text;
 begin
@@ -8661,7 +8709,8 @@ begin
   if length(coalesce(summary, '')) > 1000 then raise exception 'summary is over 1000 characters'; end if;
   hit := cb._sensitive(summary);
   if hit is not null then raise exception 'the summary looks like %; the board keeps no such text', hit; end if;
-  update cb.jobs x set state = job_finish.state, exit_code = job_finish.exit_code, summary = job_finish.summary, finished_at = now()
+  update cb.jobs x set state = job_finish.state, exit_code = job_finish.exit_code, summary = job_finish.summary,
+    nothing_ran = (job_finish.state = 'failed' and job_finish.nothing_ran is true), finished_at = now()
   where x.id = job_finish.id and x.state = 'running' and x.runner = job_finish.runner returning x.* into j;
   if not found then return false; end if;
   perform cb._job_tell(j, true);
@@ -9297,6 +9346,7 @@ begin
         'quota_told', cb._quota_noted(a.actor, 'quota', s.started_at),
         'no_backup_told', cb._quota_noted(a.actor, 'no_backup', s.started_at),
         'refused_told', cb._quota_noted(a.actor, 'refused', s.started_at),
+        'refusal_menu_told', cb._quota_noted(a.actor, 'refusal_menu', s.started_at),
         'backup', (select jsonb_strip_nulls(jsonb_build_object('n', b.n, 'agent', b.agent, 'model', b.model, 'effort', b.effort))
                      from cb.seat_backups b where b.project = p and b.actor = a.actor),
         -- a down_again since the name last bound: no automatic restore until it binds again (no crash loop)
@@ -9378,8 +9428,8 @@ begin
   note := nullif(left(trim(note), 200), '');
   hit := cb._sensitive(note);
   if hit is not null then raise exception 'the note looks like %; the board keeps no such text', hit; end if;
-  if what is null or what not in ('start', 'close', 'restore', 'blocked', 'failed', 'runner', 'down_again', 'restart', 'quota', 'switch', 'no_backup', 'refused') then
-    raise exception 'what must be one of start, close, restore, blocked, failed, runner, down_again, restart, quota, switch, no_backup, refused';
+  if what is null or what not in ('start', 'close', 'restore', 'blocked', 'failed', 'runner', 'down_again', 'restart', 'quota', 'switch', 'no_backup', 'refused', 'refusal_menu', 'menu_cleared') then
+    raise exception 'what must be one of start, close, restore, blocked, failed, runner, down_again, restart, quota, switch, no_backup, refused, refusal_menu, menu_cleared';
   end if;
   if retry_s is not null and (what <> 'quota' or retry_s < 1 or retry_s > 7 * 86400) then
     raise exception 'retry_s is for a quota note only: 1 to 604800 seconds (the reset the CLI printed), or none';
