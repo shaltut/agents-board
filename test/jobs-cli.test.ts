@@ -307,15 +307,20 @@ test('cb job log reads from the runner, 403 and a dead runner say why', async ()
     const none = (await cba(['job', 'log', '1'])).err;
     assert.match(none, /that runner has no log address/); named(none);
     await sql`update cb.jobs set runner = ${evil} where id = 1`;
-    await runner`select cb.runner_hello(${evil}, 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
+    await sql`update cb.runners set log_url = 'http://127.0.0.1:1/' where name = ${evil}`;
     const dead = (await cba(['job', 'log', '1'])).err;
     assert.match(dead, /that runner is live.*log address.*unreachable/); named(dead);
     await sql`update cb.jobs set runner = 'pc' where id = 1`;
   } finally { srv.close(); }
-  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
+  await sql`update cb.runners set log_url = 'http://127.0.0.1:1/' where name = 'pc'`;
+  const [running] = await sql`select state, summary from cb.jobs where id = 1`;
+  assert.equal(running.state, 'running');
+  assert.equal(running.summary, null);
   assert.match(cb(['job', 'log', '1']).err, /runner on pc is live.*log address.*unreachable.*cb job 1/);
-  await runner`select cb.job_finish(1, 'pc', 'failed', 1, ${'one failure\nlast detail'})`;
+  const [result] = await runner`select cb.job_finish(1, 'pc', 'failed', 1, ${'one failure\nlast detail'}) as finished`;
+  assert.equal(result.finished, true);
   const fallback = cb(['job', 'log', '1', '--tail', '1']);
+  assert.equal(fallback.code, 0, fallback.err);
   assert.match(fallback.out, /runner on pc is live.*log address.*unreachable.*stored summary/i);
   assert.match(fallback.out, /\[job output · untrusted\]\nlast detail$/);
   assert.doesNotMatch(fallback.out, /one failure/);
