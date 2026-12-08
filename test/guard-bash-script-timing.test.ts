@@ -19,7 +19,7 @@ test('#7267: the shim judges a 13 KB Bash report script in under one second of C
         : '    title=$(git -C "$repo" log -1 --format="%s" -- "reports/$number.txt")',
       i < 2 ? '    cb show "$number" | head -n 1 | sed -e \'s/[[:space:]]*$//\' > "$path/status.txt"'
         : '    printf "%s\\n" "$title" | head -n 1 | sed -e \'s/[[:space:]]*$//\' > "$path/status.txt"',
-      '    git -C "$repo" diff --stat HEAD -- README.md > "$path-$number.txt"; git -C "$repo" log -1 --format="%h %s" >> "$path-$number.txt"',
+      '    git -C "$repo" diff ' + (i === 0 ? '\\\n      ' : '') + '--stat HEAD -- README.md > "$path-$number.txt"; git -C "$repo" log -1 --format="%h %s" >> "$path-$number.txt"',
       '    case "$status" in *done*) printf "%s\\n" "$item";; *) printf "%s\\n" "Request is pending review";; esac',
       '  done',
       i < 5 ? '  printf "%s\\n" "$status" | bash "$path/summary.sh" "$repo" "$status" "$number"' : '  printf "%s\\n" "$repo" "$status" "$number"',
@@ -28,7 +28,7 @@ test('#7267: the shim judges a 13 KB Bash report script in under one second of C
       '  printf "%s %s %s %s\\n" "$today" "$repo" "$number" "$label" >> "$path/daily-summary.txt" # record the day\'s final status',
       '}',
       `report_${i} "${i}" >> "daily-report.log" 2>&1`,
-    ].join('\n'));
+    ].join('\n').replace(/\b(number|today|label|item)\b/g, (name) => name + i));
     const script = '#!/bin/bash\n' + functions.join('\n') + '\n';
     assert.ok(script.length >= 12_500 && script.length <= 14_000, `fixture size: ${script.length}`);
     writeFileSync(join(dir, 'report.sh'), script);
