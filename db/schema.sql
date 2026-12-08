@@ -8937,7 +8937,8 @@ end $$;
 -- bound to the project, as job_cancel always had it). Runner-wide state (pause, drain, slots) is Ahmed's alone: the
 -- runner serves every project. Deterrents like the rest.
 -- exactly ahmed from the dashboard: not cb.ahmed_like, which takes any name holding the word
-create function cb._is_owner(a text) returns boolean language sql stable as $$ select cb._is_dashboard() and a = 'ahmed' $$;
+-- never null (#6997, R4): a missing name made 'a = ahmed' null on a dashboard connection, and 'if not null' skips a plpgsql refusal
+create function cb._is_owner(a text) returns boolean language sql stable as $$ select coalesce(cb._is_dashboard() and a = 'ahmed', false) $$;
 create function cb._queue_manager(a text, proj text) returns boolean language sql stable as $$
   select cb._is_owner(a) or cb._is_lead(a, proj)
 $$;

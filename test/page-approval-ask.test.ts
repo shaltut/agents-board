@@ -275,6 +275,9 @@ test('#6997: cb._page_stamp and cb._page_unstamp refuse a seat connection and a 
   await assert.rejects(stamp(seat, null as any), OWNER);
   await assert.rejects(sql.begin(async (tx: any) => { await tx`select set_config('cb.actor', '', true)`; await stamp(tx, 'ahmed'); }), OWNER);
   await assert.rejects(sql.begin(async (tx: any) => { await tx`select set_config('cb.actor', '', true)`; await unstamp(tx, 'ahmed'); }), OWNER);
+  // the root: cb._is_owner is false, never null, without a name, on the dashboard connection as on a seat's
+  assert.equal((await sql`select cb._is_owner(null) as o`)[0].o, false);
+  assert.equal((await seat`select cb._is_owner(null) as o`)[0].o, false);
   // the cases that made the test NULL rather than false: (null AND true) and (true AND null) skip a plpgsql refusal
   await assert.rejects(sql.begin(async (tx: any) => { await tx`select cb.set_actor('ahmed')`; await stamp(tx, null as any); }), OWNER);
   await assert.rejects(sql.begin(async (tx: any) => { await tx`select cb.set_actor('ahmed')`; await unstamp(tx, null as any); }), OWNER);
