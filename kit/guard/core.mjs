@@ -5641,8 +5641,26 @@ const FRESH_WRAP = new Set(['nohup', 'time', 'nice', 'command', 'builtin', 'exec
 const WINDOWS_HOSTS = new Set(['mshta', 'cscript', 'wscript', 'rundll32', 'regsvr32', 'msbuild', 'installutil', 'msiexec', 'forfiles', 'pcalua', 'cmstp', 'regsvcs', 'regasm', 'odbcconf']);
 const ASSOCIATION = /\.(?:hta|jse?|vbs|vbe|wsf|wsh|sct|msi)/i;
 const ASSOCIATED_FILE = new RegExp(ASSOCIATION.source + '$', 'i');
-const ITEM_FILTER = /^-(?:exclude|include|filter)(:.*)?$/i;
-const BRACE_COPY = /^[ \t]*(?:cp|mv)[ \t]+[\w./-]*\{[\w.-]+(?:,[\w.-]+)+\}\.js(?:[ \t]+[\w./-]+)*[ \t]*$/i;
+const ITEM_FILTERS = [['ex', 'exclude'], ['inc', 'include'], ['fi', 'filter']];
+// The segment walker splits braces. Remember where the suffix of a literal file operand actually starts.
+function copyOperandSuffixes(text) {
+  const suffixes = new Set();
+  if (/[^\S \t\r\n]/.test(text)) return suffixes;
+  let head = true, copy = false;
+  for (const word of commandWords(text)) {
+    if (word.sep) { head = true; copy = false; continue; }
+    if (head) {
+      head = false;
+      copy = (word.raw === 'cp' || word.raw === 'mv') && /[ \t]/.test(text[word.end] ?? '');
+    } else if (copy) {
+      if (/^(?:'[^']*'|"[^"$\x60\\]*")$/.test(word.raw)) continue;
+      if (!/^(?:[\w./=+:,@%~-]|\{[\w.-]+(?:,[\w.-]+)+\})+$/.test(word.raw)) { copy = false; continue; }
+      const brace = word.raw.lastIndexOf('}');
+      if (brace >= 0) suffixes.add(word.at + brace + 1);
+    }
+  }
+  return suffixes;
+}
 const FRESH_NAME = new RegExp(/sudo|doas|su\b|runuser|pkexec|runas|psexec|ssh|mosh|systemd-run|\bat\b|batch|crontab|launchctl|wsl|schtasks|scheduled|explorer|tmux|screen|herdr/.source + '|' + [...WINDOWS_HOSTS].join('|') + '|' + ASSOCIATION.source + '\\b', 'i');
 const windowsHostReason = (name, role) => (WINDOWS_HOSTS.has(name) || ASSOCIATED_FILE.test(name)) && role && !can(role, 'merge') ? name + ' is a restricted Windows launcher: running it requires merge rights' : null;
 const OTHER_USER = new Set(['sudo', 'doas', 'su', 'runuser', 'pkexec', 'runas', 'psexec', 'psexec64']);
@@ -7050,8 +7068,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked, wind
   if (depth > 8) return FRESH_ENV('commands nested deeper than the guard reads');
   const stripped = stripMessages(String(command ?? ''), depth > 0); // past 0 it is the inside of a followed string
   const raw = flat ? stripped : blankComments(stripped);
-  // Splitting on braces can put a file operand's .js suffix at the head of a segment.
-  const braceCopy = raw.includes('}') && BRACE_COPY.test(raw);
+  let copySuffixes;
   const vars = new Map(deployHost === undefined ? [] : [['VPS', deployHost]]);
   // variables are tracked on the text without comments in both readings (same positions): what is set is bash's to say
   let writes;
@@ -7136,13 +7153,15 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked, wind
       const originalName = names[i], name = FRESH_NAME.test(originalName) ? originalName : cmdName(unhide(u[i]));
       if (ASSIGNMENT.test(u[i])) continue;
       // Local POSIX Bash does not use a Windows file association to execute JavaScript.
-      const hostReason = (!windowsLaunch || braceCopy) && /\.js$/i.test(name) ? null : windowsHostReason(name, role);
+      const at = segment.index + tokens[i].index;
+      const localJS = /\.js$/i.test(name) && (!windowsLaunch || (raw[at - 1] === '}' && (copySuffixes ??= copyOperandSuffixes(raw)).has(at)));
+      const hostReason = localJS ? null : windowsHostReason(name, role);
       if (hostReason) return hostReason;
       if ((name === 'invoke-item' || name === 'ii') && role && !can(role, 'merge')) {
         for (let j = i + 1; j < w.length && !/^[()\x60{}]$/.test(w[j]) && !ends(j); j++) {
-          const filter = ITEM_FILTER.exec(w[j]);
-          if (filter) {
-            if ((!filter[1] || filter[1] === ':') && w[j + 1] && !/^[-()\x60{}]/.test(w[j + 1]) && !ends(j + 1)) j++;
+          const param = /^-([a-z]+)(:.*)?$/.exec(w[j].toLowerCase());
+          if (param && ITEM_FILTERS.some(([min, full]) => param[1].startsWith(min) && full.startsWith(param[1]))) {
+            if ((!param[2] || param[2] === ':') && w[j + 1] && !/^[-()\x60{}]/.test(w[j + 1]) && !ends(j + 1)) j++;
             continue;
           }
           if (ASSOCIATED_FILE.test(u[j])) return windowsHostReason(u[j], role);
