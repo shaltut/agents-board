@@ -311,7 +311,8 @@ test('a board seat may not open an interactive session (shell, REPL, client, rem
     const out = seat(c);
     assert.equal(out.hookSpecificOutput?.permissionDecision, 'deny', c);
     // #4669 (merged after #4626): sudo, su, tmux and screen in a seat are refused first as a fresh-environment launch
-    assert.match(out.hookSpecificOutput.permissionDecisionReason, /write_stdin|fresh environment/, c);
+    const reason = c === "awk '{system($0)}'" ? /awk or sed may run a shell command the guard cannot read/ : /write_stdin|fresh environment/;
+    assert.match(out.hookSpecificOutput.permissionDecisionReason, reason, c);
   }
   // #4661 S1 runs first here (checkRole before the session rule): a git subcommand the shell fills in blocks on its own
   const read = seat('read -r cmd && git $cmd').hookSpecificOutput;
