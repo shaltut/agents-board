@@ -11565,8 +11565,59 @@ function psLaunched(text) {
   }
   return from ? out + text.slice(from) : text;
 }
+// #5250, #5252: bash reads no quote in a heredoc body, but the rules that pair quotes did: it's in a body paired with a later 'x', and the lines
+// between (an export of a seat variable, a gh merge) were read as quoted text. This reading leaves each body that holds a quote out (its end line
+// stays), and is judged BESIDE the command as written, which holds every body and is judged as before (PR 325: no body is masked), so it can only
+// add refusals. The delimiter is read as bash reads it: the whole word after << or <<-, up to a blank or an operator, quotes and backslashes removed
+// (END-X, E"O"F, 'E.F', 1, '' ended by an empty line). A word that cannot be read that way (a $, a backtick, an unclosed quote) fails closed: from
+// that header on, no quote is a quote, so nothing after it is read as quoted text. One pass over the lines, each read once
+const HERE_WORD = /<<(-?)[ \t]*((?:'[^'\n]*'|"[^"$\x60\\\n]*"|\\\S|[^\s;&|<>()'"\\$\x60])*)(['"$\x60]?)/y;
+// the word as bash takes it, part by part: '...' keeps its content as written (a backslash or a " stays), "..." keeps its content, a backslash and
+// the character after it give that character, and bare text stays as written
+const WORD_PART = /'([^']*)'|"([^"]*)"|\\(\S)|([^'"\\]+)/g;
+const heredocWord = (raw) => Array.from(raw.matchAll(WORD_PART), (p) => p[1] ?? p[2] ?? p[3] ?? p[4]).join('');
+function withoutQuotedBodies(text) {
+  if (!text.includes('<<') || !/["']/.test(text)) return [text];
+  const lines = text.split('\n');
+  // quoted[i]: does a quote stand on line i or after it (a body's quote hides something only if one follows the body)
+  const quoted = new Uint8Array(lines.length + 1);
+  for (let i = lines.length - 1; i >= 0; i--) quoted[i] = quoted[i + 1] || /["']/.test(lines[i]) ? 1 : 0;
+  const out = [];
+  let changed = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    out.push(line);
+    if (!line.includes('<<')) continue;
+    const delims = [];
+    for (let from = line.indexOf('<<'); from >= 0; from = line.indexOf('<<', from + 2)) {
+      if (line[from + 2] === '<' || line[from - 1] === '<') continue; // a here-string, or the rest of <<<
+      HERE_WORD.lastIndex = from;
+      const m = HERE_WORD.exec(line);
+      if (!m) continue;
+      if (m[3] || /[$\x60]/.test(m[2])) // fail closed: nothing after this header is read as quoted text
+        return [text, out.join('\n') + '\n' + lines.slice(i + 1).join('\n').replace(/["']/g, ' ')];
+      delims.push({ tabs: m[1] === '-', word: heredocWord(m[2]) });
+      from = HERE_WORD.lastIndex - 2;
+    }
+    let j = i + 1;
+    for (const d of delims) {
+      const from = j;
+      while (j < lines.length && (d.tabs ? lines[j].replace(/^\t+/, '') : lines[j]) !== d.word) j++;
+      const body = lines.slice(from, j);
+      // the end line stays (a script reader takes the word as the end of its text), unless a quote stands in it (E"F): that
+      // quote is no shell quote either, and would pair with a later one
+      const gone = j < lines.length && quoted[j + 1] && /["']/.test(lines[j]);
+      if (j < lines.length && quoted[j + 1] && (gone || body.some((b) => /["']/.test(b)))) { changed = true; if (!gone) out.push(lines[j]); j++; }
+      else { for (const b of body) out.push(b); if (j < lines.length) out.push(lines[j++]); } // (not push(...body): a large body passes the argument limit, R3 on PR 733)
+    }
+    i = j - 1;
+  }
+  return changed ? [text, out.join('\n')] : [text];
+}
 function readings(text, shell, smart = shell === 'powershell') {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
+  // #5250, #5252: and with each heredoc body that holds a quote left out (PowerShell has no heredoc: its line is read as written)
+  if (shell !== 'powershell' && text.includes('<<')) read.push(...read.flatMap((r) => withoutQuotedBodies(r).slice(1)));
   // #6919: PowerShell takes a smart quote for a plain one of its kind, to open and to close, so its line is also judged with
   // them spelled plain: every rule (the lead-only ones, the seat variables) then sees where its quotes really end
   if (smart && PS_QUOTE.test(text)) read.push(...read.map((r) => r.replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"')));
