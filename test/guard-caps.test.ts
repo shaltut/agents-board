@@ -57,8 +57,9 @@ test('#7224: Bash reports can search for JS suffixes and run a local JS program'
     'node ./tools/report.js',
     './tools/report.js',
   ]) {
+    const scripts = new Map([['report.sh', body + '\n'], ['./tools/report.js', '#!/usr/bin/env node\nconsole.log(1)\n']]);
     const result = evaluate({ tool: 'shell', command: 'bash report.sh', shell: 'bash', role: 'builder',
-      readScript: (path: string) => path === 'report.sh' ? body + '\n' : null });
+      readScript: (path: string) => scripts.get(path) ?? null });
     assert.equal(result.allow, true, body + ': ' + result.reason);
   }
   for (const command of ['cmd /c ./report.js', 'Start-Process ./report.js', 'Invoke-Item ./report.js', 'conhost report.js']) {
