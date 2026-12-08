@@ -996,7 +996,19 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
 // A backslash before a newline (bash's line continuation) or before ; & | (bash's escaped character: find -exec rm
 // -rf {} \;) is the shell's, not a \ root: joined or replaced before the split, as is PowerShell's ` continuation. The
 // cost: a PowerShell \ root with more lines after it is not seen (a \ that ends the command still blocks).
-const SHELL_ESCAPES = (text) => text.replace(/[\\`]\r?\n/g, ' ').replace(/\\[;&|]/g, '_');
+// #7199: find's grouping parentheses are escaped too (find /tmp \( -name 'a*' -o -name 'b*' \) -exec rm -rf {} +): a \( with its \) after it is the
+// shell's pair, not a \ root followed by ). Only a pair, in one segment (a lone \) stays a root: Remove-Item -Recurse (Get-Item \)); read from
+// the innermost pair outwards, a few levels
+const ESCAPED_PAIR = /\\\(([^;&|\n()]*?)\\\)/g;
+const SHELL_ESCAPES = (text) => {
+  let out = text.replace(/[\\`]\r?\n/g, ' ').replace(/\\[;&|]/g, '_');
+  for (let k = 0; k < 4 && out.includes('\\('); k++) {
+    const next = out.replace(ESCAPED_PAIR, '_$1_');
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+};
 // skip: segments a rule must leave to another (the temp-root rule leaves a find's start path to the find rule: find /tmp -name 'a*' -exec rm -rf {} +)
 const inOneSegment = (...parts) => {
   const res = parts.map((p) => new RegExp(p, 'i'));
