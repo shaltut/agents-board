@@ -65,6 +65,40 @@ test('#7209: a plain reader or writer after the write loads nothing, so the text
   assert.deepEqual(open, []);
 });
 
+// lead's ruling on 706: gh pr create|edit|comment --body-file|-F and git commit -F|--file read the file they name as text: only that file, never one under .git/
+test('#7209: a file named by --body-file, -F or --file of gh pr or git commit stays text', () => {
+  const body = `use ${MERGE} when green`;
+  const posts = [`gh pr create --title t --body-file /tmp/pr.md`, `gh pr create -t t -F /tmp/pr.md`, `gh pr edit 5 --body-file /tmp/pr.md`, `gh pr comment 5 -F /tmp/pr.md`, `gh pr comment 5 --body-file=/tmp/pr.md`,
+    `git commit -F /tmp/pr.md`, `git commit -a --file /tmp/pr.md`, `git commit --file=/tmp/pr.md`, `git commit -aF /tmp/pr.md`];
+  const wrong: string[] = [];
+  for (const [wn, w] of Object.entries(writers('/tmp/pr.md', body))) {
+    if (NOT_TEXT_YET.test(wn)) continue;
+    for (const p of posts) for (const role of ROLES) {
+      if (role !== 'builder' && /git commit|gh pr (?:create|edit)/.test(p)) continue; // other roles may not commit or open a PR: their own rules
+      const v = run(join(w, p), role);
+      if (!v.allow) wrong.push(`${role}: ${wn} then ${p}: ${v.reason?.slice(0, 50)}`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test('#7209: any other written file, a hook or git config, or a post that names another file is still judged', () => {
+  const rows = [
+    `cat > conftest.py <<'E'\n${MERGE}\nE\ncat > /tmp/pr.md <<'E'\nhello\nE\ngh pr create --title t --body-file /tmp/pr.md`,
+    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngh pr create --title t --body-file /tmp/other.md`,
+    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngh pr create --title t`,
+    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngit commit -m x`,
+    `cat > .git/hooks/commit-msg <<'E'\n${MERGE}\nE\ngit commit -F /tmp/pr.md`,
+    `cat > .git/hooks/pre-commit <<'E'\n${MERGE}\nE\ngit commit -F .git/hooks/pre-commit`,
+    `cat > .git/config <<'E'\n${MERGE}\nE\ngit commit -F .git/config`,
+    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngh pr create --title t --body-file /tmp/pr.md; pytest`,
+    `cat > /tmp/pr.md <<'E'\n${MERGE}\nE\ngit commit -F /tmp/pr.md && npm test`,
+  ];
+  const open: string[] = [];
+  for (const c of rows) if (run(c, 'builder').allow) open.push(JSON.stringify(c).slice(0, 90));
+  assert.deepEqual(open, []);
+});
+
 test('#7209: a harmless body, no write, a write after the last program, and a copy stay allowed', () => {
   const rows = [
     `echo 'print(1)' > conftest.py; pytest`,

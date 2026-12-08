@@ -11209,8 +11209,34 @@ const plainStage = (st) => {
   if (w.cmd === 'cb') return /^(?:tell|log|note)$/.test(sub);
   return PLAIN_PROGRAMS.has(w.cmd);
 };
-// a command substitution or process substitution outside single quotes may run anything; a subshell, group, loop or if starts with a word not in the list
-const plainStatement = (s) => !/\$\(|\x60|<\(|>\(/.test(s.replace(/'[^']*'/g, "''")) && cutAt(s, '|').every((st) => plainStage(st) || !st.trim());
+// gh pr create|edit|comment --body-file|-F f and git commit -F|--file f read f as text (the lead's ruling on #7209): the files named, or null for any other stage
+function textFiles(st) {
+  const w = stageWrites(wordsOf(st));
+  const words = w.args.filter((a) => !a.startsWith('-'));
+  const flags = w.cmd === 'gh' ? /^(?:--body-file|-F)$/ : /^(?:--file|-F)$/;
+  if (!(w.cmd === 'gh' ? words[0] === 'pr' && /^(?:create|edit|comment)$/.test(words[1] ?? '') : w.cmd === 'git' && words[0] === 'commit')) return null;
+  const files = new Set();
+  for (let i = 0; i < w.args.length; i++) {
+    const a = w.args[i], eq = /^--(?:body-file|file)=(.+)$/.exec(a), glued = w.cmd === 'git' && /^-[a-zA-Z]*F(.+)$/.exec(a);
+    if (flags.test(a)) { if (i + 1 < w.args.length) files.add(baseName(w.args[++i])); } else if (eq) files.add(baseName(eq[1])); else if (glued) files.add(baseName(glued[1]));
+    else if (w.cmd === 'git' && /^-[a-zA-Z]*F$/.test(a) && i + 1 < w.args.length) files.add(baseName(w.args[++i]));
+  }
+  return files;
+}
+// a command substitution or process substitution outside single quotes may run anything; a subshell, group, loop or if starts with a word not in the list.
+// Returns true (plain), false (a program), or the set of files its text-reading stages name: plain for those files only
+function statementKind(s) {
+  if (/\$\(|\x60|<\(|>\(/.test(s.replace(/'[^']*'/g, "''"))) return false;
+  let named = null;
+  for (const st of cutAt(s, '|')) {
+    if (!st.trim() || plainStage(st)) continue;
+    const f = textFiles(st);
+    if (!f) return false;
+    named = named ? new Set([...named, ...f]) : f;
+  }
+  return named ?? true;
+}
+const GIT_DIR = /(?:^|[\/\\])\.git(?:[\/\\]|$)/; // a written hook or git config is code whatever file a commit names
 const LOADER_LANGS = ['shell', 'python3', 'ruby', 'node', 'perl', 'php', 'lua'];
 const KNOWN_STAGE = new Set([...NO_WRITE, 'jq', 'cp', 'mv', 'ln', 'install', 'ginstall', 'rsync', 'tee']);
 const knownStage = (w) => KNOWN_STAGE.has(w.cmd) || (w.cmd === 'git' && GIT_NO_WRITE.has(w.args.find((a) => !a.startsWith('-')) ?? ''));
@@ -11247,8 +11273,9 @@ function writtenBodies(command) {
   const note = (file, at) => {
     if (COMPUTED.test(file)) wild = true;
     const key = baseName(file);
-    if (!written.has(key)) written.set(key, { bodies: new Set(), unread: false, at });
+    if (!written.has(key)) written.set(key, { bodies: new Set(), unread: false, at, paths: new Set() });
     const e = written.get(key);
+    e.paths.add(file);
     e.at = Math.min(e.at, at); // the first statement that writes it
     return e;
   };
@@ -11319,9 +11346,20 @@ function writtenBodies(command) {
   if (computedRun) for (const key of written.keys()) { runs.add(key); for (const l of allLangs) langsOf(key).add(l); }
   // #7209: a program that is not a plain reader or writer, run after a file is written, may load it (pytest reads conftest.py, python setup.py,
   // nox, tox, make, a git commit hook): the body of every file written before the last such statement is judged in each language a loader reads
-  const lastProgram = statements.findLastIndex((s) => !ids.has(s) && !plainStatement(s));
-  if (lastProgram > 0) for (const [key, e] of written) {
-    if (!e.bodies.size || e.at >= lastProgram) continue;
+  // a statement whose only programs are text readers (gh pr create --body-file f, git commit -F f) is a program for every file but those it names
+  let lastAny = -1;
+  const readers = []; // [statement, the files it names]
+  statements.forEach((s, j) => {
+    if (ids.has(s)) return;
+    const kind = statementKind(s);
+    if (kind === false) lastAny = j; else if (kind !== true) readers.push([j, kind]);
+  });
+  const tooMany = readers.length * written.size > 1e6; // fail closed past a million key/statement pairs
+  for (const [key, e] of written) {
+    if (!e.bodies.size) continue;
+    let last = lastAny;
+    for (const [j, files] of readers) if (j > last && (tooMany || !files.has(key) || [...e.paths].some((p) => GIT_DIR.test(p)))) last = j;
+    if (last < 0 || e.at >= last) continue;
     runs.add(key);
     for (const l of LOADER_LANGS) langsOf(key).add(l);
   }
