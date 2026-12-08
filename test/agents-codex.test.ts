@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { codexAdapter, codexModelProblem, createCodexAdapter } from '../cli/agents/codex.ts';
+import { dismissedMenu, refusalNotice, rewriteMenu } from './fixtures/codex-rewrite-menu.ts';
 import { READ_ONLY_ROLES } from '../kit/guard/core.mjs';
 import { HANDLED_TOOLS, parseCodexInput, runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { ADAPTERS, defaultModelFor, getAdapter } from '../cli/agents/index.ts';
@@ -131,6 +132,21 @@ test('readStatus: idle and done are safe to close; working, blocked (a dialog), 
   for (const [s, state, safe] of [['idle', 'idle', true], ['done', 'done', true], ['working', 'working', false], ['blocked', 'blocked', false], ['weird', 'unknown', false]] as const)
     assert.deepEqual(await codexAdapter.readStatus(seat(), { agent_status: s }), { state, safeToClose: safe }, s);
   assert.deepEqual(await codexAdapter.readStatus(seat(), null), { state: 'unknown', safeToClose: false });
+});
+
+test('#7186: an open refusal menu overrides done or idle until the normal prompt returns', async () => {
+  for (const agent_status of ['done', 'idle']) {
+    const status = (screen: string) => codexAdapter.readStatus(seat(), { agent_status }, screen);
+    for (const screen of [rewriteMenu, refusalNotice]) {
+      const opened = await status(screen);
+      assert.equal(opened.state, 'blocked');
+      assert.equal(opened.safeToClose, false);
+    }
+    const quoted = '› Explain this screen:\n' + refusalNotice.replace(/^/gm, '  ');
+    for (const normal of [dismissedMenu, quoted, refusalNotice + '\n• Done.', rewriteMenu + '\n› New request', rewriteMenu.replace('ⓘ This content can’t be shown', 'Choose a model')]) {
+      assert.deepEqual(await status(normal), { state: agent_status, safeToClose: true });
+    }
+  }
 });
 
 test('#5008: readStatus recognises Codex provider refusal from captured screen text and ignores prose or later normal output', async () => {
