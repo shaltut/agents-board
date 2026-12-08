@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK'];
 function cleanEnv(extra: Record<string, string> = {}) {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const k of Object.keys(env)) if (CB_ENV.includes(k.toUpperCase())) delete env[k];
-  return { ...env, ...extra };
+  return { ...env, CB_SEAT_REPO: process.cwd(), ...extra };
 }
 // One real hook run: exit 0, and stdout is the whole answer (an empty stdout would be an allow, so JSON.parse failing fails the test)
 function run(input: string, env: Record<string, string> = {}, file = SHIM) {
@@ -326,6 +326,7 @@ test('one-shot commands, input redirects and plain text naming a shell stay allo
   const dir = mkdtempSync(join(tmpdir(), 'cb-codex-one-shots-'));
   try {
     for (const f of ['script.sh', 'build.sh', 'x.ps1', 'file', 'f', 'log']) writeFileSync(join(dir, f), 'echo hi\n');
+    for (const f of ['x.py', 'x.js', 'script.py']) writeFileSync(join(dir, f), '');
     for (const c of ONE_SHOTS) assert.deepEqual(seat(c, { cwd: dir }), {}, c);
     for (const c of ['sh script.sh', 'cat script.sh | bash']) {
       const why = seat(c, { cwd: join(dir, 'none') }).hookSpecificOutput?.permissionDecisionReason ?? '';
@@ -599,14 +600,14 @@ test('the filter grammar reads a long block in linear time (#4865)', () => {
 
 // #4944: on Windows a Codex seat's line is PowerShell, where $env:NAME = '<literal>' sets a variable and runs nothing.
 // Every seat needs it to point a local DB test run at its own database
-const winSeat = (command: string, platform = 'win32') =>
-  runCodexShim(call('Bash', { command }), { CB_ROLE: 'builder', CB_AGENT: 'codex' }, platform) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+const winSeat = (command: string, platform = 'win32', cwd?: string) =>
+  runCodexShim(call('Bash', { command }, { cwd }), { CB_ROLE: 'builder', CB_AGENT: 'codex', CB_SEAT_REPO: process.cwd() }, platform) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
 const ENV_SETS = [
   "$env:CB_TEST_DB='claude_board_test_r2'; node --test --test-concurrency=1 test/guard.test.ts",
   "$env:CB_TEST_DB = 'claude_board_test_r2'\n$env:NODE_OPTIONS = '--max-old-space-size=4096'\nnode --test test/x.test.ts",
   "$env:CB_TEST_DB='claude_board_test_r2'; $env:NODE_OPTIONS='--max-old-space-size=4096'; pnpm -s test",
   '$env:CB_TEST_DB="claude_board_test_r2"; node --test test/x.test.ts', '$ENV:PGPORT = 15435; node --test test/x.test.ts',
-  "Set-Location C:\\w\\wt;\r\n  $env:CB_TEST_DB = 'claude_board_test_r2';\r\nnode --test test/x.test.ts", "node x.js; $env:CB_TEST_DB=''",
+  "Set-Location .;\r\n  $env:CB_TEST_DB = 'claude_board_test_r2';\r\nnode --test test/x.test.ts", "node x.js; $env:CB_TEST_DB=''",
   '$env:NODE_OPTIONS="--max-old-space-size=8192"; pnpm -s test',
   // a bracket after the assignment holds nothing of it
   "$env:CB_TEST_DB='claude_board_test_r2'; node -e \"console.log(1)\"",
@@ -645,7 +646,14 @@ const ENV_LOOKALIKES = [
   '$env:NODE_OPTIONS="--max-old-space-size=4096\'', "$env:NODE_OPTIONS=''", '$env:NODE_OPTIONS=1',
 ];
 test('#4944: a Windows Codex seat sets an environment variable to a literal; look-alikes stay refused', () => {
-  for (const c of ENV_SETS) assert.deepEqual(winSeat(c), {}, c);
+  const cwd = mkdtempSync(join(tmpdir(), 'cb-win-env-'));
+  try {
+    mkdirSync(join(cwd, 'test'));
+    for (const file of ['test/x.test.ts', 'test/guard.test.ts', 'x.js']) writeFileSync(join(cwd, file), '');
+    for (const c of ENV_SETS) assert.deepEqual(winSeat(c, 'win32', cwd), {}, c);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
   for (const c of ENV_LOOKALIKES) assert.equal(winSeat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
   // in bash the same text is a command named by a variable
   for (const c of ENV_SETS.slice(0, 2)) assert.equal(winSeat(c, 'linux').hookSpecificOutput?.permissionDecision, 'deny', c);

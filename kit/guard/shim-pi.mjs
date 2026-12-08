@@ -4,9 +4,9 @@
 // fail-closed rules as shim-claude.mjs. The extension is loaded into board seats only, so a tool this shim does not know
 // is blocked with a role or without (powershell too: seats are not started with it). CB_AGENT without CB_ROLE blocks, and
 // so does a call with neither.
-import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 let core = null;
@@ -119,7 +119,7 @@ function piFolderCall(p, paths, env, cwd) {
 }
 
 // #4669: an older core.mjs beside this shim (a hand copy, or mid-update) has no scriptReader: judge without the script read
-const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync }) : null);
+const readerFor = (cwd, seatRepo) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync, readdirSync, dirname, join, relative, basename, isAbsolute, realpathSync }, seatRepo) : null);
 
 export function runPiShim(raw, env = process.env) {
   try {
@@ -142,7 +142,7 @@ export function runPiShim(raw, env = process.env) {
     }
     // #4669: a shell script the command runs is read from the folder it runs in and judged too; ssh to this machine's own name counts
     const v = core.evaluate({ tool: p.tool, command: p.command, freshShell: false, role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths,
-      cwd, readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS,
+      cwd, readScript: readerFor(cwd, env.CB_SEAT_REPO), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS,
       listing: p.name === 'ls' || p.name === 'find' });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';

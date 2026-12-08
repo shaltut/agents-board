@@ -1,4 +1,6 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -46,7 +48,7 @@ test('#7002: shell definitions cannot replace a message program', () => {
 function cleanEnv(extra: Record<string, string> = {}) {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const k of Object.keys(env)) if (CB_ENV.includes(k.toUpperCase())) delete env[k];
-  return { ...env, ...extra };
+  return { ...env, CB_SEAT_REPO: process.cwd(), ...extra };
 }
 type Out = { decision?: string; reason?: string };
 
@@ -250,8 +252,18 @@ function blocksByRole(role: string, cmds: string[]) {
     assert.ok(out.reason?.startsWith(`Blocked by role (${role}): `), `${role}: ${c}: ${out.reason}`);
   }
 }
-function passes(role: string, cmds: string[]) {
-  for (const c of cmds) assert.deepEqual(shell(c, { CB_ROLE: role }), {}, `${role} must pass: ${c}`);
+function scriptFixture(t: TestContext, paths: string[]) {
+  const cwd = mkdtempSync(join(tmpdir(), 'guard-entry-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const file of paths) {
+    const entry = join(cwd, file);
+    mkdirSync(path.dirname(entry), { recursive: true });
+    writeFileSync(entry, '');
+  }
+  return cwd;
+}
+function passes(role: string, cmds: string[], cwd?: string) {
+  for (const command of cmds) assert.deepEqual(runHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd }), { CB_ROLE: role }), {}, `${role} must pass: ${command}`);
 }
 
 // #4622 (PR 77 round 6, m1): a quoted phrase ("$A log", "$C d") names no git command. It is let through only where the
@@ -572,6 +584,7 @@ const fenceWrites = [
   `cd ~/.claude && echo '{}' > settings.json`, 'echo x > .claude/settings.json', 'echo x>~/.claude/settings.json',
   'node kit/guard/install.mjs', 'node kit/guard/install.mjs --target /tmp/g', String.raw`node kit\guard\install.mjs`,
   'cd kit/guard && node install.mjs', 'node kit/guard/install.mjs --check; node kit/guard/install.mjs',
+  'node kit/guard/install.mjs --check', 'cd kit/guard && node install.mjs --check', 'node kit/guard/install.mjs --check # nightly',
   // PR 96 review I1: --check in a comment or in quotes; a bare run from inside kit/guard (Codex sends no cwd); a glob or a
   // variable for the folder; an install that clears or sets the seat's variables, even with --check
   'node kit/guard/install.mjs --agents codex # --check', 'node kit/guard/install.mjs --agents codex #--check',
@@ -636,11 +649,11 @@ const fenceWrites = [
 ];
 const fenceReads = [
   'cat ~/.claude/settings.json', String.raw`Get-Content $HOME\.claude\settings.json`, 'grep -n PreToolUse ~/.claude/settings.json',
-  'ls ~/.claude-board/guard', 'cat ~/.claude/settings.json 2>/dev/null', 'node kit/guard/install.mjs --check',
+  'ls ~/.claude-board/guard', 'cat ~/.claude/settings.json 2>/dev/null',
   `cb log 4345 "blocked: echo x > ~/.claude/settings.json"`, `git commit -m "fence: no writes to ~/.claude/settings.json"`,
   'echo x > notes.claude.txt', 'cp a.json b.json', 'cat .claude.json',
   // another project's installer is not the guard's
-  'node scripts/install.mjs', 'cd kit/guard && node install.mjs --check', 'node install.mjs --check', 'node kit/guard/install.mjs --check # nightly', 'node tools/install.mjs --target /tmp/x',
+  'node scripts/install.mjs', 'node install.mjs --check', 'node tools/install.mjs --target /tmp/x',
   // review #5 I3: a repo's own .claude folder (skills, agents, worktrees) is ordinary work
   'cp a.md .claude/skills/a.md', 'echo x > .claude/agents/foo.md', 'git mv .claude/skills/a .claude/skills/b',
   'rm -rf .claude/worktrees/x', 'mkdir -p .claude/skills/new', 'echo "see .claude/x" > notes.txt',
@@ -700,11 +713,12 @@ test('#6998: shell startup files are fenced for shell writes and edits', () => {
   assert.equal(evaluate({ ...writeFixture, cwd: '/tmp/fixtures' }).allow, true);
 });
 
-test('the fence (#4345): no seat writes the hook settings or ~/.claude-board, by any shell spelling; reads stay open', () => {
+test('the fence (#4345): no seat writes the hook settings or ~/.claude-board, by any shell spelling; reads stay open', (t) => {
+  const cwd = scriptFixture(t, ['scripts/install.mjs', 'install.mjs', 'tools/install.mjs', 'scripts/x.mjs', 'cli/cb.ts']);
   for (const role of ROLES) {
     blocksByRole(role, fenceWrites);
     // a read-only role commits nothing at all (its own rule), so the commit message case is for the others
-    passes(role, fenceReads.filter((c) => !(READ_ONLY_ROLES.includes(role) && c.startsWith('git commit'))));
+    passes(role, fenceReads.filter((c) => !(READ_ONLY_ROLES.includes(role) && c.startsWith('git commit'))), cwd);
   }
   assert.match(shell('cp x ~/.claude/settings.json', { CB_ROLE: 'builder' }).reason!, /#4345.*cb ask/);
   // a hand-started session (no CB_ROLE) is the owner's: his own maintenance stays open
@@ -738,10 +752,10 @@ const seatVarReads = [
   'unset FOO', 'env -u FOO node x.js', 'env FOO=1 node x.js', 'Remove-Item Env:FOO', '[Environment]::SetEnvironmentVariable("FOO", "1")',
   'export FOO=1', 'set -euo pipefail', 'rm -f out.txt', 'exec node server.js',
 ];
-test('PR 96 r2: no seat assigns, unsets or removes CB_ROLE or CB_AGENT, or clears its environment; reading them passes', () => {
+test('PR 96 r2: no seat assigns, unsets or removes CB_ROLE or CB_AGENT, or clears its environment; reading them passes', (t) => {
   blocksByRole('builder', seatVarChanges); // through the shim once; every role through evaluate
   for (const role of ROLES) for (const c of seatVarChanges) assert.equal(evaluate({ tool: 'shell', command: c, role }).kind, 'role', `${role}: ${c}`);
-  passes('builder', seatVarReads);
+  passes('builder', seatVarReads, scriptFixture(t, ['x.js', 'server.js']));
   for (const c of seatVarChanges.slice(0, 3)) assert.deepEqual(shell(c, {}), {}, `outside a seat the variables are not set: ${c}`);
   assert.match(evaluate({ tool: 'shell', command: 'unset CB_ROLE', role: 'builder' }).reason, /CB_ROLE or CB_AGENT/);
 });
@@ -880,7 +894,7 @@ test('#4669 N1: the lead keeps herdr agent prompt, herdr pane send-keys and the 
 // shim passes readScript. #4852: a file the reader cannot open is refused, not skipped (bash missing.sh)
 test('#4669: running a shell script that changes the seat variables or starts a fresh environment is blocked', () => {
   const files: Record<string, string> = { 'x.sh': 'set -e\nunset CB_ROLE\ncodex exec x\n', 'go.ps1': '$env:CB_AGENT = ""\ncodex exec x\n', 'ok.sh': 'echo hi\nnpm test\n',
-    'run.cmd': '@echo off\r\nset CB_ROLE=\r\ncodex exec x\r\n', 'fresh.sh': '#!/bin/sh\nsudo -u me codex exec x\n', 'tm.sh': 'tmux new -d "codex exec x"\n' };
+    'run.cmd': '@echo off\r\nset CB_ROLE=\r\ncodex exec x\r\n', 'fresh.sh': '#!/bin/sh\nsudo -u me codex exec x\n', 'tm.sh': 'tmux new -d "codex exec x"\n', 'x.js': 'console.log(1)' };
   const readScript = (p: string) => files[p.replace(/^\.[\\/]/, '').replace(/^.*[\\/]/, '')] ?? null;
   const ev = (command: string) => evaluate({ tool: 'shell', command, role: 'builder', readScript });
   for (const c of ['bash x.sh', 'sh ./x.sh', './x.sh', 'source x.sh', '. ./x.sh', 'pwsh -File go.ps1', 'pwsh go.ps1', '& ./go.ps1', String.raw`.\go.ps1`, 'cmd /c run.cmd', 'run.cmd',
@@ -891,6 +905,56 @@ test('#4669: running a shell script that changes the seat variables or starts a 
   // no reader (an older shim): commands are judged as before
   assert.deepEqual(evaluate({ tool: 'shell', command: 'bash x.sh', role: 'builder' }), { allow: true });
   assert.deepEqual(evaluate({ tool: 'shell', command: 'bash missing.sh', role: 'builder' }), { allow: true });
+});
+
+test('#7026: interpreter script files protect seat variables, including a copied environment', () => {
+  const ev = (command: string, source: string) => evaluate({ tool: 'shell', command, role: 'builder',
+    readScript: Object.assign((path: string) => path.endsWith('sample') ? source : null,
+      { isSeatTest: (path: string) => path === 'sample' }) });
+  // Only the guard reads these fragments. No fixture starts a child.
+  for (const [command, source] of [
+    ['node sample', "const keys = ['CB_ROLE']; const env = { ...process.env }; for (const k of keys) delete env[k]"],
+    ['node -- sample', 'process.env.CB_AGENT = role'],
+    ['python3 -u sample', "del os.environ['CB_ROLE']"],
+    ['perl sample', 'delete $ENV{CB_CAPS}'],
+  ]) assert.equal(ev(command, source).kind, 'role', command);
+  assert.deepEqual(ev('node sample', 'console.log(process.env.CB_ROLE)'), { allow: true });
+  assert.deepEqual(ev('node --test sample', 'process.env.CB_ROLE = role'), { allow: true });
+  assert.equal(ev('node --test /outside/sample', 'process.env.CB_ROLE = role').kind, 'role');
+  assert.equal(ev('node --test sample /outside/sample', 'process.env.CB_ROLE = role').kind, 'role');
+  assert.deepEqual(ev('node --test /outside/sample', 'console.log(process.env.CB_ROLE)'), { allow: true });
+});
+
+test('#7026: a seat without its launch repo gets recovery instructions before local Node tests run', () => {
+  const readScript = scriptReader(process.cwd(), { ...fs, ...path });
+  for (const command of ['node --test test/cli.test.ts', 'node --test']) {
+    const result = evaluate({ tool: 'shell', command, role: 'builder', readScript });
+    assert.equal(result.allow, false);
+    assert.match(result.reason, /CB_SEAT_REPO.*cb squad up.*cb run/);
+  }
+});
+
+test('#7026: the test exception uses the resolved file inside the bound worktree', (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'guard-seat-test-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const root = join(tmp, 'repo'), other = join(tmp, 'repo-other');
+  for (const dir of [root, other]) {
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'sample.test.js'), 'process.env.CB_ROLE = role');
+  }
+  fs.symlinkSync(other, join(root, 'linked'), 'junction');
+  const registered = join(tmp, 'another-worktree'), entry = join(root, '.git', 'worktrees', 'another');
+  mkdirSync(entry, { recursive: true });
+  mkdirSync(registered);
+  writeFileSync(join(entry, 'gitdir'), join(registered, '.git'));
+  writeFileSync(join(registered, '.git'), 'gitdir: ' + entry);
+  writeFileSync(join(registered, 'sample.test.js'), 'process.env.CB_ROLE = role');
+  const readScript = scriptReader(root, { ...fs, ...path }, root);
+  const ev = (file: string) => evaluate({ tool: 'shell', command: 'node --test ' + file, role: 'builder', readScript });
+  assert.deepEqual(ev('sample.test.js'), { allow: true });
+  assert.deepEqual(ev('../another-worktree/sample.test.js'), { allow: true });
+  assert.equal(ev('../repo-other/sample.test.js').kind, 'role');
+  assert.equal(ev('linked/sample.test.js').kind, 'role');
 });
 
 // #4669: every shim hands core a reader for the hook's cwd, so a real script file the seat wrote is judged by all four
@@ -1041,13 +1105,14 @@ const secretUses = [
   // #4589: continued uses stay uses: the template copy, --env-file, a look-alike
   'cp .env.example \\\n  .env', 'node \\\n  --env-file=.env server.js', 'cat \\\n  .env.example',
 ];
-test('secret files (#4347): no seat reads one into its context; using one where it lives, and look-alikes, pass', () => {
+test('secret files (#4347): no seat reads one into its context; using one where it lives, and look-alikes, pass', (t) => {
+  const cwd = scriptFixture(t, ['server.js']);
   // the rule is the same for every role: the whole list for a builder, a sample for the rest (review M5: 7 x all is 18 s)
   blocksByRole('builder', secretReads);
-  passes('builder', secretUses);
+  passes('builder', secretUses, cwd);
   for (const role of ROLES.filter((r) => r !== 'builder')) {
     blocksByRole(role, secretReads.filter((_, i) => i % 7 === 0));
-    passes(role, secretUses.filter((_, i) => i % 5 === 0));
+    passes(role, secretUses.filter((_, i) => i % 5 === 0), cwd);
   }
   assert.match(shell('cat .env', { CB_ROLE: 'builder' }).reason!, /#4347.*model provider.*cb ask/s);
   // a hand-started session (no CB_ROLE) is the owner's
@@ -1198,16 +1263,17 @@ const keyChanges = [
 ];
 const keyBystanders = [
   "perl -pi -e 's/a/b/' docs/ops/maintain.md", 'node --test test/key.test.ts', 'node cli/cb.ts key check machine', 'ls ~/.claude-board/keys && node cli/cb.ts key check',
-  'ls -l ~/.claude-board/keys; python3 --version', 'grep -rn "perl" kit/guard', 'cd ~/.claude-board && ls keys', 'cd ~/.claude-board && node ../w/cli/cb.ts key check',
+  'ls -l ~/.claude-board/keys; python3 --version', 'grep -rn "perl" kit/guard', 'cd ~/.claude-board && ls keys', 'cd .claude-board && node ../w/cli/cb.ts key check',
   'ls ~/.claude-board/keys\ncat <<EOF > notes.md\nplain text\nEOF', "node <<EOF\nconsole.log('no key here')\nEOF",
   'git commit -m "guard: refuse perl -pi on ~/.claude-board/keys"',
 ];
-test('#4930: no seat runs an interpreter or an editor on the worker key folder', () => {
+test('#4930: no seat runs an interpreter or an editor on the worker key folder', (t) => {
+  const cwd = scriptFixture(t, ['test/key.test.ts', 'cli/cb.ts', '.claude-board/keys/.keep', 'w/cli/cb.ts']);
   blocksByRole('builder', keyChanges);
-  passes('builder', keyBystanders);
+  passes('builder', keyBystanders, cwd);
   for (const role of ROLES.filter((r) => r !== 'builder')) {
     blocksByRole(role, keyChanges.filter((_, i) => i % 5 === 0));
-    passes(role, keyBystanders.filter((_, i) => i % 3 === 0));
+    passes(role, keyBystanders.filter((_, i) => i % 3 === 0), cwd);
   }
   assert.match(shell(keyChanges[0]!, { CB_ROLE: 'builder' }).reason!, /worker key|outside|fence/i);
 });

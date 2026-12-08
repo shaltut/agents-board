@@ -6289,7 +6289,7 @@ function scriptPayloads(command, shell) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command)) return [];
-  const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
+  const text = sparePatterns(stripMessages(withoutFilterComparisons(String(command ?? ''))), shell);
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000 };
   if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'))) return null;
@@ -6698,8 +6698,8 @@ const freshEnvOutsideScript = (raw, hosts, role, deployHost, shell) => {
 const FRESH_ENV = (what) => `starting a process with a fresh environment (${what}): another user (sudo, su), a login to this machine, a scheduler (at, cron, systemd-run, schtasks, launchctl), WSL, WMI, or a pane that tmux, screen or herdr starts or types into gives it an environment without CB_ROLE and CB_AGENT, so it runs outside the seat with the dangerous-command rules only. Run the command in this pane itself; for a change to how your seat runs: cb ask`;
 
 // #4669: a shell script the seat runs (bash x.sh, ./x.sh, source x.sh, pwsh -File x.ps1, cmd /c x.cmd, x.cmd) is read
-// through the shim's readScript and its text judged for the seat-variable and fresh-environment rules. Interpreter files
-// (node x.js, python x.py) are not read: tests spawn children with their own env on purpose.
+// through the shim's readScript and its text judged for the seat-variable and fresh-environment rules.
+// Interpreter entry files use their own environment-write check instead of the shell grammar.
 const SCRIPT_EXT = /\.(?:sh|bash|zsh|ksh|fish|ps1|psm1|cmd|bat)$/i;
 const SCRIPT_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish']);
 const SCRIPT_LEAD = new Set(['nohup', 'time', 'exec', 'command', 'nice', 'builtin']);
@@ -6707,7 +6707,7 @@ const pathWord = (w) => w.replace(/["']/g, '');
 const scriptPath = (base, p) => !base || /^(?:[a-z]:|[\\/])/i.test(p) ? p : `${base}/${p}`;
 const FEEDS = new Set(['cat', 'get-content', 'gc', 'head', 'tail']);
 const TOO_MANY_SCRIPTS = 'shell script traversal exceeds the guard limit (32 files): split the command';
-function scriptCalls(command, base = '', deployHost, depth = 0) {
+function scriptCalls(command, base = '', deployHost, depth = 0, missingTestRepo = false) {
   if (depth > 8) throw new Error('shell commands nested deeper than the guard reads: split the command');
   const out = [];
   const text = blankComments(stripMessages(String(command ?? '')));
@@ -6722,12 +6722,12 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
     let vps = vars.get('VPS'); // this command's: a VPS= prefix sets it for this one alone
     const raw = seg.match(WORD) ?? [], w = raw.map(pathWord);
     const prefix = (word) => { const set = /^VPS=([\s\S]*)$/.exec(word ?? ''); if (set) vps = sshValue('VPS', set[1], vps); };
-    const add = (p, via, checkOnly = false) => {
+    const add = (p, via, { checkOnly = false, interpreter = false } = {}) => {
       if (!p || /[$`*?]/.test(p)) return;
       if (out.length >= 32) throw new Error(TOO_MANY_SCRIPTS);
       // #7046: bash file.sh is bash text whatever shell the hook named, including none.
       // PR 618 review: checkOnly marks a script a shell is given with -n (bash -n x.sh): read, never run
-      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, ...(via === 'bash' ? { shell: 'bash' } : {}), ...(checkOnly ? { checkOnly } : {}) });
+      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, interpreter, ...(via === 'bash' ? { shell: 'bash' } : {}), ...(checkOnly ? { checkOnly } : {}) });
     };
     let i = 0;
     for (;;) {
@@ -6739,7 +6739,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
           const option = unquote(raw[i]), s = ENV_SPLIT.exec(option);
           if (s) {
             const split = option.slice(s[0].length) || unquote(raw[++i] ?? '');
-            out.push(...scriptCalls([split, ...raw.slice(i + 1)].join(' '), cwd, vps, depth + 1));
+            out.push(...scriptCalls([split, ...raw.slice(i + 1)].join(' '), cwd, vps, depth + 1, missingTestRepo));
             if (out.length > 32) throw new Error(TOO_MANY_SCRIPTS);
             i = w.length;
           } else if (ENV_OPT_ARG.test(w[i])) i++;
@@ -6766,14 +6766,14 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
         if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a[j])) { // the code it is given may run a script too
           let c = j + 1;
           while (a[c]?.startsWith('-')) c++;
-          if (a[c] !== undefined) out.push(...scriptCalls(unquote(raw[i + 1 + c]), cwd, vps, depth + 1));
+          if (a[c] !== undefined) out.push(...scriptCalls(unquote(raw[i + 1 + c]), cwd, vps, depth + 1, missingTestRepo));
           if (out.length > 32) throw new Error(TOO_MANY_SCRIPTS);
           break;
         }
         if (/^[-+]O$|^[-+]o$|^--(?:rcfile|init-file)$/.test(a[j])) { j++; continue; }
         if (/^[-+]/.test(a[j])) { if (/^-[A-Za-z]*n[A-Za-z]*$/.test(a[j])) checkOnly = true; continue; }
         if (/^\d*[<>]/.test(a[j])) break;
-        add(a[j], n, checkOnly);
+        add(a[j], n, { checkOnly });
         break;
       }
     } else if (n === 'pwsh' || n === 'powershell') {
@@ -6782,11 +6782,36 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
     } else if (n === 'cmd') {
       const c = a.findIndex((x) => /^\/[ck]$/i.test(x));
       if (c >= 0 && a[c + 1] && SCRIPT_EXT.test(a[c + 1])) add(a[c + 1]);
+    } else if (n === 'node' || n === 'nodejs' || PYTHON.test(n) || n === 'perl') {
+      const args = w.slice(i + 1);
+      const kind = INTERP_OF(n);
+      const file = interpMode(SESSION_INTERP[kind], args, kind === 'node');
+      if (typeof file === 'number') {
+        // calledIn also scans with redirects removed. The raw redirect itself is not a script path.
+        if (!/^\d*[<>]/.test(raw[i + 1 + file])) add(args[file], n, { interpreter: true });
+      }
+      else if (file?.testArgs) {
+        if (missingTestRepo) throw new Error('this seat has no CB_SEAT_REPO launch marker for local Node tests. Relaunch the seat with cb squad up or run the check through cb run.');
+        for (const arg of file.testArgs) {
+          if (!arg.startsWith('-')) add(arg, n, { interpreter: 'test' });
+        }
+      }
     } else if (SCRIPT_EXT.test(w[i]) || /^\.{1,2}[\\/]/.test(w[i])) add(w[i]);
   }
   return out;
 }
 export const scriptRuns = (command) => scriptCalls(command).map((call) => call.path);
+function interpreterChangesSeat(text) {
+  if (!SEAT_VARS.test(text) || !/\b(?:process\.env|os\.environ)\b|\$ENV\b/.test(text)) return false;
+  if (SEAT_VAR_SET.test(text) || /\{\s*\.\.\.\s*process\.env\s*,\s*["']?CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)\b["']?\s*:/i.test(text)) return true;
+  // A copied environment can be indexed by a loop variable; its protected names occur in the list, not the delete.
+  const environments = new Set(['process.env', 'os.environ', '$ENV']);
+  for (const m of text.matchAll(/\b(\w+)\s*=\s*(?:\{\s*\.\.\.\s*process\.env\b|process\.env\b|os\.environ\b)/g)) environments.add(m[1]);
+  for (const m of text.matchAll(/\b(?:delete|del)\s+([\w$.]+)\s*[[{]\s*(?:["'](\w+)["']|(\w+))|\bdelete\s+process\.env\.(\w+)/g)) {
+    if (m[4] ? SEAT_VAR.test(m[4]) : environments.has(m[1]) && (!m[2] || SEAT_VAR.test(m[2]))) return true;
+  }
+  return /\b(?:os\.environ\.pop|os\.unsetenv)\s*\(/.test(text);
+}
 // as bash tells a binary from a script: a NUL byte before the first newline, and no #! line. A reader that cannot look
 // says text, so the limit still holds
 function binaryFile(f, fs) {
@@ -6798,11 +6823,43 @@ function binaryFile(f, fs) {
   const start = head.subarray(0, n), nul = start.indexOf(0), line = start.indexOf(10);
   return start.toString('latin1', 0, 2) !== '#!' && nul >= 0 && (line < 0 || nul < line);
 }
+// #4730: the roots of the workspace repo's registered linked worktrees (a builder works in one per card). Read from the
+// files git keeps, never by running git: <common dir>/worktrees/<name>/gitdir names the worktree's .git file, and that file
+// must point back at the same entry, so a stale or one-sided registration opens nothing. The main checkout is not added.
+// A workspace that is not a repo's top folder, or anything unreadable, adds no root.
+export function worktreeRoots(root, { readFileSync, statSync, readdirSync, resolve, dirname, join, relative, basename }, real) {
+  const text = (f) => readFileSync(f, 'utf8').trim();
+  const gitDirOf = (dotGit) => {
+    const m = /^gitdir: (.+)$/.exec(text(dotGit));
+    return m ? resolve(dirname(dotGit), m[1]) : null;
+  };
+  const same = (a, b) => a !== null && b !== null && relative(a, b) === '';
+  try {
+    const dotGit = join(root, '.git');
+    let common = dotGit;
+    if (!statSync(dotGit).isDirectory()) { // the workspace is itself a linked worktree
+      const own = gitDirOf(dotGit);
+      common = resolve(own, text(join(own, 'commondir')));
+    }
+    const entries = join(common, 'worktrees');
+    return readdirSync(entries).flatMap((name) => {
+      try {
+        const entry = join(entries, name);
+        const link = resolve(entry, text(join(entry, 'gitdir')));
+        const back = gitDirOf(link);
+        if (basename(link) !== '.git' || !same(back && real(back), real(entry))) return [];
+        const wt = real(dirname(link));
+        return wt === null ? [] : [wt];
+      } catch { return []; }
+    });
+  } catch { return []; }
+}
+
 // a shell given -n (bash -n x.sh) reads its script and runs nothing: that statement, to its end, is taken out where runs are looked for
 const SH_CHECK_ONLY = /\b(?:ba|z|da|k)?sh[ \t]+-n\b[^\n;&|]*/g;
 /** The shims' readScript: a missing file is null; an existing script beyond the read limit fails closed. */
-export function scriptReader(cwd, fs) {
-  return (p) => {
+export function scriptReader(cwd, fs, seatWorktree) {
+  const read = (p, interpreter = false) => {
     let f, st;
     // #5208: a script on a network share can stall a read for minutes: not read, so the command is refused
     if (/^[\\/]{2}[^\\/?.]/.test(String(p)) || /^[\\/]{2}[^\\/?.]/.test(String(cwd ?? ''))) throw new Error('a script on a network path (//host or \\host) is not read by the guard: copy it into the workspace first');
@@ -6817,10 +6874,28 @@ export function scriptReader(cwd, fs) {
     if (!st.isFile()) return null;
     if (st.size > 256 * 1024) {
       if (!SCRIPT_EXT.test(f) && binaryFile(f, fs)) return ''; // a large program is not a script. '' is read and allowed; null would be "cannot read" (#4852)
-      throw new Error('shell script exceeds the guard read limit (256 KB): split it before running');
+      throw new Error(`${interpreter ? 'interpreter' : 'shell'} script exceeds the guard read limit (256 KB): split it before running`);
     }
     return fs.readFileSync(f, 'utf8');
   };
+  let roots;
+  read.missingTestRepo = !seatWorktree;
+  read.isSeatTest = (p) => {
+    if (!seatWorktree || [p, cwd, seatWorktree].some((value) => /^[\\/]{2}/.test(value ?? ''))) return false;
+    try {
+      if (!roots) {
+        const root = fs.realpathSync(seatWorktree);
+        fs.statSync(fs.join(root, '.git'));
+        roots = [root, ...worktreeRoots(root, fs, fs.realpathSync)];
+      }
+      const file = fs.realpathSync(fs.resolve(cwd || '.', p));
+      return roots.some((root) => {
+        const rel = fs.relative(root, file);
+        return !!rel && !fs.isAbsolute(rel) && !/^\.\.(?:[\\/]|$)/.test(rel);
+      });
+    } catch { return false; }
+  };
+  return read;
 }
 
 const SEAT_VARS_CHANGE = 'changing CB_ROLE or CB_AGENT (assigning, unsetting or removing either, or clearing the environment with env -i or the like): those two variables are what make this pane a seat, so a command or a child CLI (codex exec, opencode run, claude -p, agy) started without them runs with the dangerous-command rules only, and the guard installer would run. Reading them is fine (echo $CB_ROLE). CB_CAPS (the seat\'s capabilities, #6854) and CB_OPENCODE2_ACTIVE, the mark of a running OpenCode 2.x seat, are held the same way. A test that needs other values sets them in its own child\'s env inside the test file. Only changing the text of a file? Use your file editing tool: a script run from the shell is judged as code, its quoted strings too, so an ordinary word there (unset, env:) can read as this. A change to your seat: cb ask';
@@ -9293,20 +9368,24 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const rgConfig = ripgrepConfigSet(String(command ?? '')); // #6956
   if (rgConfig) return rgConfig;
   if (typeof readScript === 'function') {
-    const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
+    const pending = calledIn(String(command ?? ''), '', deployHost, readScript.missingTestRepo), seen = new Set();
     let bytes = 0;
     scriptText = true; // #6657
     try {
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
-      const { path: p, cwd, deployHost: vps, checkOnly } = pending[i], key = `${cwd}\n${p}\n${vps}\n${checkOnly === true}`;
+      const { path: p, cwd, deployHost: vps, interpreter, checkOnly } = pending[i], key = `${cwd}\n${p}\n${vps}\n${interpreter || pending[i].shell || false}\n${checkOnly === true}`;
+      // The null device supplies no code. The stdin rules judge the feed and reject an interactive read.
+      if (interpreter === true && (p === '/dev/null' || p === '/dev/stdin' || p === '/dev/fd/0')) continue;
+      if (interpreter === 'test' && readScript.isSeatTest?.(p)) continue;
       if (seen.has(key)) continue;
       seen.add(key);
-      const text = readScript(p);
+      const text = readScript(p, interpreter);
       // #4852: the hook's reader returns null when the file is not there (written by this same command, or never there,
       // as bash nonexist.sh). That is not "nothing to judge": the script the command will run was not read. A device
       // (/dev/null on the same line) is not a script.
       if (typeof text !== 'string') {
+        if (interpreter) return `running ${p.slice(0, 120)}: the guard cannot read the interpreter entry. Run the build or write first, then run the interpreter as a separate command so the guard can read the file.`;
         // a device, or a feed's numeric argument (tail -n 5 ok.sh | sh): not a script. Anything else the command
         // runs and the reader cannot open is the script that will run, unread (#4852)
         if (/^(?:\/dev\/|\/proc\/)/.test(p) || /^(?:nul|\$null)$/i.test(p) || /^[+-]?\d+$/.test(p)) continue;
@@ -9318,6 +9397,10 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       }
       bytes += text.length;
       if (bytes > 1024 * 1024) return 'shell scripts exceed the guard read limit (1 MB): split the command';
+      if (interpreter) {
+        if (interpreterChangesSeat(text)) return `running ${p.slice(0, 120)}, whose text is ${SEAT_VARS_CHANGE}. For a repo Node test use node --test or run the check through cb run.`;
+        continue;
+      }
       // #4776: bash drops a script's carriage returns too. #7046: a file bash runs, or whose shebang is bash, is bash
       // text even when the hook names no shell (or names another): \" stays an escaped quote there
       const bodyShell = pending[i].shell === 'bash' || /^#![^\n]*[/ \t]bash(?=\s|$)/.test(text) ? 'bash' : shell;
@@ -9333,7 +9416,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       // the scripts it runs, as read without them, so a CRLF script's calls count once; with a CR alone (PowerShell ends
       // a line there) as written too
       const named = /\r(?!\n)/.test(text) ? read : read.slice(-1);
-      for (const t of named) pending.push(...calledIn(t, cwd, vps));
+      for (const t of named) pending.push(...calledIn(t, cwd, vps, readScript.missingTestRepo));
     }
     } finally { scriptText = false; }
   }
@@ -10393,6 +10476,17 @@ const PS_PLAIN_COMMAND = new RegExp(String.raw`^${PS_PLAIN}(?:(?:${PS_STRING}|\{
 // follows as it stands)
 const plainFilters = (t) => !PS_QUOTE.test(t) && !/[\x22\x27]{2}|\\[\x22\x27]|-[\x22\x27\x60\u2018-\u201f]*-[\x22\x27\x60\u2018-\u201f]*%/.test(t) && PS_PLAIN_COMMAND.test(t);
 
+// #4865: comparisons in a property filter contain values, even when one literally names an interpreter.
+function withoutFilterComparisons(text) {
+  if (!text.includes('{') || !plainFilters(text)) return text;
+  let headEnd = -1;
+  return text.replace(SEGMENT, (segment, at) => {
+    if (headEnd === at - 1 && text[at - 1] === '{' && text[at + segment.length] === '}' && PS_FILTER_EXPR.test(segment)) return ' ';
+    headEnd = PS_FILTER_HEAD.test(segment) ? at + segment.length : -1;
+    return segment;
+  });
+}
+
 function sessionIn(cmd, fed, depth, vars = new Map()) {
   if (depth > SESSION_DEPTH) return 'a command nested deeper than the guard reads';
   // #4865: only a command typed directly is spared. How a handed-on string reads (pwsh -c, cmd /c, ssh, eval, $( )) hangs
@@ -10611,14 +10705,15 @@ function passReads(name, args) {
 }
 
 // an interpreter's options: 'session', 'oneshot', or the index of its script word
-function interpMode(spec, args) {
+function interpMode(spec, args, testFiles = false) {
   let inter = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '-') return 'session';
-    if (a === '--') return i + 1 < args.length && !inter ? 'oneshot' : 'session';
+    if (a === '--') return i + 1 < args.length && !inter ? i + 1 : 'session';
     if (a.startsWith('--')) {
       const name = a.split('=')[0];
+      if (testFiles && a === '--test') return { testArgs: args.slice(i + 1) };
       if (spec.l.inter?.includes(name)) inter = true;
       else if (spec.l.code?.includes(name)) return inter ? 'session' : 'oneshot';
       else if (spec.l.arg?.includes(name) && !a.includes('=')) i++;
@@ -10633,7 +10728,7 @@ function interpMode(spec, args) {
       }
       continue;
     }
-    return inter ? 'session' : 'oneshot'; // the script
+    return inter ? 'session' : i;
   }
   return 'session';
 }
@@ -11230,11 +11325,11 @@ function unredirected(text, left = (redirect, at, all) => (catToFile(redirect, a
 // for the stdin-session rule only output redirects are left out: an input one is what gives the command its input
 const outputOnly = (redirect) => (/^(?:\d+|\*|&|\{\w+\})?>/.test(redirect) ? ' ' : redirect);
 // the scripts a text calls, read with and without its redirects; a call both readings show is listed once
-function calledIn(text, cwd, deployHost) {
-  const calls = scriptCalls(text, cwd, deployHost), [, ...bare] = unredirected(text);
+function calledIn(text, cwd, deployHost, missingTestRepo = false) {
+  const calls = scriptCalls(text, cwd, deployHost, 0, missingTestRepo), [, ...bare] = unredirected(text);
   if (bare.length === 0) return calls;
-  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}\n${c.checkOnly === true}`, listed = new Set(calls.map(key));
-  for (const call of bare.flatMap((b) => scriptCalls(b, cwd, deployHost))) {
+  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}\n${c.interpreter || c.shell || false}\n${c.checkOnly === true}`, listed = new Set(calls.map(key));
+  for (const call of bare.flatMap((b) => scriptCalls(b, cwd, deployHost, 0, missingTestRepo))) {
     if (listed.has(key(call))) continue;
     listed.add(key(call));
     calls.push(call);

@@ -119,37 +119,7 @@ export function normSegment(seg, platform = process.platform) {
   return s;
 }
 
-// #4730: the roots of the workspace repo's registered linked worktrees (a builder works in one per card). Read from the
-// files git keeps, never by running git: <common dir>/worktrees/<name>/gitdir names the worktree's .git file, and that file
-// must point back at the same entry, so a stale or one-sided registration opens nothing. The main checkout is not added.
-// A workspace that is not a repo's top folder, or anything unreadable, adds no root.
-function worktreeRoots(root) {
-  const text = (f) => readFileSync(f, 'utf8').trim();
-  const gitDirOf = (dotGit) => {
-    const m = /^gitdir: (.+)$/.exec(text(dotGit));
-    return m ? resolve(dirname(dotGit), m[1]) : null;
-  };
-  const same = (a, b) => a !== null && b !== null && relative(a, b) === '';
-  try {
-    const dotGit = join(root, '.git');
-    let common = dotGit;
-    if (!statSync(dotGit).isDirectory()) { // the workspace is itself a linked worktree
-      const own = gitDirOf(dotGit);
-      common = resolve(own, text(join(own, 'commondir')));
-    }
-    const entries = join(common, 'worktrees');
-    return readdirSync(entries).flatMap((name) => {
-      try {
-        const entry = join(entries, name);
-        const link = resolve(entry, text(join(entry, 'gitdir')));
-        const back = gitDirOf(link);
-        if (basename(link) !== '.git' || !same(back && real(back), real(entry))) return [];
-        const wt = real(dirname(link));
-        return wt === null ? [] : [wt];
-      } catch { return []; }
-    });
-  } catch { return []; }
-}
+const worktreeRoots = (root) => core.worktreeRoots(root, { readFileSync, statSync, readdirSync, resolve, dirname, join, relative, basename }, real);
 // abs below root, as a relative path; null when it is the root itself or outside it
 function below(root, abs) {
   const rel = relative(root, abs);
@@ -236,7 +206,7 @@ export function editPaths(call, input) {
 }
 
 // #4669: an older core.mjs beside this shim (a hand copy, or mid-update) has no scriptReader: judge without the script read
-const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync }) : null);
+const readerFor = (cwd, seatRepo) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync, readdirSync, dirname, join, relative, basename, isAbsolute, realpathSync }, seatRepo) : null);
 
 // One hook run: raw stdin and an env (CB_ROLE, CB_AGENT, CB_PROTECTED_BRANCHES, CB_ALLOW_ASK) in, the hook's JSON object out.
 // platform: agy runs run_command in PowerShell on Windows, so the guard is told which language the line is in (#4837: a backslash
@@ -261,7 +231,7 @@ export function runAgyShim(raw, env = process.env, platform = process.platform) 
     const cwd = typeof callCwd === 'string' && callCwd ? callCwd
       : isObject(p.input) && typeof p.input.cwd === 'string' && p.input.cwd ? p.input.cwd : process.cwd();
     const v = core.evaluate({ tool: p.tool, command: p.command, freshShell: false, shell: platform === 'win32' ? 'powershell' : 'bash', role, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', cwd,
-      paths: p.tool === 'edit' ? editPaths(p.call, p.input) : undefined, readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
+      paths: p.tool === 'edit' ? editPaths(p.call, p.input) : undefined, readScript: readerFor(cwd, env.CB_SEAT_REPO), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) {
       if (p.tool === 'edit') {
         const why = checkEditPath(p.call, p.input) ?? secretTarget(p.call, p.input, 'edit');

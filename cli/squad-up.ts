@@ -403,7 +403,7 @@ export function startOne(l: Launch, run: Runner, pause: (ms: number) => void = s
   try { ({ adapter, spec } = launchSpec(l, gate)); } catch (e) { return { ok: false, line: `failed ${l.name}: ${(e as Error).message}` }; }
   let pane: string | undefined, started = false, starting = false;
   // the launch's env goes on every call that makes its pane: herdr starts the agent there, and the agent inherits it
-  const env = Object.entries(spec.env).flatMap(([k, v]) => ['--env', `${k}=${v}`]);
+  const env = ['--env', `CB_SEAT_REPO=${l.cwd}`, ...Object.entries(spec.env).flatMap(([k, v]) => ['--env', `${k}=${v}`])];
   try {
     const label = l.tabLabel ?? l.name;
     if (l.workspace) {

@@ -821,6 +821,7 @@ const ROLE_ENV = ['builder', 'builder', 'reviewer', 'lead'].map((r) => ['--env',
 
 test('protected branches: tab create and workspace create each carry --env CB_PROTECTED_BRANCHES (#3746)', () => {
   const { f, launch } = launchFour({ ...wsSquad, protected: ['development', 'releases/*'] });
+  assert.ok(f.calls.filter(paneMaker).every((c) => c.args.includes('CB_SEAT_REPO=' + c.args[c.args.indexOf('--cwd') + 1])));
   assert.deepEqual(launch('demo-B1@macbook').env, { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'claude', CB_PROTECTED_BRANCHES: 'development,releases/*' });
   f.calls.filter(paneMaker).forEach((c, i) => assert.deepEqual(c.args.slice(-8), [...ROLE_ENV[i]!, ...ENV], c.args.join(' ')));
   assert.ok(f.calls.filter((c) => !paneMaker(c)).every((c) => !c.args.includes('--env')), 'only the calls that make a pane');
