@@ -11638,12 +11638,16 @@ function writtenBodies(command) {
       for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) e.bodies.add(d.body); else e.unread = true; }
     }
   }
+  let bodyEnd = null; // the end word of a heredoc the guard did not read: its lines are text of a file, not statements
+  const bodyAt = new Set();
   statements.forEach((s, at) => {
+    if (bodyEnd !== null) { bodyAt.add(at); if (s.trim() === bodyEnd) bodyEnd = null; return; }
     if (headers.has(s)) return;
     const w = statementWrites(s, false);
     // a heredoc the guard did not read as one (a case arm: bash's reader is unsure there) leaves its body as lines of the command: the file's text is lost
     const lost = /^\s*(?:cat|tee)\b/.test(s) && /<<(?!<)/.test(s);
     for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) for (const t of texts) e.bodies.add(t); else e.unread = true; if (lost) e.lost = true; }
+    if (lost) { const m = /<<-?[ \t]*(?:"([^"]+)"|'([^']+)'|\\?(\w+))/.exec(s); if (m) bodyEnd = m[1] ?? m[2] ?? m[3]; }
   });
   // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
   // statement mentions). A computed operand (a $, a backtick, a glob, a brace) may name any file written, so each one is run; a literal
@@ -11701,7 +11705,7 @@ function writtenBodies(command) {
   let lastAny = -1;
   const readers = []; // [statement, the files it names]
   statements.forEach((s, j) => {
-    if (ids.has(s)) return;
+    if (ids.has(s) || bodyAt.has(j)) return;
     const kind = statementKind(s);
     if (kind === false) lastAny = j; else if (kind !== true) readers.push([j, kind]);
   });

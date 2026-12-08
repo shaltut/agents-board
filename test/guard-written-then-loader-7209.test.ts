@@ -141,6 +141,10 @@ test('#7209: a write and a load in one pipeline, subshell, group or if/while/for
   const armOpen: string[] = [];
   for (const role of ROLES) for (const c of arms) if (run(c, role).allow) armOpen.push(`${role}: ${JSON.stringify(c).slice(0, 80)}`);
   assert.deepEqual(armOpen, []);
+  // R2 at 1034efda: a heredoc in a case arm with nothing run after it stays as allowed as on main (its body lines are text, not programs)
+  for (const c of [`case x in x) cat > notes.md <<'E'\nhello world\nE\n;; esac`, `case x in x) cat > notes.md <<'E'\nhello world\nE\n;; esac\nls`, `case x in x) tee notes.md <<'E'\nhello\nE\n;; esac`,
+    `case x in\n  x)\n    cat > notes.md <<'E'\nhello world\nE\n    ;;\nesac`, `case x in x) cat > notes.md <<'E'\nhello world\nE\n;; esac\ncat notes.md`]) assert.equal(run(c, 'builder').allow, true, c);
+  assert.equal(run(`case x in x) cat > notes.md <<'E'\nhello world\nE\n;; esac\npytest`, 'builder').allow, false);
   for (const c of [`case x in x) echo 'use ${MERGE} when green' > r.md; cat r.md;; esac`, `case x in x) pytest;; esac; echo 'use ${MERGE} when green' > conftest.md`, `case x in x) echo hi;; esac`]) assert.equal(run(c, 'builder').allow, true, c);
   // and the same shapes with a plain command, or the write after the load, stay allowed
   const text = `'use ${MERGE} when green'`;
