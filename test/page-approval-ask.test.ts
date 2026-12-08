@@ -188,8 +188,8 @@ test('#6997: a seat cannot rewrite the board\'s page question or add a picture t
   const before = await q(sql, id);
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
   for (const who of ['board', 'B1@m']) {
-    await assert.rejects(seat`select cb.reask(${String(id)}, 'Approve the design of something else?', actor => ${who})`, /is the board's approval question: its words are fixed/);
-    await assert.rejects(seat`select cb.question_image_add(${String(id)}, ${png}, 'x', false, ${who})`, /is the board's approval question: its words are fixed/);
+    await assert.rejects(seat`select cb.reask(${String(id)}, 'Approve the design of something else?', actor => ${who})`, /is the board's approval question: only Ahmed changes it/);
+    await assert.rejects(seat`select cb.question_image_add(${String(id)}, ${png}, 'x', false, ${who})`, /is the board's approval question: only Ahmed changes it/);
   }
   const after = await q(sql, id);
   assert.equal(after.body, before.body); assert.deepEqual(after.options, before.options); assert.equal(after.context, before.context);
@@ -197,4 +197,56 @@ test('#6997: a seat cannot rewrite the board\'s page question or add a picture t
   // Ahmed, on the dashboard, may still rewrite it
   await sql`select cb.reask(${String(id)}, 'Approve the design, v1, please?', context => 'new context', actor => 'ahmed')`;
   assert.equal((await q(sql, id)).body, 'Approve the design, v1, please?');
+});
+
+// R4's NO-GO at 690516a5: two first asks at once both saw no open question and opened two; and an answer must still belong to the card's current
+// page question when it stamps. Two connections, one holding its transaction open (the second sees nothing of it until it commits, unless it waits)
+test('#6997: two first asks at once for one card open one question (the second waits for the first, then returns it)', async () => {
+  const { sql, seat } = await seed();
+  const other = seatConn();
+  let release!: () => void; const held = new Promise<void>((r) => (release = r));
+  let started!: () => void; const began = new Promise<void>((r) => (started = r));
+  const first = seat.begin(async (tx: any) => {
+    const [{ q }] = await tx`select cb.page_ask_approval(task => '1', version => 2, actor => 'B1@m') as q`;
+    started(); await held; return Number(q);
+  });
+  await began;
+  const second = ask(other, 1, 2, 'R1@m');
+  await new Promise((r) => setTimeout(r, 300)); // the second is waiting on the card's lock now
+  release();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a, b, 'one question');
+  assert.equal((await sql`select count(*)::int as n from cb.questions where approval_for = 1 and page_ask and status <> 'withdrawn'`)[0].n, 1);
+});
+
+test('#6997: Approve pressed on a question a newer ask is withdrawing stamps nothing (two connections)', async () => {
+  const { sql, seat } = await seed();
+  const other = seatConn();
+  const q1 = await ask(seat, 1, 1);
+  let release!: () => void; const held = new Promise<void>((r) => (release = r));
+  let started!: () => void; const began = new Promise<void>((r) => (started = r));
+  const newer = other.begin(async (tx: any) => {
+    await tx`select cb.page_ask_approval(task => '1', version => 2, actor => 'R1@m')`; // withdraws q1, opens another, not yet committed
+    started(); await held;
+  });
+  await began;
+  const pressing = press(sql, q1, 'Approve').then(() => null, (e: any) => e);
+  await new Promise((r) => setTimeout(r, 300));
+  release(); await newer;
+  const err = await pressing;
+  assert.match(String(err?.message), /already withdrawn/);
+  assert.equal((await get(sql)).approved_version, null);
+});
+
+test('#6997: an older question changed after a newer ask no longer stamps; the current one does', async () => {
+  const { sql, seat } = await seed();
+  const q1 = await ask(seat, 1, 1);
+  await press(sql, q1, 'Changes needed'); // delivered by the board at once
+  const q2 = await ask(seat, 1, 2);
+  assert.notEqual(q2, q1);
+  await press(sql, q1, 'Approve'); // he changes his mind on the old one
+  assert.equal((await get(sql)).approved_version, null, 'v1 is not approved through a question that is no longer the current one');
+  assert.equal((await sql`select count(*)::int as n from cb.events where task_id = 1 and summary like ${'v1 of the page is not approved: Q' + q1 + ' is no longer the current approval question for #1: answer Q' + q2}`)[0].n, 1);
+  await press(sql, q2, 'Approve');
+  assert.equal((await get(sql)).approved_version, 2);
 });

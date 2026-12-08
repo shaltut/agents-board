@@ -5270,6 +5270,9 @@ begin
     raise exception '#% waits for your approval: answer %, which also sends it to build', tid, coalesce('Q' || qid, 'its approval question');
   end if;
   if t.approved_version = v then raise exception 'v% of #% is already approved', v, tid; end if;
+  -- R4: two first asks at once both saw no open question and opened two. One lock per card, only here: cb.answer locks the question row
+  -- and then writes the card, so a lock on the card row taken here, before the question row, would deadlock with it
+  perform pg_advisory_xact_lock(hashtext('cb.page_ask:' || tid));
   -- one open page question per card: the same version again is it, another version replaces it
   select * into prev from cb.questions q where q.approval_for = tid and q.page_ask and q.status in ('open', 'answered') order by q.id desc limit 1 for update;
   if found then
@@ -5847,7 +5850,7 @@ end $$;
 -- Changes needed back to its designer. Moved on already: a note for the digest, the card is left alone.
 create function cb._approval_answered(qid bigint) returns void language plpgsql as $$
 #variable_conflict use_variable
-declare q cb.questions%rowtype; t cb.tasks%rowtype; picked text[]; latest bigint; st jsonb; nxt text; pg cb.pages%rowtype;
+declare q cb.questions%rowtype; t cb.tasks%rowtype; picked text[]; latest bigint; st jsonb; nxt text; pg cb.pages%rowtype; pq bigint;
 begin
   select * into q from cb.questions x where x.id = qid;
   if q.approval_for is null then return; end if;
@@ -5881,7 +5884,14 @@ begin
     select * into pg from cb.pages g where g.task_id = t.id;
     if pg.id is not null and q.page_version is not null then
       if q.answer_picked and 'Approve' = any (cb._picked(q.options, q.answer, false)) then
-        if not exists (select 1 from cb.page_versions pv where pv.page_id = pg.id and pv.version = q.page_version and pv.approved_at is not null and pv.approved_q = q.id) then
+        -- R4: only the card's current page question stamps. A withdrawn one, or one a newer ask for another version has outlived, writes nothing
+        select max(x.id) into pq from cb.questions x where x.approval_for = t.id and x.page_ask and x.status <> 'withdrawn';
+        if q.status = 'withdrawn' or q.id is distinct from pq then
+          insert into cb.events (actor, project, task_id, kind, summary, data)
+          values (coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), t.project, t.id, 'note',
+                  format('v%s of the page is not approved: Q%s is no longer the current approval question for #%s%s', q.page_version, q.id, t.id,
+                         coalesce(': answer Q' || pq, '')), '{"digest": true}');
+        elsif not exists (select 1 from cb.page_versions pv where pv.page_id = pg.id and pv.version = q.page_version and pv.approved_at is not null and pv.approved_q = q.id) then
           perform cb._page_stamp(pg, q.page_version, coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), q.id);
         end if;
       else
