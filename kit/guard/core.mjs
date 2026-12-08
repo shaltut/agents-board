@@ -9675,7 +9675,10 @@ export function sparePatterns(command, shell, sedOnly = false) {
 // part of a gh or az word, and is the letter x everywhere else. The second reading never gains a quote, a backslash or any other sign the
 // reader takes as syntax, which would hide what follows (PR 452 review). A special escape, `n or `t, is read as its letter: gh would
 // fail on what it really spells. An escaped blank or apostrophe stays as written. null: nothing to read again
-const PS_ESCAPE = /\x60(?:u\{([0-9A-Fa-f]{1,6})\}|(\r?\n)|([^\s\x27]))/g;
+// #6720: an escaped apostrophe too: Write-Output `'x; gh pr merge 5 `' is a command after the ;, an apostrophe being a plain character to
+// PowerShell, while the reader sees a quoted string. It reads as the letter x, which is no quote, so this reading still gains none (the
+// reading as written is judged as well, so a single-quoted PowerShell string that ends in `' is read there)
+const PS_ESCAPE = /\x60(?:u\{([0-9A-Fa-f]{1,6})\}|(\r?\n)|([^\s]))/g;
 const PS_WORDLY = /^[A-Za-z0-9_.:=\/-]$/;
 function psPlain(_all, hex, lineEnd, ch) {
   if (lineEnd !== undefined) return ' ';
@@ -9683,11 +9686,133 @@ function psPlain(_all, hex, lineEnd, ch) {
   const c = hex === undefined ? ch : code <= 0x10ffff ? String.fromCodePoint(code) : '';
   return PS_WORDLY.test(c) ? c : 'x';
 }
+// #6720: az devops invoke --area git --resource pullRequests --http-method PATCH sets a pull request's status to completed or abandoned: the
+// merge, by the REST route. A writing method (anything but GET, HEAD or OPTIONS, the default being GET) on pullRequests, or a method or a
+// resource the shell fills in, is the merge. --http-method=X and the short -a / -r spellings count; an option's value is the next word.
+const AZ_READ_METHOD = /^(?:get|head|options)$/i;
+function azInvoke(args, grouped, base) {
+  const value = (name, short) => {
+    for (let k = 0; k < args.length; k++) {
+      const x = args[k];
+      if (x === name || (short && x === short)) return [args[k + 1] ?? '', base + k + 1];
+      if (x.startsWith(`${name}=`)) return [x.slice(name.length + 1), base + k];
+    }
+    return null;
+  };
+  const filled = (x, k) => grouped?.has(k) || /^[$@(]/.test(x) || /[$\x60]/.test(x);
+  const resource = value('--resource', '-r'), method = value('--http-method');
+  if (resource === null || (!filled(...resource) && !/^pullrequests?$/i.test(resource[0]))) return null;
+  if (method === null || (!filled(...method) && AZ_READ_METHOD.test(method[0]))) return null;
+  return `az devops invoke with ${method[0].slice(0, 20)} on pullRequests (or a method or resource the shell fills in) can merge or abandon a pull request: read with GET, ${LEAD_MERGES}`;
+}
 function psUnticked(command, shell) {
   if (shell === 'bash' || (shell !== 'powershell' && process.platform !== 'win32') || !command.includes('\x60')) return null;
   const text = command.replace(PS_ESCAPE, psPlain);
   // a command that names neither gh nor az (quotes and escapes taken out) holds nothing the second scan reads
   return text === command || !/gh|az/i.test(text.replace(/[\x22\x27\\^]/g, '')) ? null : text;
+}
+// #6720: the string a pwsh or powershell -c / -Command is given is PowerShell code, whatever shell the hook names (from bash, its backticks,
+// built strings, iex and smart quotes were read as bash text): it is judged by checkRole again as a PowerShell command line. -EncodedCommand
+// is the code in base64 (UTF-16LE): read decoded, and refused when it cannot be decoded. A nesting past 4 levels is refused.
+const PS_PROGRAMS = new Set(['pwsh', 'powershell']);
+const PS_COMMAND_FLAG = /^-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$/i;
+const PS_ENCODED_FLAG = /^-e(?:c|nc\w*)?$/i;
+const PS_NESTING = 4;
+let psNesting = 0;
+// The words after each pwsh or powershell are read off the raw text with decodeWord (the splitter that scanCommands uses turns a backtick into
+// $, and PowerShell's escape character must reach the inner reading): quotes read the way the shell hands the string over. At most 8 programs
+// and 64 words each; the string is the words after -c / -Command (joined with a blank, as PowerShell joins them) or the word after -EncodedCommand.
+// A pwsh or powershell word RUNS unless it is inside quotes, in the body of a heredoc, or in a message's text (stripMessages blanks a message
+// option's value first): those are text, and main allows them (R1 on PR 684). Every other place counts, behind any launcher (timeout 5, nice -n 5,
+// stdbuf -oL, watch), in a pipeline, a group or a substitution: one forward pass, linear. Inside double quotes a $( ) or a backtick substitution runs.
+const PS_RUN_WORD = /(?:pwsh|powershell)(?:\.exe)?(?=[ \t])/iy;
+function psRuns(text) {
+  const n = text.length, at = [], pending = [];
+  let quote = '', i = 0;
+  while (i < n && at.length <= 5000) {
+    const c = text[i];
+    if (c === '\\' && quote !== "'") { i += 2; continue; }
+    if (quote) {
+      if (c === quote) quote = '';
+      else if (quote === '"' && (c === '\x60' || (c === '$' && text[i + 1] === '('))) {
+        // a substitution inside double quotes runs: its first word is a command word
+        let j = i + (c === '$' ? 2 : 1);
+        while (text[j] === ' ' || text[j] === '\t') j++;
+        PS_RUN_WORD.lastIndex = j;
+        if (PS_RUN_WORD.test(text)) at.push(j);
+      }
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; i++; continue; }
+    if (c === '\n' && pending.length) {
+      // the bodies of the heredocs that began on this line, each to its terminator line
+      i++;
+      for (const h of pending.splice(0)) {
+        while (i < n) {
+          let e = text.indexOf('\n', i);
+          if (e < 0) e = n;
+          let line = text.slice(i, e).replace(/\r$/, '');
+          // an unquoted delimiter: bash expands $( ) and backticks in the body, so a command word after one runs (R1 on PR 684)
+          if (!h.quoted && at.length <= 5000) for (const s of line.matchAll(/(?:\$\(|\x60)[ \t]*(?=(?:pwsh|powershell))/gi)) at.push(i + s.index + s[0].length);
+          if (h.dash) line = line.replace(/^\t+/, '');
+          i = Math.min(n, e + 1);
+          if (line === h.id) break;
+        }
+      }
+      continue;
+    }
+    if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') {
+      const h = /<<(-?)[ \t]*(['"]?)([A-Za-z_][\w-]*)\2/y;
+      h.lastIndex = i;
+      const m = h.exec(text);
+      if (m) { pending.push({ id: m[3], dash: m[1] === '-', quoted: m[2] !== '' }); i = h.lastIndex; continue; }
+    }
+    if ((c === 'p' || c === 'P') && !/[\w.-]/.test(text[i - 1] ?? ' ')) {
+      PS_RUN_WORD.lastIndex = i;
+      if (PS_RUN_WORD.test(text)) { at.push(i); i = PS_RUN_WORD.lastIndex; continue; }
+    }
+    i++;
+  }
+  return at;
+}
+function nestedPowerShell(req) {
+  const text = stripMessages(req.command);
+  const starts = psRuns(text);
+  if (starts.length > 5000) return 'more than 5000 pwsh or powershell words in one line: split it';
+  let seen = 0;
+  for (const start of starts) {
+    const m = [/^(?:pwsh|powershell)(?:\.exe)?/i.exec(text.slice(start, start + 16))[0]];
+    m.index = start;
+    const words = [];
+    for (let i = m.index + m[0].length; i < text.length && words.length < 64;) {
+      while (i < text.length && /[ \t]/.test(text[i])) i++;
+      if (i >= text.length || /[;&|\n\r]/.test(text[i])) break;
+      const [v, e] = decodeWord(text, i, false);
+      if (e === i) { i++; continue; }
+      words.push(v);
+      i = e;
+    }
+    const k = words.findIndex((x) => PS_COMMAND_FLAG.test(x) || PS_ENCODED_FLAG.test(x));
+    if (k < 0) continue;
+    if (++seen > 8) return 'more than 8 pwsh or powershell commands with a -c string in one line: split it';
+    const name = m[0].trim(), encoded = PS_ENCODED_FLAG.test(words[k]);
+    let payload;
+    if (encoded) {
+      const b64 = words[k + 1] ?? '';
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 !== 0) return `${name} ${words[k]} without base64 code: its code cannot be read, so write the command out`;
+      payload = Buffer.from(b64, 'base64').toString('utf16le');
+    } else payload = words.slice(k + 1).join(' ');
+    if (!payload.trim()) continue;
+    if (psNesting >= PS_NESTING) return `${name} strings nested deeper than the guard reads: write the command out`;
+    psNesting++;
+    try {
+      // the whole judgement, as a command typed in PowerShell (iex of a built string, a script block, smart quotes and the rest are refused there)
+      const inner = evaluate({ ...req, command: payload, shell: 'powershell', readScript: null });
+      if (!inner.allow) return `${name} ${words[k]} runs PowerShell code: ${inner.reason}`;
+    } finally { psNesting--; }
+  }
+  return null;
 }
 // fromScript: command is a string a script may hand to a shell (#6629), not a line the seat typed
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false } = {}) {
@@ -9869,6 +9994,7 @@ function leadOnlyRules(command, role, shell) {
   if (gh) return gh;
   const azRule = (w, i) => {
     let j = pastOpts(w, i + 1, AZ_OPT_ARG);
+    if (w[j] === 'devops' && w[pastOpts(w, j + 1, AZ_OPT_ARG)] === 'invoke') return azInvoke(w.slice(j + 1), w.grouped, j + 1); // #6720
     if (w[j] !== 'repos') return null;
     j = pastOpts(w, j + 1, AZ_OPT_ARG);
     if (w[j] !== 'pr') return null;
@@ -12726,7 +12852,15 @@ function unwrapLaunchers(command) {
 }
 // #7294: keep the loop assignment visible and judge each literal board read at its normal command position.
 const BOARD_READ_LOOP = /^([ \t]*for[ \t]+([a-z][a-z0-9_]*)[ \t]+in((?:[ \t]+(?:brief|mine|sessions|jobs))+)[ \t]*;[ \t]*do[ \t]+)cb[ \t]+\$\2[ \t]+--json([ \t]*;[ \t]*done[ \t]*;?[ \t]*)$/;
-export function evaluate(req) { // F5: the verdict lasts one evaluate
+// #6720: the strings of pwsh and powershell -c / -Command / -EncodedCommand are PowerShell code, whatever shell the hook names: each is
+// judged again as a command typed in PowerShell, once the command itself is allowed (the state evaluateBase keeps is per call)
+export function evaluate(req) {
+  const first = evaluateBase(req);
+  if (!first.allow || req?.tool !== 'shell' || typeof req.command !== 'string' || !/pwsh|powershell/i.test(req.command)) return first;
+  const nested = nestedPowerShell(req);
+  return nested === null || nested === undefined ? first : { allow: false, kind: 'role', reason: nested };
+}
+function evaluateBase(req) { // F5: the verdict lasts one evaluate
   if (req?.tool === 'shell' && req.shell === 'bash' && req.freshShell === true && typeof req.command === 'string') {
     const loop = BOARD_READ_LOOP.exec(req.command);
     if (loop) {
