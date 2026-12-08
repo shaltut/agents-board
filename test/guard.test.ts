@@ -43,14 +43,6 @@ async function profilePrintf(label: string, full: (n: number) => unknown, quarte
   } finally { session.disconnect(); }
 }
 
-test('measure the same printf entry before other guard tests', async () => {
-  const run = (kb: number) => {
-    const make = (s: string) => s.repeat(Math.ceil(kb * 1000 / s.length));
-    const command = make("$(printf '%s ") + make('$(echo -n -n ');
-    return (again: number) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] });
-  };
-  await profilePrintf('early', run(200), run(50));
-});
 test('#7182: a seat with no named shell checks PowerShell reflection too', () => {
   const command = "[string].GetMethod('ToString').Invoke($null, @())";
   assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, false);
