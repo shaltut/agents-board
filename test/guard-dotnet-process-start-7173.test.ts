@@ -4,7 +4,7 @@
 // gh, git or az, or not known (as #7170 does for Start-Process). Pure: every string is only asked of the guard, none is run.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate } from '../kit/guard/core.mjs';
+import { evaluate, LAUNCH_RISKY_PROGRAMS } from '../kit/guard/core.mjs';
 
 const ask = (command: string, role: string, shell?: string) => (evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
 const SHELLS = ['powershell', undefined];
@@ -65,4 +65,13 @@ test('#7173: everyday .NET process calls stay allowed', () => {
   ]) for (const role of ['reviewer', 'builder']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   for (const shell of SHELLS) if (!ask("[Diagnostics.Process]::Start('cmd', '/c gh pr merge 5')", 'lead', shell)) shut.push(`lead/${shell ?? 'unnamed'}: merge`);
   assert.deepEqual(shut, []);
+});
+
+// one list of the programs whose unread launch is refused, shared by Start-Process and the .NET start (and #7224's launchers)
+test('#7173: the launch rules share one exported list of risky programs', () => {
+  assert.ok(Object.isFrozen(LAUNCH_RISKY_PROGRAMS));
+  const open: string[] = [];
+  for (const p of LAUNCH_RISKY_PROGRAMS) for (const c of [`Start-Process ${p} -ArgumentList $a`, `[Diagnostics.Process]::Start('${p}', $a)`])
+    if (ask(c, 'reviewer', 'powershell')) open.push(c);
+  assert.deepEqual(open, []);
 });
