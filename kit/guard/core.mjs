@@ -5042,11 +5042,13 @@ function seatVarChangeOne(command, takerText, typed = true, ps = false) {
 // an interpreter runs: a child given an env of its own (env: {} or env= without process.env or os.environ, clearEnv,
 // unsetenv_others, os.exec*e and os.spawn*e), a delete or pop of a name the guard cannot read, EnvironmentVariables.Clear().
 const FRESH_WRAP = new Set(['nohup', 'time', 'nice', 'command', 'builtin', 'exec', 'xargs', 'setsid', 'stdbuf', 'ionice', 'taskset', 'chrt', 'then', 'do', 'else', 'if', 'while',
-  'until', '!', '{', 'call', 'start', 'start-process', 'saps', 'busybox', 'coproc']);
+  'until', '!', '{', 'call', 'start', 'start-process', 'saps', 'busybox', 'coproc', 'conhost']);
 // a cheap first test: a segment that names none of the launchers is not walked word by word
-const WINDOWS_HOSTS = new Set(['mshta', 'cscript', 'wscript', 'rundll32', 'regsvr32', 'msbuild', 'installutil', 'msiexec', 'forfiles', 'pcalua']);
-const FRESH_NAME = new RegExp(/sudo|doas|su\b|runuser|pkexec|runas|psexec|ssh|mosh|systemd-run|\bat\b|batch|crontab|launchctl|wsl|schtasks|scheduled|explorer|tmux|screen|herdr/.source + '|' + [...WINDOWS_HOSTS].join('|'), 'i');
-const windowsHostReason = (name, role) => WINDOWS_HOSTS.has(name) && role && !can(role, 'merge') ? name + ' is a restricted Windows launcher: running it requires merge rights' : null;
+const WINDOWS_HOSTS = new Set(['mshta', 'cscript', 'wscript', 'rundll32', 'regsvr32', 'msbuild', 'installutil', 'msiexec', 'forfiles', 'pcalua', 'cmstp', 'regsvcs', 'regasm', 'odbcconf']);
+const ASSOCIATION = /\.(?:hta|jse?|vbs|vbe|wsf|wsh|sct|msi)/i;
+const ASSOCIATED_FILE = new RegExp(ASSOCIATION.source + '$', 'i');
+const FRESH_NAME = new RegExp(/sudo|doas|su\b|runuser|pkexec|runas|psexec|ssh|mosh|systemd-run|\bat\b|batch|crontab|launchctl|wsl|schtasks|scheduled|explorer|tmux|screen|herdr/.source + '|' + [...WINDOWS_HOSTS].join('|') + '|' + ASSOCIATION.source + '\\b', 'i');
+const windowsHostReason = (name, role) => (WINDOWS_HOSTS.has(name) || ASSOCIATED_FILE.test(name)) && role && !can(role, 'merge') ? name + ' is a restricted Windows launcher: running it requires merge rights' : null;
 const OTHER_USER = new Set(['sudo', 'doas', 'su', 'runuser', 'pkexec', 'runas', 'psexec', 'psexec64']);
 const LOCAL_HOST = /^(?:localhost|[\w.-]*\.localhost|127(?:\.\d{1,3}){3}|::1|\[::1\]|0|0\.0\.0\.0|::|ip6-localhost)$/i;
 const SSH_ARG = new Set(['-b', '-B', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m', '-O', '-o', '-p', '-Q', '-R', '-S', '-W', '-w']);
@@ -6259,9 +6261,14 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       if (/^[)}]$/.test(w[i])) { cmd = false; continue; }
       const originalName = cmdName(w[i]), name = FRESH_NAME.test(originalName) ? originalName : cmdName(unhide(unquote(w[i])));
       if (!cmd) continue;
+      if (ASSIGNMENT.test(u[i])) continue;
       const hostReason = windowsHostReason(name, role);
       if (hostReason) return hostReason;
-      if (ASSIGNMENT.test(u[i])) continue;
+      if ((name === 'invoke-item' || name === 'ii') && role && !can(role, 'merge')) {
+        for (let j = i + 1; j < w.length && !/^[()\x60{}]$/.test(w[j]) && !ends(j); j++) {
+          if (ASSOCIATED_FILE.test(u[j])) return windowsHostReason(u[j], role);
+        }
+      }
       if (u[i] === '!') continue; // cmdName takes the ! off, so the set below never saw it (#4823)
       if (name === 'find') finds = true; // (find is a wrapper too: its -exec words are a command of their own, read above)
       if (FRESH_WRAP.has(name)) {

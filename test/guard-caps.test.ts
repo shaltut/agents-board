@@ -39,6 +39,11 @@ test('#7224: Windows file associations and console hosts require the same capabi
     assert.equal(sh('Get-Content ' + file, 'builder').allow, true, file);
   }
   assert.equal(sh('conhost mshta /?', 'builder').allow, false);
+  for (const host of ['cmstp', 'regsvcs', 'regasm', 'odbcconf']) {
+    assert.equal(sh(host + ' /?', 'builder').allow, false, host);
+    assert.equal(sh(host + ' /?', 'custom', 'merge').allow, true, host);
+  }
+  assert.equal(sh('wmic process list brief', 'builder').allow, true);
 });
 
 test('parseCaps: a comma list of known words, none for no capability; anything else is unreadable', () => {
