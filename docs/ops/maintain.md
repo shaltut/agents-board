@@ -1637,6 +1637,47 @@ run for 30 minutes (`CB_TEST_PG_IDLE_MIN` changes the 30); the next run there st
 The main checkout's 5434 cluster and a runner job's are never touched. Changing the code is
 in [CLAUDE.md](../../CLAUDE.md).
 
+### The guard differential (#7270)
+
+A reviewer may give a GO to a guard change that only refuses more (Q4265) when it newly allows nothing. `scripts/guard-diff.mjs`
+is the one harness for that count: it judges a corpus of command strings with two copies of `kit/` (a base, usually
+`origin/main`, and a head) and prints how many rows the head newly allows (looser), newly refuses (stricter) and leaves
+alone, by role, and the first N looser rows per role. Pure: no database, nothing is run, only `evaluate()` is asked.
+
+```
+node scripts/guard-diff.mjs --base origin/main [--head <ref|sha|folder>] [--tests] [--corpus rows.json ...]
+                            [--roles builder,reviewer,lead] [--shells bash,none,powershell] [--show 10] [--json] [--fail-looser]
+```
+
+- `--base` and `--head` are a git ref or sha (its `kit/` is read with `git show`, nothing is checked out) or a folder that
+  holds `kit/guard/core.mjs`; the head is this checkout by default.
+- `--tests` (the default with no `--corpus`) takes every string literal of `test/guard*.test.ts` and `test/agents.test.ts`
+  as a command: about 15,000 rows. A command a test builds with `+` or `${}` is not one; give those in a corpus file.
+- `--corpus` is a JSON array of strings, `{"product": [[...], [...]], "join": ""}` (every combination, one part from each
+  list: line starts x wrappers x writers x continuations), or an `.mjs` whose default export is an array or a function that
+  returns one. Repeat it to add more. A repeated row is judged once.
+- A count is about one base, one head and one corpus: the run prints the commit of the base and of the head (a folder is named as one) and the
+  corpus, and a PR body quotes all three with the numbers. Main moves: for a PR, take the base as the PR's merge base
+  (`--base $(git merge-base origin/main <head>)`), or judge the merge the runner tests as the head; a later main can show rows the PR never touched.
+- Each side runs from its own copy of its `kit/` tree, so two sides that name one folder, or a ref against itself, share no module state.
+- `--fail-looser` exits 1 when looser is more than 0 (a recipe can end red on it). A run that judged no row, or in which one side threw on any
+  ask, is incomplete: it prints INCOMPLETE and exits 3, with or without the flag, and certifies nothing.
+- The cost is per ask (row x role x shell): about 90,000 asks (the default corpus, 3 roles, 2 shells) take about 50 seconds.
+
+Proposal, not installed: a runner recipe `guard-diff` in the repo's runner config (each runner machine's own file, changed with the
+owner's yes as for any recipe), so that a reviewer can ask for the count without a worktree:
+
+```json
+"guard-diff": {
+  "params": { "base": { "pattern": "^[A-Za-z0-9@._/-]{1,100}$", "min": 1, "max": 1 } },
+  "steps": [["node", "scripts/guard-diff.mjs", "--base", "{base}", "--fail-looser"]],
+  "timeout": 1800
+}
+```
+
+`cb run guard-diff --pr 733 --base origin/main` would then run the PR head merged on main against that base, with the default corpus.
+Any runner can take it (no database).
+
 ### The password of the PC's clusters (#4946)
 
 Every cluster `db/pg.ts` makes (the 5434 dev cluster, each worktree's and each runner slot's) takes a sign-in only with
