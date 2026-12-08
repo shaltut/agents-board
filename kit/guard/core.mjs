@@ -3683,7 +3683,8 @@ const IS_OPENCODE_DIR = new RegExp(String.raw`(?:^|[\\/\s=:(])` + OPENCODE_FOLDE
 // sl ~/.claude -ea 0, cd ~/.claude --) hid it from the end-anchored tests. Any word, not the first non-option one: which
 // options take a value is not known here (-ErrorAction 0 ~/.claude), so fail closed. -Path:<dir> names its value too.
 const CD_WORD = /"[^"]*"|'[^']*'|\S+/g;
-const isFenceDir = (a) => forms(a).some((f) => XDG_VALUE.test(f) || IN_BOARD_DIR.test(f) || IS_CLAUDE_DIR.test(f) || IS_AGENT_DIR.test(f) || IS_HOME_AGENT_DIR.test(f) || IS_OPENCODE_DIR.test(f) || SYSTEM_FENCE.test(` ${f}`));
+const IS_SSH_DIR = /(?:^|[\\/~])\.ssh\.*[\\/]*$/i; // #7103: after a cd into ~/.ssh, a bare authorized_keys is the file
+const isFenceDir = (a) => forms(a).some((f) => XDG_VALUE.test(f) || IS_SSH_DIR.test(f) || IN_BOARD_DIR.test(f) || IS_CLAUDE_DIR.test(f) || IS_AGENT_DIR.test(f) || IS_HOME_AGENT_DIR.test(f) || IS_OPENCODE_DIR.test(f) || SYSTEM_FENCE.test(` ${f}`));
 const cdArgument = (seg) => seg.replace(CD, '').replace(REDIRECT_TARGET, ' ').trim().replace(/^-[\w-]+[ \t:]+/, '').replace(/^["']|["']$/g, '');
 const endsAboveSystem = (seg) => forms(` ${cdArgument(seg)}`).some((f) => SYSTEM_ABOVE_DIR.test(f));
 const fenceDir = (seg) => {
@@ -3719,7 +3720,9 @@ const ADDED_WORDS = [
   'subst', 'new-psdrive', 'ndr', 'new-smbmapping',
   // #5087: the other cmdlets and programs that write a file
   'tee-object', 'start-transcript', 'set-item', 'set-itemproperty', 'new-itemproperty', 'remove-itemproperty', 'clear-itemproperty',
-  'set-acl', 'compress-archive', 'epcsv', 'ditto', 'scp', 'cpio'];
+  'set-acl', 'compress-archive', 'epcsv', 'ditto', 'scp', 'cpio',
+  // #7103 (R2): ssh-keygen writes a key (-f) and edits known_hosts (-R); -l and -F only read (READER)
+  'ssh-keygen'];
 // everyday words and folder names (grep -rn x cli): Clear-Item's alias, link, mount, the aliases of Set-Item and
 // Set-ItemProperty and Remove-ItemProperty, and split
 const PLAIN_WORDS = ['cli', 'link', 'mount', 'si', 'sp', 'rp', 'split'];
@@ -3740,6 +3743,8 @@ const PATHED_WRITER = new RegExp(String.raw`(?<=[\\/])(?:${[...FENCE_WORDS, ...A
 // may be outside them, rg's and git grep's own ways to run a program are out, and nothing in the whole text may make the
 // shell read its quotes differently from here. less is no reader (nor more, which is less on a Mac): its options run
 // programs (LESSOPEN through --lesskey-content)
+// #7103: ssh-keygen -l (fingerprint) and -F (find a host) only read; the case matters, since -f names the file it writes
+const SSH_KEYGEN_READ = /^ssh-keygen(?:\.exe)?[ \t]+-(?:l\w*|F)(?=[ \t]|$)/;
 const READER = /^(?:(?:grep|egrep|fgrep|rg|cat|head|tail|wc|ls|stat|diff|cmp|dir|type|get-content|gc|get-childitem|gci|get-item|gi|test-path|select-string|sls)(?:\.exe)?|git(?:\.exe)?[ \t]+(?:log|diff|show|blame|grep|status))(?=[ \t\r]|$)/i;
 // an escaped quote or separator, a curly quote, a backtick, a here-document or here-string, $( or a ${ with more than a
 // name, and PowerShell's --%
@@ -3751,7 +3756,7 @@ function isPlainRead(masked, written) {
   let end = code.length;
   while (end && ' \t\r)}'.includes(code[end - 1])) end--;
   const body = code.slice(0, end);
-  if (!READER.test(body) || /[(){}\r]/.test(body)) return false; // a lone CR ends a line in PowerShell
+  if (!(READER.test(body) || SSH_KEYGEN_READ.test(body)) || /[(){}\r]/.test(body)) return false; // a lone CR ends a line in PowerShell
   const bare = written.replace(/[\x22\x27\\]/g, '').replace(/^[ \t({]+/, '');
   // (git grep -O, --open-files-in-pager, alone or in a bundle, runs a program on the files it finds; a variable such
   // as $IFS may stand where the blank before it would)
@@ -6695,11 +6700,52 @@ const SEP = String.raw`[\\/]+`;
 const USER_PS_DIR = String.raw`(?:Documents${SEP}(?:Windows)?PowerShell|\.config${SEP}powershell)`;
 const SYSTEM_PS_DIR = String.raw`(?:[a-z]:${SEP}(?:Program Files(?: \(x86\))?${SEP}PowerShell${SEP}[\w.-]+|Windows${SEP}(?:System32|SysWOW64)${SEP}WindowsPowerShell${SEP}v1\.0)|${SEP}(?:opt|usr${SEP}local)${SEP}microsoft${SEP}powershell${SEP}[\w.-]+)`;
 const USER_HOME = String.raw`(?:[a-z]:)?${HOME}|~[\w.-]+${SEP}`;
-const STARTUP_LOCATION = new RegExp(PATH_START + String.raw`(?:(?:${USER_HOME})${HOME_STARTUP_NAME}|(?:(?:${USER_HOME})?${USER_PS_DIR}|${SYSTEM_PS_DIR})${SEP}${PS_PROFILE_NAME}|\$\{?profile\}?(?:\.(?:AllUsers|CurrentUser)(?:AllHosts|CurrentHost))?)` + FENCE_END, 'i');
-const STARTUP_FILE = new RegExp(FENCE_LEAD + `(?:${HOME_STARTUP_NAME}|${PS_PROFILE_NAME})` + FENCE_END, 'ig');
-const STARTUP_HINT = /profile|\.bash|\.z(?:sh|log)/i;
+// #7103: ~/.ssh (authorized_keys grants a login, config's ProxyCommand and LocalCommand run commands) is fenced like a startup file:
+// the folder, trailing dots, and anything below it. .sshd-notes is not it.
+const SSH_PATH = String.raw`\.ssh\.*(?:${SEP}[^\s"';&|)<>,` + TICK + String.raw`]*)?`;
+const STARTUP_LOCATION = new RegExp(PATH_START + String.raw`(?:(?:${USER_HOME})${HOME_STARTUP_NAME}|(?:${USER_HOME})${SSH_PATH}|(?:(?:${USER_HOME})?${USER_PS_DIR}|${SYSTEM_PS_DIR})${SEP}${PS_PROFILE_NAME}|\$\{?profile\}?(?:\.(?:AllUsers|CurrentUser)(?:AllHosts|CurrentHost))?)` + FENCE_END, 'i');
+const STARTUP_FILE = new RegExp(FENCE_LEAD + `(?:${HOME_STARTUP_NAME}|${PS_PROFILE_NAME}|${SSH_PATH})` + FENCE_END, 'ig');
+const STARTUP_HINT = /profile|\.bash|\.z(?:sh|log)|\.ssh/i;
 const CHANGES_PATH = /(?:^|[\s;&|()\\/])(?:cd|chdir|pushd|popd|(?:set|push|pop)-location|sl|ln)(?![\w.-])/i;
 const DIRECTORY_OPTION = new RegExp(String.raw`(?:^|\s)(?:-[0iv]*C|(?:${ENV_LONG_CHDIR}|--directory)(?=[=\s]|$))`);
+// #7103: the ssh git is told to run (GIT_SSH_COMMAND=ssh -i ~/.ssh/id git fetch, git -c core.sshCommand=ssh -i ~/.ssh/k fetch) reads its key: the
+// word is dropped from the path check, so #4661 and #4729 stay open. Read on words (quotes, and ; & | ( as they are typed), not on the raw text
+// (PR 660 review, R2: a regex kept leaking through a quoted ; or a word that merely ends in sshCommand=): only a leading assignment of
+// GIT_SSH_COMMAND, or the word after -c of a git command, and only when its whole value is ssh with options, none of them a shell character
+const SSH_ONLY = /^ssh(?:[ \t]+(?:-[A-Za-z]\S*(?:[ \t]+[^\s-]\S*)?|\d+))*$/;
+const sshOnly = (raw) => {
+  const v = /^(["'])([\s\S]*)\1$/.exec(raw)?.[2] ?? raw;
+  // a backslash is a Windows path separator ($USERPROFILE\.ssh\k) unless it escapes a shell character or ends the value
+  return !/[;&|<>\x60\n\r()"']|\\[;&|<>\x60()"'\s$\\]|\\$/.test(v) && !/^["']|["']$/.test(raw.slice(1, -1)) && SSH_ONLY.test(v);
+};
+function dropGitSshCommand(text) {
+  if (!/(?:GIT_SSH_COMMAND|core\.sshCommand)=|\b(?:scp|sftp|rsync)\b/.test(text)) return text;
+  let out = '', i = 0, command = true, git = false, prev = '', prog = '';
+  const n = text.length;
+  while (i < n) {
+    const c = text[i];
+    if (/\s/.test(c) || ';&|('.includes(c)) { if (c === '\n' || ';&|('.includes(c)) { command = true; git = false; prev = ''; } out += c; i++; continue; }
+    let j = i;
+    while (j < n && !/[\s;&|()<>]/.test(text[j])) {
+      const d = text[j];
+      if (d === '"' || d === "'") { const e = text.indexOf(d, j + 1); j = e < 0 ? n : e + 1; } else j += d === '\\' ? 2 : 1;
+    }
+    j = Math.min(j, n);
+    if (j === i) { out += c; i++; continue; } // < > ) on their own
+    const word = text.slice(i, j);
+    let kept = word;
+    const assign = /^([A-Za-z_]\w*)=([\s\S]*)$/.exec(word);
+    if (command && assign) { if (assign[1] === 'GIT_SSH_COMMAND' && sshOnly(assign[2])) kept = 'GIT_SSH_COMMAND=x'; }
+    else if (command) { command = false; prog = cmdName(word); git = prog === 'git'; }
+    else if (git && prev === '-c' && word.startsWith('core.sshCommand=') && sshOnly(word.slice(16))) kept = 'core.sshCommand=x';
+    // scp and sftp -i/-F name the key or config they read (R2, MEDIUM); rsync -e names the ssh it runs, as GIT_SSH_COMMAND does
+    else if ((prog === 'scp' || prog === 'sftp') && (prev === '-i' || prev === '-F') && /\.ssh/.test(word)) kept = 'x';
+    else if (prog === 'rsync' && prev === '-e' && sshOnly(word)) kept = 'x';
+    prev = word;
+    out += kept; i = j;
+  }
+  return out;
+}
 function startupPath(text, relativeUnknown, cwd) {
   if (!STARTUP_HINT.test(text)) return false;
   if (STARTUP_LOCATION.test(text)) return true;
@@ -6717,7 +6763,7 @@ function startupPath(text, relativeUnknown, cwd) {
   }
   return false;
 }
-const FENCE = 'the fence (#4345): shell startup files, the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder, any .grok folder, the one $GROK_HOME names and /etc/grok, .cursor/hooks.json and .cursor/mcp.json) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
+const FENCE = 'the fence (#4345): shell startup files, ~/.ssh (authorized_keys, config, keys: #7103), the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder, any .grok folder, the one $GROK_HOME names and /etc/grok, .cursor/hooks.json and .cursor/mcp.json) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
 // a hidden spelling as plain text: quote pairs and a backslash between letters go (only ever an extra test: the
 // original is tested too, so a Windows path keeps its separators)
 const unhide = (t) => t.replace(/""|''/g, '').replace(/(?<=[a-z])\\(?=[a-z])/gi, '');
@@ -6773,7 +6819,7 @@ const forms = (t) => {
   return out;
 };
 const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
-const matchesFence = (t, relativeUnknown, cwd) => forms(t).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+const matchesFence = (t, relativeUnknown, cwd) => forms(dropGitSshCommand(t)).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
 const fencePath = (t) => matchesFence(t, false);
 // also: a relative name that is in the fence from where the shell is
 function redirects(seg, anyTarget, guardedPath, also = null) {
@@ -6792,7 +6838,7 @@ function redirects(seg, anyTarget, guardedPath, also = null) {
 // ($ before a quote is bash's locale quoting and a backtick is PowerShell's escape: both sit inside a name too)
 const HINT_GAP = String.raw`[\x22\x27\\$\x60]*`; // any number: linear, since a letter or a ~ follows every gap
 const splitName = (name) => [...name].join(HINT_GAP);
-const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d|\.${HINT_GAP}g${HINT_GAP}r|grok~\d|GROK_HOME|${splitName('grok')}|\.${HINT_GAP}(?:b${HINT_GAP}a|z${HINT_GAP}[slp])|${splitName('profile')}`, 'i');
+const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d|\.${HINT_GAP}g${HINT_GAP}r|grok~\d|GROK_HOME|${splitName('grok')}|\.${HINT_GAP}(?:b${HINT_GAP}a|z${HINT_GAP}[slp])|${splitName('profile')}|\.${HINT_GAP}s${HINT_GAP}(?:s${HINT_GAP}(?:h|[*?[])|[*?[])`, 'i');
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening
@@ -7419,10 +7465,10 @@ const MAX_GLOBS = 48, MAX_GLOB_WORDS = 2000, MAX_GLOB_WORD = 240;
 const GLOB_CHAR = /[*?[]/;
 const GLOB_FOLDERS = ['.claude', '.claude/skills', '.claude/agents', '.codex', '.codex/hooks', '.agents', '.agents/skills', '.pi', '.pi/agent', '.pi/agent/extensions', '.opencode', '.opencode/plugins', '.opencode/plugin',
   '.opencode/tools', '.opencode/tool', '.opencode/agents', '.opencode/agent', '.opencode/commands', '.opencode/command', '.opencode/skills', '.opencode/modes', '.gemini', '.gemini/antigravity', '.gemini/config', '.git', '.git/hooks',
-  '.git/info', '.git/worktrees/x', '.git/modules/x', '.git/modules/x/hooks', '.claude-board', '.claude-board/guard', '.claude-board/keys', '.config/opencode', '.config/opencode/plugins', '.config/git'];
+  '.git/info', '.git/worktrees/x', '.git/modules/x', '.git/modules/x/hooks', '.claude-board', '.claude-board/guard', '.claude-board/keys', '.config/opencode', '.config/opencode/plugins', '.config/git', '.ssh'];
 const GLOB_FILES = ['settings.json', 'settings.local.json', 'hooks.json', 'config.toml', 'config', 'config.worktree', 'AGENTS.md', 'AGENTS.override.md', 'pre-commit', 'pre-push', 'commit-msg', 'post-checkout', 'x.js', 'x.ts', 'x.md',
-  'core.mjs', 'mcp.json', 'cli.json', 'x.json', 'SKILL.md', 'attributes', 'auth.json', 'models.json', 'a.json'];
-const GLOB_ROOT_FILES = [...STARTUP_NAMES, 'profile.ps1', 'Microsoft.PowerShell_profile.ps1', 'opencode.json', 'opencode.jsonc', 'tui.json', 'AGENTS.md', '.claude', '.codex', '.agents', '.pi', '.gemini', '.git', '.opencode', '.claude-board', '.gitconfig'];
+  'core.mjs', 'mcp.json', 'cli.json', 'x.json', 'SKILL.md', 'attributes', 'auth.json', 'models.json', 'a.json', 'authorized_keys', 'id_ed25519', 'known_hosts'];
+const GLOB_ROOT_FILES = [...STARTUP_NAMES, '.ssh','profile.ps1', 'Microsoft.PowerShell_profile.ps1', 'opencode.json', 'opencode.jsonc', 'tui.json', 'AGENTS.md', '.claude', '.codex', '.agents', '.pi', '.gemini', '.git', '.opencode', '.claude-board', '.gitconfig'];
 let fenceSamples = null;
 function fencedSamples() {
   if (fenceSamples) return fenceSamples;
