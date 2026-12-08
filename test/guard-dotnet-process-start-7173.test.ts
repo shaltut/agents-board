@@ -40,6 +40,11 @@ test('#7173: a .NET process start of a shell or gh that merges or pushes is refu
     "$p = New-Object ('Diagnostics.Pro' + 'cess'); $p.StartInfo.FileName = 'cmd'; $p.StartInfo.Arguments = '/c gh pr merge 5'; $p.Start()",
     "$p = [Activator]::CreateInstance([type]::GetType('System.Diagnostics.' + 'Process')); $p.StartInfo.FileName = 'cmd'; $p.StartInfo.Arguments = '/c gh pr merge 5'; $p.Start()",
     "$p = New-Object ('Diagnostics.Pro' + 'cess'); $p.StartInfo.FileName = 'cmd'; $p.StartInfo.Arguments = '/c gh pr merge 5'; $p.'Start'()",
+    // R2 on 57e001be: one rule, not one more spelling. Where the line names the Process type or holds StartInfo, any start word,
+    // in quotes too, that is not a call the reading took (nor Start-Process, Start-Job, ...) is refused
+    "$i = New-Object ('Diagnostics.ProcessStart' + 'Info') 'cmd', '/c gh pr merge 5'; $p = New-Object ('Diagnostics.Pro' + 'cess'); $p.StartInfo = $i; $p.psobject.Methods['Start'].Invoke()",
+    "([Diagnostics.Process]).GetMethod('Start', [type[]]@([string],[string])).Invoke($null, @('cmd','/c gh pr merge 5'))",
+    "[Diagnostics.Process].GetMethod(\"St`art\").Invoke($null, @('cmd','/c gh pr merge 5'))",
   ]) for (const role of ['reviewer', 'builder']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   for (const shell of SHELLS) if (ask('[Diagnostics.Process]::Start($psi)', 'lead', shell)) open.push(`lead/${shell ?? 'unnamed'}: unread start`);
   assert.deepEqual(open, []);

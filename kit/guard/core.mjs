@@ -10321,7 +10321,8 @@ function psDotnetStarted(text) {
 // started after its StartInfo is set, is not read. So where the line names the Process type (in quotes too: [type]'...Process'), a
 // Start word outside quotes that is not a call psDotnetStart read is refused, and so is ::Start on a variable or on parentheses
 const PS_PROCESS_TYPE = /diagnostics\.process|\[[ \t]*process[ \t]*\]/i;
-const PS_START_WORD = /(?<![\w-])start(?![\w-])/gi;
+// start, a backtick allowed before each letter (St`art); not Start-Process, Start-Job, StartInfo, StartTime
+const PS_START_WORD = /(?<![\w-])\x60?s\x60?t\x60?a\x60?r\x60?t(?![\w-])/gi;
 const PS_START_ON_VALUE = /(?:\$[\w:]+|\))[ \t]*::[ \t]*start(?![\w-])/i;
 // R2 on 57052a6f: a member whose name is not a plain word (::"Start", ::$n, ::$('Start'), ::St`art) is named by no Start word, so
 // where the line names the Process type such a :: member is refused. And a Process object, however it was made (New-Object of
@@ -10337,14 +10338,18 @@ const oddMemberAfter = (text, bare, mark) => {
 };
 const PS_PROCESS_UNREAD = 'a .NET process start the guard cannot read (the Process type reached another way, ::Start on a variable, Start.Invoke, a member name in quotes, a variable or with a backtick, or a Process object started after its StartInfo is set): write the command out';
 function psProcessUnread(text) {
-  if (!/start|::/i.test(text)) return false;
+  if (!/s\x60?t\x60?a\x60?r\x60?t|::/i.test(text)) return false;
   return [blankKeep(text), psBlankKeep(text)].some((bare) => {
     if (PS_START_ON_VALUE.test(bare)) return true;
     if (/\.startinfo(?![\w-])/i.test(bare) && (/\.[ \t]*start(?![\w-])/i.test(bare) || oddMemberAfter(text, bare, /\./g))) return true;
-    if (!PS_PROCESS_TYPE.test(text)) return false;
+    if (!PS_PROCESS_TYPE.test(text) && !/startinfo/i.test(text)) return false;
     if (oddMemberAfter(text, bare, /::/g)) return true;
-    const read = new Set([...bare.matchAll(PS_DOTNET_AT)].map((m) => m.index + m[0].toLowerCase().lastIndexOf('start')));
-    for (const m of bare.matchAll(PS_START_WORD)) if (!read.has(m.index)) return true;
+    // R2 on 57e001be: one rule, not one more spelling (psobject.Methods['Start'], GetMethod('Start')): where the line names the type
+    // or StartInfo, any start word in the text, in quotes too and with backticks in it, that is not a call the reading took
+    // a call written out whole is exempt wherever it stands: outside quotes the reading and dotnetUnreadIn judge it, in quotes it is
+    // text (Write-Output '...::Start(...)'), or a string eval or iex runs, which is judged as typed
+    const read = new Set([...text.matchAll(PS_DOTNET_AT)].map((m) => m.index + m[0].toLowerCase().lastIndexOf('start')));
+    for (const m of text.matchAll(PS_START_WORD)) if (!read.has(m.index)) return true;
     return false;
   });
 }
