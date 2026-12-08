@@ -9367,6 +9367,7 @@ begin
     raise exception '--ref takes a branch name of origin (main, release/2), not %', f;
   end if;
   if e <> 'day' then raise exception '--every takes day (the only period for now), not %', every; end if;
+  perform cb._review_check(p, recipe, null, null, count => false);
   params := coalesce(params, '{}'::jsonb);
   r := coalesce(nullif(trim(repo), ''), cb._repo(a, p));
   perform cb._job_check(p, r, recipe, params);
