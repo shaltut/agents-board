@@ -13,7 +13,7 @@ const ask = (command: string, role: string) =>
   (evaluate({ tool: 'shell', command, role, shell: 'bash', protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
 
 const ALLOWED = [
-  `bash -lc 'JID=$(echo "$J" | grep -oE "#[0-9]+" | head -1); echo $JID'`, `bash -lc 'n=$(echo "$L" | grep -c .)'`, `bash -lc 'a=$(echo "$J")'`, `bash -lc 'a="$(echo "$J")"'`, `bash -c 'a=$(echo $J | grep x)'`,
+  `bash -lc 'JID=$(echo "$J" | grep -oE "#[0-9]+" | head -1); echo $JID'`, `bash -lc 'n=$(echo "$L" | grep -c .)'`, `bash -lc 'a=$(echo "$J")'`, `bash -c 'a=$(echo $J | grep x)'`,
   `bash -lc 'L=$(cb job 1 2>&1); echo "lines $(echo "$L" | grep -c .)"'`, `bash -lc 'echo "n=$(echo "$K"|wc -l)"'`, `bash -lc 'echo $(echo "$K" | wc -l)'`, `bash -lc 'printf "%s\\n" "$(echo "$K" | head -1)"'`,
   `bash -lc 'export P=$(echo "$K" | head -1); cb tell A@h "p=$P"'`, `bash -lc 'local a=$(echo "$J" | head -1)'`, `sh -c 'a=$(echo "$J")'`,
   `bash -lc 'export H=$(gh pr view 8 --json headRefOid -q .headRefOid); J=$(cb run check --pr 8 2>&1 | tail -1); echo "$J"; JID=$(echo "$J" | grep -oE "#[0-9]+" | head -1); cb tell A@h "head $H, tsc $JID."'`,
@@ -25,6 +25,7 @@ const ALLOWED = [
 ];
 // the command position, a double-quoted -c word, a wrapper that runs its argument, and every other word stay refused. (Not listed: a value that a later
 // statement of the same program runs or pipes into a shell, as in bash -lc 'a=$X; $a'. Main allows those with a plain $X today, a hole of its own: filed, not part of this.)
+// (not here: bash -lc 'a="$(echo "$J")"' -- typed, main refuses a="$(echo "$J")" as an unread variable run as code (psCodeStrings), and since #7422 the -c program is read the same way)
 const REFUSED = [
   `bash -lc '$(echo "$X")'`, `bash -lc '$(echo "$X") arg'`, `bash -lc 'a=1; $(echo "$X")'`, `bash -lc 'a=1\n$(echo "$X")'`, `bash -lc 'ls | $(echo "$X")'`, `bash -lc 'ls && $(echo "$X")'`, `bash -lc 'ls || $(echo "$X")'`,
   `bash -lc '(echo x; $(echo "$X"))'`, `bash -lc '{ $(echo "$X"); }'`, `bash -lc 'if true; then $(echo "$X"); fi'`, `bash -lc 'nohup $(echo "$X")'`, `bash -lc 'env $(echo "$X")'`, `bash -lc 'sudo $(echo "$X")'`,
