@@ -36,7 +36,7 @@ const press = (message_id: number, data: string, chat = AHMED) =>
 async function paired() {
   // the bot stops while the board is wiped: a retry pass that ran into the wipe could deadlock it and hang the file
   await tg.stopTelegram();
-  const sql = await freshDb(); clients.push(sql);
+  const sql = await freshDb('W1'); clients.push(sql);
   tg.startTelegram({ token: '123:test', api: fake.url });
   await until(async () => (await tg.telegramStatus()).bot, 'the bot back');
   fake.calls.length = 0;

@@ -185,7 +185,7 @@ test('project aliases resolve to the product and tag new work', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'base')`;
   await sql`select cb.task_add(project => 'ocr-arena', title => 'old', labels => ${sql.json(['ocr'])})`;
-  await sql`select cb.ask(project => 'ocr-arena', body => 'q?')`;
+  await sql`select cb.ask(project => 'ocr-arena', body => 'q?', actor => 'ahmed')`;
   const before = (await sql`select count(*)::int n from cb.events`)[0].n;
   await sql`select cb.project_alias('OCR Arena', 'iris', ${sql.json(['ocr'])})`;
   // existing work moved, tagged once, one summary event instead of one per task
