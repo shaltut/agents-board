@@ -10566,9 +10566,9 @@ function psLiteral(t, start, end) {
   if (q === '"' && /[$`\\]/.test(body)) return null; // (a backslash is bash's escape: no plain string to either shell)
   return here ? body : body.split(q + q).join(q);
 }
-const REFLECTION_HINT = /invoke|add-type|new-object|createinstance|gettype|\btype\s*\]|compileassemblyfrom|provider|csharpscript/i;
+const REFLECTION_HINT = /invoke|add-type|new-object|createinstance|createobject|bindtomoniker|\bshell\b|gettype|\btype\s*\]|compileassemblyfrom|provider|csharpscript/i;
 const COMPILER_TYPE = /\b(?:csharpcodeprovider|vbcodeprovider|codedomprovider|csharpscript)\b/i;
-const REFLECTION_REASON = 'PowerShell reflection invocation, COM activation, source compilation or a computed type name needs merge rights: use a direct call, a literal managed type name or Add-Type -AssemblyName';
+const REFLECTION_REASON = 'PowerShell reflection invocation, COM activation, a static Shell launcher, source compilation or a computed type name needs merge rights: use a direct call, a literal managed type name or Add-Type -AssemblyName';
 // Keep literal operands distinct from computed ones. Quoted member and command names are names only after their operator.
 function psReflection(text) {
   const plain = text.includes('\x60') ? text.replace(PS_ESCAPE, psPlain) : text;
@@ -10591,6 +10591,8 @@ function psReflectionIn(text) {
   }
   parts.push(text.slice(end).replace(/[\x01\x02]/g, '?').replace(PS_ESCAPE, psPlain));
   const code = parts.join('');
+  // The receiver may be a type variable. These static method names can activate COM or launch a command string.
+  if (/::\s*(?:createobject|bindtomoniker|shell)\s*\(/i.test(code)) return true;
   if (/\.\s*(?:invokemember|createinstance)\s*\(|(?:\.|::)\s*compileassemblyfrom\w*\s*\(/i.test(code)) return true;
   if (COMPILER_TYPE.test(code)) {
     for (const type of code.matchAll(/\[\s*([\w.]+)(?=\s*[,\]])/g)) {
