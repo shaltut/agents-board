@@ -865,7 +865,7 @@ const AGENT_SETUP = /(?:^|\/)(?:\.claude\/|CLAUDE(?:\.local)?\.md$)/i;
 /** The PR head (refs/pull/<n>/head, kept outside refs/remotes), which must be on a branch of origin (a fork's is on none, as for
  *  PR jobs); the main tip and its merge base with the head (not GitHub's merge ref: it goes stale); the diff between them; the
  *  agent's text from the main tip, so a PR cannot rewrite its own reviewer. null: stopped. */
-async function reviewTarget(git: Git, stop: AbortSignal, pr: number, agent: string, cfg: Review, retry: { waits: readonly number[]; log: (line: string) => void }): Promise<Target | { error: string; unreachable?: true } | null> {
+export async function reviewTarget(git: Git, stop: AbortSignal, pr: number, agent: string, cfg: Review, retry: { waits: readonly number[]; log: (line: string) => void }): Promise<Target | { error: string; unreachable?: true } | null> {
   if (!cfg.agents.includes(agent)) return { error: `error: ${agent} is not one of the reviewers runner.json allows here` };
   const out = async (args: string[]) => { const r = await git(args, true); return stop.aborted ? null : r.code === 0 ? r.out : ''; };
   // #7420: tried again while it fails; "no head" only when origin answered so, else origin could not be reached
