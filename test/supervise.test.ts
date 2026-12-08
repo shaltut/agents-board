@@ -1053,6 +1053,36 @@ test('#4787: the second check that sees the stop switches the seat to its backup
   assert.deepEqual([exits(quiet.calls), starts(quiet.calls).length], [[], 0], later.join('\n'));
 });
 
+test('#6865: an idle backup returns once; a draft and dry-run leave its pane alone', async () => {
+  const { sql, sup, h, d } = await switchSetup();
+  await tick(d); await tick(d);
+  await binds(sql, h, 'haiku');
+  await sql`update cb.seat_backups set reset_at = now() - interval '1 minute' where project = 'sv' and actor = 'sv-B1@macbook'`;
+  let screen = '❯ unfinished note';
+  const backup = fakeHerdr({ read: () => ({ status: 0, stdout: screen, stderr: '' }) });
+  for (const [name, pane] of h.live) backup.live.set(name, pane);
+  const run: Runner = (m, args, timeout) => {
+    const r = backup.run(m, args, timeout);
+    if (args[0] === 'agent' && args[1] === 'get' && r.status === 0)
+      return json({ agent: { pane_id: backup.live.get(args[2]!), agent_status: 'idle' } });
+    return r;
+  };
+  const returning = deps(sup, run);
+  await tick(returning);
+  screen = '❯';
+  await tick({ ...returning, dryRun: true });
+  assert.equal(exits(backup.calls).length, 0);
+  assert.equal((await sql`select count(*)::int as n from cb.seat_returns`)[0].n, 0);
+  const out = await tick(returning);
+  assert.deepEqual(exits(backup.calls), ['sv-b1-macbook'], out.join('\n'));
+  assert.ok(starts(backup.calls)[0]?.args.includes('sonnet'), out.join('\n'));
+  assert.equal(await holder(sql), 'sv-B1@macbook');
+  await binds(sql, backup, 'sonnet');
+  await tick(returning);
+  assert.equal(starts(backup.calls).length, 1);
+  assert.equal((await sql`select phase from cb.seat_returns where actor = 'sv-B1@macbook'`)[0].phase, 'done');
+});
+
 test('#4787: the switch off, or anything the seat does on the board between two checks, closes nothing', async () => {
   const off = await switchSetup([HAIKU], false);
   await tick(off.d); await tick(off.d); await tick(off.d);

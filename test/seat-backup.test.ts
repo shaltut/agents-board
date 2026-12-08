@@ -40,6 +40,7 @@ test('a due quota return is claimed once, resumes its original pane, and recheck
   await sup`select cb.supervise_log('sv', 'quota', ${B1}, 'quota', 3600)`;
   await switchTo(sup, 1);
   assert.ok((await of(sup)).backup.reset_at, 'the primary quota reset survives the move');
+  await sql`select cb.iam('macbook', 'p1', ${B1}, 'sv', 'builder', model => 'haiku')`;
   const setAge = async (hours: number) => (await sql`update cb.seat_backups set reset_at = now() - ${hours} * interval '1 hour'
     where project = 'sv' and actor = ${B1} returning reset_at::text as at`)[0].at;
   let at = await setAge(-1);
@@ -55,6 +56,9 @@ test('a due quota return is claimed once, resumes its original pane, and recheck
   assert.equal(await step('claim'), true, 'retry resumes the existing claim');
   assert.equal(await step('close', true, 'replacement'), false);
   assert.equal(await step('close', false), false, 'idle must still hold immediately before closing');
+  await sql`select cb.supervisor_rule_set('sv', 'paused', 'true', 'ahmed')`;
+  assert.equal(await step('close'), false);
+  await sql`select cb.supervisor_rule_set('sv', 'paused', null, 'ahmed')`;
   assert.equal(await step('close'), true);
   await sql`select cb.seat_backup_clear('sv', ${B1}, 'ahmed')`;
   assert.equal(await step('start'), false, 'manual primary overrides a pending return');
