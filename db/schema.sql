@@ -9250,14 +9250,14 @@ end $$;
 
 -- A failure of schedule sid (what: a sentence): one bug card in its project, to its lead when the board knows exactly one lead
 -- seat (a session seen in the last week); while that card stands (not done or cancelled), a later failure is logged on it instead. As 'board'.
-create function cb._schedule_bug(sid bigint, what text) returns void language plpgsql as $$
+create function cb._schedule_bug(sid bigint, what text) returns void language plpgsql set cb.actor = 'board' as $$
 declare s cb.schedules; leads text[]; tid bigint;
 begin
   select * into s from cb.schedules x where x.id = sid for update;
   if not found then return; end if;
   -- rv444: a card someone closed (done or cancelled) counts as cleared: the failure files a new one
   if exists (select 1 from cb.tasks k where k.id = s.bug_id and k.status not in ('done', 'cancelled')) then
-    perform cb.log(s.project, format('schedule #%s failed again: %s', s.id, what), s.bug_id::text, '{}', 'board');
+    perform cb.log(s.project, format('schedule #%s failed again: %s', s.id, what), s.bug_id::text);
     return;
   end if;
   leads := array(select distinct x.actor from cb.sessions x
@@ -9269,13 +9269,13 @@ begin
            || 'cb schedule list %s shows it; cb jobs %s --ended its jobs.',
            s.id, s.recipe, case when s.repo <> 'main' then format(' (%s)', s.repo) else '' end, s.ref, s.every,
            to_char(s.at_time, 'HH24:MI'), s.tz, s.created_by, what, s.project, s.project),
-    null, 'P2', '["scheduled"]'::jsonb, '{}'::jsonb, case when cardinality(leads) = 1 then leads[1] end, 'board', 'bug');
+    null, 'P2', '["scheduled"]'::jsonb, '{}'::jsonb, case when cardinality(leads) = 1 then leads[1] end, type => 'bug');
   update cb.schedules x set bug_id = tid where x.id = s.id;
 end $$;
 
 -- A scheduled job ended (from running): a failure or error files or logs the schedule's card; a pass ends that failure (logged
 -- on the card, and the next failure files a new one). Best effort: the job's end stands whatever happens here.
-create function cb._schedule_result() returns trigger language plpgsql as $$
+create function cb._schedule_result() returns trigger language plpgsql set cb.actor = 'board' as $$
 declare sid bigint; bug bigint;
 begin
   select r.schedule_id into sid from cb.schedule_runs r where r.job_id = new.id;
@@ -9284,7 +9284,7 @@ begin
     select x.bug_id into bug from cb.schedules x where x.id = sid for update;
     if bug is not null then
       update cb.schedules x set bug_id = null where x.id = sid;
-      perform cb.log(new.project, format('schedule #%s passed again: job #%s', sid, new.id), bug::text, '{}', 'board');
+      perform cb.log(new.project, format('schedule #%s passed again: job #%s', sid, new.id), bug::text);
     end if;
   else
     perform cb._schedule_bug(sid, format('job #%s ended %s%s (cb job %s; its log: cb job log %s)', new.id, new.state,
