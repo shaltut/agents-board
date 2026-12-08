@@ -1649,6 +1649,8 @@ in [CLAUDE.md](../../CLAUDE.md).
 
 ### The guard differential (#7270)
 
+Before queueing a guard PR and before every install, run `node scripts/guard-diff.mjs --base <baseline> --head <candidate> --scripts <folder-or-list>` on the real team scripts. It reports verdict changes and CPU regressions for all five roles.
+
 A reviewer may give a GO to a guard change that only refuses more (Q4265) when it newly allows nothing. `scripts/guard-diff.mjs`
 is the one harness for that count: it judges a corpus of command strings with two copies of `kit/` (a base, usually
 `origin/main`, and a head) and prints how many rows the head newly allows (looser), newly refuses (stricter) and leaves
