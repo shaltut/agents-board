@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { BACK_REASONS, get, onProject, rpc, useUsers, type BackReason, type Question } from '@/lib/api'
 import { ago } from '@/lib/format'
+import { parseAnswer, RECOMMENDED, sameAnswer } from '@/lib/answer'
 import { go } from '@/lib/route'
 import { VoiceTextarea } from './VoiceTextarea'
 import { Button } from '@/components/ui/button'
@@ -12,24 +13,6 @@ import { Kbd } from '@/components/ui/kbd'
 import { ActorChip, ProjectChip, TaskId } from './Chips'
 import { Md, mdLine } from './Md'
 import { AlreadyRuled, MakeRule } from './MakeRule'
-
-const RECOMMENDED = /\s*\(recommended\)\s*$/i
-
-/** What an answer was made of, so Change opens with it in place: the option(s) clicked and the note typed after
- *  " — " (withNote below), or free text. */
-function parseAnswer(q: Question): { picked: string[]; text: string } {
-  const a = q.answer ?? ''
-  const labels = (q.options ?? []).map((o) => o.label)
-  const bare = (l: string) => l.replace(RECOMMENDED, '')
-  const match = (part: string) => labels.find((l) => bare(l) === part.trim() || l === part.trim())
-  const cut = a.indexOf(' — ')
-  for (const [head, note] of cut >= 0 ? [[a.slice(0, cut), a.slice(cut + 3)], [a, '']] : [[a, '']]) {
-    const parts = q.multi ? head.split('; ') : [head]
-    const found = parts.map(match)
-    if (parts.length && found.every(Boolean)) return { picked: found as string[], text: note }
-  }
-  return { picked: [], text: a }
-}
 
 /** An open question from an agent, answerable in place: one click on an option sends it.
  *  Draft text lives here, keyed by question id, so live refetches never wipe what Ahmed is typing.
@@ -56,12 +39,13 @@ export function QuestionCard({ q, onAnswered, onClearing, onCleared, guest, onCh
   const rewrote = prev && BACK_REASONS.find((r) => r.key === prev.reason)?.past
 
   /** ruled: answer "Already ruled" with that memory entry; the server writes the text, so the session gets the rule. */
-  async function send(answer: string, via = '__text', ruled?: number) {
+  // pick: the answer is an option button (or the kept option with its note), not typed text: a page approval counts only that (#6997)
+  async function send(answer: string, via = '__text', ruled?: number, pick = false) {
     if (!answer.trim() || busy) return
-    if (changing) return change(answer, via)
+    if (changing) return change(answer, via, pick)
     setBusy(via)
     try {
-      await rpc('answer', ruled ? { id: q.id, ruled_by: `M${ruled}` } : { id: q.id, answer })
+      await rpc('answer', ruled ? { id: q.id, ruled_by: `M${ruled}` } : { id: q.id, answer, picked: pick })
       onClearing?.(q)
       setCleared(true)
       toast.success(`Answered Q${q.id}`, {
@@ -76,11 +60,11 @@ export function QuestionCard({ q, onAnswered, onClearing, onCleared, guest, onCh
     }
   }
 
-  async function change(answer: string, via: string) {
-    if (answer.trim() === (q.answer ?? '').trim()) { toast('No change: same answer'); return onChanged!() }
+  async function change(answer: string, via: string, pick = false) {
+    if (sameAnswer(q, answer, pick)) { toast('No change: same answer'); return onChanged!() }
     setBusy(via)
     try {
-      await rpc('answer', { id: q.id, answer })
+      await rpc('answer', { id: q.id, answer, picked: pick })
       toast.success(`Changed the answer to Q${q.id}`, q.status === 'delivered' ? { description: 'The session gets it as a correction.' } : undefined)
       onChanged!()
       await qc.invalidateQueries()
@@ -115,7 +99,7 @@ export function QuestionCard({ q, onAnswered, onClearing, onCleared, guest, onCh
   }
 
   const withNote = (base: string) => (text.trim() ? `${base} — ${text.trim()}` : base)
-  const sendTyped = () => send(q.multi && picked.length ? withNote(picked.join('; ')) : kept ? withNote(kept.replace(RECOMMENDED, '')) : text)
+  const sendTyped = () => send(q.multi && picked.length ? withNote(picked.join('; ')) : kept ? withNote(kept.replace(RECOMMENDED, '')) : text, '__text', undefined, !!(q.multi ? picked.length : kept))
   const onKey = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendTyped() }
     if (e.key === 'Escape' && changing) onChanged!()
@@ -212,7 +196,7 @@ export function QuestionCard({ q, onAnswered, onClearing, onCleared, guest, onCh
               return (
                 <button key={o.label} disabled={!!busy || cleared} aria-pressed={q.multi ? on : undefined}
                   onClick={() => q.multi ? setPicked((p) => on ? p.filter((x) => x !== o.label) : [...p, o.label])
-                    : kept === o.label ? setKept(null) : send(withNote(label), o.label)}
+                    : kept === o.label ? setKept(null) : send(withNote(label), o.label, undefined, true)}
                   className={cn('group/opt flex min-h-11 items-start gap-3 rounded-md border bg-background/50 px-3 py-2.5 text-left transition-[border-color,background-color] duration-150',
                     'hover:border-foreground/35 hover:bg-background disabled:cursor-default',
                     on && 'border-foreground bg-background')}>
