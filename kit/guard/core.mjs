@@ -11275,11 +11275,17 @@ function funsubRead(text) {
   // and its quotes are dropped (R2, PR 545), so what a group there runs stands in plain code whatever the quotes round it pair as
   return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
+// Only a fresh PowerShell process proves a local message variable has no later reader.
+const PS_TELL_LITERAL = /^([ \t]*\$(m|msg|message|note|body)[ \t]*=[ \t]*)('[^'\r\n\x00-\x1f\u2018-\u201f]*')([ \t]*(?:;|\r?\n)[ \t]*cb[ \t]+tell[ \t]+[A-Za-z0-9_][A-Za-z0-9_.@-]*[ \t]+)\$\2([ \t]*)(?![\s\S])/i;
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   bashOnly = req?.shell === 'bash'; // #6859
   nameCache = new Map();
   unquoteCache = new Map();
   try {
+    if (req?.tool === 'shell' && req.shell === 'powershell' && req.freshShell === true && typeof req.command === 'string') {
+      const message = PS_TELL_LITERAL.exec(req.command);
+      if (message) req = { ...req, command: message[1] + "''" + message[4] + message[3] + message[5] };
+    }
     // #6914: a python heredoc body that can start no process is read with its backticks as blanks (PowerShell has no heredoc)
     const inert = req?.tool === 'shell' && typeof req.command === 'string' && req.shell !== 'powershell' ? inertScript(req.command) : null;
     if (inert !== null && inert !== req.command) req = { ...req, command: inert };
