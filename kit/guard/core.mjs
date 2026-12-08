@@ -11614,6 +11614,8 @@ function writtenBodies(command) {
     return `${line}\n${id}`;
   });
   const written = new Map(); // base name of the file -> { bodies, unread }
+  const arrays = new Map(); // the same list of texts, one array
+  const shared = (a) => { const k = a.join('\0'); if (!arrays.has(k)) { a.id = arrays.size; arrays.set(k, a); } return arrays.get(k); };
   let wild = false; // a file written under a name the shell fills in
   const statements = normalizeStatements(cutAt(outside, ';&\n')).filter((s) => s.trim()); // a run of ; or blank lines is no statement (#4834)
   const stmtSet = new Set(statements);
@@ -11646,7 +11648,8 @@ function writtenBodies(command) {
     const w = statementWrites(s, false);
     // a heredoc the guard did not read as one (a case arm: bash's reader is unsure there) leaves its body as lines of the command: the file's text is lost
     const lost = /^\s*(?:cat|tee)\b/.test(s) && /<<(?!<)/.test(s);
-    for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) for (const t of texts) e.bodies.add(t); else e.unread = true; if (lost) e.lost = true; }
+    // one array of texts for the statement, shared by its files (files x words would be quadratic)
+    for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) e.bodies.add(texts.canon ??= shared(texts)); else e.unread = true; if (lost) e.lost = true; }
     if (lost) { const m = /<<-?[ \t]*(?:"([^"]+)"|'([^']+)'|\\?(\w+))/.exec(s); if (m) bodyEnd = m[1] ?? m[2] ?? m[3]; }
   });
   // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
@@ -11719,12 +11722,18 @@ function writtenBodies(command) {
     if (e.lost) e.unread = true; // a program loads a file whose heredoc was not read: refused, as a copy that is run is
     for (const l of LOADER_LANGS) langsOf(key).add(l);
   }
-  const bodies = new Map(), unread = [];
+  const bodies = new Map(), unread = [], expanded = new Set();
   for (const key of runs) {
     const e = written.get(key);
     if (e.unread) unread.push(key);
     const kinds = langs.get(key)?.size ? langs.get(key) : new Set(['shell']);
-    for (const b of e.bodies) if (b.trim()) for (const lang of kinds) bodies.set(lang + '\0' + b, { text: b, lang });
+    for (const item of e.bodies) {
+      if (typeof item !== 'string') { const mark = item.id + ':' + [...kinds].join(','); if (expanded.has(mark)) continue; expanded.add(mark); }
+      for (const b of typeof item === 'string' ? [item] : item) {
+        if (b.trim()) for (const lang of kinds) bodies.set(lang + '\0' + b, { text: b, lang });
+        if (bodies.size > WRITTEN_MAX) return null; // more texts than the guard reads: stop early
+      }
+    }
   }
   if (wild && anyRunnerOperand) unread.push('a computed file name');
   return new Set([...bodies.values()].map((b) => b.text)).size > WRITTEN_MAX ? null : { bodies: [...bodies.values()], unread };
