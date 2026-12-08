@@ -145,6 +145,10 @@ test('#7397: transcript comparison keeps shell and cwd, filters by call time, an
   const partial = JSON.parse(mixed.stdout);
   assert.deepEqual([partial.commands, partial.same, partial.missingCwd, partial.errors], [2, 2, 4, 0]);
   assert.ok(!mixed.stdout.includes(home) && !mixed.stdout.includes(privateText));
+  save('.codex/sessions', []);
+  const skipped = go();
+  assert.equal(skipped.status, 0);
+  assert.equal(JSON.parse(skipped.stdout).missingCwd, 2);
 });
 
 test('#7374: compare whole scripts for five roles without printing their contents', () => {

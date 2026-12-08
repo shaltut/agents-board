@@ -12,10 +12,12 @@ const recordedDirectory = path => typeof path === 'string' && isAbsolute(path)
 export async function transcriptCommands(hours) {
   const home = homedir(), until = Date.now(), since = until - hours * 3600000;
   const rows = new Map();
-  let errors = 0;
-  function add(command, cwd, shell) {
-    if (typeof command !== 'string' || !recordedDirectory(cwd)) { errors++; return; }
-    if (command.trim()) rows.set(JSON.stringify([command, cwd, shell]), { command, cwd, shell });
+  let errors = 0, missingCwd = 0;
+  function add(command, cwd, tool) {
+    if (typeof command !== 'string') { errors++; return; }
+    if (!command.trim()) return;
+    if (!recordedDirectory(cwd)) { missingCwd++; return; }
+    rows.set(JSON.stringify([command, cwd, tool]), { command, cwd, tool });
   }
   async function read(file, codex) {
     let cwd;
@@ -34,7 +36,7 @@ export async function transcriptCommands(hours) {
           if (!Array.isArray(row.message?.content)) continue;
           for (const b of row.message.content) {
             if (b?.type === 'tool_use' && (b.name === 'Bash' || b.name === 'PowerShell'))
-              add(b.input?.command, row.cwd, b.name === 'Bash' ? 'bash' : 'powershell');
+              add(b.input?.command, row.cwd, b.name);
           }
           continue;
         }
@@ -53,16 +55,14 @@ export async function transcriptCommands(hours) {
           else if (workdir && cwd && !parse(workdir).root) folder = resolve(cwd, workdir);
           else folder = undefined;
         }
-        let shell = args?.shell ?? (process.platform === 'win32' ? 'powershell' : 'bash');
         let command = raw;
         if (Array.isArray(raw)) {
           // A legacy shell call records the interpreter argv. The script follows -c/-Command.
           const i = raw.findIndex((v, i) => i > 0 && /^(?:-[a-z]*c|-command)$/i.test(v));
           if (i < 0) { errors++; continue; }
-          shell = raw[0];
           command = raw[i + 1];
         }
-        add(command, folder, /(?:^|[\\/])(?:powershell|pwsh)(?:\.exe)?$/i.test(shell) ? 'powershell' : 'bash');
+        add(command, folder, 'Codex');
       }
     } finally { stream.destroy(); }
   }
@@ -81,5 +81,5 @@ export async function transcriptCommands(hours) {
   }
   await walk(join(home, '.claude', 'projects'), false, true);
   await walk(join(home, '.codex', 'sessions'), true, true);
-  return { rows: rows.values(), errors };
+  return { rows: rows.values(), errors, missingCwd };
 }
