@@ -1532,7 +1532,9 @@ function substEnd(t, k, depth) {
   return t.length;
 }
 function dqSubstitutions(raw, value) {
-  if (!value.includes("'") || !/\$\(| \$ /.test(value) || !raw.includes('"')) return null;
+  return !value.includes("'") || !/\$\(| \$ /.test(value) || !raw.includes('"') ? null : wordSubstitutions(raw);
+}
+function wordSubstitutions(raw) {
   // one walk over the word's quote state (the part of a word that is a double-quoted string too, a--x="..", "a"'b'"c"): a single-quoted part
   // is skipped whole, a substitution outside it is collected, in a string or not
   const spans = [];
@@ -1547,6 +1549,24 @@ function dqSubstitutions(raw, value) {
   }
   return spans.length ? spans.join('\n') : null;
 }
+// #7196: word i of a segment is NAME="..." in a statement of assignments alone, no other word of the command text names NAME (the text is
+// message-stripped: --body "$M" is gone from it) and no set -a / allexport exports it, so nothing can run the string's text as code
+const ASSIGN_NAME = /^([A-Za-z_]\w*)=/;
+// (the one use it may have: "$NAME" or "${NAME}" as the quoted argument of a message command (MESSAGE_ARG), which only posts it)
+const storedText = (raw, i, text) => {
+  const name = ASSIGN_NAME.exec(raw[i])?.[1];
+  // (each assignment reads the text once: a long command is read whole, as before, so the work stays linear)
+  if (name === undefined || text.length > 16384 || !raw.every((x) => ASSIGN_NAME.test(x)) || /\bset[ \t]+-\w*a\b|allexport/.test(text)) return false;
+  const rest = text.replace(raw[i], '');
+  for (const m of rest.matchAll(new RegExp(String.raw`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`, 'g'))) {
+    const open = rest[m.index - 1] === '$' ? m.index - 1 : rest[m.index - 1] === '{' && rest[m.index - 2] === '$' ? m.index - 2 : -1;
+    const end = m.index + name.length; // after the name: "}" then the quote for ${NAME}, the quote for $NAME
+    if (open < 1 || rest[open - 1] !== '"' || (rest[open + 1] === '{' ? rest.slice(end, end + 2) !== '}"' : rest[end] !== '"')) return false;
+    const head = rest.slice(0, open);
+    if (!MESSAGE_ARG.test(head.slice(head.lastIndexOf('\n') + 1))) return false;
+  }
+  return true;
+};
 const dotTargets = (text) => (!text.includes('`.') ? text : text.replace(SHELL_PARTS, (all, redirect, quoted, at, whole) =>
   (redirect && DOT_TARGET.test(quoted) && TARGET_END.test(whole.charAt(at + all.length)) ? redirect + quoted.replace('`', '') : all)));
 
@@ -1640,6 +1660,10 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         let at = kind === 'expands' && i > 0 ? runs.search(/\$\(| \$ /) : -1;
         if (at > 0 && /\S/.test(runs[at - 1])) at = Math.max(runs.lastIndexOf(' ', at - 1), runs.lastIndexOf('\t', at - 1)) + 1;
         if (at > 0) runs = `_ ${runs.slice(at)}`;
+        // #7196: the text around a substitution is no command line: a string that is only printed, or one stored by a statement of assignments
+        // alone to a variable the rest of the command never names (so its text is no message's argument that stripMessages left, no
+        // command, no export, no child's environment), is read for its substitutions alone (the same walk as #7187's, from the word as written)
+        if (kind === 'expands' || (kind === true && storedText(raw, i, text))) runs = wordSubstitutions(raw[i]) ?? runs;
         const innerFed = piped[k] || fed || feeds(k);
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
         const missed = misses[innerFed ? 1 : 0];
