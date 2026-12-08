@@ -11239,13 +11239,21 @@ function evaluateOne(req) {
 // would be case-sensitive on Windows: cb_role is CB_ROLE there). `file` is the shim's path; makeBlock(reason) shapes the
 // block in the shim's own CLI format. CB_GUARD_BOUND_MS may only make the bound shorter.
 const GUARD_BOUND_MS = 8000;
+// #6412 (Q4158): the bound above counts the judging only, from the child's "loaded" (one blank it writes before it reads its input;
+// JSON.parse skips it). Starting it (node and the guard's modules: 5-33 s on a loaded PC, against 2-5 ms of judging) has a bound of
+// its own, counted from this hook process's own start, so the whole answer stays under the agent's hook timeout, past which the
+// hook is skipped (allowed): Claude's default 60 s (checkWiring refuses an explicit one under 35 s), Codex and Cursor 30 s, agy and
+// the OpenCode and Pi plugins 15 s. A child that never says it loaded (an older shim) is held to this bound alone. Both refuse.
+const START_BOUND_MS = { 'shim-claude.mjs': 30_000, 'shim-codex.mjs': 25_000, 'shim-cursor.mjs': 25_000 };
+export const startBound = (file) => START_BOUND_MS[String(file).split(/[\\/]/).pop()] ?? 12_000;
+const shorter = (value, most) => { const n = Number(value); return Number.isFinite(n) && n > 0 ? Math.min(n, most) : most; };
 export async function runGuarded(file, raw, makeBlock, env = process.env) {
   const { spawn } = await import('node:child_process');
   const { setPriority, constants } = await import('node:os');
-  const asked = Number(env.CB_GUARD_BOUND_MS);
-  const bound = Number.isFinite(asked) && asked > 0 ? Math.min(asked, GUARD_BOUND_MS) : GUARD_BOUND_MS;
+  const bound = shorter(env.CB_GUARD_BOUND_MS, GUARD_BOUND_MS);
+  const start = shorter(env.CB_GUARD_START_MS, startBound(file));
   return new Promise((done) => {
-    let child = null, over = false, timer = null, out = '';
+    let child = null, over = false, timer = null, out = '', loaded = false;
     const finish = (answer) => {
       if (over) return;
       over = true;
@@ -11254,14 +11262,24 @@ export async function runGuarded(file, raw, makeBlock, env = process.env) {
       done(answer);
     };
     const fail = (why) => finish(makeBlock(`Blocked: guard ${why}`));
-    timer = setTimeout(() => fail(`did not answer within ${bound} ms, so the command is refused (a hook that overruns would be skipped)`), bound);
+    const left = () => Math.max(0, start - performance.now()); // performance.now(): ms since this process started
+    timer = setTimeout(() => fail(`did not start its judge within ${start} ms, so the command is refused (the machine is too busy; a hook that overruns would be skipped)`), left());
     try {
       child = spawn(process.execPath, ['--max-old-space-size=512', file, '--cb-guard-child'], { env: process.env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
       // #6412: on a busy PC the bound is spent starting this process, not judging (2-5 ms): above normal priority, a CPU
       // spike delays it less. Windows needs no privilege for it; elsewhere it is refused and the judge keeps its priority
       try { setPriority(child.pid, constants.priority.PRIORITY_ABOVE_NORMAL); } catch { /* not allowed here */ }
       child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (d) => { out += d; if (out.length > 1_000_000) fail('gave an answer too long to be one'); });
+      child.stdout.on('data', (d) => {
+        out += d;
+        if (out.length > 1_000_000) return fail('gave an answer too long to be one');
+        if (loaded || over) return;
+        loaded = true; // the judging bound from here, never past the start-up bound's end
+        clearTimeout(timer);
+        timer = left() < bound
+          ? setTimeout(() => fail(`did not answer within ${start} ms of the hook starting, so the command is refused (the machine is too busy; a hook that overruns would be skipped)`), left())
+          : setTimeout(() => fail(`did not answer within ${bound} ms, so the command is refused (a hook that overruns would be skipped)`), bound);
+      });
       child.stdin.on('error', () => {}); // a child that died first: its exit says so
       child.on('error', (e) => fail(`could not start its judge (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`));
       child.on('close', (code, signal) => {
