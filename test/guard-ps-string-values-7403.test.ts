@@ -31,3 +31,12 @@ test('#7403: PowerShell command invocations still receive role checks', () => {
       assert.equal(ask(command, role).allow, false, role + ' ' + command);
   }
 });
+
+test('#7403: a separate PowerShell script statement receives no pipeline input', () => {
+  const first = 'Get-Item a.log | ForEach-Object { "a $($_.Length)" }';
+  for (const command of [first + '\npowershell.exe -NoProfile -File x.ps1',
+    first + '; pwsh -NoProfile -File x.ps1', first + '; Get-Date',
+    'Get-Item a.log | ForEach-Object { "a" }; pwsh -NoProfile -File x.ps1'])
+    assert.equal(ask(command, 'lead').allow, true, command);
+  assert.equal(ask(first + ' | powershell.exe -Command -', 'lead').allow, false);
+});
