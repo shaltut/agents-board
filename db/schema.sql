@@ -6241,7 +6241,9 @@ begin
   for r in
     select t.id, t.project, left(t.title, 80) as title, t.assignee, t.status, t.stage, q.quiet_since, nd.nudged_at,
            -- #7447: by the card's step in its project's flow, under any key
-           (cb._flow_step(t.project, t.stage) ->> 'kind' = 'change' and cb._can(t.assignee, 'build') and cb._pr_no(t.links) is not null) as has_pr,
+           -- (review #2075: the step's own capability, not build: a change step may be given another one)
+           (cb._flow_step(t.project, t.stage) ->> 'kind' = 'change' and cb._can(t.assignee, cb._flow_step(t.project, t.stage) ->> 'cap')
+            and cb._pr_no(t.links) is not null) as has_pr,
            cb._pr_no(t.links) as pr_no,
            -- #6857: the project's minutes (defaults 30, 90, 24 h)
            cb._rule_min(t.project, 'nudge_after_min') as nudge_m, cb._rule_min(t.project, 'release_after_min') as release_m,
@@ -6420,9 +6422,11 @@ create function cb.digest(project text, since timestamptz default now() - interv
 declare p text := cb.read_project(project); head text; rest jsonb;
 begin
   -- #7447: each step of the project's flow in order, the six built-in keys in their old words, any other under its label
-  select 'Stages: ' || string_agg(format('%s %s', case x.s ->> 'key' when 'design' then 'design' when 'approval' then 'waiting for Ahmed'
+  -- (review #2075: the old words only with no saved flow; a saved flow's steps by their labels, a reused built-in key included)
+  select 'Stages: ' || string_agg(format('%s %s', case when (cb.flow_of(p) ->> 'saved')::boolean then cb._step_words(p, x.s ->> 'key')
+                                                    else case x.s ->> 'key' when 'design' then 'design' when 'approval' then 'waiting for Ahmed'
                                                     when 'build' then 'build' when 'review' then 'review' when 'merge' then 'merge'
-                                                    when 'qa' then 'QA on dev' else cb._step_words(p, x.s ->> 'key') end,
+                                                    when 'qa' then 'QA on dev' end end,
                                          (select count(*) from cb.tasks t where t.project = p and t.stage = x.s ->> 'key' and t.status not in ('done', 'cancelled'))),
                                   ' · ' order by x.n)
     into head from jsonb_array_elements(cb.flow_of(p) -> 'steps') with ordinality x(s, n);
@@ -6677,9 +6681,10 @@ create function cb._stage_words(stage text) returns text language sql immutable 
     when 'build' then 'Building' when 'review' then 'In review' when 'merge' then 'Merging to dev'
     when 'qa' then 'Checking on dev against the design' else $1 end end
 $$;
--- #7447: a card's step in words: the six built-in keys as always, any other step by its label in the project's flow (else its key)
+-- #7447: a card's step in words: with no saved flow the six stages' words as always; in a saved flow the step's label (else its
+-- key), a built-in key included, since a saved step may reuse one for other work (review #2075)
 create function cb._step_words(project text, key text) returns text language sql stable as $$
-  select case when key is null or key in ('design', 'approval', 'build', 'review', 'merge', 'qa') then cb._stage_words(key)
+  select case when key is null or not coalesce((cb.flow_of(project) ->> 'saved')::boolean, false) then cb._stage_words(key)
               else coalesce(nullif(trim(cb._flow_step(project, key) ->> 'label'), ''), key) end
 $$;
 
@@ -6779,7 +6784,10 @@ create function cb._takes_it(t cb.tasks) returns text language sql stable as $$
   select coalesce(nullif(trim(t.assignee), ''),
     case when cb._pipeline(t.project) and t.stage in ('build', 'review', 'merge') then cb._parts_words(t.id) end, case (case when cb._pipeline(t.project) then cb._step_class(t.project, t.stage) end) when 'design' then 'an owner or architect' when 'approval' then 'Ahmed'
     when 'build' then 'a builder' when 'review' then 'a reviewer' when 'merge' then 'the lead' when 'qa' then 'QA'
-    else 'the lead or a session without a role' end)
+    -- #7447 (review #2075): a staged card whose step names another capability, or none (no seat may claim it), is not unstaged work
+    else case when cb._pipeline(t.project) and t.stage is not null
+              then coalesce('a session that can ' || nullif(trim(cb._flow_step(t.project, t.stage) ->> 'cap'), ''), 'nobody (its step names no capability)')
+              else 'the lead or a session without a role' end end)
 $$;
 
 -- What cb pass, fail and stage print: where the card went and who takes it (a pipeline that is off leaves cards unstaged).
