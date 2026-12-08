@@ -5951,18 +5951,28 @@ function stdinFed(raw, segments) {
     const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(m[0]) || sshReadsStdin(m[0]);
     return shell && !SEARCHES.has(names[0]) && !runsOwnCode(m[0].match(GIT_TOKEN) ?? []);
   });
-  let lastPiped = 0, pending = false, end = 0, stdinCode = false;
+  // #5253: start[k] is where segment k's pipeline begins (a segment piped into continues the one before it); codeFeeds are the segments whose
+  // output reaches a shell that takes its CODE from stdin (the stages before it in its pipeline, or a here-string's own stage); stdinShells are the
+  // shells that do (piped into, fed a here-string, or given a file by <)
+  let lastPiped = 0, pending = false, end = 0, stdinCode = false, pipeStart = 0;
+  const start = [], codeFeeds = new Set(), stdinShells = new Set();
   for (const [k, m] of segments.entries()) {
     pending ||= PIPE_END.test(raw.slice(end, m.index));
     end = m.index + m[0].length;
+    if (!pending) pipeStart = k;
+    start[k] = pipeStart;
     if (!m[0].trim()) continue;
-    if (pending && runs[k]) { lastPiped = k; stdinCode ||= readsCodeFromStdin(m[0]); }
-    else if (runs[k] && m[0].includes('<<<')) stdinCode ||= readsCodeFromStdin(m[0]);
+    if (runs[k] && readsCodeFromStdin(m[0])) {
+      if (pending) for (let q = pipeStart; q < k; q++) codeFeeds.add(q);
+      else if (m[0].includes('<<<')) codeFeeds.add(k);
+      if (pending || m[0].includes('<<<') || /(?:^|[\s;&|(])\d*<(?![<(&])/.test(m[0])) { stdinCode = true; stdinShells.add(k); }
+    }
+    if (pending && runs[k]) lastPiped = k;
     // the & of 2>&1 and the braces of xargs -I{} cut a stage in two: its tail is the same stage
     pending &&= /[<>]$/.test(m[0]) || raw[end] === '{' || raw[end] === '}';
   }
   const fed = (k) => k < lastPiped || (runs[k] && segments[k][0].includes('<<<'));
-  fed.stdinCode = stdinCode; // #5253: some shell this feeds takes its code from stdin
+  Object.assign(fed, { stdinCode, start, codeFeeds, stdinShells });
   return fed;
 }
 // the command lines a fed segment hands over: each quoted word, each here-string word (quoted or not), and what echo or
@@ -6281,26 +6291,52 @@ function fedPayloads(command, strict = true) {
   }
   return out;
 }
+// #5253: whether a decoder or fetcher's output reaches a shell that takes its code from stdin: in the shell's own pipeline, or through a file an earlier
+// part of the line wrote from one (base64 -d f > x; cat x | bash, bash < x) -- a file named in the same line is as much the decoder's as the pipe. Another
+// pipeline of the line (base64 -d f | wc -c; date | bash) is no feed. A named script (base64 -d f > x; bash x) is the script reader's, as before. One pass
+const OUT_TARGET = /(?:^|[\s;&|(])\d*>>?\|?[ \t]*([^\s;&|<>()]+)/g;
+function decoderReachesShell(segments, fed) {
+  const decoded = new Set();
+  let carrying = false;
+  for (const [k, m] of segments.entries()) {
+    const text = m[0];
+    if (!text.trim()) continue;
+    if (fed.start[k] === k) carrying = false;
+    const words = (text.replace(OUT_TARGET, ' ').match(GIT_TOKEN) ?? []).map(unquote);
+    if (fed.stdinShells.has(k) && (carrying || words.some((x) => decoded.has(x)))) return true;
+    if (feedsUnread(text) || words.some((x) => decoded.has(x))) carrying = true;
+    if (carrying) {
+      for (const t of text.matchAll(OUT_TARGET)) if (!t[1].startsWith('&') && t[1] !== '/dev/null') decoded.add(unquote(t[1]));
+      const tee = (text.match(GIT_TOKEN) ?? []).map(unquote);
+      const at = tee.indexOf('tee');
+      if (at >= 0) for (const f of tee.slice(at + 1)) if (!f.startsWith('-') && f !== '/dev/null') decoded.add(f);
+    }
+  }
+  return false;
+}
 function fedPayloadsOf(typed, strict = true) { // strict: a seat (a role); #5253's reads of text the guard cannot work out bind a seat only
   // (stripping only removes text, so a command with none of these marks has none after it: the strip is the costly step)
-  if (!typed.includes('|') && !typed.includes('<<<')) return [];
+  // (#5253: a shell given a file by < is a consumer too: base64 -d f > x; bash < x)
+  if (!typed.includes('|') && !typed.includes('<')) return [];
   const raw = blankComments(stripMessages(typed));
-  if (!raw.includes('|') && !raw.includes('<<<')) return [];
+  if (!raw.includes('|') && !raw.includes('<')) return [];
   const segments = [...raw.matchAll(SEGMENT)];
   const fed = stdinFed(raw, segments);
   const out = [];
-  strict &&= fed.stdinCode; // #5253: only where a shell takes its code from the pipe or the here-string (bash x.sh and bash -c "ls" ignore it)
+  // #5253: only where a shell takes its code from the pipe, the here-string or a file read by < (bash x.sh and bash -c "ls" ignore them), and only for
+  // what is in that shell's own pipeline or reaches it through a file this line wrote (R3: another pipeline of the line is no feed)
+  if (strict && fed.stdinCode && decoderReachesShell(segments, fed)) return null;
   for (const [k, m] of segments.entries()) {
     if (!fed(k)) continue;
-    if (strict && feedsUnread(m[0])) return null; // #5253
+    const here = strict && fed.codeFeeds.has(k);
     // (a substitution in what an echo, printf or here-string hands over, however it is quoted but in single quotes, is code the guard cannot read)
-    if (strict && SUBSTITUTES_TEXT.test(m[0].replace(/'[^']*'/g, '')) && (m[0].includes('<<<') || (m[0].match(GIT_TOKEN) ?? []).some((x) => FEED_PRINTERS.has(cmdName(x))))) return null;
+    if (here && SUBSTITUTES_TEXT.test(m[0].replace(/'[^']*'/g, '')) && (m[0].includes('<<<') || (m[0].match(GIT_TOKEN) ?? []).some((x) => FEED_PRINTERS.has(cmdName(x))))) return null;
     // printf always decodes its format and %b arguments, which is the decoding reading exactly: the plain one adds only a second
     // full-size copy of a long payload to judge
     const printf = PRINTF_STAGE.test(m[0]);
     for (const decode of printf ? [true] : [false, true]) {
       const text = fedLines(m[0], decode);
-      if (text === null || (strict && text && SUBSTITUTES_TEXT.test(text))) return null; // #5253: a substitution's output is code the guard cannot read
+      if (text === null || (here && text && SUBSTITUTES_TEXT.test(text))) return null; // #5253: a substitution's output is code the guard cannot read
       const payload = text && sameLinesOnce(text);
       if (payload && payload !== m[0] && !out.includes(payload)) out.push(payload);
     }

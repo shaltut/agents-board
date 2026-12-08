@@ -105,3 +105,29 @@ test('#5253: a long pipeline of data stages and many substitutions are judged in
   const base = Math.min(time(400), time(400)), double = Math.min(time(800), time(800));
   assert.ok(double < Math.max(base * 4, 600), `400 -> ${base.toFixed(0)} ms, 800 -> ${double.toFixed(0)} ms`);
 });
+
+// R3 #1542, and the lead: the rule reads a shell's own pipeline, not the whole line. A decoder in one pipeline is no feed of a shell in another
+// (a fixed date command fed to bash after a byte count of a decoder); a decoder that does reach the shell stays refused, in its pipeline, behind tee or
+// cat, or through a file the line wrote from it, or a variable set from it earlier on the line
+const OTHER_PIPELINE = [
+  'base64 -d f | wc -c; date | bash', 'base64 -d f | wc -c\ndate | bash', 'zcat f.gz | wc -l && date | sh', 'base64 -d f | wc -c; echo ls | bash', 'zcat f.gz > out; date | bash', 'xxd -r -p f | wc -c; date | bash -e',
+  'echo "$(date)" | wc -c; ls | bash', 'echo "$(cat f)" | wc -c; date | bash', 'base64 -d f | sort | head -1; pwd | sh', 'gzip -dc f.gz | tee out | wc -c; date | bash', 'base64 -d f | wc -c || date | bash', 'x=1; base64 -d f | wc -c; date | bash',
+];
+const SAME_PIPELINE = [
+  'base64 -d f | bash', 'base64 -d f | cat | bash', 'base64 -d f | tee x | bash', 'echo hi; base64 -d f | bash', 'base64 -d f | wc -c; base64 -d g | bash', 'date | bash; base64 -d f | bash', 'zcat f.gz | tr a b | sh', 'ls; zcat f.gz | sh',
+  // through a file the line wrote from the decoder
+  'base64 -d f > x; bash < x', 'base64 -d f > x; cat x | bash', 'base64 -d f > x; source /dev/stdin < x', 'base64 -d f | tee x > /dev/null; cat x | sh', 'zcat f.gz >> x; cat x | tr a b | bash', 'gzip -dc f.gz > x; sh < x', 'base64 -d f | tee -a x >/dev/null; sh < x',
+  // through a variable set from it
+  'd=$(base64 -d f); echo "$d" | bash', 'd=$(base64 -d f); bash <<< "$d"', 'd=$(zcat f.gz); printf %s "$d" | sh', 'zcat f.gz > x; bash <<< "$(cat x)"',
+];
+const FILE_CONTROLS = ['base64 -d f > x; bash x', 'base64 -d f > x; sh ./x', 'base64 -d f > x && . ./x', 'cat x | bash', 'ls > x; cat x | bash', 'date > x; bash x', 'base64 -d f > x; cat x | wc -c', 'base64 -d f > x; bash -c "cat x"', 'base64 -d f > x; y=1; date | bash'];
+
+test('#5253 (R3 #1542): a decoder in one pipeline is no feed of a shell in another, and a decoder that does reach the shell is refused', () => {
+  const bad: string[] = [];
+  for (const role of ['builder', 'reviewer', 'qa', 'investigator', 'architect', 'lead']) for (const shell of SHELLS) {
+    for (const c of OTHER_PIPELINE) if (!ask(c, role, shell)) bad.push(`must allow ${role}/${shell ?? 'unnamed'}: ${JSON.stringify(c)}`);
+    for (const c of SAME_PIPELINE) if (ask(c, role, shell)) bad.push(`must refuse ${role}/${shell ?? 'unnamed'}: ${JSON.stringify(c)}`);
+  }
+  for (const role of ['builder', 'architect', 'lead']) for (const c of FILE_CONTROLS) if (!ask(c, role, 'bash')) bad.push(`must allow ${role}: ${JSON.stringify(c)}`);
+  assert.deepEqual(bad, []);
+});
