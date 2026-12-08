@@ -38,6 +38,14 @@ test('assignments in any spelling are judged, and the seat\'s own protected bran
   assert.equal(run('builder', `export A=1; ${Array.from({ length: 70 }, (_, i) => `GIT_EDITOR=v${i}`).join('; ')}; git commit`).allow, false);
 });
 
+test('glued quoted and bare parts count as one complete setter value', () => {
+  for (const word of ["cat' -n '", '"ca"t', "''cat' -n '"]) {
+    const setters = Array.from({ length: 65 }, (_, i) => 'GIT_EDITOR=' + word + i);
+    assert.equal(run('builder', setters.slice(0, 64).join('; ')).allow, true);
+    assert.match(run('builder', setters.join('; ')).reason ?? '', /more than 64 different values/);
+  }
+});
+
 test('many setters are judged in linear time', () => {
   for (const c of [`${"export GIT_PAGER='less'; ".repeat(10000)}git log`, `export ${"A=1 ".repeat(40000)}GIT_PAGER=cat`, `${'export '.repeat(30000)}x`]) {
     const t = process.hrtime.bigint();
