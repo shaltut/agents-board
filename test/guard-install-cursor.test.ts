@@ -83,6 +83,19 @@ test('--user --check names what is wrong with the hand-run wiring', (t) => {
   assert.ok(c.problems.some((p: string) => /cursor: .*failClosed/.test(p)), c.problems.join('\n'));
 });
 
+test('#7299: a fail-closed Cursor hook still needs its full timeout', (t) => {
+  const w = userWired(t);
+  const doc = JSON.parse(readFileSync(userHook(w), 'utf8'));
+  for (const timeout of [15, 29]) {
+    doc.hooks.PreToolUse[0].hooks[0].timeout = timeout;
+    writeFileSync(userHook(w), JSON.stringify(doc));
+    const result = checkAgentWiring(w.target, { agents: ['cursor'], env: w.env, home: w.home });
+    assert.equal(result.ok, false, String(timeout));
+    assert.match(result.problems.join('\n'), /timeout of at least 30 s/);
+    assert.equal(result.probes, 0);
+  }
+});
+
 test('a seat starts on the root-owned hook, and never on the user hook alone', (t) => {
   const w = seatReady(t);
   assert.equal(refusal(w), null);
