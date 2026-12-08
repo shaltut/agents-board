@@ -8906,6 +8906,34 @@ const PARAM_MARK = '\x07';
 const PARAM_NAMES = new Set(['parameter-built']);
 const PARAM_NEIGHBOR = /[\w.$`-]/;
 const METHOD_AFTER = /\.(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\(/y;
+const START_VALUES = ['argumentlist', 'args', 'credential', 'environment', 'redirectstandarderror', 'redirectstandardinput',
+  'redirectstandardoutput', 'verb', 'windowstyle', 'workingdirectory', 'erroraction', 'errorvariable', 'outvariable'];
+const START_SWITCHES = ['loaduserprofile', 'nonewwindow', 'passthru', 'usenewenvironment', 'wait', 'whatif', 'confirm', 'verbose', 'debug'];
+const builtPsFile = (word = '') => {
+  const file = word.replace(/["']/g, '').split(/[\\/]/).at(-1);
+  return file.includes(PARAM_MARK) && file !== PARAM_MARK;
+};
+function psLauncherBuildsFile(raw, i) {
+  const name = cmdName(raw[i]);
+  if (name === 'cmd') {
+    const at = raw.findIndex((w, j) => j > i && /^\/{1,2}[ck]$/i.test(w));
+    if (at < 0 || !raw[at + 1]) return false;
+    const command = unquote(raw[at + 1]);
+    return builtPsFile(command.match(WORD)?.[0]) || (/^[^\s]*[\\/]/.test(command) && builtPsFile(command));
+  }
+  if (!['start-process', 'saps', 'start'].includes(name)) return false;
+  let positional, unknown = false;
+  for (let j = i + 1; j < raw.length; j++) {
+    const opt = /^-([^:]+)(?::(.*))?$/.exec(raw[j]);
+    if (!opt) { positional ??= raw[j]; continue; }
+    const flag = opt[1].toLowerCase();
+    if ('filepath'.startsWith(flag) || flag === 'pspath') return builtPsFile(opt[2] || raw[j + 1]);
+    if (START_VALUES.some((p) => p.startsWith(flag))) {
+      if (!opt[2]) j++;
+    } else if (!START_SWITCHES.some((p) => p.startsWith(flag))) unknown = true;
+  }
+  return builtPsFile(positional) || (unknown && raw.slice(i + 1).some(builtPsFile));
+}
 function parameterBuildsCommand(text, ps = false) {
   const read = maskLiteral(ps ? text : dataBodyBlanked(text), ps);
   const closeBrace = read.includes('${') ? substitutionEnds(read).closeBrace : null;
@@ -8934,11 +8962,11 @@ function parameterBuildsCommand(text, ps = false) {
       const raw = part[0].match(WORD) ?? [];
       const dot = raw[0] === '.', word = raw[dot ? 1 : 0];
       if (!word) continue;
-      const called = dot || marked[part.index - 1] === '&';
-      // A quoted string or a variable at the head of a PowerShell statement is a value.
+      const called = dot || (marked[part.index - 1] === '&' && marked[part.index - 2] !== '&');
+      if (called && builtPsFile(word)) return true;
+      // PowerShell looks up a bare command name literally. Its launcher arguments expand.
       if (!called && /^["'$@[(\x07]/.test(word)) continue;
-      const name = word.replace(/["']/g, '').split(/[\\/]/).at(-1);
-      if (name.includes(PARAM_MARK) && name !== PARAM_MARK) return true;
+      if (psLauncherBuildsFile(raw, dot ? 1 : 0)) return true;
     }
     return false;
   }
