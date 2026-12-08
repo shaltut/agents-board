@@ -2729,7 +2729,7 @@ const RUN_ANY = new RegExp(String.raw`(?<![\w.$-])["']?(${RUNS_NAMES})["']?\+?=`
 // a whole assignment in quotes ('GIT_EDITOR=...'): found at its name (one anchored match each), the value read to the next quote of
 // the same kind within MAX_QUOTED_VALUE characters, so no opener scans to the end of the text (PR 373 round two: quadratic)
 const RUN_QUOTED_AT = new RegExp(String.raw`(["'])(${RUNS_NAMES})\+?=`, 'gi');
-const RUN_SET_AT = new RegExp(String.raw`(?<![\w.$-])["']?(${RUNS_NAMES})["']?\+?=`, 'gi');
+const RUN_SET_AT = new RegExp(String.raw`(?<![\w.$-])(["']?)(${RUNS_NAMES})(["']?)\+?=`, 'gi');
 const MAX_QUOTED_VALUE = 2000;
 const PS_RUN_SET = new RegExp(String.raw`\$\{?env:(${RUNS_NAMES})\}?[ \t]*=[ \t]*` + RUN_VALUE + String.raw`|\b(?:Set-Item|New-Item|Set-Content|si|ni|sc)[ \t]+(?:-Path[ \t]+)?env:(${RUNS_NAMES})[ \t]+(?:-Value[ \t]+)?` + RUN_VALUE, 'gi');
 const runValue = (v) => unquote(v).replace(/\\([ \t"'])/g, '$1'); // (a backslash before a blank or quote only: a Windows path keeps its own)
@@ -2761,7 +2761,8 @@ function lastingRunValues(command) {
   const budget = { left: MAX_SETTER_READ };
   for (const m of plain.matchAll(RUN_QUOTED_AT)) add(m[2], setterWord(plain, m.index + m[0].length, m[1], budget));
   // and a value quoted after the = (GIT_EDITOR="sh -c \"...\""): unhide drops the closing "" there, so RUN_ANY loses its end (R2)
-  for (const m of plain.matchAll(RUN_SET_AT)) add(m[1], setterWord(plain, m.index + m[0].length, '', budget));
+  // (a quote open before the name and not closed before the = is a whole-quoted word: read above, with that quote open)
+  for (const m of plain.matchAll(RUN_SET_AT)) if (!m[1] || m[3]) add(m[2], setterWord(plain, m.index + m[0].length, '', budget));
   for (const m of text.matchAll(PS_RUN_SET)) add(m[1] ?? m[3], m[2] ?? m[4]);
   // #5297: GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n / GIT_CONFIG_PARAMETERS set anywhere in the command, in any of those spellings:
   // a key git runs (core.editor, core.sshCommand, core.pager, ...) is judged with its value, as the prefix form is; a key the
