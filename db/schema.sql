@@ -3445,7 +3445,10 @@ begin
                    (select min(e.at) from cb.events e where e.task_id = t.id), t.created_at),
           (select max(e.at) from cb.events e where e.task_id = t.id and e.actor = t.assignee),
           (select max(v.at) from cb.verdicts v where v.actor = t.assignee and v.withdrawn_at is null
-              and (v.task_id = t.id or (v.project = t.project and cb._is_pr_link(t.links ->> 'pr', v.repo, v.pr, v.project, t.project))))) as at) l
+              and (v.task_id = t.id or (v.project = t.project and cb._is_pr_link(t.links ->> 'pr', v.repo, v.pr, v.project, t.project))
+                   -- a mirror card has no links.pr: its PR is in its title and the repo in the poller's events
+                   or (t.title ~ '^GitHub PR #[0-9]' and v.pr = substring(t.title from '^GitHub PR #([0-9]+)')::int
+                       and exists (select 1 from cb.events g where g.task_id = t.id and lower(g.data ->> 'github') = v.repo))))) as at) l
      where t.status in ('in_progress', 'review') and (p is null or t.project = p) and not off and cb._live(t.project)
        -- (a PR's mirror card, "GitHub PR #n", is delivered work too: the poller opens it in review for the watch's reviewer)
        and (cb._is_review(t.labels, t.title) or t.title ~ '^GitHub PR #[0-9]') and cb._role(t.assignee) in ('reviewer', 'qa', 'investigator')

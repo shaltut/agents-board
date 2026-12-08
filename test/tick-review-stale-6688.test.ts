@@ -72,17 +72,28 @@ test('#6688: what is not a reviewer holding a review card is left out', async ()
   assert.deepEqual(await stale(sql), []);
 });
 
-test('#6688: a PR mirror card ("GitHub PR #n", opened by the poller in review) held by a reviewer counts; a GitHub comment on it does not end it', async () => {
+test('#6688: a PR mirror card as the poller makes it (no label, no link, the repo in its events) held by a reviewer counts', async () => {
   const sql = await board();
-  const id = await reviewCard(sql, 'R1@m', 90, 'review', 'GitHub PR #7: a fix');
+  const id = Number((await sql`select cb.task_add(project => 'p', title => 'GitHub PR #7: a fix', status => 'review', assignee => 'R1@m', actor => 'github') as id`)[0].id);
+  await sql`select cb.log('p', '[GitHub] octo PR #7 review comment: looks off', ${String(id)}, ${sql.json({ github: 'acme/app', pr: 7 })}, 'github')`;
+  await sql`update cb.events set at = at - interval '90 minutes' where task_id = ${id}`;
   assert.deepEqual(ids(await stale(sql)), [id]);
-  // the poller writes under its own actor, shared by every GitHub login: no reviewer's word
-  await sql`select cb.log('p', '[GitHub] octo PR #7 review comment: looks off', ${String(id)}, '{}', 'github')`;
+  // a GitHub comment arrives under the poller's own actor, shared by every login: no reviewer's word
+  await sql`select cb.log('p', '[GitHub] octo PR #7 comment: still looking', ${String(id)}, ${sql.json({ github: 'acme/app', pr: 7 })}, 'github')`;
   assert.deepEqual(ids(await stale(sql)), [id]);
-  // a card of the same words that is not a mirror ("GitHub PR" mid-title) is no review card
+  // the holder's verdict row of that PR (no card named) ends it; another PR's or another repo's does not
+  await sql`select cb.verdict_add('NO-GO', 'acme/app', 8, ${SHA}, null, 'R1@m')`;
+  await sql`select cb.verdict_add('NO-GO', 'acme/other', 7, ${SHA}, null, 'R1@m')`;
+  assert.deepEqual(ids(await stale(sql)), [id]);
+  await sql`select cb.verdict_add('NO-GO', 'acme/app', 7, ${SHA}, null, 'R1@m')`;
+  assert.deepEqual(ids(await stale(sql)), []);
+});
+
+test('#6688: a card that only has the words GitHub PR in its title is no mirror card', async () => {
+  const sql = await board();
   const other = Number((await sql`select cb.task_add(project => 'p', title => 'Fix the GitHub PR #7 poller', status => 'review', assignee => 'R1@m', actor => 'orch@m') as id`)[0].id);
   await sql`update cb.events set at = at - interval '2 hours' where task_id = ${other}`;
-  assert.deepEqual(ids(await stale(sql)), [id]);
+  assert.deepEqual(await stale(sql), []);
 });
 
 test('#6688: only the holder\'s own writing counts: another seat logging on the card does not end it', async () => {
