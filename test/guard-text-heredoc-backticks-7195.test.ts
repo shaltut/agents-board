@@ -36,6 +36,41 @@ test('#7195: a quoted heredoc a text writer reads, with backtick pairs in its bo
   assert.deepEqual(open, []);
 });
 
+// R2's third shape: the fence rule read the body of a gh --body-file - heredoc too, where a $ stood in prose about a nameref write to the hook settings
+test('#7195: prose about writes to the hook settings and the shell startup file, in a text-writer heredoc, is text (fence rule)', () => {
+  const FENCE_BODY = [
+    `${BT}declare -n r=~/.claude/settings.json${BT}; ${BT}echo x >> ${D}r${BT}`,
+    `It writes through a nameref: ${BT}declare -n r=~/.claude/settings.json${BT} then ${BT}echo x >> ${D}r${BT}.`,
+    `And appends with ${BT}tee -a ~/.bashrc${BT} or ${BT}echo y >> ${D}HOME/.bashrc${BT}.`,
+  ].join('\n');
+  const open: string[] = [];
+  const ONE = `${BT}declare -n r=~/.claude/settings.json${BT}; ${BT}echo x >> ${D}r${BT}`;
+  const rows = [
+    doc(`gh pr comment 699 --body-file - <<'EOF'`, ONE),
+    doc(`cat > /tmp/review.md <<'EOF'`, ONE),
+    doc(`gh pr comment 699 --body-file - <<'EOF'`, FENCE_BODY),
+    doc(`cat > /tmp/review.md <<'EOF'`, FENCE_BODY),
+  ];
+  for (const role of ROLES) for (const c of rows) { const v = run(c, role, 'bash'); if (!v.allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 50)} -> ${v.reason?.slice(0, 50)}`); }
+  assert.deepEqual(open, []);
+});
+
+test('#7195: the same writes to the fence, typed as commands or fed to a shell, stay refused', () => {
+  const open: string[] = [];
+  const rows = [
+    `declare -n r=~/.claude/settings.json; echo x >> ${D}r`,
+    `echo x >> ~/.bashrc`,
+    `tee -a ~/.bashrc <<'EOF'\nx\nEOF`,
+    doc(`bash <<'EOF'`, `echo x >> ~/.bashrc`),
+    doc(`cat <<'EOF' | sh`, `declare -n r=~/.claude/settings.json\necho x >> ${D}r`),
+    doc(`cat > /tmp/review.md <<EOF`, `${BT}echo x >> ~/.bashrc${BT}`), // an unquoted delimiter: the shell runs the backtick pair
+    `${doc(`cat > /tmp/review.md <<'EOF'`, 'text')}\necho x >> ~/.bashrc`,
+    `${doc(`cat > /tmp/review.md <<'EOF'`, 'text')}\necho x >> ${D}HOME/.bashrc`,
+  ];
+  for (const role of ROLES) for (const c of rows) { const v = run(c, role, 'bash'); if (v.allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 60)}`); }
+  assert.deepEqual(open, []);
+});
+
 test('#7195: gh --body-file - from a quoted heredoc, with the same body, is text (bash)', () => {
   const open: string[] = [];
   for (const role of ROLES) {
