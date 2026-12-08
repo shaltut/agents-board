@@ -13,7 +13,6 @@ const values = [
   `foreach ($k in $map.Keys) { cb done $k "duplicate of #$($map[$k]) (the lead's card); cut at the same minute" }`,
   `"#$c names Q1: $($x -match 'Q1')"`,
   "ssh h \"du -sh /tmp 2>/dev/null | awk '{print `$1, `$2}' | sed 's#/tmp/##'\" 2>&1",
-  "herdr agent prompt qa \"Run: `$env:X='a'; cb relay --restart\"",
 ];
 
 test('#7403: PowerShell string values retain their role checks', () => {
@@ -22,6 +21,8 @@ test('#7403: PowerShell string values retain their role checks', () => {
     return result.allow ? [] : [role + ' row ' + (i + 1) + ': ' + result.reason];
   }));
   assert.deepEqual(refusals, []);
+  const prompt = "herdr agent prompt qa \"Run: `$env:X='a'; cb relay --restart\"";
+  for (const role of roles) assert.equal(ask(prompt, role).allow, role === 'lead', role);
 });
 
 test('#7403: PowerShell command invocations still receive role checks', () => {
@@ -29,4 +30,13 @@ test('#7403: PowerShell command invocations still receive role checks', () => {
     for (const command of ['& $a $b', '"value $(& $a $b)"', "iex '& $a $b'", "pwsh -Command '& $a $b'"])
       assert.equal(ask(command, role).allow, false, role + ' ' + command);
   }
+});
+
+test('#7403: a separate PowerShell script statement receives no pipeline input', () => {
+  const first = 'Get-Item a.log | ForEach-Object { "a $($_.Length)" }';
+  for (const command of [first + '\npowershell.exe -NoProfile -File x.ps1',
+    first + '; pwsh -NoProfile -File x.ps1', first + '; Get-Date',
+    'Get-Item a.log | ForEach-Object { "a" }; pwsh -NoProfile -File x.ps1'])
+    assert.equal(ask(command, 'lead').allow, true, command);
+  assert.equal(ask(first + ' | powershell.exe -Command -', 'lead').allow, false);
 });
