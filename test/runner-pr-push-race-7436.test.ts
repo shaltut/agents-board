@@ -41,15 +41,21 @@ const pushPr = (b: string, n: number, fork = false) => {
 pushPr('pr7', 7);
 pushPr('pr8', 8);
 
-/** A slot clone with origin's branches as they are now, and a git that runs before[n]() just before the fetch of refs/pull/<n>/head. */
-function slot(before: Record<number, () => void> = {}) {
+/** A slot clone with origin's branches as they are now, and a git that runs before[n]() just before the fetch of refs/pull/<n>/head.
+ *  fault: the branch fetch fails (origin went away after the pull ref came), `ls-remote --exit-code origin HEAD` exits head, the
+ *  membership query (for-each-ref --contains) fails. */
+function slot(before: Record<number, () => void> = {}, fault: { branches?: boolean; head?: number; query?: boolean } = {}) {
   const dir = mkdtempSync(join(root, 'slot-'));
   execFileSync('git', ['clone', '-q', origin, dir], { env });
   const calls = { branches: 0 };
   const g = async (args: string[]) => {
     const pull = args.find((a) => /^\+refs\/pull\/\d+\/head:/.test(a));
     if (pull) before[Number(/\d+/.exec(pull)![0])]?.();
-    if (args[0] === 'fetch' && args.some((a) => a.startsWith('+refs/heads/'))) calls.branches++;
+    const branches = args[0] === 'fetch' && args.some((a) => a.startsWith('+refs/heads/'));
+    if (branches) calls.branches++;
+    if (branches && fault.branches) return { code: 128, out: '', timedOut: false, startFailed: false, stopped: false };
+    if (fault.head !== undefined && args.join(' ') === 'ls-remote --exit-code origin HEAD') return { code: fault.head, out: '', timedOut: false, startFailed: false, stopped: false };
+    if (fault.query && args[0] === 'for-each-ref' && args.includes('--contains')) return { code: 128, out: '', timedOut: false, startFailed: false, stopped: false };
     const r = spawnSync('git', args, { cwd: dir, env, encoding: 'utf8' });
     return { code: r.status, out: r.stdout, timedOut: false, startFailed: false, stopped: false };
   };
@@ -86,4 +92,49 @@ test('#7436: a review job: a push in between is reviewed at the new head; a fork
   assert.ok(f && 'error' in f, JSON.stringify(f));
   assert.match(f.error, /PR #9 is not from a branch of this repo/);
   assert.equal(b.calls.branches, 1);
+});
+
+// R3 #1983: a fork only from a branch fetch that worked and a query that worked. Origin gone after the pull ref came: the job is handed
+// back (#7420's unreachable); origin answers but the fetch or the query failed: an error of its own, never the fork words.
+const FORK = /not from a branch of this repo/;
+test('#7436: the PR job: the branch fetch fails after a push in between: unreachable when origin does not answer, else its own error', async () => {
+  const gone = slot({ 7: () => { pushPr('pr7', 7); } }, { branches: true, head: 128 });
+  const t = await mergeOnMain(gone.g, [7], new AbortController().signal, retry);
+  assert.ok(t && 'error' in t, JSON.stringify(t));
+  assert.doesNotMatch(t.error, FORK);
+  assert.equal(t.unreachable, true, t.error);
+  assert.equal(gone.calls.branches, 3, 'the branch fetch tried again (#7420)');
+  const odd = slot({ 7: () => { pushPr('pr7', 7); } }, { branches: true, head: 0 });
+  const u = await mergeOnMain(odd.g, [7], new AbortController().signal, retry);
+  assert.ok(u && 'error' in u, JSON.stringify(u));
+  assert.doesNotMatch(u.error, FORK);
+  assert.equal(u.unreachable, undefined, u.error);
+  assert.match(u.error, /PR #7: could not tell whether its head is on a branch of origin/);
+});
+
+test('#7436: the review job: the branch fetch fails after a push in between: unreachable when origin does not answer, else its own error', async () => {
+  const gone = slot({ 8: () => { pushPr('pr8', 8); } }, { branches: true, head: 128 });
+  const r = await reviewTarget(gone.g, new AbortController().signal, 8, 'rev', REVIEW, retry);
+  assert.ok(r && 'error' in r, JSON.stringify(r));
+  assert.doesNotMatch(r.error, FORK);
+  assert.equal(r.unreachable, true, r.error);
+  const odd = slot({ 8: () => { pushPr('pr8', 8); } }, { branches: true, head: 0 });
+  const s = await reviewTarget(odd.g, new AbortController().signal, 8, 'rev', REVIEW, retry);
+  assert.ok(s && 'error' in s, JSON.stringify(s));
+  assert.doesNotMatch(s.error, FORK);
+  assert.equal(s.unreachable, undefined, s.error);
+  assert.match(s.error, /PR #8: could not tell whether its head is on a branch of origin/);
+});
+
+test('#7436: a membership query that fails is no answer: neither job calls the head a fork', async () => {
+  const a = slot({}, { query: true });
+  const t = await mergeOnMain(a.g, [7], new AbortController().signal, retry);
+  assert.ok(t && 'error' in t, JSON.stringify(t));
+  assert.doesNotMatch(t.error, FORK);
+  assert.match(t.error, /PR #7: could not tell/);
+  const b = slot({}, { query: true });
+  const r = await reviewTarget(b.g, new AbortController().signal, 8, 'rev', REVIEW, retry);
+  assert.ok(r && 'error' in r, JSON.stringify(r));
+  assert.doesNotMatch(r.error, FORK);
+  assert.match(r.error, /PR #8: could not tell/);
 });
