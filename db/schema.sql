@@ -9040,11 +9040,12 @@ end $$;
 -- #6712: clear or change a waiting job's pin in place, so it keeps its place in the queue (cancel and queue again loses it). The requester, the
 -- project's lead or an architect, or Ahmed. A new pin passes the rule the queue applies (cb._need_runner): a live runner that offers the
 -- recipe with these parameters; null (unpin) needs a live runner that takes the job, as queueing it unpinned would. The stuck-pin notice
--- (cb.job_pins_due) may fire again for the new pin.
+-- (cb.job_pins_due) may fire again for the new pin. A job that other seats follow (#6802) keeps its pin: they asked for that runner.
 create function cb.job_pin(id bigint, runner text default null, actor text default null) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); j cb.jobs; was text;
 begin
+  perform pg_advisory_xact_lock(hashtext('cb-job-queue')); -- job_add's follow takes it too: a follower is never added half way through a change
   select * into j from cb.jobs x where x.id = id for update;
   if not found then raise exception 'no job #%: cb jobs lists queued and running jobs, cb jobs --ended the ended ones', id; end if;
   if not cb._is_owner(a) and j.requester <> a and not cb._is_lead(a, j.project) and not cb._is_architect(a, j.project) then
@@ -9053,6 +9054,11 @@ begin
   if j.state <> 'queued' then raise exception 'job #% is not waiting any more: it started or ended', id; end if;
   was := j.pin;
   if was is not distinct from runner then return jsonb_build_object('id', j.id, 'pin', was, 'was', was, 'changed', false); end if;
+  -- R4 (PR 746): a seat that followed the job (cb.job_add returned it for the same check on the same runner) is told its end there
+  if cardinality(j.followers) > 0 then
+    raise exception 'job #% is followed by %, who asked for this check on %: cb job cancel % and queue it again where you want it, or ask %',
+      id, array_to_string(j.followers, ', '), coalesce(was, 'any runner'), id, j.followers[1];
+  end if;
   perform cb._need_runner(j.project, j.repo, j.recipe, j.params, runner, j.pr, fresh => j.fresh, train => j.train is not null);
   update cb.jobs x set pin = runner, pin_told_at = null where x.id = id;
   perform pg_notify('cb_jobs', id::text); -- the runners look at it now, not at their next tick

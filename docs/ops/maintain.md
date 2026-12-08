@@ -911,7 +911,8 @@ serves, else a new job is queued.
 A waiting job's pin is cleared or changed in place with `cb job move <id> --unpin` or `--runner <machine>` (#6712;
 `cb.job_pin`): the job keeps its place. The requester, the project's lead or an architect, or Ahmed; the new pin passes
 the rule the queue applies (a live runner that offers the recipe with these parameters), and unpinning needs a live
-runner that takes the job. A running or ended job is refused.
+runner that takes the job. A running or ended job is refused, and so is a job another seat follows (#6802: it asked
+for that runner too); the follow and the change take the same queue lock.
 
 Set up, once, on the PC:
 

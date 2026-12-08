@@ -358,3 +358,18 @@ test('#6712: the words for a job stuck on its pin name cb job move', async () =>
   const [m] = await sql`select summary from cb.events where kind = 'message' and actor = 'runner' and summary like ${`job #${j.id} %`}`;
   assert.match(m.summary, new RegExp(`cb job move ${j.id} --unpin`));
 });
+
+// R4's NO-GO on PR 746: a seat that followed the job (asked for the same check on the same runner, #6802) is told its end on the
+// runner it asked for: changing the pin would change that for it. The follow and the change take the same queue lock
+test('#6712: a job another seat follows keeps its pin: job_pin refuses, naming the follower', async () => {
+  const { sql, add, session } = await setup();
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p9','B2@mac','demo','builder')`;
+  const j = await add('mac');
+  const [{ r: same }] = await session`select cb.job_add('demo', 'test', ${(await sql`select sha from cb.jobs where id = ${j.id}`)[0].sha}, '{}'::jsonb, null, 'B2@mac', null, 'mac') as r`;
+  assert.equal(same.id, j.id, 'B2 follows the job');
+  await assert.rejects(session`select cb.job_pin(${j.id}, 'pc', 'B1@mac')`, refusal(new RegExp(`job #${j.id} is followed by B2@mac, who asked for this check on mac: cb job cancel ${j.id} and queue it again where you want it, or ask B2@mac`)));
+  await assert.rejects(session`select cb.job_pin(${j.id}, null, 'B1@mac')`, refusal(/is followed by B2@mac/));
+  assert.equal((await sql`select pin from cb.jobs where id = ${j.id}`)[0].pin, 'mac');
+  const [{ r: same2 }] = await session`select cb.job_pin(${j.id}, 'mac', 'B1@mac') as r`;
+  assert.equal(same2.changed, false, 'the same pin changes nothing, followers or not');
+});
