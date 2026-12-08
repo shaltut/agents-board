@@ -1,5 +1,6 @@
 import { test, after, afterEach } from 'node:test';
 import { dismissedMenu, rewriteMenu } from './fixtures/codex-rewrite-menu.ts';
+import { runCb } from './cb-run.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
@@ -1526,12 +1527,18 @@ test('#7186: a done seat on the refusal menu is reported once to the lead and in
   assert.equal(notices.length, 1, [...first, ...second].join('\n'));
   assert.match(notices[0].summary, /refusal.*menu/i);
   assert.ok(notices[0].summary.includes(`#${held}`));
-  const row = (await sql`select cb.sessions_overview('sv') as r`)[0].r.find((s: any) => s.actor === 'sv-B1@macbook');
-  assert.match(row.stuck, /refusal/);
+  const sessions = () => {
+    const r = runCb(['sessions', 'sv'], {});
+    assert.equal(r.code, 0, r.err);
+    return r.out;
+  };
+  assert.match(sessions(), /sv-B1@macbook[^\n]*stuck \(provider refusal menu\)/);
+  screen = '';
+  await tick(d);
+  assert.match(sessions(), /sv-B1@macbook[^\n]*stuck \(provider refusal menu\)/);
   screen = dismissedMenu;
   await tick(d);
-  const cleared = (await sql`select cb.sessions_overview('sv') as r`)[0].r.find((s: any) => s.actor === 'sv-B1@macbook');
-  assert.equal(cleared.stuck, null);
+  assert.doesNotMatch(sessions(), /sv-B1@macbook[^\n]*stuck/);
   assert.equal((await tells(sql)).length, 1);
   assert.deepEqual(prompts(h.calls), []);
   assert.deepEqual(exits(h.calls), []);

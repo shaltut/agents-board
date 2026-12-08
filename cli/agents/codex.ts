@@ -44,6 +44,14 @@ const REFUSAL_ERROR = /^[ \t]*■[ \t]*/;
 const REFUSAL_BODY = /This content can[’']t be shown|violat(?:e|ing) our usage polic|limited access to this content|apply for Daybreak/i;
 const isCodexRefusal = (paneTail: string) =>
   atBannerBlock(paneTail, (block) => REFUSAL_LINE.test(block) || (REFUSAL_ERROR.test(block) && REFUSAL_BODY.test(block)));
+// #7186: the modal replaces the prompt with numbered choices and its own keyboard footer.
+function refusalMenu(tail: string): boolean {
+  const lines = tail.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-15);
+  if (!/^enter select\s*·\s*esc back$/i.test(lines.pop() ?? '')) return false;
+  const choices = lines.indexOf('You can choose a rewrite to start a new chat with your earlier context:');
+  return choices > 0 && lines.slice(0, choices).some((line) => /^ⓘ\s+This content can[’']t be shown\.?$/i.test(line))
+    && lines.slice(choices + 1).some((line) => /^›\s*\d+\.\s+\S/.test(line));
+}
 const RETRY_IN = /try again in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m)\b\s*,?\s*(?:and\s+)?)+)/i;
 const UNIT_SEC: Record<string, number> = { d: 86400, h: 3600, m: 60 };
 /** #4002: Codex opens its skill ($) or mention (@) popup while the last word starts with one, and the Enter that submits
@@ -132,6 +140,9 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
     async readStatus(_seat, herdrAgent, paneTail) {
       const s = herdrAgent?.agent_status ?? '';
       const state: AgentState = STATES.has(s) ? (s as AgentState) : 'unknown';
+      if (state !== 'working' && paneTail && refusalMenu(paneTail)) {
+        return { state: 'blocked', safeToClose: false, detail: 'provider refusal menu' };
+      }
       if (state !== 'working' && paneTail && isCodexRefusal(paneTail)) {
         return { state: 'refused', safeToClose: false, detail: 'provider refusal' };
       }

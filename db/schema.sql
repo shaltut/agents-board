@@ -2547,8 +2547,9 @@ end $$;
 create function cb._quota_noted(who text, what text, bound timestamptz) returns boolean language sql stable as $$
   select exists (select 1 from cb.events e where e.actor = 'supervisor' and e.data ->> 'what' = what and e.data ->> 'session' = who
      and e.at > greatest(coalesce(bound, '-infinity'),
-                         coalesce((select max(x.at) from cb.events x where x.actor = who), '-infinity'),
-                         coalesce((select max(x.at) from cb.events x where x.actor = 'supervisor' and x.data ->> 'what' = 'switch'
+                         coalesce((select max(x.at) from cb.events x where x.actor = who and what <> 'refusal_menu'), '-infinity'),
+                         coalesce((select max(x.at) from cb.events x where x.actor = 'supervisor'
+                                     and (x.data ->> 'what' = 'switch' or (what = 'refusal_menu' and x.data ->> 'what' = 'menu_cleared'))
                                      and x.data ->> 'session' = who), '-infinity')))
 $$;
 
@@ -2611,6 +2612,7 @@ begin
         -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen
         case when s.delivery_fault is not null and s.last_seen > now() - interval '90 seconds' then 'delivery fails: ' || s.delivery_fault end,
         case when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal' end,
+        case when cb._quota_noted(a.actor, 'refusal_menu', s.started_at) then 'provider refusal menu' end,
         case when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota' end], null), '{}') as causes) st on true
     where a.actor is not null and a.actor not in ('ahmed', 'relay', 'unknown', 'board', 'supervisor', 'runner') and a.actor not in (select u.name from cb.users u)
     offset 0  -- #4353: a fence. Without it the planner copies r, every subquery above with it, into both sort keys
@@ -9270,6 +9272,7 @@ begin
         'quota_told', cb._quota_noted(a.actor, 'quota', s.started_at),
         'no_backup_told', cb._quota_noted(a.actor, 'no_backup', s.started_at),
         'refused_told', cb._quota_noted(a.actor, 'refused', s.started_at),
+        'refusal_menu_told', cb._quota_noted(a.actor, 'refusal_menu', s.started_at),
         'backup', (select jsonb_strip_nulls(jsonb_build_object('n', b.n, 'agent', b.agent, 'model', b.model, 'effort', b.effort))
                      from cb.seat_backups b where b.project = p and b.actor = a.actor),
         -- a down_again since the name last bound: no automatic restore until it binds again (no crash loop)
@@ -9351,8 +9354,8 @@ begin
   note := nullif(left(trim(note), 200), '');
   hit := cb._sensitive(note);
   if hit is not null then raise exception 'the note looks like %; the board keeps no such text', hit; end if;
-  if what is null or what not in ('start', 'close', 'restore', 'blocked', 'failed', 'runner', 'down_again', 'restart', 'quota', 'switch', 'no_backup', 'refused') then
-    raise exception 'what must be one of start, close, restore, blocked, failed, runner, down_again, restart, quota, switch, no_backup, refused';
+  if what is null or what not in ('start', 'close', 'restore', 'blocked', 'failed', 'runner', 'down_again', 'restart', 'quota', 'switch', 'no_backup', 'refused', 'refusal_menu', 'menu_cleared') then
+    raise exception 'what must be one of start, close, restore, blocked, failed, runner, down_again, restart, quota, switch, no_backup, refused, refusal_menu, menu_cleared';
   end if;
   if retry_s is not null and (what <> 'quota' or retry_s < 1 or retry_s > 7 * 86400) then
     raise exception 'retry_s is for a quota note only: 1 to 604800 seconds (the reset the CLI printed), or none';
