@@ -43,6 +43,8 @@ export interface Question {
   answer_history?: { answer: string; answered_by: string | null; delivered_to: string | null; changed_at: string }[] | null
   reply_to: { machine?: string; pane?: string } | null; created_at: string
   assigned_to: string | null; answered_by: string | null
+  approval_for?: number | null // the board's approval question for that card's page (#6997)
+  answer_picked?: boolean // the answer came from an option button, not typed text: the board's record, read by an approval
   ruled_by: number | null // answered "Already ruled" with this memory entry (#553)
   // follow-ups (#472): a dormant question waits for parent_id's answer (if_answer: one label, null = any)
   parent_id: number | null; if_answer: string | null; parent_answer?: string | null

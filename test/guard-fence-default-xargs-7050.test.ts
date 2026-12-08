@@ -1,5 +1,6 @@
 // #7050: a fenced path written through a parameter default (echo x > "${g:-.claude/settings.json}") or an xargs
 // replacement (echo .claude/settings.json | xargs -I{} cp /tmp/x {}) got past the fence. Found by R2 on PR 606
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -60,9 +61,9 @@ test('#7050: reading parameter defaults stays linear', () => {
     `cat ${F} > ${'${a:-'.repeat(20000)}o${'}'.repeat(20000)}`,
     `echo ${F} | ${'xargs -I{} cat {} | '.repeat(8000)}cat`,
   ]) {
-    const t0 = performance.now();
+    const t0 = cpuNow();
     ask(text);
-    const ms = performance.now() - t0;
+    const ms = cpuNow() - t0;
     assert.ok(ms < 2500, `${text.length} chars took ${Math.round(ms)} ms`);
   }
 });

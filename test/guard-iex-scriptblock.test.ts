@@ -2,6 +2,7 @@
 // read as code by every role rule: written there, or held in a variable set to one quoted string in the same command. A variable
 // whose text the command does not hold (set elsewhere, built up, read from input) is refused for a role seat: the guard cannot
 // read what it would run. Pure: every string is only asked of the guard, none is run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, ROLES } from '../kit/guard/core.mjs';
@@ -267,8 +268,8 @@ test('#6628: with no role the guard leaves these to the seat', () => {
 
 test('#6628: many assignments and many uses are read in linear time', () => {
   const big = Array.from({ length: 2000 }, (_, i) => `$v${i} = 'Get-Date'; iex $v${i}`).join('; ');
-  const t = Date.now();
+  const t = cpuNow();
   ask(big, 'builder', 'powershell');
-  assert.ok(Date.now() - t < 2000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 2000, `took ${cpuNow() - t} ms`);
   assert.equal(ask(`${big}; $z = '${P}'; iex $z`, 'builder', 'powershell').allow, false);
 });
