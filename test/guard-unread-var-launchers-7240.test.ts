@@ -58,3 +58,15 @@ test('#7240: literal code, a script, a set variable and a launcher that starts n
     if (ask(c, 'builder', 'bash', true)) shut.push(`source then unbound, fresh: ${c}`);
   assert.deepEqual(shut, []);
 });
+
+// R1 on PR 724: bash names are case-sensitive, so a name set in another letter case binds nothing: behind a launcher the read of a variable
+// set to one quoted string takes only the same spelling (the same mistake without a launcher is main's #7247). Never looser than main
+test('#7240: behind a launcher, a name set in another letter case is not bound', () => {
+  const open: string[] = [];
+  for (const c of ['s=ls; timeout 5 bash -c "$S"', 's=ls; stdbuf -oL sh -c $S', 's=ls; time perl -e "$S"', 's=ls; nice -n 5 python3 -c "$S"', 's=ls; find . -exec sh -c "$S" \;',
+    's=ls; timeout 5 eval "$S"', 's=ls; time $S', 's=ls; nohup $S', 's=ls; env bash -c "$S"', 's=ls; S2=a; timeout 5 bash -c "$S"', 'S=ls; timeout 5 bash -c "$s"'])
+    for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
+  assert.deepEqual(open, []);
+  // the same spelling is still the set text
+  for (const c of [`S='echo hi'; timeout 5 bash -c "$S"`, `s='echo hi'; stdbuf -oL sh -c "$s"`]) assert.equal(ask(c, 'builder', 'bash'), true, c);
+});

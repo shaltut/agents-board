@@ -11649,9 +11649,10 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     blocks.set(key, (blocks.get(key) ?? true) && m[3] === '=' && (t[k] === '{' || created.has(k)));
   }
   for (const m of unmasked.matchAll(PS_VAR)) bump(seen, psKey(m[1] ?? m[2]));
-  const shAssigns = new Map(), bare = new Map();
+  const shAssigns = new Map(), bare = new Map(), rawSet = new Set(); // rawSet: bash's names as spelt (bash is case-sensitive; vars is not)
   for (const m of unmasked.matchAll(SH_ASSIGNED)) {
     const key = psKey(m[1]), k = m.index + m[0].length, end = spans.get(k);
+    rawSet.add(m[1]);
     // a quoted string, or a plain unquoted word (x=1, d=feat/x)
     const word = end === undefined ? /^[\w./:@%+,-]+/.exec(t.slice(k, k + 4096))?.[0] : undefined;
     const value = m[2] !== '=' ? null : end !== undefined ? (SH_TAIL.test(t.slice(end, end + 64)) ? psLiteral(t, k, end) : null)
@@ -11928,6 +11929,16 @@ function psCodeStrings(text, freshShell = false, bash = true) {
         && (seen.get(key) ?? 0) === (assigns.get(key) ?? 0) + (progCount.get(key) ?? 0);
       if (alone && (!assigns.get(key) || blocks.get(key))) continue;
       if (kind === 'progq') return PS_UNREAD;
+    }
+    // #7240 (R1 on PR 724): behind a launcher a name set in another letter case is no binding (s=ls; timeout 5 bash -c "$S": bash is case-sensitive)
+    if (bash && vars.has(key) && (shAssigns.get(key) ?? 0) > 0) {
+      const raw = /\$\{?([A-Za-z_]\w*)/.exec(t.slice(a, b))?.[1];
+      let h = null;
+      for (const x of heads) if (x[0] <= a) h = x; else break;
+      if (raw !== undefined && !rawSet.has(raw) && h !== null && afterLauncher(unmasked, h[0])) {
+        if (freshShell && (kind === 'cmd' || kind === 'src' || shellRefs.has(a)) && /^[a-z_]/.test(key) && !setsNames && !setsAny && !bare.get(key)) continue;
+        return PS_UNREAD;
+      }
     }
     const value = vars.get(key);
     // #6946: a command-position variable the line never binds ($EDITOR, $GIT) is the seat's own environment, where every tool
