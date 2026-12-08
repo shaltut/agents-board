@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { cpuNow } from './guard-timing.ts';
 
 // #4775, #4837, #4952: a command substitution (or a PowerShell subexpression) inside double quotes runs, so a seat-variable change
 // in it is the change. Only judged with evaluate(), never run.
@@ -105,9 +106,9 @@ test('long runs of substitutions are judged in linear time', () => {
     ['nested to the limit', (k) => 'echo "' + '$('.repeat(8) + 'date' + ')'.repeat(8) + ' x'.repeat(40000 * k) + '"'],
   ];
   const time = (command: string) => {
-    const from = performance.now();
+    const from = cpuNow();
     ask(command);
-    return performance.now() - from;
+    return cpuNow() - from;
   };
   const slow: string[] = [];
   for (const [name, make] of cases) {
