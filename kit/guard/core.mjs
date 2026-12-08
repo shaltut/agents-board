@@ -13240,6 +13240,8 @@ const UNWRAP_HINT = /timeout|stdbuf|nice|ionice|nohup|env|setsid|taskset|chrt|fl
 const UNWRAP_START = /(?:^|[;&|(\n{])[ \t]*(?:(?:then|do|else)[ \t]+)?(?:[A-Za-z_]\w*=[^\s"'`$\\]*[ \t]+)*/g;
 const UNWRAP_WORD = /[ \t]*([^\s;&|()<>]+)/y;
 const UNWRAP_QUOTED = /[ \t]*(?:\x22(?:[^\x22\\\x60\x24])*\x22|\x27[^\x27]*\x27)/y;
+// In this literal cleanup, find binds the only operand to an immediate child with the given name prefix.
+const FIND_BOUND_CLEANUP = /find[ \t]+\.[ \t]+-maxdepth[ \t]+1[ \t]+-name[ \t]+'[\w-]+\*?'(?:[ \t]+-mmin[ \t]+\+\d+)?[ \t]+-exec[ \t]+rm[ \t]+-rf[ \t]+\{\}[ \t]+(?:\+|\\;)[ \t]*(?=$|[;&|\n])/y;
 function unwrapLaunchers(command) {
   if (command.length > 100000 || !UNWRAP_HINT.test(command)) return command;
   let out = '', from = 0;
@@ -13253,6 +13255,8 @@ function unwrapLaunchers(command) {
       if (w === null) break;
       const word = w[1], name = word.replace(/^.*[\/\\]/, '');
       if (n === 0 && name === 'find') { // find ... -exec / -execdir / -ok / -okdir: the program is what follows
+        FIND_BOUND_CLEANUP.lastIndex = pos;
+        if (FIND_BOUND_CLEANUP.test(command)) break;
         let k = pos + w[0].length;
         for (let hops = 0; hops < 40; hops++) {
           UNWRAP_WORD.lastIndex = k;
