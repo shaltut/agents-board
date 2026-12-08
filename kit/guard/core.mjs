@@ -8812,10 +8812,7 @@ const joinedText = (text) => {
 };
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false, judgeOne = seatVarChangeOne) {
   const outside = cut(command), joined = joinedText(command);
-  // #7148: joined from the text stripMessages leaves: a message heredoc's body line that ends in a backtick pair swallows the line
-  // after it (the end line), and the body is then read as code
-  const text = typed && joined !== command ? joinLines(seatText(command)) : joined;
-  const own = judgeOne(command, outside, typed, ps) ?? (joined === command ? null : judgeOne(text, typed ? text : joinedText(outside), typed, ps));
+  const own = judgeOne(command, outside, typed, ps) ?? (joined === command ? null : judgeOne(joined, joinedText(outside), typed, ps));
   // #6937: after PowerShell's --% a quote opens nothing, so each later line of the text stands as a statement of its own: read line by line
   if (!own && typeof command === 'string' && /[\r\n]/.test(command) && STOP_WORD.test(command)) {
     for (const line of command.split(/\r\n|[\r\n]/)) {
