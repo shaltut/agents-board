@@ -8855,7 +8855,17 @@ const SEARCH_UNSAFE = /\$\(|\x60|<|>|\$\{|merge-green|(?<![\w-])--(?:pre|hostnam
 function withoutSearches(text) {
   const kept = [];
   let seg = '', q = '';
-  const flush = (piped = false) => { if (q || piped || !SEARCH_STATEMENT.test(seg) || SEARCH_UNSAFE.test(seg)) kept.push(seg); seg = ''; q = ''; };
+  const flush = (piped = false) => {
+    if (q || piped || !SEARCH_STATEMENT.test(seg) || SEARCH_UNSAFE.test(seg)) {
+      // #7275: a dash-separated alias or hash in a literal cb run test filename is data.
+      if (!q && /^[ \t]*cb[ \t]+run[ \t]/.test(seg)) {
+        seg = seg.replace(/([ \t]--files)((?:[ \t]+test\/[\w.-]+\.test\.ts(?=[ \t]|$))+)/g,
+          (args) => ALIAS_FILE.test(args) ? args : args.replace(/-(alias|hash)(?=-|\.)/gi, '-file'));
+      }
+      kept.push(seg);
+    }
+    seg = ''; q = '';
+  };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (q) { seg += c; if (c === q && !(q === '"' && text[i - 1] === '\\')) q = ''; continue; }
