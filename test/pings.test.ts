@@ -258,13 +258,17 @@ test('pings_due: an unowned in_progress card is asked about once, with the fix; 
   await sql`update cb.task_pings set last_ping_at = now() - interval '31 minutes'`;
   assert.equal((await sql`select cb.pings_due() as n`)[0].n, 2, 'the orphan once only; the assigned backlog card again');
   assert.equal(await orphans(), 1);
-  // asked (2.5 h ago), then an update (2 h ago), then quiet: a new stretch, asked once more
+  // #7229: even if the previous reminder is overdue, a later log starts a fresh 24-hour wait.
   await sql`select cb.log('demo', 'looked at it', '1', '{}', 'orch@pc')`;
   await sql`update cb.tasks set updated_at = now() - interval '2 hours' where id = 1`;
   await sql`update cb.events set at = now() - interval '2 hours' where task_id = 1 and not (data ? 'nudge')`;
-  await sql`update cb.task_pings set last_ping_at = now() - interval '150 minutes' where task_id = 1`;
+  await sql`update cb.task_pings set last_ping_at = now() - interval '26 hours' where task_id = 1`;
   await sql`select cb.pings_due()`;
-  assert.equal(await orphans(), 2);
+  assert.equal(await orphans(), 1, 'a two-hour-old log defers the next daily reminder');
+  await sql`update cb.tasks set updated_at = now() - interval '25 hours' where id = 1`;
+  await sql`update cb.events set at = now() - interval '25 hours' where task_id = 1 and not (data ? 'nudge')`;
+  await sql`select cb.pings_due()`;
+  assert.equal(await orphans(), 2, 'a day after the log the lead is reminded');
 });
 
 // #4679 (PR 112 N1, N3): an orphan asked once was forgotten for good, and a staged one used its ask without a message
