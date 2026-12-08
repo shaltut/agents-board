@@ -26,7 +26,7 @@ import { claudeEndpointPath, writeClaudeEndpoint } from '../cli/agents/claude.ts
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
 // relay files are keyed per seat (machine + pane): this process's own pane, so no other run's lock can answer for it
 const P = `p-help-${process.pid}`;
 
@@ -372,7 +372,7 @@ test('a guessed command gets a did-you-mean hint before the command list', async
 });
 
 test('cb ask --free posts, and reminds that a choice needs options', async () => {
-  const sql = await db();
+  const sql = await db('W1@test');
   await sql`select cb.task_add(project => 'iris', title => 'x')`;
   const r = cb(['ask', 'iris', 'What is the sandbox URL?', '--free']);
   assert.equal(r.code, 0, r.err);

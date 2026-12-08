@@ -325,20 +325,28 @@ create table if not exists cb.roles (
 -- #6854 slice 4: the role's default agent (null: claude), saved into a squad that names none for the role
 alter table cb.roles add column if not exists agent text;
 select cb._ensure_check('cb.roles', 'roles_name_check', $c$name ~ '^[a-z][a-z0-9-]{0,23}$'$c$);
-select cb._ensure_check('cb.roles', 'roles_caps_check', $c$caps <@ array['lead','steer','merge','design','build','review','qa','research','write']$c$);
+do $$
+declare rule text := $c$caps <@ array['lead','steer','merge','design','build','review','qa','research','write','move','ask']$c$;
+begin
+  if exists (select 1 from pg_constraint where conrelid = 'cb.roles'::regclass and conname = 'roles_caps_check'
+             and obj_description(oid, 'pg_constraint') = rule) then return; end if;
+  perform cb._ensure_check('cb.roles', 'roles_caps_check', rule);
+  -- Upgrade existing built-ins once. A later schema apply must preserve capabilities removed in the dashboard.
+  update cb.roles set caps = caps || array(select c from unnest(array['move','ask']) c where c <> all(caps)) where builtin;
+end $$;
 select cb._ensure_check('cb.roles', 'roles_scope_check', $c$scope in ('single','project','repo','area')$c$);
 select cb._ensure_check('cb.roles', 'roles_letter_check', $c$letter is null or letter ~ '^[A-Z]$'$c$);
 create unique index if not exists roles_letter on cb.roles (letter) where letter is not null;
 drop function if exists cb._seed_roles cascade;
 create function cb._seed_roles() returns void language sql as $$
   insert into cb.roles (name, caps, scope, letter, model, builtin) values
-    ('lead', '{lead,merge,write}', 'single', null, 'opus', true),
-    ('architect', '{design,steer,write}', 'project', 'A', 'opus', true),
-    ('owner', '{design,write}', 'area', 'O', 'opus', true),
-    ('builder', '{build,write}', 'repo', 'B', 'sonnet', true),
-    ('reviewer', '{review}', 'repo', 'R', 'opus', true),
-    ('qa', '{qa}', 'project', 'Q', 'sonnet', true),
-    ('investigator', '{research}', 'project', 'I', 'opus', true)
+    ('lead', '{lead,merge,write,move,ask}', 'single', null, 'opus', true),
+    ('architect', '{design,steer,write,move,ask}', 'project', 'A', 'opus', true),
+    ('owner', '{design,write,move,ask}', 'area', 'O', 'opus', true),
+    ('builder', '{build,write,move,ask}', 'repo', 'B', 'sonnet', true),
+    ('reviewer', '{review,move,ask}', 'repo', 'R', 'opus', true),
+    ('qa', '{qa,move,ask}', 'project', 'Q', 'sonnet', true),
+    ('investigator', '{research,move,ask}', 'project', 'I', 'opus', true)
   on conflict (name) do nothing
 $$;
 select cb._seed_roles();
@@ -499,6 +507,8 @@ drop function if exists cb.task_tag cascade;
 drop function if exists cb.task_move cascade;
 drop function if exists cb.task_update cascade;
 drop function if exists cb.task_done cascade;
+drop function if exists cb._require_move cascade;
+drop function if exists cb._command_cap cascade;
 drop function if exists cb.log cascade;
 drop function if exists cb.guest_text cascade;
 drop function if exists cb.task_claim cascade;
@@ -1166,12 +1176,27 @@ begin
   return new_id;
 end $$;
 
+create function cb._command_cap(a text, cap text) returns boolean language sql stable as $$
+  select a = 'board'
+      or (current_setting('application_name') = 'cb-web' and
+          (a = 'ahmed' or exists (select 1 from cb.users u where u.name = a)))
+      or coalesce((select s.role is null or cb._role_can(s.role, cap) from cb.sessions s
+                   where s.actor = a order by s.last_seen desc limit 1), cap = 'move')
+$$;
+
+create function cb._require_move(a text, tid bigint) returns void language plpgsql as $$
+begin
+  if not cb._command_cap(a, 'move') then
+    raise exception '% lacks move for #%. Ask your project lead to move the card.', coalesce(cb._role(a), a), tid;
+  end if;
+end $$;
+
 create function cb.task_move(id text, status text, note text default null, actor text default null)
 returns void language plpgsql as $$
 #variable_conflict use_variable
 declare tid bigint := cb.norm_id(id); s text := cb.norm_status(status); cur cb.tasks;
 begin
-  perform cb.set_actor(actor);
+  perform cb._require_move(cb.set_actor(actor), tid);
   -- #4559: starting work never passes cb._claimable here, so it has its own rule: in a project that gets no work, a
   -- session may wrap up (log, done, block, review, back to Next or Backlog) but not move a card into In progress
   if s = 'in_progress' and not cb._is_dashboard() then
@@ -1316,7 +1341,7 @@ returns void language plpgsql as $$
 #variable_conflict use_variable
 declare tid bigint := cb.norm_id(id);
 begin
-  perform cb.set_actor(actor);
+  perform cb._require_move(cb.set_actor(actor), tid);
   perform set_config('cb.note', coalesce(summary, ''), true);
   if links is not null and links <> '{}' then
     perform set_config('cb.data', jsonb_build_object('links', links)::text, true);
@@ -1508,6 +1533,9 @@ declare a text := cb.set_actor(actor); p text := cb.ensure_project(project);
         tid bigint := case when task_id is null or trim(task_id) = '' then null else cb.norm_id(task_id) end;
         qid bigint; par cb.questions; label text;
 begin
+  if not cb._command_cap(a, 'ask') then
+    raise exception '% lacks ask. Use cb ask to send your question to your project lead (cb sessions).', a;
+  end if;
   if coalesce(trim(body), '') = '' then raise exception 'question body is required'; end if;
   -- #4559: nothing new is asked in a project that gets no work. The design-approval question cb.stage_pass asks for a
   -- design passed while wrapping up is the one exemption (it sets cb.ask_internal around its call)
@@ -1546,6 +1574,7 @@ begin
   if tid is not null and not exists (select 1 from cb.tasks t where t.id = tid) then
     raise exception 'task #% not found', tid;
   end if;
+  if tid is not null and coalesce(blocking, false) then perform cb._require_move(a, tid); end if;
   if options is not null and jsonb_typeof(options) <> 'array' then
     raise exception 'options must be a JSON array of strings or {label, description} objects';
   end if;
@@ -5433,6 +5462,7 @@ create function cb.stage_set(id text, stage text, why text, actor text default n
 declare a text := cb.set_actor(actor); t cb.tasks%rowtype; tid bigint := cb.norm_id(id); s text := lower(trim(coalesce(stage, '')));
         rs text[];
 begin
+  perform cb._require_move(a, tid);
   select * into t from cb.tasks x where x.id = tid for update;
   if not found then raise exception 'task #% not found', tid; end if;
   if not cb._pipeline(t.project) then raise exception '% has no pipeline', t.project; end if;
@@ -5682,6 +5712,7 @@ declare a text := cb.set_actor(actor); t cb.tasks%rowtype; tid bigint := cb.norm
         lk jsonb := coalesce(links, '{}'); nxt text; hold text; extra jsonb := '{}'; qid bigint; rs text[];
         pt cb.task_parts%rowtype; rp text := nullif(trim(repo), ''); rep jsonb; st jsonb; kind text; k text;
 begin
+  perform cb._require_move(a, tid);
   select * into t from cb.tasks x where x.id = tid for update;
   if not found then raise exception 'task #% not found', tid; end if;
   if not cb._pipeline(t.project) then
@@ -5799,6 +5830,7 @@ returns text language plpgsql as $$
 declare a text := cb.set_actor(actor); t cb.tasks%rowtype; tid bigint := cb.norm_id(id); s text := nullif(trim(to_stage), ''); nxt text; qid bigint;
         pt cb.task_parts%rowtype; rp text := nullif(trim(repo), ''); parts text; lh text; st jsonb; kind text; dk text; bk text;
 begin
+  perform cb._require_move(a, tid);
   select * into t from cb.tasks x where x.id = tid for update;
   if not found then raise exception 'task #% not found', tid; end if;
   if not cb._pipeline(t.project) then
@@ -6848,6 +6880,7 @@ begin
   select * into s from cb.project_role_settings x where x.project = p;
   who := coalesce(s.ask_first, 'lead');
   line := 'Ask first when stuck or a decision is needed: ' || case
+    when role is not null and not cb._role_can(role, 'ask') then 'your project lead. Use cb ask to send a message; the lead replies via cb tell.'
     when (who = 'lead' and role = 'lead') or (who not in ('lead', 'ahmed') and lower(who) = lower(coalesce(actor, '')))
       then 'seats in this project ask you. Decide from Ahmed''s rulings (`cb mem find`); ask him on the board only what you cannot decide.'
     when who = 'lead' then 'the lead (`cb tell <name>`; `cb sessions` names it). The lead decides from Ahmed''s rulings or asks him on the board.'
@@ -7615,8 +7648,8 @@ begin
   -- as given, each once (the first time it is named)
   c := coalesce(array(select w from (select lower(btrim(x)) w, min(o) o from unnest(coalesce(caps, '{}')) with ordinality u(x, o)
                                       where btrim(x) <> '' group by 1) y order by o), '{}');
-  select min(x) into bad from unnest(c) x where x <> all (array['lead','steer','merge','design','build','review','qa','research','write']);
-  if bad is not null then raise exception 'unknown capability %: one of lead, steer, merge, design, build, review, qa, research, write', bad; end if;
+  select min(x) into bad from unnest(c) x where x <> all (array['lead','steer','merge','design','build','review','qa','research','write','move','ask']);
+  if bad is not null then raise exception 'unknown capability %: one of lead, steer, merge, design, build, review, qa, research, write, move, ask', bad; end if;
   if sc not in ('single','project','repo','area') then raise exception 'scope %: one of single, project, repo, area', scope; end if;
   if 'lead' = any(c) and sc <> 'single' then raise exception 'role % leads, so its scope is single (one seat, orch@<machine>)', n; end if;
   if l is not null and l !~ '^[A-Z]$' then raise exception 'seat letter %: one letter A-Z', letter; end if;
@@ -10663,8 +10696,35 @@ create function cb.ask_post(project text, body text, options jsonb default null,
                             parent text default null, if_answer text default null, images jsonb default '[]')
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare pics jsonb := coalesce(images, '[]'::jsonb); qid bigint;
+declare pics jsonb := coalesce(images, '[]'::jsonb); qid bigint; a text := cb.set_actor(actor);
+        p text; leads text[]; tid bigint; choices text; message_id bigint;
 begin
+  if not cb._command_cap(a, 'ask') then
+    p := cb.read_project(project);
+    if p is null or cb._role(a) is null or cb.session_project_of(a) is distinct from p then
+      raise exception 'Ask from a seat of this project. Check your binding with cb sessions.';
+    end if;
+    if not cb._live(p) then raise exception '%', cb._wait_words(p); end if;
+    if nullif(trim(body), '') is null then raise exception 'question body is required'; end if;
+    if blocking or multi or parent is not null or if_answer is not null or jsonb_array_length(pics) <> 0 or
+       (reply_to is not null and not exists (select 1 from cb.sessions s where s.actor = a and s.project = p
+          and s.machine = reply_to ->> 'machine' and s.pane = reply_to ->> 'pane')) then
+      raise exception 'A lead message takes a question, choices, context and a card. Send those with cb ask or cb tell.';
+    end if;
+    tid := case when nullif(trim(task_id), '') is not null then cb.norm_id(task_id) end;
+    if tid is not null and not exists (select 1 from cb.tasks t where t.id = tid and t.project = p) then
+      raise exception 'Card #% must belong to % for this lead question.', tid, p;
+    end if;
+    leads := array(select distinct s.actor from cb.sessions s where s.project = p and cb._is_lead(s.actor, p));
+    if cardinality(leads) <> 1 or leads[1] = a then
+      raise exception 'Cannot identify one other lead for %. Check cb sessions.', p;
+    end if;
+    select string_agg(concat_ws(' — ', o ->> 'label', o ->> 'description'), E'\n' order by n)
+      into choices from jsonb_array_elements(cb._options(options)) with ordinality as x(o,n);
+    message_id := cb.tell(leads[1], concat_ws(E'\n', 'Question' || coalesce(' on #' || tid, '') || ' from ' || a,
+                                               trim(body), context, choices), a);
+    return jsonb_build_object('message_id', message_id, 'to', leads[1]);
+  end if;
   if jsonb_array_length(pics) = 0 then
     perform pg_advisory_xact_lock(hashtext(trim(actor) || '|' || trim(body)));
     with a as (
