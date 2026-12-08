@@ -6,6 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { machineBudget, timeFreshGuard } from './guard-timing.ts';
 
 const ask = (command: string, role: string, shell?: string) =>
   (evaluate({ tool: 'shell', command, role, shell, freshShell: true, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
@@ -35,4 +36,9 @@ test('#7288: ordinary arrays, a fenced file in an array only read, and a count s
     `a=(x ${F}); echo "\${#a[@]}"`, `a=(one two); rm "\${a[@]}"; cat ${F}`, `a=(x y); a+=(z); cp "\${a[@]}" /tmp/`,
   ]) for (const shell of SHELLS) if (!ask(c, 'builder', shell)) shut.push(`${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(shut, []);
+});
+
+test('#7288: many appends to one array are read in linear time (R3 on 458f6f5f)', () => {
+  const appends = (kb: number) => 'a=(x); ' + 'a+=(y); '.repeat(Math.ceil(kb * 1000 / 8)) + 'rm "${a[@]}"';
+  timeFreshGuard('#7288, 200 KB of appends to one array', appends(200), appends(50), 'main', machineBudget());
 });
