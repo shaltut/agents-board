@@ -17,6 +17,17 @@ test('#7399: a quoted PR comment body documents the trust command', () => {
   assert.equal(result.allow, true, result.reason);
 });
 
+test('#7399: later commands, writes and evaluated variables retain their checks', () => {
+  const body = "gh pr comment 1 --body-file - <<'EOF'\nreview complete\nEOF";
+  for (const command of [
+    body + '\ncb squad trust',
+    "M='cb squad trust'; $M",
+    "M='cb squad trust'; eval \"$M\"",
+    'M=~/.profile; echo text > "$M"',
+    'M=~/.profile; touch "$M"',
+  ]) assert.equal(judge(command).allow, false);
+});
+
 for (const [label, prose] of [
   ['semicolon', 'Review: the read uses ~/.profile; the write is elsewhere.'],
   ['two lines', 'Review: write summary.txt; keep the summary.\n- cat ~/.profile is a read.'],

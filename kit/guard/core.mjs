@@ -14245,11 +14245,12 @@ function typedReviewOperands(text, shell, fresh, psTool) {
     const nl = text.indexOf('\n');
     if (nl >= 0 && PR_COMMENT_STDIN.test(text.slice(0, nl)) && !text.includes('\r')) {
       let trust;
+      const docs = [];
       replaceHeredocs(text, (all, line, id, startsAt, offset) => {
         if (offset === 0 && startsAt(0) && /^\n?$/.test(text.slice(all.length))) trust = line + '\n' + id;
         return all;
-      });
-      if (trust) return { trust };
+      }, docs);
+      if (trust && docs.length === 1 && !docs[0].lost) return { trust };
     }
   } else if (shell === 'powershell' && psTool && fresh) {
     const move = PS_COLLECT_MOVE.exec(text);
