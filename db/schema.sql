@@ -2771,18 +2771,7 @@ begin
      where t.status not in ('done', 'cancelled')
        -- #4665: parked cards are not silence: review waits on Ahmed by definition, an unassigned backlog card on purpose
        and t.status <> 'review' and not (t.status = 'backlog' and nullif(trim(t.assignee), '') is null)
-       -- #4924: nobody holds this blocked card, and its open task dependencies must finish before it can move
-       and not (t.status = 'blocked' and nullif(trim(t.assignee), '') is null and cardinality(cb._waits_on(t.id)) > 0)
-       -- #7030: nobody holds it, and the current block reason starts "Waits on Ahmed:" (#4961, #4963). No seat can
-       -- move it, so that is not silence, and a later "still waits" note must not start another hourly ask. A question
-       -- number in the reason does not count, open or not: "No longer blocked on Q3411; waiting for CI." is asked
-       -- about. "Waiting on Ahmed:" and "not waiting on Ahmed" do not match. A seat that holds the card is still asked.
-       and not (t.status = 'blocked' and nullif(trim(t.assignee), '') is null and exists (
-         select 1 from cb.events e
-          where e.task_id = t.id and e.kind in ('moved', 'note') and e.data ->> 'to' = 'blocked'
-            and e.summary ~* '^[[:space:]]*waits on ahmed[[:space:]]*:'
-            and not exists (select 1 from cb.events n
-                             where n.task_id = t.id and n.kind in ('moved', 'note') and n.data ->> 'to' = 'blocked' and n.id > e.id)))
+       and not cb._parked(t)
        and cb._live(t.project)  -- #4559: a project that gets no work is not asked about; its reminder rows are kept
        and (p.last_ping_at is null or p.last_ping_at < now() - interval '30 minutes')
        and not exists (select 1 from cb.questions q where q.task_id = t.id and q.status = 'open')  -- waiting on a person is not silence (Q2357)
@@ -4943,6 +4932,8 @@ drop function if exists cb._expected_model cascade;
 drop function if exists cb.digest cascade;
 drop function if exists cb._board_active cascade;
 drop function if exists cb.digests_due cascade;
+drop function if exists cb._parked_digest cascade;
+drop function if exists cb._parked cascade;
 drop function if exists cb._stage_words cascade;
 drop function if exists cb._held_parts cascade;
 drop function if exists cb._parts_words cascade;
@@ -6535,29 +6526,33 @@ begin
   return jsonb_build_array(head) || rest;
 end $$;
 
--- The 60 s tick. A pipeline project with a lead seen in the last day gets a digest when 15 minutes have passed since the
+-- The 60 s tick. All enabled projects can send the daily parked list. A pipeline project with a lead seen in the last day gets a digest when 15 minutes have passed since the
 -- last one, or a P0 card was created since. Only the stage line = nothing to say: no message, but the time is recorded.
 -- The digest is one message to each lead and writes nothing on any card, so it never counts as card activity.
 create function cb.digests_due() returns int language plpgsql as $$
 declare r record; leads text[]; last_at timestamptz; last_hash text; lines jsonb; txt text; h text; newp0 boolean; l text; n int := 0;
-        urgent boolean; untold jsonb;
+        urgent boolean; untold jsonb; parked text; parked_day date; utc_now timestamp := now() at time zone 'UTC';
 begin
   -- #4559: only enabled projects; after an enable the digest covers the time since then, never the time disabled
-  for r in select pr.slug, pr.state_at from cb.projects pr where pr.pipeline and pr.state = 'enabled' loop
+  for r in select pr.slug, pr.state_at, pr.pipeline from cb.projects pr where pr.state = 'enabled' loop
     select array_agg(distinct s.actor) into leads from cb.sessions s
-     where s.project = r.slug and cb._can(s.actor, 'lead') and s.last_seen > now() - interval '1 day';
+     where s.project = r.slug and cb._is_lead(s.actor, r.slug) and s.last_seen > now() - interval '1 day';
     continue when leads is null;
-    select (st.value ->> 'at')::timestamptz, st.value ->> 'hash' into last_at, last_hash from cb.settings st where st.key = 'digest:' || r.slug;
+    continue when not pg_try_advisory_xact_lock(hashtext('cb.digest:' || r.slug));
+    select (st.value ->> 'at')::timestamptz, st.value ->> 'hash', (st.value ->> 'parked_day')::date
+      into last_at, last_hash, parked_day from cb.settings st where st.key = 'digest:' || r.slug;
     last_at := greatest(last_at, r.state_at);  -- greatest skips a null: no digest yet, or a state never changed
     -- a card raised to P0 since counts as new too (#3221 review), as cb.digest's first group names it
-    newp0 := last_at is not null and exists (select 1 from cb.tasks t where t.project = r.slug and t.priority = 'P0'
+    newp0 := r.pipeline and last_at is not null and exists (select 1 from cb.tasks t where t.project = r.slug and t.priority = 'P0'
                                                and (t.created_at > last_at or exists (select 1 from cb.events e where e.task_id = t.id and e.at > last_at
                                                                                          and e.data -> 'fields' ? 'priority')));
     continue when last_at is not null and last_at > now() - interval '15 minutes' and not newp0;
-    untold := cb._supervisor_untold(r.slug);  -- #6704: read once, so the line, the urgency and the record agree
-    lines := cb.digest(r.slug, coalesce(last_at, now() - interval '15 minutes'));
+    parked := cb._parked_digest(r.slug, parked_day, utc_now);
+    continue when not r.pipeline and parked is null;
+    untold := case when r.pipeline then cb._supervisor_untold(r.slug) end;
+    lines := case when r.pipeline then cb.digest(r.slug, coalesce(last_at, now() - interval '15 minutes')) else '[]'::jsonb end;
     -- #3221: a digest with a new P0 or a session the supervisor could not keep up is never held by the lead's relay
-    urgent := newp0 or exists (select 1 from cb.events e where e.project = r.slug and e.kind = 'supervisor'
+    urgent := newp0 or r.pipeline and exists (select 1 from cb.events e where e.project = r.slug and e.kind = 'supervisor'
                                   and e.at > coalesce(last_at, now() - interval '15 minutes')
                                   and e.data ->> 'what' in ('down_again', 'blocked', 'failed', 'quota', 'switch', 'no_backup', 'refused'))
               -- #6704: and one whose window a supervisor outage began in
@@ -6565,8 +6560,11 @@ begin
     -- the body without its stage line: a byte-identical one is not sent again (a new P0 always is)
     select string_agg(x.v, E'\n' order by x.n) into txt from jsonb_array_elements_text(lines) with ordinality x(v, n) where x.n > 1;
     h := md5(coalesce(txt, ''));
-    if jsonb_array_length(lines) > 1 and (h is distinct from last_hash or newp0 or untold is not null) then
-      txt := (lines ->> 0) || E'\n' || txt;
+    txt := case when txt is not null and (h is distinct from last_hash or newp0 or untold is not null)
+                then (lines ->> 0) || E'\n' || txt end;
+    if parked is not null or txt is not null then
+      txt := concat_ws(E'\n', txt, parked);
+      if parked is not null then parked_day := utc_now::date; end if;
       foreach l in array leads loop
         insert into cb.events (actor, project, kind, summary, data)
         values ('board', r.slug, 'message', 'Digest for ' || r.slug || E':\n' || txt,
@@ -6579,7 +6577,7 @@ begin
         on conflict (key) do update set value = excluded.value;
       end if;
     end if;
-    insert into cb.settings (key, value) values ('digest:' || r.slug, jsonb_build_object('at', now(), 'hash', h))
+    insert into cb.settings (key, value) values ('digest:' || r.slug, jsonb_build_object('at', now(), 'hash', h, 'parked_day', parked_day))
     on conflict (key) do update set value = excluded.value;
   end loop;
   return n;
@@ -6597,6 +6595,25 @@ $$;
 create function cb._held_parts() returns setof cb.task_parts language sql stable as $$
   select p.* from cb.task_parts p join cb.tasks t on t.id = p.task_id
    where nullif(trim(p.assignee), '') is not null and p.stage <> 'merged' and t.status not in ('done', 'cancelled') and t.stage is not null
+$$;
+
+create function cb._parked(t cb.tasks) returns boolean language sql stable as $$
+  select t.status = 'blocked' and nullif(trim(t.assignee), '') is null
+     and not exists (select 1 from cb._held_parts() p where p.task_id = t.id)
+$$;
+
+-- A project's daily snapshot is independent of ping opt-in and of the regular digest's group and line caps.
+create function cb._parked_digest(project text, reported date, utc_now timestamp) returns text language sql stable as $$
+  select case when $3::time >= time '08:00' and ($2 is null or $2 < $3::date) then (
+    select string_agg(format('#%s "%s" parked: %s', t.id, left(regexp_replace(t.title, '[[:space:]]+', ' ', 'g'), 80),
+      coalesce(nullif(concat_ws('; ', case when q.id is not null then format('Q%s: %s', q.id, left(regexp_replace(q.body, '[[:space:]]+', ' ', 'g'), 160)) end,
+        case when cardinality(d.ids) > 0 then 'waits on #' || array_to_string(d.ids, ', #') end), ''),
+        (select left(regexp_replace(nullif(e.summary, (e.data ->> 'from') || ' → blocked'), '[[:space:]]+', ' ', 'g'), 180)
+           from cb.events e where e.task_id = t.id and e.kind in ('moved', 'note') and e.data ->> 'to' = 'blocked'
+           order by e.id desc limit 1), 'no reason given')), E'\n' order by t.id)
+      from cb.tasks t left join cb.questions q on q.id = t.blocked_on
+      cross join lateral (select cb._waits_on(t.id) as ids) d
+     where t.project = $1 and cb._parked(t)) end
 $$;
 
 -- #4336: may this card be offered to me as new Next work? Shared by the inbox's next_work and the relay's re-check
