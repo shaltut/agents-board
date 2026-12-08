@@ -4,6 +4,7 @@
 // read with its backticks as blanks (node stays as main reads it: the lead's N2 ruling on #6375), only when the script can
 // start no process: nothing in it (strings included) names an import, eval, a dunder, process, this, a [ and the like. Every other
 // rule reads it as before. Pure: every string is only asked of the guard, never run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, ROLES } from '../kit/guard/core.mjs';
@@ -52,10 +53,10 @@ test('#6914: a script that names a way to start a process, an unquoted heredoc, 
 });
 
 test('#6914: long scripts are judged in linear time', () => {
-  const started = Date.now();
+  const started = cpuNow();
   for (const c of [doc("python - <<'EOF'", 's="""a `b` c"""\n'.repeat(20000)), doc("node - <<'EOF'", '`'.repeat(100000)),
     doc("python - <<'EOF'", "'".repeat(60000)), doc("node - <<'EOF'", 'x\n'.repeat(50000))]) ask(c, 'builder', 'bash');
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 4000, `took ${cpuNow() - started} ms`);
 });
 
 test('#6914 rows: none uses a role this file does not know', () => assert.ok(WRITERS.every((r) => ROLES.includes(r))));

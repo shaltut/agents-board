@@ -1,5 +1,6 @@
 // #5111 (PR 324 review): a quoted word that holds a separator, a blank or a newline is one word in the shell, so a path walk
 // out of it ends in the fenced file; and the folder git rev-parse names is the git folder, joined or piped.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -50,9 +51,9 @@ test('reads, other files and messages that hold these shapes stay allowed', () =
 
 test('long runs of quoted separators are judged in time', () => {
   for (const c of [`cp x ${'"a;b c" '.repeat(30000)}`, `cp x "${'a;b '.repeat(60000)}"/../x`, `cp x ${'"a b"/../'.repeat(30000)}.git/config`, `echo $(git rev-parse --git-dir ${'| cat '.repeat(30000)})`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 

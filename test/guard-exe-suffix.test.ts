@@ -1,3 +1,4 @@
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -31,7 +32,7 @@ test('#5120: rm.exe, cat.exe, sed.exe and a program path are judged as rm, cat a
 });
 
 test('#5120: a long word of slashes before a reader name is judged in linear time', () => {
-  const started = Date.now();
+  const started = cpuNow();
   for (const command of ['/'.repeat(200000) + 'cat', 'a/'.repeat(100000) + 'cat .env', ('x/ ').repeat(60000) + 'cat']) ask(command);
-  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 3000, `took ${cpuNow() - started} ms`);
 });

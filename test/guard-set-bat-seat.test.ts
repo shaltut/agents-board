@@ -1,4 +1,6 @@
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
+import { slowGrowth } from './guard-timing.ts';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
 
@@ -54,12 +56,8 @@ test('#5165: long runs of set -- and program names are judged in linear time', (
   };
   const slow: string[] = [];
   for (const [name, make] of cases) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
-      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
-      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
-    }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    const failure = slowGrowth(make, time, 3);
+    if (failure) slow.push(`${name}: ${failure}`);
   }
   assert.deepEqual(slow, []);
 });
@@ -75,9 +73,9 @@ test('#5165: set -- splicing adds a reading and is capped', () => {
   ];
   const allowed = ['set -- a b c; echo "$@"', 'set -- x y; echo $1 $2', 'set -e; echo hi', 'set -- a; set -- "$@" b; echo "$@"', 'set -- a b c d e f g h; echo $@ $@ $@'];
   for (const role of ['builder', 'lead']) {
-    const started = Date.now();
+    const started = cpuNow();
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 80)}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
-    assert.ok(Date.now() - started < 8000, `took ${Date.now() - started} ms`);
+    assert.ok(cpuNow() - started < 8000, `took ${cpuNow() - started} ms`);
   }
   // growth: many words, many segments naming them (k and 2k times the size)
   const cases: [string, (k: number) => string][] = [
@@ -91,12 +89,8 @@ test('#5165: set -- splicing adds a reading and is capped', () => {
   };
   const slow: string[] = [];
   for (const [name, make] of cases) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
-      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
-      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
-    }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    const failure = slowGrowth(make, time, 3);
+    if (failure) slow.push(`${name}: ${failure}`);
   }
   assert.deepEqual(slow, []);
 });

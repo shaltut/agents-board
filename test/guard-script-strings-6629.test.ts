@@ -1,6 +1,7 @@
 // #6629: a script body (a heredoc or a -c / -e string) that can start a process hands its strings to a shell
 // (os.system("git push -f origin feat")). Those strings are judged as typed commands by every rule. Pure: each string is only
 // asked of the guard, never run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -171,15 +172,15 @@ test('#6629: in PowerShell too (its own quoting of the -c string)', () => {
 test('#6629: a long script is read whole in bounded time; one with more quoted strings than the guard judges is refused', () => {
   const many = Array.from({ length: 3000 }, (_, i) => `x${i} = "s ${i}"`).join('\n');
   const long = (end: string) => `python3 - <<${Q}E${Q}\nimport os\n${many}\n${end}\nE`;
-  let t = performance.now();
+  let t = cpuNow();
   assert.equal(ask(long(`os.system("${PUSH_F}")`)).allow, false, 'the push at the end of 3000 strings');
   assert.equal(ask(long('os.system("git status")')).allow, true, 'plain strings are judged together');
-  assert.ok(performance.now() - t < 10000, 'in bounded time');
+  assert.ok(cpuNow() - t < 10000, 'in bounded time');
   // each string holds a quote, so each would be judged alone: past the limit the script is refused, not passed
   const quoted = Array.from({ length: 600 }, (_, i) => `x${i} = "it${Q}s ${i}"`).join('\n');
-  t = performance.now();
+  t = cpuNow();
   const r = ask(`python3 - <<${Q}E${Q}\nimport os\n${quoted}\nE`);
   assert.equal(r.allow, false);
   assert.match(r.reason ?? '', /holds more strings than the guard reads/);
-  assert.ok(performance.now() - t < 10000, 'in bounded time');
+  assert.ok(cpuNow() - t < 10000, 'in bounded time');
 });

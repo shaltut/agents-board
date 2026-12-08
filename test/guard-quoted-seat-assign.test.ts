@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
-import { sized, withinBudgetOrGrowth } from './guard-timing.ts';
+import { timeFreshGuard } from './guard-timing.ts';
 
 // #5161: a seat variable (CB_ROLE, CB_AGENT, CB_OPENCODE2_ACTIVE) given to a builtin that sets or removes variables, its
 // whole argument or its name in quotes. The shell takes the quotes off, so it is the same as the unquoted form. Only
@@ -83,8 +83,7 @@ test('#5161: long runs of quoted words after a builtin are judged in linear time
     'export ' + '{ '.repeat(n(40000)), 'export ' + '`\n'.repeat(n(30000)), 'export ' + '"$(echo "'.repeat(n(8000)),
     'unset ' + '"a" '.repeat(n(40000)), 'A=1 '.repeat(n(40000)) + 'export "CB_ROLE=x"', 'f() { '.repeat(n(20000)) + 'export "CB_ROLE=x"', 'then '.repeat(n(50000)) + 'x', '( '.repeat(n(100000)) + 'x', 'setx ' + '/M '.repeat(n(50000)) + 'x', 'export "' + 'CB_ROLE '.repeat(n(40000))]; };
   const smaller = build(0.25);
-  const runOf = (command: string) => sized((again: number) => ask(command + ' '.repeat(again)), command);
-  build(1).forEach((command, i) => withinBudgetOrGrowth(command.slice(0, 30), runOf(command), runOf(smaller[i]), 1500));
+  build(1).forEach((command, i) => timeFreshGuard(command.slice(0, 30), command, smaller[i], 'main', 1500));
 });
 
 

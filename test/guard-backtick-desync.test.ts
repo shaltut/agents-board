@@ -1,6 +1,7 @@
 // PR 441 review (#6622): the backtick read must only ever add refusals. Its rewrite once replaced what the fresh-environment rules read, so a
 // shape it did not follow (a quote inside an unquoted backtick pair, a # after an escaped blank) garbled the text and let through what
 // main refused. Rows are written with | for the backtick. Pure: every string is only asked of the guard.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, ROLES } from '../kit/guard/core.mjs';
@@ -39,9 +40,9 @@ test('#6622: reading both texts costs no allowed command: backticks that run not
 });
 
 test('#6622: nested pairs and long runs are judged in time', () => {
-  const t = Date.now();
+  const t = cpuNow();
   for (const c of ['echo ' + '|a "b" |'.repeat(5000), 'echo "' + '|a|'.repeat(20000) + '"', 'cat <<EOF\n' + '|a| '.repeat(20000) + '\nEOF'].map(row)) ask(c, 'builder', 'bash');
-  assert.ok(Date.now() - t < 10000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 10000, `took ${cpuNow() - t} ms`);
 });
 
 test('#6622: the second reading is still walked for env in a backtick pair, by name or by path', () => {
@@ -78,9 +79,9 @@ test('#6925: the same shapes with nothing that runs stay allowed, and an unclose
   const shut: string[] = [];
   for (const role of ROLES) for (const shell of ['bash', undefined]) for (const c of ok) if (!ask(c, role, shell).allow) shut.push(`${role}/${shell}: ${c}`);
   assert.deepEqual(shut, [], 'these are refused');
-  const t = Date.now();
+  const t = cpuNow();
   for (const c of ['echo "$(case x in a) echo "it\'s"' + ' `x` '.repeat(50000), "echo 'a " + '`x` '.repeat(60000)]) ask(c, 'builder', 'bash');
-  assert.ok(Date.now() - t < 10000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 10000, `took ${cpuNow() - t} ms`);
 });
 
 // PR 536 review (R2): $$ is the process id, so the { after it opens no ${ }: bash then runs the next line
