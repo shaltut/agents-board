@@ -3138,6 +3138,9 @@ const GH_AS_DATA = new Set(['which', 'where', 'where.exe', 'whereis', 'type', 'm
   'choco', 'scoop', 'dnf', 'yum', 'pacman', 'snap', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'dir', 'cat', 'echo', 'printf', 'write-host',
   'write-output', 'get-command', 'gcm', 'get-help', 'mkdir', 'md', 'cd', 'touch', 'rm', 'cp', 'mv', 'head', 'tail', 'wc', 'file', 'stat']);
 const ghMayRun = (w, i) => isCommandWord(w, i) || !w.slice(0, i).some((x) => GH_AS_DATA.has(cmdName(x).toLowerCase()));
+// #7345: set for one second reading of a command whose first line gives a quoted heredoc to a script interpreter (python, node, deno, bun, ruby, perl): the body is that
+// program's source, so a line of it that starts with gh and a word that is no gh command (gh ??= load()) is not asked of the unknown-subcommand rule below
+let ghBodyLine = false;
 // #6656: programs that add words from stdin to the command they run (echo merge 5 | xargs gh pr)
 const ARG_FEEDERS = new Set(['xargs', 'parallel']);
 // gh pr's own subcommands: any other word there (one the shell fills in: gh pr $X, gh pr @a) is refused
@@ -3178,7 +3181,7 @@ function ghRuns(w, i, j) {
   if (s === 'event' && (next !== 'listen' || at !== j + 1)) {
     return `gh event ${next} is not a command the guard knows (gh event listen is allowed): use gh's own commands; a new one is Ahmed's (cb ask)`;
   }
-  if (ghMayRun(w, i) && !GH_COMMANDS.has(s)) {
+  if (ghMayRun(w, i) && !GH_COMMANDS.has(s) && !ghBodyLine) {
     return `gh ${sub} is not a gh command (an extension or an alias runs its own code, past the merge rule): use gh's own commands; a new one is Ahmed's (cb ask)`;
   }
   return null;
@@ -11188,7 +11191,8 @@ const dataBodyBlanked = (text) => dataHeredocs(text, undefined, (all, line, id) 
 // #7339: the end line of a heredoc is no command: bash never runs it, so PY (py, the Python launcher) or SCRIPT ended python3 - <<'PY' with a session. Taken
 // out of each heredoc the guard reads as bash does (replaceHeredocs: a quoted delimiter); what follows the end line is still read
 const withoutHeredocEnds = (text, shell) => (shell === 'powershell' || !text.includes('<<') ? text
-  : replaceHeredocs(text, (all, line, id) => (all.startsWith(line) && all.endsWith(id) ? all.slice(0, all.length - id.length) : all)));export function stdinSession(command, shell) {
+  : replaceHeredocs(text, (all, line, id) => (all.startsWith(line) && all.endsWith(id) ? all.slice(0, all.length - id.length) : all)));
+export function stdinSession(command, shell) {
   const raw = String(command ?? ''), vars = new Map();
   const cmd = withoutHeredocEnds(dataHeredocs(raw, shell, (_all, line, id) => `${line}\n${id}`), shell);
   vars.powershell = shell === 'powershell'; // read at depth 0 only: an inner string may be another shell's
@@ -13136,8 +13140,17 @@ function unwrapLaunchers(command) {
 const BOARD_READ_LOOP = /^([ \t]*for[ \t]+([a-z][a-z0-9_]*)[ \t]+in((?:[ \t]+(?:brief|mine|sessions|jobs))+)[ \t]*;[ \t]*do[ \t]+)cb[ \t]+\$\2[ \t]+--json([ \t]*;[ \t]*done[ \t]*;?[ \t]*)$/;
 // #6720: the strings of pwsh and powershell -c / -Command / -EncodedCommand are PowerShell code, whatever shell the hook names: each is
 // judged again as a command typed in PowerShell, once the command itself is allowed (the state evaluateBase keeps is per call)
+// #7345: refused only by the unknown-subcommand rule for gh, in a command that is one quoted script heredoc (scriptBody: the first line, the interpreter, a closed body):
+// the command without the body must pass with the rule on (a gh line outside the body keeps it), and the whole command with it off must pass every other rule
+function scriptBodyGh(req, first) {
+  if (first.allow || req?.tool !== 'shell' || typeof req.command !== 'string' || req.shell === 'powershell' || !/ is not a gh command /.test(first.reason ?? '')) return first;
+  const body = scriptBody(req.command);
+  if (!body || !evaluateBase({ ...req, command: body.outside }).allow) return first;
+  ghBodyLine = true;
+  try { return evaluateBase(req); } finally { ghBodyLine = false; }
+}
 export function evaluate(req) {
-  const first = evaluateBase(req);
+  const first = scriptBodyGh(req, evaluateBase(req));
   if (!first.allow || req?.tool !== 'shell' || typeof req.command !== 'string' || !/pwsh|powershell/i.test(req.command)) return first;
   const nested = nestedPowerShell(req);
   return nested === null || nested === undefined ? first : { allow: false, kind: 'role', reason: nested };
