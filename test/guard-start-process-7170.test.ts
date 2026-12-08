@@ -21,6 +21,12 @@ test('#7170: a launcher handing a shell an argument string that merges or pushes
     "Start-Process \"cmd\" -ArgumentList '/c gh pr merge 5'", "Get-Date; Start-Process cmd -ArgumentList '/c gh pr merge 5'",
     // PowerShell's common parameters (seen in PR 679's list)
     "Start-Process cmd -ArgumentList '/c gh pr merge 5' -ErrorAction Stop", "Start-Process cmd -Verbose -ArgumentList '/c gh pr merge 5' -OutVariable p",
+    // R2 on 7de9c248: a launch the reading cannot spell out is refused when its program is a shell, gh, git or az, or not known
+    "Start-Process cmd -ArgumentList '/c gh pr merge 5' -NoNewWindow:$true", "Start-Process cmd -ArgumentList '/c gh pr merge 5' -Environment @{a='b'}",
+    "$a='/c gh pr merge 5'; Start-Process cmd -ArgumentList $a", "Microsoft.PowerShell.Management\\Start-Process cmd '/c gh pr merge 5'", ". saps cmd '/c gh pr merge 5'",
+    'Start-Process cmd -ArgumentList "$a"', "Start-Process $c -ArgumentList '/c gh pr merge 5'", 'Start-Process gh -ArgumentList $a', "Start-Process bash -ArgumentList $a",
+    "Start-Process -NoNewWindow:$false cmd '/c gh pr merge 5'",
+    "$p = Start-Process cmd -ArgumentList '/c gh pr merge 5' -PassThru", '$p = Start-Process cmd -ArgumentList $a -PassThru',
     // already refused on main: they stay so
     "Start-Process gh -ArgumentList 'pr merge 5'", 'Start-Process cmd -ArgumentList "/c git push origin HEAD:main"', "Start-Process powershell -ArgumentList '-c gh pr merge 5'",
   ]) for (const role of ['reviewer', 'builder']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
@@ -33,6 +39,10 @@ test('#7170: everyday launches stay allowed', () => {
     "Start-Process cmd -ArgumentList '/c dir'", "Start-Process notepad -ArgumentList 'a.txt'", "Start-Process node -ArgumentList 'server.mjs' -PassThru",
     "Start-Process -FilePath node -ArgumentList @('a.mjs','--port','3000') -NoNewWindow -PassThru", "Start-Process node -ArgumentList 'server.mjs' -WindowStyle Hidden -PassThru",
     "Start-Process cmd -ArgumentList '/c gh pr view 5'", "Start-Process explorer .",
+    // a launch the reading cannot spell out, of a program that is not a shell or a guarded tool; and text that only names a launch
+    "Start-Process notepad -NoNewWindow:$true", "Start-Process node -ArgumentList $a -PassThru", "Start-Process node -Environment @{PORT='3000'} -ArgumentList 'server.mjs'",
+    'Start-Process "$env:LOCALAPPDATA\\app\\tool.exe" --help', 'Write-Output "Start-Process cmd -ArgumentList $a"', "Write-Output 'saps cmd $a'",
+    'Write-Output "docs: start $x; Start-Process cmd -ArgumentList $a"',
   ]) for (const role of ['reviewer', 'builder']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // the lead may merge, launched or typed
   for (const shell of SHELLS) if (!ask("Start-Process cmd -ArgumentList '/c gh pr merge 5'", 'lead', shell)) shut.push(`lead/${shell ?? 'unnamed'}: merge`);
