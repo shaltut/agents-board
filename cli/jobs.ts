@@ -109,7 +109,7 @@ export function pinProblem(j: any, runners: any[]): string | null {
   return null;
 }
 
-export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; fresh?: boolean; train?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number;
+export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; fresh?: boolean; low?: boolean; train?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number;
   prFiles?: (pr: number, repo?: string) => Promise<string[]> }): Promise<Result> {
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
@@ -159,7 +159,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   }
   let added: any;
   try {
-    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: (train ? jobRepo : o.repo) ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}), ...trainArgs }, sql); // fresh and train only when asked: a board from before them takes no such names
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: (train ? jobRepo : o.repo) ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}), ...(o.low ? { low: true } : {}), ...trainArgs }, sql); // fresh, low and train only when asked: a board from before them takes no such names
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
@@ -222,7 +222,7 @@ const heldWords = (h: { free_mb: number; min_mb: number } | null | undefined) =>
 
 export async function jobsCmd(sql: any, project: string | null): Promise<Result> {
   const l = await call('jobs_list', { project }, sql);
-  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}${j.pin && !j.runner ? `, pinned to ${shownRunner(j.pin)}${pinWhy(j, l.runners)}` : ''}`);
+  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}${j.pin && !j.runner ? `, pinned to ${shownRunner(j.pin)}${pinWhy(j, l.runners)}` : ''}${j.low ? ', low' : ''}`);
   const name: string | null = l.project ?? project; // as the board resolved it: Demo and an alias match demo's recipes
   const lines = [liveLine(l.runners, name), ...(queue.length ? queue : ['no job queued or running'])];
   const projects = name ? [name] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
@@ -339,17 +339,28 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   // #6799: with no --tail, ask the runner's tail path, which reads the log's last 1 MB: a whole log streamed over the tailnet
   // (8 MB at ~0.3 MB/s) ran into the timeout only for cb to keep its last 1 MB. That path does not say the log's size
   url.searchParams.set('tail', tail || String(LOG_CAP));
-  const dead = () => new Error(`${onRunner(String(j.runner))} is not answering`);
+  const unavailable = async (): Promise<Result> => {
+    const list = await call('jobs_list', { project: j.project }, sql);
+    const live = list.runners.some((runner: any) => runner.name === j.runner && runner.live);
+    const who = onRunner(String(j.runner));
+    const why = live ? `${who} is live but its log address is unreachable` : `${who} is not answering at its log address`;
+    if (!j.summary) throw new Error(`${why}; no summary is stored yet. See cb job ${j.id} for its state`);
+    const lines = String(j.summary).trimEnd().split(/\r?\n/);
+    const count = tail === undefined ? lines.length : Number(tail);
+    const text = shownText(count ? lines.slice(-count).join('\n') : '');
+    const note = `${why}; showing the stored summary`;
+    return { out: `${note}\n${JOB_OUTPUT}\n${text}`, json: { id: j.id, log: `${JOB_OUTPUT} ${text}`, source: 'summary', note }, code: 0 };
+  };
   let res: Response;
   const signal = AbortSignal.timeout(LOG_MS);
-  try { res = await fetch(url, { signal, redirect: 'error' }); } catch { throw dead(); }
+  try { res = await fetch(url, { signal, redirect: 'manual' }); } catch { return unavailable(); }
   // #6348: the runner's own peer list refused (runner.json log.peers); a seat on its own machine reads through 127.0.0.1
   if (res.status === 403) throw new Error(refusedWords(String(j.runner), url.hostname === '127.0.0.1'));
   if (!res.ok) throw new Error(`${onRunner(String(j.runner))} answered ${res.status}`);
   // #6349: streamed: a huge log is never held whole. #6354: the cap holds for --tail too (the runner sends at most 1 MB, but the
   // address on the board is not always the runner), and a body that does not end gives what was read, not "not answering"
   let read: { body: Buffer; total: number; stopped: boolean };
-  try { read = await readCapped(res, LOG_CAP); } catch { throw dead(); }
+  try { read = await readCapped(res, LOG_CAP); } catch { return unavailable(); }
   const big = read.total > LOG_CAP;
   const why = signal.aborted ? `did not end within ${LOG_MS / 1000} s` : 'broke off';
   const note = read.stopped ? `… (log cut: the runner's reply ${why}; showing ${big ? 'the last 1 MB read' : 'what was read'})\n`

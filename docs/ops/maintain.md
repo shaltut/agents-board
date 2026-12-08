@@ -161,7 +161,8 @@ The guard is `kit/guard/` (`core.mjs`, `shim-claude.mjs`, `install.mjs`). The ol
    node that exists and a matcher covering Bash (and PowerShell on Windows), and the 6 probes pass through that exact
    hook command (#4348). Each problem prints one `hook:` line saying what to change. A herdr seat whose wiring is off
    hears one `Guard:` line at session start. Also checked: `disableAllHooks` is not set in that file, the hook is a
-   `command` hook, and any `timeout` is 15 s or more (a hook that times out counts as allow). Git Bash forms
+   `command` hook, and any `timeout` is 35 s or more (a hook that times out counts as allow; the shim may take up to 30 s
+   to start its judge on a loaded machine, #6412). Git Bash forms
    (`/c/...`, `$HOME/...`, `~/...`) count as the same paths. On Windows the probes run through Git Bash, as Claude
    Code runs hooks (`CLAUDE_CODE_GIT_BASH_PATH`, else `%ProgramFiles%\Git\bin\bash.exe`; cmd.exe only with neither).
    Only this one settings file is read: `settings.local.json`, project settings and managed policy are not.
@@ -1016,12 +1017,16 @@ Set up, once, on the PC:
      `finally` step `node db/setup.ts --test --stop` stops it. A cluster left running anyway (a runner crash, a commit
      older than #4756) is stopped before the slot's next `git clean`, which cannot delete its open log; only a postmaster
      whose command line names that slot's `.pgdata` is stopped.
-   - A test job that ran nothing ends failed with exit 0 (#6697): every test skipped (a DB test that skips without
+   - A test job that ran nothing ends failed (#6697), with exit 0 or the tool's own code (vitest without
+     `passWithNoTests` exits 1 when it finds no file): every test skipped (a DB test that skips without
      `DATABASE_URL`), no test file found (vitest's `passWithNoTests`, jest's `--passWithNoTests`), or no test at all.
      The summary starts `nothing ran: all <n> skipped (...)`, `nothing ran: no test file was found (...)` or
      `nothing ran: no test ran.`, then the counts. The runner reads counts from node:test, vitest and jest output; a
      recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
      that skips off its platform) sets `"passIfNothingRan": true`.
+     Counts add up across every block in the output (each vitest or jest run, each node:test block; #6730), so a run where one
+     package passed and another skipped everything is not "nothing ran". The Runners page labels a failed job's diagnostic
+     when the runner records its origin. Older summaries and a command's own text stay labeled as job output.
    - Skipped cases among ones that ran (#6588): a recipe's `"skips"` says what they do. `"pass"` (the default) passes as
      before; `"warn"` passes with the summary starting `PASSED WITH <n> SKIPPED.`; `"fail"` ends the job failed with exit 0,
      `<n> cases skipped: run them under a recipe that provides what they need (a database: itest).` A test recipe with no

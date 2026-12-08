@@ -69,11 +69,19 @@ test('#6969 R2: a body that is run, by a shell the guard does not name, is kept'
 test('#6969 R2: the data readers stay allowed, also with options and a quoted message', () => {
   const rows = [
     `gh pr comment 576 --body-file - <<'E'\n${BODY}E`,
-    `gh issue create --title "x" --body-file - <<'E'\nselect 1\nE`,
     `cb log 1 "x" <<'E'\nselect 1\nE`,
     `cat > q.sql <<'E'\nselect 1;\nE`,
     `tee q.sql <<'E'\nselect 1;\nE`,
   ];
   const wrong = rows.filter((c) => !ask(c).allow).map((c) => `${c} :: ${ask(c).reason}`);
   assert.deepEqual(wrong, []);
+});
+
+// #7064: Ahmed's Q4040 (#6638) is the later ruling: a reviewer runs gh by an allowlist of reads plus its verdict, so it
+// creates no issue. The quoted select body is still data: a builder's same command stays allowed.
+test('#6969 R2: gh issue create with a quoted body is the gh allowlist\'s call, never a select loop (#7064)', () => {
+  const c = `gh issue create --title "x" --body-file - <<'E'\nselect 1\nE`;
+  assert.equal(ask(c).allow, false, 'a reviewer creates no issue (Q4040)');
+  assert.match(ask(c).reason ?? '', /not a gh read/);
+  assert.equal(ask(c, 'builder').allow, true, `a builder: ${ask(c, 'builder').reason}`);
 });
