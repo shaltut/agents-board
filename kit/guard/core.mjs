@@ -8663,7 +8663,7 @@ const PS_RUN_WORD = /(?:pwsh|powershell)(?:\.exe)?(?=[ \t])/iy;
 function psRuns(text) {
   const n = text.length, at = [], pending = [];
   let quote = '', i = 0;
-  while (i < n && at.length <= 64) {
+  while (i < n && at.length <= 5000) {
     const c = text[i];
     if (c === '\\' && quote !== "'") { i += 2; continue; }
     if (quote) {
@@ -8688,7 +8688,7 @@ function psRuns(text) {
           if (e < 0) e = n;
           let line = text.slice(i, e).replace(/\r$/, '');
           // an unquoted delimiter: bash expands $( ) and backticks in the body, so a command word after one runs (R1 on PR 684)
-          if (!h.quoted && at.length <= 64) for (const s of line.matchAll(/(?:\$\(|\x60)[ \t]*(?=(?:pwsh|powershell))/gi)) at.push(i + s.index + s[0].length);
+          if (!h.quoted && at.length <= 5000) for (const s of line.matchAll(/(?:\$\(|\x60)[ \t]*(?=(?:pwsh|powershell))/gi)) at.push(i + s.index + s[0].length);
           if (h.dash) line = line.replace(/^\t+/, '');
           i = Math.min(n, e + 1);
           if (line === h.id) break;
@@ -8713,7 +8713,7 @@ function psRuns(text) {
 function nestedPowerShell(req) {
   const text = stripMessages(req.command);
   const starts = psRuns(text);
-  if (starts.length > 64) return 'more than 64 pwsh or powershell commands in one line: split it';
+  if (starts.length > 5000) return 'more than 5000 pwsh or powershell words in one line: split it';
   let seen = 0;
   for (const start of starts) {
     const m = [/^(?:pwsh|powershell)(?:\.exe)?/i.exec(text.slice(start, start + 16))[0]];
