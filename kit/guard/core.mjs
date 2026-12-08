@@ -6017,6 +6017,11 @@ const QUOTE_CLOSE = { '(': ')', '[': ']', '{': '}', '<': '>' };
 const STRING_HEREDOC = /<<(?:[~-]|<[ \t]*)?(\x22|\x27|\x60)?([A-Za-z_]\w*)\1?/g;
 // a code flag right before a quote: python -c, node -e/-p/--eval, perl -e/-pe/-E, ruby -e, php -r, pwsh -Command
 const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[ \t]+$/i;
+// In a complete literal read/import expression the filename is data. Any additional code keeps the conservative string walk.
+const FILE_READERS = [
+  [/(?:^|[;&|\n])[ \t]*python(?:3(?:\.\d+)?)?[ \t]+-c[ \t]+$/i, /^(?:import os;[ \t]*)?print\([ \t]*open\([ \t]*(["'])([\w./ -]+)\1[ \t]*\)\.read\(\)[ \t]*\);?$/],
+  [/(?:^|[;&|\n])[ \t]*node(?:js)?[ \t]+(?:-e|--eval)[ \t]+$/i, /^require\([ \t]*(["'])([\w./ -]+)\1[ \t]*\);?$/],
+];
 // a script language as a program: the word starts a command (after a separator, an opening quote or a wrapper word such as
 // env, sudo or xargs and their options), not a word of a message (cb log 1 "pkill node")
 const SCRIPT_LANG_ALL = new RegExp(SCRIPT_LANG.source, 'gi');
@@ -6121,6 +6126,13 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     // the code argument itself (python -c '...', node -e "..."): the script, whose own strings are read, not a string of it
     if (!prefix && CODE_FLAG_BEFORE.test(text.slice(Math.max(0, m.index - 24), m.index))) {
       close();
+      if (ASSOCIATION.test(raw) && to < text.length && /^(?:\s|[;&|]|$)/.test(text[to + 1] ?? '')) {
+        const before = text.slice(Math.max(0, m.index - 64), m.index);
+        if (FILE_READERS.some(([program, expression]) => program.test(before) && ASSOCIATED_FILE.test(expression.exec(raw.trim())?.[2] ?? ''))) {
+          end = LITERAL_OPEN.lastIndex = to + 1;
+          continue;
+        }
+      }
       groups.push({ raw, decoded, code: true });
     } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
     else if (run?.execPath && /^\s*(?:,\s*[[(]?|})\s*$/.test(gap)) {
