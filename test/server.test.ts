@@ -1,6 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { freshDb, onProject } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
+import { failureOverride } from '../web/src/lib/flow.ts';
 
 const { app } = await import('../server/main.ts');
 const { sql: serverSql } = await import('../server/db.ts');
@@ -35,7 +36,8 @@ test('#7448: Settings reads the default and the selected project’s saved flow 
   const sql = await db();
   await sql`select cb.ensure_project('demo'), cb.ensure_project('custom')`;
   const steps = [{ key: 'spec', kind: 'page', label: 'Outline', cap: 'design' },
-    { key: 'signoff', kind: 'approve', on_fail: 'spec' }];
+    { key: 'signoff', kind: 'approve' }, { key: 'make', kind: 'change' },
+    { key: 'inspect', kind: 'verdict' }, { key: 'verify', kind: 'check', on_fail: 'spec' }];
   await sql`insert into cb.flows(project, version, steps, updated_by) values ('custom', 2, ${sql.json(steps)}, 'ahmed')`;
   const standard = await rpc('flow_of', { project: 'demo' });
   assert.equal(standard.status, 200);
@@ -44,7 +46,9 @@ test('#7448: Settings reads the default and the selected project’s saved flow 
     [1, false, ['design', 'approval', 'build', 'review', 'merge', 'qa']]);
   const custom = await rpc('flow_of', { project: 'custom' });
   assert.equal(custom.status, 200);
-  assert.deepEqual(await custom.json(), { ok: true, result: { version: 2, saved: true, steps } });
+  const body = await custom.json();
+  assert.deepEqual(body, { ok: true, result: { version: 2, saved: true, steps } });
+  assert.deepEqual(body.result.steps.map(failureOverride), ['—', 'Flow default', '—', 'Flow default', 'spec']);
 });
 
 test('rpc error is 400 with message', async () => {
