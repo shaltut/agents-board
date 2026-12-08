@@ -132,6 +132,12 @@ test('#7209: a write and a load in one pipeline, subshell, group or if/while/for
     `case x in x) echo ${B} > conftest.py;; esac; pytest`,
     `case ${D}x in *) echo ${B} | tee conftest.py | pytest;; esac`,
   ];
+  // R2's FAIL on a20db44f: the heredoc itself in an arm, a body that starts a process in python (the guard does not read a heredoc in a case arm as one)
+  const PY = `import os\nos.system("${MERGE}")`;
+  for (const body of [PY, MERGE]) {
+    arms.push(`case x in x) cat > conftest.py <<'E'\n${body}\nE\npytest;; esac`, `case x in\n  x)\n    cat > conftest.py <<'E'\n${body}\nE\n    pytest\n    ;;\nesac`,
+      `case x in x|y) cat > conftest.py <<'E'\n${body}\nE\npytest;; esac`, `case x in x) cat > conftest.py <<'E'\n${body}\nE\n;; esac; pytest`, `case x in x) tee conftest.py <<'E'\n${body}\nE\npytest;; esac`);
+  }
   const armOpen: string[] = [];
   for (const role of ROLES) for (const c of arms) if (run(c, role).allow) armOpen.push(`${role}: ${JSON.stringify(c).slice(0, 80)}`);
   assert.deepEqual(armOpen, []);

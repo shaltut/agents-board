@@ -11641,7 +11641,9 @@ function writtenBodies(command) {
   statements.forEach((s, at) => {
     if (headers.has(s)) return;
     const w = statementWrites(s, false);
-    for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) for (const t of texts) e.bodies.add(t); else e.unread = true; }
+    // a heredoc the guard did not read as one (a case arm: bash's reader is unsure there) leaves its body as lines of the command: the file's text is lost
+    const lost = /^\s*(?:cat|tee)\b/.test(s) && /<<(?!<)/.test(s);
+    for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) for (const t of texts) e.bodies.add(t); else e.unread = true; if (lost) e.lost = true; }
   });
   // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
   // statement mentions). A computed operand (a $, a backtick, a glob, a brace) may name any file written, so each one is run; a literal
@@ -11705,11 +11707,12 @@ function writtenBodies(command) {
   });
   const tooMany = readers.length * written.size > 1e6; // fail closed past a million key/statement pairs
   for (const [key, e] of written) {
-    if (!e.bodies.size) continue;
+    if (!e.bodies.size && !e.lost) continue;
     let last = lastAny;
     for (const [j, files] of readers) if (j > last && (tooMany || !files.has(key) || [...e.paths].some((p) => GIT_DIR.test(p)))) last = j;
     if (last < 0 || e.at > last) continue; // a program in the statement that writes it (a pipe stage, a group) loads it too
     runs.add(key);
+    if (e.lost) e.unread = true; // a program loads a file whose heredoc was not read: refused, as a copy that is run is
     for (const l of LOADER_LANGS) langsOf(key).add(l);
   }
   const bodies = new Map(), unread = [];
