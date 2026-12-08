@@ -8527,8 +8527,48 @@ const heldViews = (text, substitutions = false) => {
   const held = replaceQuoted(joined.replace(BARE_QUOTED, heldPiece), heldWord, QUOTED_AT, DQ_BODY, true);
   // (a reading of its own: it holds a whole quoted command string that has a walk in it into one word, which only the word's
   // own path could be read from, so it never stands in for the one above)
-  return [...new Set([text, piped, joined, held, heldWords(joined)])];
+  return [...new Set([text, piped, joined, held, heldWords(joined), ...heldReadings(joined)])];
 };
+// #7127: a ; & | inside quotes, or after a backslash, ends no command: the fence cut the line there, which left a writer in one piece and
+// its fenced path in the next (sed '$a x;y' -i ~/.bashrc, tee x\;y ~/.claude/settings.json). A reading of its own holds them, judged as well
+// as the first, never instead (stricter only). One pass; an unclosed quote is left as it is. A newline inside quotes is held too.
+const QUOTED_SEP = /[;&|\n]/g;
+// A quoted string that is itself a command line has real separators in it, judged as commands of their own (bash -c "cp a b; cat x",
+// python -c "a; b", eval "a; b", echo "$(cp a b; cat x)"): holding those together would join the commands it holds (pinned #5086 rows).
+const CODE_ARG = /(?:^|[\s;&|(\/\\])(?:eval|iex|invoke-expression|(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|su|python[\d.]*|node(?:js)?|deno|bun|perl|ruby|php|lua|pwsh|powershell|cmd)(?:\.exe)?(?:[ \t]+-[\w-]+(?:[ \t]+[^\s"'-][^\s"']*)?)*?[ \t]+-(?:[a-z]*[cer]|command))[ \t]+$/i;
+// ... and the value of a long message option (gh pr comment --body "...", --title, --message) is text for a person, not a command's operand
+// (R2 at b386d827: no shell named, such a body that quotes a command line was refused, and main allows it)
+const MESSAGE_OPT = /(?:^|[\s=])--(?:body|message|title|notes|description|comment)(?:[ \t]+|=)$/i;
+const codeString = (before, body) => /\$\(|\x60/.test(body) || CODE_ARG.test(before.slice(-120)) || MESSAGE_OPT.test(before.slice(-24));
+// bash: a backslash escapes the next character, in double quotes too (\" does not end the string, \; is no separator). PowerShell: a backslash
+// is a path character and no escape, and its escape is the backtick inside double quotes. Where a shell is named, that reading is held;
+// where none is (evaluate's 'unknown'), both are, each judged: the pinned code rows allow the reading where a quoted run is code (R2 on PR 670)
+function heldSeparators(text, bash = true) {
+  if (!/[;&|]/.test(text) || !/[\\"'\x60]/.test(text)) return text;
+  const n = text.length;
+  let out = '', i = 0, code = false;
+  while (i < n) {
+    const c = text[i];
+    if (bash && c === '\\') {
+      out += /[;&|]/.test(text[i + 1] ?? '') ? '__' : text.slice(i, i + 2);
+      i += 2;
+    } else if (c === "'" || c === '"') {
+      let j = i + 1;
+      for (; j < n && text[j] !== c; j++) if (c === '"' && (bash ? text[j] === '\\' : text[j] === '\x60')) j++;
+      if (j >= n) { out += text.slice(i); break; } // never closed: the rest is read as it is
+      const piece = text.slice(i, j + 1);
+      // (a quote right after a ( closes nothing a command line opened). In the PowerShell reading, a quoted run after code ( python -c "..." )
+      // is code too: where its string ends is the shell's to say, so nothing after it is held in that reading
+      const isCode = codeString(text.slice(0, i), piece);
+      code ||= isCode;
+      out += text[i - 1] === '(' || isCode || (!bash && code) ? piece : piece.replace(QUOTED_SEP, '_');
+      i = j + 1;
+    } else { out += c; i++; }
+  }
+  return out;
+}
+const heldReadings = (text) => (stripShell === 'powershell' ? [heldSeparators(text, false)] : stripShell === null ? [heldSeparators(text, true)]
+  : [heldSeparators(text, true), heldSeparators(text, false)]);
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
