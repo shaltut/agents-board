@@ -8848,6 +8848,7 @@ const SUB_DEPTH = 6;
 // with the line. One pass over the lines; a << inside $(( )) is a shift, and a body with no end line is left as written
 const SUB_HEREDOC_HEADER = /(?<![<\w])<<-?[ \t]*(?:(['"])(\w+)\1|\\?(\w+))/g;
 const SUB_HEREDOC_READER = /^[ \t]*(?:[A-Za-z_]\w*=\S*[ \t]+)*(?:cat|tee|python[\d.]*|node|deno|bun|ruby|perl|psql|sqlite3|mysql|jq|gh|git|cb|printf|echo)(?![\w.-])/;
+const SUB_READER_AT = new RegExp(SUB_HEREDOC_READER.source.slice(1), 'y'); // the same, at a pipe
 function heredocBodiesBlanked(text) {
   if (!text.includes('<<')) return text;
   const lines = text.split('\n'), pending = [];
@@ -8861,9 +8862,13 @@ function heredocBodiesBlanked(text) {
       if (++head < pending.length) pending[head].from = k + 1;
       continue;
     }
-    // a line with $(( may hold a shift that reads like a header, and a line with a pipe may hand the body on to a shell
-    // (cat <<EOF | bash): nothing on either is blanked, which can only refuse more
-    const blank = SUB_HEREDOC_READER.test(lines[k]) && !/\$\(\(|\|/.test(lines[k]);
+    // a line with $(( may hold a shift that reads like a header, and a pipe may hand the body on to a shell (cat <<EOF | bash):
+    // nothing on such a line is blanked, unless every pipe leads to a reader too (| tee f), which can only refuse more
+    const blank = SUB_HEREDOC_READER.test(lines[k]) && !lines[k].includes('$((')
+      && [...lines[k].matchAll(/(?<!\|)\|(?!\|)&?/g)].every((m) => {
+        SUB_READER_AT.lastIndex = m.index + m[0].length;
+        return SUB_READER_AT.test(lines[k]);
+      });
     for (const m of lines[k].matchAll(SUB_HEREDOC_HEADER)) pending.push({ id: m[2] ?? m[3], from: k + 1, blank });
   }
   return changed ? lines.join('\n') : text;
@@ -8876,7 +8881,8 @@ function substitutionBuildsCommand(source, depth = 0) {
   if (!text.includes('$(') && !text.includes('\x60')) return false;
   if (depth >= SUB_DEPTH) return true;
   const read = maskLiteral(dataBodyBlanked(text));
-  const { closeParen, closeBrace } = substitutionEnds(read);
+  // a ) inside a backtick span closes no $( ) ("$(echo `echo )`; date)"): the spans are blanked for the pairing, lengths kept
+  const { closeParen, closeBrace } = substitutionEnds(read.replace(/\x60[^\x60]*\x60/g, (m) => '\x60' + ' '.repeat(m.length - 2) + '\x60'));
   let marked = '', from = 0;
   const bodies = [];
   for (let i = 0; i < read.length;) {
