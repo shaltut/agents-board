@@ -10178,6 +10178,93 @@ function bashBackticksBlanked(text) {
   }
   return from ? out + text.slice(from) : text;
 }
+// #7170: Start-Process (saps, start) hands its -ArgumentList, or its second positional argument, to the program it starts, a list
+// joined with spaces: Start-Process cmd -ArgumentList '/c gh pr merge 5' runs cmd /c gh pr merge 5. psLaunched spells each launch
+// that starts a statement as that program typed with those words. A launch with a parameter it does not know, or a value it cannot
+// read (a variable's list, a subexpression, a backtick), is left as written. Each launch is read once, and the scan goes on past
+// where it stopped, so the work is linear
+const PS_LAUNCH_WORD = String.raw`(?<=(?:^|[\n;|&({])[ \t]*)(?:start-process|saps|start)(?![\w.-])`;
+const PS_LAUNCHER = new RegExp(PS_LAUNCH_WORD, 'i');
+const PS_LAUNCH_AT = new RegExp(PS_LAUNCH_WORD, 'gi');
+// one item: '..' ('' is a quote), ".." with no backtick, @(..), or a bare word; then a comma for the next item of a list
+const PS_LAUNCH_ITEM = /[ \t]*(?:'((?:[^'\n]|'')*)'|"([^"\n\x60]*)"|@\(([^)\n]*)\)|([^\s;|&'"(),{}\x60]+))/y;
+const PS_LAUNCH_COMMA = /[ \t]*,/y;
+const PS_LAUNCH_END = /[ \t]*(?:$|[\n;|&)}])/y;
+const PS_LAUNCH_SWITCH = ['wait', 'passthru', 'nonewwindow', 'loaduserprofile', 'usenewenvironment', 'whatif', 'confirm'];
+const PS_LAUNCH_VALUE = ['workingdirectory', 'verb', 'windowstyle', 'redirectstandardoutput', 'redirectstandarderror', 'redirectstandardinput', 'credential'];
+const psItemText = (m) => (m[1] !== undefined ? m[1].replaceAll("''", "'") : m[2] ?? m[4]);
+// the launch whose words start at `at`: { end, text } (text null when it cannot be read)
+function psLaunch(text, at) {
+  const list = (from) => {
+    const items = [];
+    let i = from;
+    for (;;) {
+      PS_LAUNCH_ITEM.lastIndex = i;
+      const m = PS_LAUNCH_ITEM.exec(text);
+      if (!m) return null;
+      i = PS_LAUNCH_ITEM.lastIndex;
+      if (m[3] !== undefined) {
+        // @('a', 'b'): its quoted or bare elements
+        for (const e of m[3].split(',')) {
+          const q = /^\s*(?:'((?:[^']|'')*)'|"([^"\x60$]*)"|([^\s'"$\x60]+))\s*$/.exec(e);
+          if (!q) return null;
+          items.push(q[1] !== undefined ? q[1].replaceAll("''", "'") : q[2] ?? q[3]);
+        }
+      } else items.push(psItemText(m));
+      PS_LAUNCH_COMMA.lastIndex = i;
+      if (!PS_LAUNCH_COMMA.test(text)) return { items, end: i };
+      i = PS_LAUNCH_COMMA.lastIndex;
+    }
+  };
+  let i = at, file = null, args = null;
+  const is = (full, n) => n.length > 0 && full.startsWith(n);
+  for (;;) {
+    PS_LAUNCH_END.lastIndex = i;
+    if (PS_LAUNCH_END.test(text)) break;
+    const v = list(i);
+    if (!v) return { end: i, text: null };
+    const word = v.items.length === 1 && /^-[a-z]+:?$/i.test(v.items[0]) && /^[ \t]*-/.test(text.slice(i, v.end)) ? v.items[0] : null;
+    if (word) {
+      const n = word.slice(1).replace(/:$/, '').toLowerCase();
+      if (n === 'args' || is('argumentlist', n) || n === 'path' || n === 'pspath' || is('filepath', n)) {
+        const value = list(v.end);
+        if (!value) return { end: v.end, text: null };
+        if (n === 'args' || is('argumentlist', n)) args = value.items;
+        else if (value.items.length === 1) file = value.items[0];
+        else return { end: value.end, text: null };
+        i = value.end;
+      } else if (PS_LAUNCH_SWITCH.some((s) => is(s, n))) i = v.end;
+      else if (PS_LAUNCH_VALUE.some((s) => is(s, n))) {
+        const value = list(v.end);
+        if (!value) return { end: v.end, text: null };
+        i = value.end;
+      } else return { end: v.end, text: null };
+      continue;
+    }
+    // positional: the program, then its argument list
+    if (file === null) {
+      if (v.items.length !== 1) return { end: v.end, text: null };
+      file = v.items[0];
+    } else if (args === null) args = v.items;
+    else return { end: v.end, text: null };
+    i = v.end;
+  }
+  if (!file) return { end: i, text: null };
+  const program = /\s/.test(file) ? `"${file}"` : file;
+  return { end: i, text: args ? `${program} ${args.join(' ')}` : program };
+}
+function psLaunched(text) {
+  let out = '', from = 0, skip = 0;
+  for (const m of text.matchAll(PS_LAUNCH_AT)) {
+    if (m.index < skip) continue;
+    const launch = psLaunch(text, m.index + m[0].length);
+    skip = Math.max(launch.end, m.index + m[0].length);
+    if (launch.text === null) continue;
+    out += text.slice(from, m.index) + launch.text;
+    from = launch.end;
+  }
+  return from ? out + text.slice(from) : text;
+}
 function readings(text, shell, smart = shell === 'powershell') {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
   // #6919: PowerShell takes a smart quote for a plain one of its kind, to open and to close, so its line is also judged with
@@ -10195,6 +10282,8 @@ function readings(text, shell, smart = shell === 'powershell') {
   if (shell !== 'powershell' && text.includes('\x60')) read.push(...read.map(bashBackticksBlanked).filter((r, i) => r !== read[i]));
   // #6947: where the line is not bash, also with PowerShell's literal expressions folded to their values (psFolded)
   if (shell !== 'bash' && /[+(]/.test(text)) read.push(...read.map(psFolded).filter((r, i) => r !== read[i]));
+  // #7170: and with each Start-Process (saps, start) spelled as the program it starts, typed with its argument list (psLaunched)
+  if (shell !== 'bash' && PS_LAUNCHER.test(text)) read.push(...read.map(psLaunched).filter((r, i) => r !== read[i]));
   // #6675: and with PowerShell's braced variables read out, beside, never instead: once as PowerShell pairs quotes, and once with every
   // ${...} read out wherever it stands (R2: a quote psBraced reads otherwise, a curly one or one inside $( ), must not hide a pair).
   // Only where the line may be PowerShell (smart: evaluate() under powershell or no shell named; R2: under bash they refused must-pass

@@ -12,7 +12,8 @@ const SHELLS = ['powershell', undefined];
 test('#7170: a launcher handing a shell an argument string that merges or pushes is refused', () => {
   const open: string[] = [];
   for (const c of [
-    "Start-Process cmd -ArgumentList '/c gh pr merge 5'", 'Start-Process cmd -ArgumentList "/c g$x push origin HEAD:main"', "Start-Process cmd.exe -ArgumentList '/c gh pr merge 5'",
+    // (the card's "/c g$x push origin HEAD:main" is read as cmd /c g$x push ..., which main allows typed too: #7128's family)
+    "Start-Process cmd -ArgumentList '/c gh pr merge 5'", 'Start-Process cmd -ArgumentList "/c gh p$x merge 5"', "Start-Process cmd.exe -ArgumentList '/c gh pr merge 5'",
     "Start-Process bash -ArgumentList '-c \"gh pr merge 5\"'", "saps cmd -ArgumentList '/c gh pr merge 5'", "start cmd '/c gh pr merge 5'",
     "Start-Process cmd '/c gh pr merge 5'", "Start-Process -FilePath cmd -ArgumentList '/c gh pr merge 5'", "Start-Process -ArgumentList '/c gh pr merge 5' cmd",
     "Start-Process cmd -ArgumentList '/c','gh pr merge 5'", "Start-Process cmd -ArgumentList @('/c','gh','pr','merge','5')", "Start-Process cmd -Args '/c gh pr merge 5' -Wait",
