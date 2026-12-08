@@ -11077,14 +11077,17 @@ function funsubRead(text) {
   // and its quotes are dropped (R2, PR 545), so what a group there runs stands in plain code whatever the quotes round it pair as
   return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
-// #7198: a file the command writes (a heredoc to cat or tee, an echo or printf redirect, echo | tee) and runs later in the same command is
-// code, whatever its delimiter or name says: stripMessages drops the body of a quoted heredoc a text writer reads, and the guard cannot read
-// a file the command is still writing. Where a later statement names the file and holds a shell, an interpreter or a wrapper (RUN_WORD), or
-// starts with the file as the program, the body is judged as a command line of its own (and a body that writes and runs another is read the
-// same way, three levels deep, then refused). A file nothing runs stays text. One pass over the statements; bodies capped
+// #7198: a file the command writes and runs later in the same command is code, whatever its delimiter or name says: stripMessages drops
+// the body of a quoted heredoc a text writer reads, and the guard cannot read a file the command is still writing. Where a later statement
+// names the file and holds a shell, an interpreter or a wrapper (RUN_WORD), or starts with the file as the program, the body is judged as a
+// command line of its own (a body that writes and runs another is read the same way, three levels deep, then refused). Only a body the
+// guard reads whole is judged that way: a heredoc to cat or tee, an echo or printf of plain words to a redirect or tee. A file made any
+// other way (cp, mv, ln, install, dd, cat f > g, a decoder in a pipe, an echo with an expansion, a write through a file descriptor) and then
+// run is refused: its text is not in the command. A file nothing runs stays text. One pass over the statements; bodies capped
 const RUN_WORD = new RegExp(String.raw`(?:^|[\s;&|(\x60"'=])(?:sh|bash|zsh|dash|ksh|ash|csh|tcsh|fish|source|eval|exec|node|nodejs|deno|bun|python[\d.]*|py|ruby|perl|php|lua|pwsh|powershell|awk|gawk|sed|env|xargs|sudo|nohup|setsid|timeout|busybox|command|builtin)(?:\.exe)?(?=[\s;&|)\x60"'<]|$)|(?:^|[\s;&|(])\.(?=\s)`, 'i');
 const WRITTEN_MAX = 32;
-// the text cut at unquoted separators (a backslash and a quote pair as bash reads them; a quote left open runs to the end)
+// the text cut at unquoted separators (a backslash and a quote pair as bash reads them; a quote left open runs to the end).
+// >| and &> are redirects, not a pipe or a background; 2>&1 is not a separator either
 function cutAt(text, seps) {
   const out = [];
   let from = 0, q = '';
@@ -11093,91 +11096,116 @@ function cutAt(text, seps) {
     if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = ''; continue; }
     if (c === '\\') i++;
     else if (c === "'" || c === '"') q = c;
-    else if (seps.includes(c)) { out.push(text.slice(from, i)); from = i + 1; }
+    else if (seps.includes(c)) {
+      if ((c === '|' && text[i - 1] === '>') || (c === '&' && (text[i + 1] === '>' || text[i - 1] === '>' || text[i - 1] === '<'))) continue;
+      out.push(text.slice(from, i));
+      from = i + 1;
+    }
   }
   out.push(text.slice(from));
   return out;
 }
 const wordsOf = (stage) => cutAt(stage, ' \t\r').filter(Boolean);
 const IS_ASSIGN = /^[A-Za-z_]\w*=/;
-// the files one statement writes: a redirect target and the arguments of tee, as bash words
-function writtenFiles(statement) {
+const WRITE_REDIRECT = /^(?:\d*|&)(?:>\||>>?|<>)(.*)$/;
+// what one stage of a statement writes: the files (a redirect of any kind, tee, the destination of cp mv ln install rsync, dd of=, curl -o,
+// wget -O, sed -i), its command word, and its plain words (redirects and heredoc marks left out)
+function stageWrites(words) {
   const files = [];
-  for (const stage of cutAt(statement, '|')) {
-    const w = wordsOf(stage);
-    for (let i = 0; i < w.length; i++) {
-      const r = /^(?:\d*|&)>>?(.*)$/.exec(w[i]);
-      if (r) {
-        const t = unquote(r[1] || w[i + 1] || '');
-        if (t && !t.startsWith('&') && t !== '/dev/null') files.push(t);
-      } else if (/(?:^|\/)tee$/.test(unquote(w[i]))) {
-        for (let k = i + 1; k < w.length && !/^[\d&]*[<>]/.test(w[k]); k++) if (!w[k].startsWith('-')) files.push(unquote(w[k]));
-      }
-    }
+  let k = 0;
+  while (k < words.length && IS_ASSIGN.test(words[k])) k++;
+  const cmd = unquote(words[k] ?? '').replace(/^.*\//, '');
+  const args = [];
+  for (let i = 0; i < words.length; i++) {
+    const r = WRITE_REDIRECT.exec(words[i]);
+    if (r) {
+      const t = unquote(r[1] || (words[++i] ?? ''));
+      if (t && !t.startsWith('&') && t !== '/dev/null') files.push(t);
+    } else if (i > k && !/^\d*</.test(words[i])) args.push(unquote(words[i]));
   }
-  return files;
+  const operands = args.filter((a) => !a.startsWith('-'));
+  if (cmd === 'tee') files.push(...operands);
+  else if (/^(?:cp|mv|ln|install|ginstall|rsync)$/.test(cmd)) { if (operands.length) files.push(operands.at(-1)); }
+  else if (cmd === 'dd') { for (const a of args) if (a.startsWith('of=')) files.push(a.slice(3)); }
+  else if (cmd === 'curl' || cmd === 'wget') { for (let i = 0; i + 1 < args.length; i++) if (/^(?:-o|-O|--output|--output-document)$/.test(args[i])) files.push(args[i + 1]); }
+  else if (cmd === 'sed' && args.some((a) => /^-\w*i/.test(a))) files.push(...operands.slice(1));
+  return { files, cmd, args };
 }
-// the text an echo or printf of the statement writes: each argument alone, all of them joined by a space and by a line end, \n as a line end
-function printedTexts(statement) {
-  const texts = [];
-  for (const stage of cutAt(statement, '|')) {
-    const w = wordsOf(stage);
-    let k = 0;
-    while (k < w.length && IS_ASSIGN.test(w[k])) k++;
-    if (!/^(?:echo|printf)$/.test(unquote(w[k] ?? ''))) continue;
-    const args = [];
-    for (let i = k + 1; i < w.length; i++) {
-      if (/^[\d&]*[<>]/.test(w[i])) { if (/^[\d&]*>>?$/.test(w[i])) i++; continue; }
-      args.push(unquote(w[i]).replaceAll('\\n', '\n'));
-    }
-    texts.push(...args, args.join(' '), args.join('\n'));
+// what a statement writes and whether the guard reads the text it writes whole: a first stage that is cat (no operands) or tee, for a heredoc,
+// or echo or printf of words with no expansion, and then only tee stages; its texts are the printed words
+function statementWrites(statement, heredoc) {
+  const stages = cutAt(statement, '|').map((st) => stageWrites(wordsOf(st)));
+  const files = [...new Set(stages.flatMap((st) => st.files))];
+  const first = stages[0], restTee = stages.slice(1).every((st) => st.cmd === 'tee');
+  let texts = null;
+  if (restTee && heredoc && (first.cmd === 'tee' || (first.cmd === 'cat' && !first.args.length))) texts = [];
+  else if (restTee && !heredoc && (first.cmd === 'echo' || first.cmd === 'printf') && first.args.every((a) => !/[$\x60]/.test(a))) {
+    const args = first.args.map((a) => a.replaceAll('\\n', '\n'));
+    texts = [...args, args.join(' '), args.join('\n')];
   }
-  return texts;
+  return { files, texts };
 }
-// the bodies of the files the command writes and later runs; null: more than the guard reads
+// the bodies of the files the command writes and later runs, and the names of those it runs whose text it cannot read
 function writtenBodies(command) {
-  if (!/>|\btee\b/.test(command)) return [];
+  const none = { bodies: [], unread: [] };
+  if (!/>|\btee\b|\b(?:cp|mv|ln|install|ginstall|rsync|dd|curl|wget|sed)\b/.test(command)) return none;
   const docs = [];
   const outside = replaceHeredocs(command, (all, line, id) => {
     const nl = all.indexOf('\n'), last = all.lastIndexOf('\n');
     docs.push({ line, body: last > nl ? all.slice(nl + 1, last) : '' });
     return `${line}\n${id}`;
   });
-  const written = new Map(); // base name of the file -> its candidate bodies
-  const add = (file, body) => {
+  const written = new Map(); // base name of the file -> { bodies, unread }
+  const note = (file) => {
     const key = baseName(file);
-    if (!written.has(key)) written.set(key, new Set());
-    written.get(key).add(body);
+    if (!written.has(key)) written.set(key, { bodies: new Set(), unread: false });
+    return written.get(key);
   };
-  for (const d of docs) for (const s of cutAt(d.line, ';&\n')) for (const f of writtenFiles(s)) add(f, d.body);
+  const headers = new Set();
+  for (const d of docs) {
+    for (const s of cutAt(d.line, ';&\n')) {
+      if (!s.includes('<<')) continue;
+      headers.add(s);
+      const w = statementWrites(s, true);
+      for (const f of w.files) { const e = note(f); if (w.texts) e.bodies.add(d.body); else e.unread = true; }
+    }
+  }
   const statements = cutAt(outside, ';&\n');
   for (const s of statements) {
-    const files = writtenFiles(s);
-    if (files.length) for (const t of printedTexts(s)) for (const f of files) add(f, t);
+    if (headers.has(s)) continue;
+    const w = statementWrites(s, false);
+    for (const f of w.files) { const e = note(f); if (w.texts) for (const t of w.texts) e.bodies.add(t); else e.unread = true; }
   }
-  if (!written.size) return [];
+  if (!written.size) return none;
   const runs = new Set();
   for (const s of statements) {
     let runner = null;
     for (const m of s.matchAll(NAME_TOKEN)) {
       const key = baseName(m[0]);
       if (!written.has(key) || runs.has(key)) continue;
-      // where it is written: after > or >> or tee
-      if (/(?:>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?$/.test(s.slice(Math.max(0, m.index - 40), m.index))) continue;
-      runner ??= RUN_WORD.test(s) || baseName(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*["']?(\S*)/.exec(s)[1].replace(/["']/g, '')) ;
+      // where it is written: after a redirect or tee, or the destination word of cp mv ln install
+      if (/(?:>>?|>\||&>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?$/.test(s.slice(Math.max(0, m.index - 40), m.index))) continue;
+      runner ??= RUN_WORD.test(s) || baseName(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*["']?(\S*)/.exec(s)[1].replace(/["']/g, ''));
       if (runner === true || runner === key) runs.add(key);
     }
   }
-  const bodies = new Set();
-  for (const key of runs) for (const b of written.get(key)) if (b.trim()) bodies.add(b);
-  return bodies.size > WRITTEN_MAX ? null : [...bodies];
+  const bodies = new Set(), unread = [];
+  for (const key of runs) {
+    const e = written.get(key);
+    if (e.unread) unread.push(key);
+    for (const b of e.bodies) if (b.trim()) bodies.add(b);
+  }
+  return bodies.size > WRITTEN_MAX ? null : { bodies: [...bodies], unread };
 }
 function judgeWritten(req, depth) {
-  const bodies = writtenBodies(req.command);
-  if (bodies === null || (depth >= 3 && bodies.length)) {
+  const w = writtenBodies(req.command);
+  if (w === null || (depth >= 3 && (w.bodies.length || w.unread.length))) {
     return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files three deep): split the command' };
   }
-  for (const body of bodies) {
+  if (w.unread.length) {
+    return { allow: false, kind: 'input', reason: `a file this command writes and then runs (${w.unread[0].slice(0, 60)}) is made by a writer whose text the guard cannot read (cp, mv, ln, a decoder, an echo with an expansion, a file descriptor): write it with a heredoc or echo in one command, then run it in the next` };
+  }
+  for (const body of w.bodies) {
     const sub = { ...req, command: body };
     const r = evaluateOne(sub);
     if (!r.allow) return { ...r, reason: `a file this command writes and then runs holds code the guard refuses: ${r.reason}` };
