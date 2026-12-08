@@ -42,6 +42,9 @@ test('#6415: notes that are not a verdict at a sha, or not a reviewer seat\'s, d
     [`GO at ${SHA}`, 'B2@m'], [`NO-GO at ${SHA}`, 'B1@m'], [`GO at ${SHA}`, 'nobody@m'], // not a reviewer seat
     ['GO soon', 'R1@m'], [`looked at ${SHA}`, 'R1@m'], [`go ahead at ${SHA}`, 'R1@m'], ['GO at the PR head', 'R1@m'], // no GO word or no sha
     [`GO at 12345`, 'R1@m'], [`GOOD at ${SHA}`, 'R1@m'], [`GO at ${SHA.slice(0, 6)}`, 'R1@m'], // too short, GOOD is no GO
+    // R3 on PR 675: a note that only mentions a verdict is not one; the verdict opens the note
+    [`Waiting for GO at deadbee; tests still running`, 'R1@m'], [`Waiting: GO at ${SHA}`, 'R1@m'], [`R1: waiting for GO at ${SHA}`, 'R1@m'],
+    [`not GO at ${SHA}`, 'R1@m'], [`tests running\nGO at ${SHA}`, 'R1@m'], [`will NO-GO at ${SHA} unless fixed`, 'R1@m'],
     [`GO ${'x'.repeat(200)} at ${SHA}`, 'R1@m'],
   ] as const) {
     const sql = await board();
