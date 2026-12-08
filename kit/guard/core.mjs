@@ -8739,10 +8739,14 @@ function couldSpell(word, name, raw = word) {
 }
 // an alias's value (name=value, or the bare word a Set-Alias or hash -p names) that runs cb: its first command word is cb, or a launcher
 // (time, env, a user switch ...) with a cb anywhere after it; an echo, a grep or an ls that only names cb runs nothing (#7180)
+// R1 on PR 742: a statement also starts after ( ) { } and a compound keyword or !: { cb, if true; then cb, ! cb, case a in a) cb, for i in 1; do cb
+const COMPOUND_WORDS = new Set(['!', 'if', 'then', 'else', 'elif', 'while', 'until', 'do', 'time', 'coproc']);
 function aliasRunsCb(arg) {
   const eq = arg.indexOf('=');
-  return (eq >= 0 ? arg.slice(eq + 1) : arg).split(/[;&|\n]+/).some((stmt) => {
-    const toks = stmt.trim().split(/\s+/).filter((t) => t && !ASSIGNMENT.test(t)), first = cmdName(toks[0] ?? '');
+  return (eq >= 0 ? arg.slice(eq + 1) : arg).split(/[;&|\n(){}]+/).some((stmt) => {
+    const toks = stmt.trim().split(/\s+/).filter((t) => t && !ASSIGNMENT.test(t));
+    while (COMPOUND_WORDS.has(toks[0])) toks.shift();
+    const first = cmdName(toks[0] ?? '');
     return CB_NAMES.has(first) || (LAUNCHERS.has(first) && toks.some((t) => CB_NAMES.has(cmdName(t))));
   });
 }
