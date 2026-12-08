@@ -352,11 +352,25 @@ test('startOne fails closed: no guard, an untrusted agy folder, an unknown shell
   assert.ok(!p.calls.some((c) => c[0] === 'agent'));
 });
 
-test('startOne, Claude: no prestart, the herdr call sequence is as before', () => {
+test('startOne, Claude: only a POSIX pane prepares Linux scheduling before the agent starts (#6901)', () => {
+  for (const shell of ['bash', 'zsh', 'pwsh', 'fish']) {
   const calls: string[][] = [];
-  const run: Runner = (_m, args) => { calls.push(args); return args[0] === 'tab' ? ok({ result: { pane: { pane_id: 'w9:p2' } } }) : ok({}); };
+  const run: Runner = (_m, args) => {
+    calls.push(args);
+    if (args[0] === 'tab') return ok({ result: { pane: { pane_id: 'w9:p2' } } });
+    if (args[1] === 'process-info') return ok({ foreground_processes: [{ name: shell }] });
+    if (args[1] === 'wait-output') return ok({ matched_line: 'cb-seat-ready:' + args.join(' ').match(/:([a-f0-9]{12})/)![1] });
+    return ok({});
+  };
   assert.ok(startOne(launch('claude', '/w/x'), run, noPause, GATE).ok);
-  assert.deepEqual(calls.map((c) => c.slice(0, 2).join(' ')), ['tab create', 'agent start', 'agent prompt']);
+  const posix = shell === 'bash' || shell === 'zsh';
+  assert.deepEqual(calls.map((c) => c.slice(0, 2).join(' ')), ['tab create', 'pane process-info', ...(posix ? ['pane run', 'pane wait-output'] : []), 'agent start', 'agent prompt']);
+  if (posix) {
+    const line = calls.find(c => c[1] === 'run')![3]!;
+    assert.match(line, /500.*>.*oom_score_adj/);
+    assert.match(line, /renice -n 5 -p "?\$\$/);
+  }
+  }
 });
 
 test('the pane shell and the prestart line: pwsh and bash/zsh only, plain words only', () => {
