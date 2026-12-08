@@ -10268,11 +10268,13 @@ function psLaunch(text, at) {
 // when its program is a shell, gh, git or az, or is not known. Only launches outside quotes: text naming one is no launch. Quotes
 // are paired the bash way and the PowerShell way, and a launch either leaves bare counts ("x\"; saps ... is one in PowerShell).
 // A double-quoted PowerShell string holding $( is code there, so it is not blanked
-const PS_LAUNCH_RISKY = /^(?:cmd|powershell|pwsh|bash|sh|wsl|gh|git|az)$/;
+// one list for every launch rule (Start-Process, the .NET start, other launchers): add a launcher's programs here
+export const LAUNCH_RISKY_PROGRAMS = Object.freeze(['cmd', 'powershell', 'pwsh', 'bash', 'sh', 'wsl', 'gh', 'git', 'az']);
+const PS_LAUNCH_RISKY = new Set(LAUNCH_RISKY_PROGRAMS);
 const PS_LAUNCH_UNREAD = 'a Start-Process (saps, start) or [Diagnostics.Process]::Start of a shell, gh, git or az, or of a program the guard cannot read, whose words it cannot read (a variable, a parameter it does not know): write the command out, or give the launch its program and quoted arguments';
 const psLaunchRisky = (file) => {
   const base = String(file ?? '').split(/[\\/]/).at(-1).toLowerCase().replace(/\.(?:exe|cmd|bat|com)$/, '');
-  return !base || /[$\x60(]/.test(base) || PS_LAUNCH_RISKY.test(base);
+  return !base || /[$\x60(]/.test(base) || PS_LAUNCH_RISKY.has(base);
 };
 const PS_QUOTED_AT = /'(?:[^']|'')*'|"(?:[^"\x60]|\x60[\s\S]|"")*"/y;
 const PS_DQ_BODY = /(?:[^"\x60]|\x60[\s\S]|"")*/y;
