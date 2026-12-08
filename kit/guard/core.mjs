@@ -1692,8 +1692,8 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 // fed (#6353): the string is the inside of a word whose command's output goes to a shell (eval '..' | sh, { bash -c '..'; } | sh), so
 // what it prints runs: its quoted words are read as code, as they are where a message command stands bare before the pipe
 const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|script|source|(?:^|[\s;&|(){}])\.(?=\s|$)/i;
-let lastSegments;
-function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
+let lastSegments, scriptGitSegments;
+function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false, checkedSegments) {
   const typed = dropEmptyTicks(dotTargets(stripMessages(String(cmd ?? ''), nested)));
   // Only runnerArg's double-quoted operand check uses quiet. Read before backticks become $.
   const quiet = quoted === runnerArg && typed.includes('"') && substitutionsQuoted(typed);
@@ -1702,7 +1702,8 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   // ; & | and newline, quotes or not, as the flat reading of the fresh-environment rules does
   const matches = lastSegments?.text === text ? lastSegments.matches : [...text.matchAll(STOP_WORD.test(text) ? STOP_SEGMENTS : SEGMENT)];
   if (nameCache && text.length >= 4096) lastSegments = { text, matches };
-  const parsed = new Map();
+  const shared = scriptText && names === GIT && scriptGitSegments;
+  const parsed = shared || new Map();
   const segs = matches.map((m) => {
     const cached = parsed.get(m[0]);
     if (cached) return cached;
@@ -1719,7 +1720,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
       }
     }
     const segment = { raw, grouped, name: raw.map((x) => scannedName(x, names)) };
-    if (parsed.size < 128) parsed.set(m[0], segment);
+    if (shared ? m[0].length <= 2048 && parsed.size < 1024 : parsed.size < 128) parsed.set(m[0], segment);
     return segment;
   });
   // #6353 round 2: every statement before a stage that a shell runs on a pipe is fed to it, whatever group, loop or branch holds it
@@ -1727,7 +1728,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   // (only when some word could be a shell, script or source: stdinFed reads every segment again, and scanCommands runs once per rule, so
   // a long command with no shell in it must not pay for it, #6353 round 3. The test is on the text with quotes and backslashes off, a
   // superset of every spelling cmdName and handedOn read: it can only say yes too often)
-  const feeds = (text.includes('|') || text.includes('<<<')) && COULD_RUN_STDIN.test(text.replace(/["'\\`]/g, '')) ? stdinFed(text, matches) : () => false;
+  const feeds = quoted !== EVERY_QUOTED && (text.includes('|') || text.includes('<<<')) && COULD_RUN_STDIN.test(text.replace(/["'\\`]/g, '')) ? stdinFed(text, matches) : () => false;
   // piped[k]: segment k's output goes on, through | or |& (not ||), to a stage a shell or iex runs.
   // into[k]: what is piped into segment k reaches one: ANY word of k names one (so env bash, command bash, sudo -u x bash,
   // exec, nohup and xargs bash -c all count, with no wrapper list; one pass over the words), or k is blank and a newline carries the pipeline on
@@ -1735,7 +1736,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   // (2>&1), not a new command, so the segment before it shares the next one's flag.
   const piped = segs.map(() => false);
   const into = segs.map(() => false);
-  for (let k = segs.length - 1; k >= 0; k--) {
+  for (let k = quoted === EVERY_QUOTED ? -1 : segs.length - 1; k >= 0; k--) {
     const m = matches[k];
     const gap = k + 1 < segs.length ? text.slice(m.index + m[0].length, matches[k + 1].index) : null;
     into[k] = segs[k].name.some((n) => PIPE_RUNNERS.has(n)) || (segs[k].raw.length === 0 && /^\n+$/.test(gap ?? '') && into[k + 1]) ||
@@ -1748,6 +1749,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   let printLine, redefines; // #6927: asked of the whole text once a call, not once a word (linear)
   const misses = [new Set(), new Set()];
   for (const [k, { raw, name, grouped }] of segs.entries()) {
+    if (checkedSegments?.has(matches[k][0])) continue;
     const w = raw.map(unquote);
     if (grouped.size) w.grouped = grouped; // #6928 (only then: most segments have none)
     const found = w.map((_x, i) => isHit(w, name, i));
@@ -1800,6 +1802,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
       const hit = fn(w, i, raw);
       if (hit) return hit;
     }
+    if (checkedSegments && matches[k][0].length <= 2048 && checkedSegments.size < 1024) checkedSegments.add(matches[k][0]);
   }
   return null;
 }
@@ -2104,6 +2107,9 @@ const PUSH_FREE_STATEMENT = /^[ \t]*(?:\$\([ \t]*)?[\w./-]+[ \t]*$/;
 // backticks) cannot be checked: that word is returned, so it blocks too. So is a wildcard destination (refs/heads/*,
 // develop*): it can write a protected branch.
 export function protectedPush(cmd, list) {
+  return checkProtectedPush(cmd, list);
+}
+function checkProtectedPush(cmd, list, checkedSegments) {
   if (!list.length) return null;
   const hit = (b) => list.some((e) => (e.includes('*') ? globRe(e).test(b) : e === b));
   const text = unbrace(cmd); // #4661: once, for both scans
@@ -2113,7 +2119,7 @@ export function protectedPush(cmd, list) {
   const budget = { left: 8 * text.length + 4000 };
   const walk = (t, depth) => {
     const simple = depth > 0 && t.split(';').every((s) => !s || PUSH_FREE_STATEMENT.test(s));
-    const found = simple ? null : pushIn(t, hit, list);
+    const found = simple ? null : pushIn(t, hit, list, checkedSegments);
     if (found) return found;
     const bodies = /\$\(|\x60/.test(t) ? substitutionBodies(simple ? t : stripMessages(runsBody(t))) : [];
     if (depth >= SUBSTITUTION_DEPTH) return bodies.length ? '$' : null; // left unread: the branch is unknown, refused
@@ -2130,7 +2136,7 @@ export function protectedPush(cmd, list) {
   };
   return walk(text, 0);
 }
-function pushIn(text, hit, list) {
+function pushIn(text, hit, list, checkedSegments) {
   const pushed = (w, j) => {
     const { words, del, grouped } = pushArgs(w, j);
     // the shell fills in a $ word: the branch is unknown here. The remote too: an unquoted $R can split into two words
@@ -2159,7 +2165,7 @@ function pushIn(text, hit, list) {
       branch = named && `${ALIAS_MARK}${w[j]}${ALIAS_MARK}${named}`;
     } else branch = aliasPush(w, i, j, hit); // an alias set for the call
     return branch ? `${FILLED_MARK}${w[i]}${FILLED_MARK}${branch}` : null;
-  }, EVERY_QUOTED, gitOrFilled) ?? hiddenPushes(runsBody(text), hit, list); // #4661 S1: git $S / an alias naming the branch; B1: a setting's command
+  }, EVERY_QUOTED, gitOrFilled, false, false, checkedSegments) ?? hiddenPushes(runsBody(text), hit, list); // #4661 S1: git $S / an alias naming the branch; B1: a setting's command
 }
 // #6375: the command without the body of its quoted script heredoc when that script can start no process (scriptRunsNothing),
 // else the command: a git word in such a body (markdown's `git lg` ... main) is text no shell or git ever runs
@@ -9121,6 +9127,7 @@ function scriptTextWhy(text, role, hostList, vps, protectedBranches, shell) {
 function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) {
   const checked = new Set();
   const freshChecked = new Set();
+  const pushSegments = new Set();
   const seatChecked = new Set();
   const judgeOne = (text) => {
     if (seatChecked.has(text)) return null;
@@ -9138,7 +9145,7 @@ function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) 
       if (checked.has(t)) continue;
       if (checked.size < 64) checked.add(t);
       const why = (role ? judgeSeatVars(t, WHOLE, false, 0, undefined, false, judgeOne) ?? freshEnv(t, hostList, role, vps, undefined, freshChecked) : null) ?? check(t)
-        ?? ((b) => (b ? pushReason(b) : null))(protectedPush(t, protectedBranches));
+        ?? ((b) => (b ? pushReason(b) : null))(checkProtectedPush(t, protectedBranches, pushSegments));
       if (why) return why;
     }
   }
@@ -12179,10 +12186,11 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     unquoteCache = new Map();
     stripLong = new Map();
     scriptWhyMemo = new Map();
+    scriptGitSegments = new Map();
     try {
       return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
     } finally {
-      lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = null;
+      lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = scriptGitSegments = null;
       fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear();
     }
   };
