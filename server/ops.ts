@@ -25,11 +25,11 @@ export const OPS: Record<string, Op> = Object.fromEntries([
     ask_record ask_reply asks_list auto_parent brief broadcast digest epics_list fault_file github_link github_watches
     goals_list huddle_add huddle_close huddle_open huddle_say huddles_list iam lock_queue lock_release lock_take log
     machine_models_set merge_check merge_green_candidates merge_green_lock merge_green_note mem_find mem_list mem_pack mem_retire mem_rule mem_show mem_supersede next_empty_words next_step
-    page_get page_set project_state_preview question_assign question_show read_project resolve resume role_text seat_backup_clear
+    page_ask_approval page_get page_set project_state_preview question_assign question_show read_project resolve resume role_text seat_backup_clear
     seat_effort session_project_of sessions_overview pr_builders squad_backup_on squad_get squad_options squad_set stage_fail stage_pass stage_set
     start_words task_add task_block task_done task_find task_finish_line task_move task_notes_total task_project
     task_status task_tag task_unblock task_update tick withdraw
-    broadcast_seen iam_check inbox_ping job_add job_cancel job_cancel_many job_get job_hold job_log_url job_move job_retry jobs_ended
+    broadcast_seen iam_check inbox_ping job_add job_cancel job_cancel_many job_get job_hold job_log_url job_move job_pin job_retry jobs_ended
     actor_repo refusal_targets relay_exit relay_fault relay_hold resume_for_pane schema_check seat_code seat_cwd seat_model seat_move stage_words_for usage_report
     usage_summary verdict_add verdict_list verdict_withdraw work_still_open
     wip project_wip_set host_report role_library supervisor_down
@@ -57,6 +57,6 @@ export const OPS: Record<string, Op> = Object.fromEntries([
   ...list({ ...runner, ...rows }, 'jobs_cancelled'),
   // the supervisor's own (#4958); in two of its writes the actor is the session acted on
   ...list(supervisor, 'board_now lease_release lease_renew lease_take supervise_log supervise_state supervise_view_set'),
-  ...list({ ...supervisor, actorTarget: true }, 'seat_switch supervise_mark'),
+  ...list({ ...supervisor, actorTarget: true }, 'seat_switch seat_return supervise_mark'),
   ...list({ ...supervisor, ...rows }, 'sessions_live squad_history supervised_projects'),
 ]);

@@ -10,6 +10,7 @@ import { atBannerBlock, atBannerSpot } from './screen.ts';
 import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { codexPreseed } from './trust.ts';
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { checkedEffort } from './effort.ts';
 import { partResume, refuseTooBig, sendInParts } from './herdr-prompt.ts';
 
@@ -159,6 +160,16 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
       const at = lines.findLastIndex((line) => /^›(?:\s|$)/.test(line));
       return at >= 0 && !/^›\s*\d+\.\s/.test(lines[at]!) &&
         lines.slice(at + 1).every((line) => /^\s*(?:[─━]+$|gpt-[\w.-]+\b)/i.test(line));
+    },
+
+    emptyStyledPrompt(ansi) {
+      const lines = ansi.split('\n').filter((line) => stripVTControlCharacters(line).trim());
+      const footer = /^\s*gpt-[\w.-]+(?: (?:low|medium|high|xhigh))? · (?:100|\d{1,2})% left(?: · [^\r\n]+)?\s*$/;
+      if (footer.test(stripVTControlCharacters(lines.at(-1) ?? ''))) lines.pop();
+      const prompt = lines.at(-1) ?? '';
+      // Only an empty composer paints the placeholder dim. A bare first line can still have draft text below it.
+      return stripVTControlCharacters(prompt).trimEnd() === '› Ask Codex to do anything'
+        && /\x1b\[(?:0;)?2m *Ask Codex to do anything/.test(prompt);
     },
 
     // `/exit` is a Codex slash command ("Exit Codex" in the binary). A busy turn queues it, so the supervisor checks

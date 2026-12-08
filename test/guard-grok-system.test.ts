@@ -5,9 +5,9 @@
 // use a temp folder for /etc/grok and a stand-in for file ownership (tests do not run as root, and Windows has no uid).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GUARD_FILES, checkGrokSystem, grokSudoCommand, grokRequirementsToml, grokSystemPaths, grokSystemToml, installGrokSystem } from '../kit/guard/install.mjs';
 
@@ -71,7 +71,9 @@ test('--check refuses what a seat\'s user could change, a drifted copy, an edite
   assert.match(check(only(p.shim, { uid: 0, mode: 0o666 })).problems.join('\n'), /shim-cursor\.mjs.*writable/);
   assert.match(check(only(p.node, { uid: 1000, mode: 0o755 })).problems.join('\n'), /node.*not owned by root/);
   assert.match(check(only(p.dir, { uid: 0, mode: 0o777 })).problems.join('\n'), /cb-guard.*writable/);
-  assert.match(check(only(etc, { uid: 1000, mode: 0o755 })).problems.join('\n'), /not owned by root/, 'a folder above the hook counts');
+  // (the folder as --check reads it: its real path. On macOS the temp folder is a link, /var -> /private/var: #7277)
+  assert.match(check(only(realpathSync(etc), { uid: 1000, mode: 0o755 })).problems.join('\n'), /not owned by root/, 'a folder above the hook counts');
+  assert.match(check(only(dirname(realpathSync(etc)), { uid: 1000, mode: 0o755 })).problems.join('\n'), /not owned by root/, 'and so does the one above that');
   assert.ok(check(rootOwned).ok);
 
   writeFileSync(p.shim, readFileSync(p.shim, 'utf8') + '\n// changed\n');
@@ -84,6 +86,24 @@ test('--check refuses what a seat\'s user could change, a drifted copy, an edite
   const gone = check(rootOwned);
   assert.equal(gone.ok, false);
   assert.match(gone.problems.join('\n'), /sudo ".+" ".+install\.mjs" --agents cursor/);
+});
+
+// #7277: the Mac runner's temp folder is a link (/var/folders is /private/var/folders), and --check reads the folders above the hook by their real
+// path, as it must (a link in the way is the folder it points at). A link of our own makes that case here, on any platform that can link.
+test('--check judges the folders above the hook by their real path: an etc reached through a link', { skip: process.platform === 'win32' }, (t) => {
+  const real = etcDir(t); // (not made yet: the install makes it)
+  const linkRoot = mkdtempSync(join(tmpdir(), 'cb-grok-link-'));
+  t.after(() => rmSync(linkRoot, { recursive: true, force: true }));
+  mkdirSync(dirname(dirname(real)), { recursive: true });
+  symlinkSync(dirname(dirname(real)), join(linkRoot, 'l'), 'dir');
+  const etc = join(linkRoot, 'l', 'etc', 'grok'); // the folder, named through the link: installed and checked by that name (managed_config.toml holds its paths)
+  assert.ok(installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' }).ok);
+  const check = (owner: (f: string) => { uid: number; mode: number }) => checkGrokSystem(SRC, { etc, owner, probes: false, platform: 'linux' });
+  const only = (path: string, v: { uid: number; mode: number }) => (f: string) => (fwd(f) === fwd(path) ? v : rootOwned());
+  assert.ok(check(rootOwned).ok, 'a link in the name is no problem by itself');
+  assert.match(check(only(realpathSync(etc), { uid: 1000, mode: 0o755 })).problems.join('\n'), /not owned by root/, 'the folder the link leads to is the one judged');
+  assert.match(check(only(dirname(realpathSync(etc)), { uid: 1000, mode: 0o755 })).problems.join('\n'), /not owned by root/);
+  assert.ok(check(only(etc, { uid: 1000, mode: 0o755 })).ok, 'the name through the link is never read: only the real path is');
 });
 
 test('Windows has no root-owned Grok layer: --check fails there by name', () => {

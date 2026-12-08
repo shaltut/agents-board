@@ -186,6 +186,8 @@ test('a supervisor key runs the supervisor: its lease, reads, writes and tells; 
   // the database's own refusal, so the call reached it
   const refused = await call(sup, 'seat_switch', { project: 'demo', actor: 'W1@boxa', n: 1, planned: {} });
   assert.match(((await refused.json()) as any).error, /automatic backup is off for demo/);
+  const returnArgs = { project: 'demo', actor: 'W1@boxa', reset_at: new Date().toISOString(), step: 'claim', pane: 'p1', idle: true };
+  assert.equal(await result(await call(sup, 'seat_return', returnArgs)), false);
 
   // everything else it writes, it writes as the supervisor
   await result(await call(sup, 'tell', { to_actor: 'W1@boxa', message: 'synthetic', actor: 'supervisor' }));
@@ -199,6 +201,7 @@ test('a supervisor key runs the supervisor: its lease, reads, writes and tells; 
     ['lease_release', { name: 'supervisor', token: lease.token }], ['board_now', {}], ['supervised_projects', {}], ['sessions_live', {}],
     ['squad_history', { project: 'demo' }], ['supervise_state', { project: 'demo' }], ['supervise_log', { project: 'demo', what: 'start', session: 'W1@boxa' }],
     ['supervise_mark', { actor: 'W1@boxa', closing: true }], ['seat_switch', { project: 'demo', actor: 'W1@boxa', n: 1, planned: {} }]];
+  own.push(['seat_return', returnArgs]);
   for (const [fn, args] of own) assert.equal((await call(seat, fn, args)).status, 403, `a machine key: ${fn}`);
   assert.equal(await closing(), false);
   // and the supervisor's key opens nothing of a seat's besides the two it calls

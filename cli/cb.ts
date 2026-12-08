@@ -67,7 +67,7 @@ const OPTIONS = {
   kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, drain: { type: 'boolean' },
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
   repo: { type: 'string' }, runner: { type: 'string' }, ref: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notify: { type: 'string' }, watcher: { type: 'string' }, 'from-now': { type: 'boolean' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
-  ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' }, fresh: { type: 'boolean' }, low: { type: 'boolean' },
+  ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' }, unpin: { type: 'boolean' }, fresh: { type: 'boolean' }, low: { type: 'boolean' },
   unused: { type: 'boolean' },
   train: { type: 'string' }, // #6647: cb run --train <pr,pr,...>
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
@@ -977,8 +977,17 @@ async function run(): Promise<unknown> {
     }
     case 'page': {
       const sub = args[0];
+      if (sub === 'ask') { // #6997: the board words an approval question for one stored version; only Ahmed's picked Approve approves it
+        // the version is a plain second argument, not an option: a new value option would need the guard's pinned list changed (guard-merge-green)
+        const v = args[2] ?? null;
+        if (o.area || args.length < 2 || args.length > 3 || (v !== null && !/^[1-9]\d{0,8}$/.test(v))) throw new Error('usage: cb page ask <task> [<N>]  e.g. cb page ask 42  or  cb page ask 42 2');
+        const task = args[1].replace('#', '');
+        await guard(task);
+        const qid = Number(await call('page_ask_approval', { task, version: v === null ? null : Number(v), actor }));
+        return { out: `Q${qid} asks Ahmed to approve${v ? ` v${v} of` : ''} #${task}'s page: his picked Approve (dashboard or Telegram) approves it; a typed answer does not`, json: { question: qid, task: Number(task), version: v === null ? null : Number(v) } };
+      }
       if ((sub !== 'show' && sub !== 'set') || (o.area ? args.length !== 1 : args.length !== 2))
-        throw new Error('usage: cb page show <task> [--approved]  |  cb page set <task> -f <file|->  (an area page: --area <name> [--project p] instead of <task>)');
+        throw new Error('usage: cb page show <task> [--approved]  |  cb page set <task> -f <file|->  |  cb page ask <task> [<N>]  (an area page: --area <name> [--project p] instead of <task>)');
       const target = o.area ? { area: o.area, project: o.project ?? sessionProject ?? null } : { task: args[1].replace('#', '') };
       if (o.area && !target.project) throw new Error('an area page needs a project: --project <name>');
       if (sub === 'set') {
@@ -1149,7 +1158,7 @@ ${body}`, json: pg };
       return triageCmd(sql, { since: o.since, agent: o.agent, model: o.model, max: o.max, budget: o.budget, dryRun: !!o['dry-run'], force: !!o.force, actor });
     case 'job': { // cb job <id> is cb job show <id>
       const bare = /^#?\d+$/.test(args[0] ?? '');
-      return jobCmd(sql, bare ? 'show' : args[0], bare ? args[0] : args[1], actor, o.tail, args[2], machine(), { sha: o.sha, card: o.card, stale: o['mine-stale'] });
+      return jobCmd(sql, bare ? 'show' : args[0], bare ? args[0] : args[1], actor, o.tail, args[2], machine(), { sha: o.sha, card: o.card, stale: o['mine-stale'] }, { unpin: o.unpin, runner: o.runner });
     }
     case 'runner': { // the daemon (node cli/runner.ts), run in a herdr pane on the PC
       if (o.drain) { // #6233: ask the running runner to finish its jobs and exit, so a restart cancels none
