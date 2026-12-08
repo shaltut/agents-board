@@ -36,6 +36,7 @@ const runnable = (c: string) => evaluate({ tool: 'shell', command: c, role: 'wat
 test('every command the text names runs for a role with no capabilities, and a write the text rules out does not', () => {
   const named = [...text.matchAll(/`((?:cb|gh) [^`]+)`/g)].map((m) => m[1]);
   assert.ok(named.length >= 6, `found ${named.length} commands in the text`);
+  for (const must of ['cb sessions', 'cb search', 'cb show', 'cb log <id> "<what happened, by whom>"']) assert.ok(named.includes(must), `the text names ${must}`);
   const examples = named.map((c) => c.replace(/<[^>]+>/g, 'x').replace(/ with GET\b/, ''))
     .filter((c) => !/-X|-f\b|-F\b/.test(c) && !/^cb (move|pass|done)\b/.test(c));
   for (const c of examples) assert.equal(runnable(c).allow, true, c);
