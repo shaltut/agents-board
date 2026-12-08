@@ -880,7 +880,9 @@ export async function reviewTarget(git: Git, stop: AbortSignal, pr: number, agen
   if (!/^[0-9a-f]{40}$/.test(head)) return { error: `error: PR #${pr} has no head on origin` };
   const on = await onOriginBranch(git, head, stop, retry); // #7436: a push in between is fetched, not refused
   if (on === null) return null;
-  if (!on) return { error: `error: PR #${pr} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): it is not reviewed` };
+  if (on === 'unreachable') return { error: `error: PR #${pr}: origin could not be reached`, unreachable: true };
+  if (on === 'failed') return { error: `error: PR #${pr}: could not tell whether its head is on a branch of origin: see the job log` };
+  if (on === 'fork') return { error: `error: PR #${pr} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): it is not reviewed` };
   // the default branch as origin says it now: the slot's own refs/remotes/origin/HEAD is never refreshed, and an earlier job's
   // code could point it at its branch, whose agent text would then be "main's". The branch ref itself the fetch above forced
   const sym = await out(['ls-remote', '--symref', 'origin', 'HEAD']);
