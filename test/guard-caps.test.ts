@@ -74,6 +74,12 @@ test('#7450: a seat with no capabilities has a closed list of GitHub reads', () 
   assert.equal(sh('gh pr review 1 --approve', 'auditor', 'research').allow, true);
 });
 
+test('#7450: a persistent shell refuses the helper setter before a later GitHub read', () => {
+  const seat = { tool: 'shell', shell: 'bash', role: 'watcher', caps: 'none', freshShell: false };
+  assert.equal(evaluate({ ...seat, command: 'export GH_PAGER=cat' }).allow, false);
+  assert.equal(evaluate({ ...seat, command: 'gh pr view 2' }).allow, true);
+});
+
 test('#7450: GitHub reads cannot select a helper program on a capability-free seat', () => {
   for (const name of ['GH_PAGER', 'PAGER', 'GH_BROWSER', 'BROWSER', 'GH_EDITOR']) {
     for (const command of [`${name}=cat gh pr diff 1`, `export ${name}=cat; gh pr view 1 --web`,
