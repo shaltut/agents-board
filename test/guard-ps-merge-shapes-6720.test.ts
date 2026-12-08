@@ -64,6 +64,20 @@ test('#6720: az devops invoke with a writing method on pullRequests merges or ab
   assert.equal(allowed('az devops invoke --area git --resource pullRequests --http-method PATCH', 'lead'), true);
 });
 
+test('#6720: only a pwsh or powershell that runs counts: the words of a message, an echo or a heredoc are text (R1 at abc7f0e1)', () => {
+  mustAllow([
+    `gh pr comment 5 --body "run pwsh -c 'gh pr merge 5' to see"`, `echo "pwsh -c 'gh pr merge 5'"`, `echo 'pwsh -c "iex (1+1)"'`, `git commit -m "pwsh -c 'gh pr merge 5'"`,
+    `cb log 1 "pwsh -c gh pr merge 5"`, `printf '%s' "pwsh -c 'iex (1+1)'"`, `grep "pwsh -c" notes.md`, `echo pwsh -c "gh pr view 5"`,
+  ]);
+  // at a command position it still counts: first, after ; & | ( or a newline, behind a launcher, a VAR=value or a path
+  mustBlock([
+    `pwsh -c "iex ('gh pr ' + 'merge 5')"`, `ls; pwsh -c "iex ('gh pr ' + 'merge 5')"`, `sudo pwsh -c "iex ('gh pr ' + 'merge 5')"`, `X=1 pwsh -c "iex ('gh pr ' + 'merge 5')"`,
+    `/usr/bin/pwsh -c "iex ('gh pr ' + 'merge 5')"`, `echo hi | pwsh -c "iex ('gh pr ' + 'merge 5')"`, `(pwsh -c "iex ('gh pr ' + 'merge 5')")`,
+    `cd x && pwsh.exe -c "iex ('gh pr ' + 'merge 5')"`, "echo a\npwsh -c \"iex ('gh pr ' + 'merge 5')\"", `time powershell -c "iex ('g'+'h pr merge 5')"`,
+    "cat <<'EOF'\nx\nEOF\npwsh -c \"iex ('gh pr ' + 'merge 5')\"",
+  ]);
+});
+
 test('#6720: ordinary pwsh and gh stay allowed', () => {
   mustAllow([`pwsh -c "gh pr view 5"`, `pwsh -c "Get-Date"`, `pwsh -c "iex 'Get-Date'"`, `pwsh -c "Write-Output “hi”"`, `pwsh -NoProfile -Command "Get-ChildItem | Select-Object -First 3"`,
     'gh pr view 5', 'gh pr list', 'pwsh -File tools/x.ps1']);

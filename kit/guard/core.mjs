@@ -8644,10 +8644,31 @@ let psNesting = 0;
 // The words after each pwsh or powershell are read off the raw text with decodeWord (the splitter that scanCommands uses turns a backtick into
 // $, and PowerShell's escape character must reach the inner reading): quotes read the way the shell hands the string over. At most 8 programs
 // and 64 words each; the string is the words after -c / -Command (joined with a blank, as PowerShell joins them) or the word after -EncodedCommand.
+// Only a pwsh or powershell that RUNS counts (R1 on PR 684: the words in a gh comment body, an echo, a commit message or a heredoc are text,
+// and main allows them): not inside quotes, not in the body of a heredoc, and at a command position (first, after ; & | ( { or a newline, a
+// launcher such as sudo or env, a VAR=value, or behind a path); a message option's value (stripMessages) is blanked first.
+const PS_LAUNCHERS = /(?:^|[\s;&|(){])(?:sudo|env|time|nohup|exec|command|builtin|xargs|then|do|else|elif|stdbuf|nice|!)$/;
+function runsAt(text, idx) {
+  let quote = '';
+  for (let i = 0; i < idx; i++) {
+    const c = text[i];
+    if (c === '\\' && quote !== "'") i++;
+    else if (quote) { if (c === quote) quote = ''; }
+    else if (c === "'" || c === '"') quote = c;
+  }
+  if (quote) return false;
+  const before = text.slice(0, idx);
+  const heredoc = [...before.matchAll(/<<-?[ \t]*(['"]?)([A-Za-z_][\w-]*)\1[^\n]*\n/g)].pop();
+  if (heredoc && !new RegExp(`\\n[ \\t]*${heredoc[2]}[ \\t]*(?:\\n|$)`).test(before.slice(heredoc.index + heredoc[0].length))) return false;
+  let t = before.replace(/[ \t]+$/, '').replace(/[^\s;&|(){}'"]*[\\/]$/, '').replace(/[ \t]+$/, '');
+  if (t === '') return true;
+  return /[;&|(\n{]$/.test(t) || PS_LAUNCHERS.test(t) || /(?:^|[\s;&|(])\w+=\S*$/.test(t);
+}
 function nestedPowerShell(req) {
-  const text = req.command;
+  const text = stripMessages(req.command);
   let seen = 0;
   for (const m of text.matchAll(/(?<![\w.-])(?:pwsh|powershell)(?:\.exe)?(?=[ \t])/gi)) {
+    if (!runsAt(text, m.index)) continue;
     if (++seen > 8) return 'more than 8 pwsh or powershell commands in one line: split it';
     const words = [];
     for (let i = m.index + m[0].length; i < text.length && words.length < 64;) {
