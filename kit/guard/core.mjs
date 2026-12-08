@@ -7136,17 +7136,18 @@ const F_FIELD = /\{[^{}\n]{0,200}\}/g;
 const FORMAT_FIELD = /(?<!\{)\{[^{}\n]{0,200}\}(?!\})|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
 // #7404 (lead's ruling on 815: a list of process starters never closes, so the text shapes of the card are named instead): a $ is no name a script hands
 // to a shell in (1) the program of a perl or sed that is only s///, y/// or tr/// statements (no e or w flag) and the files it is given, (2) an awk program with no system, getline, pipe,
-// ENVIRON or backtick (its { } and $3 are no fields either), (3) the script file an interpreter is given as a quoted word ("$T": no -c, -e, -r or -p, so
+// ENVIRON or backtick (its { } and $3 are no fields either), (3) the script file an interpreter is given as a quoted word ("$T", "$S/w.mjs": no -c, -e, -r or -p, so
 // it is no code), and (4) the quoted pattern of grep, egrep, fgrep or rg. The $ is a plain character only in the copy the script strings are read from; the typed line itself is read as before, and a string given
 // to any other call, or the code of a python, ruby, node or perl program, keeps the reading of main. Each regex is anchored on its program word: linear
 const NO_NAME = '¤';
 const EDIT_STATEMENT = String.raw`\s*(?:s|y|tr)([\/#|,!:@%])(?:\\.|(?!\1)[^\\])*\1(?:\\.|(?!\1)[^\\])*\1[a-df-vx-zA-DF-VX-Z]*\s*;?`;
 const EDIT_PROGRAM = new RegExp(String.raw`^(?:${EDIT_STATEMENT})+\s*$`);
+const PERL_RUNS = /@\{|\x60|\(\?\??\{|\$\{(?!\w+\})/;
 const PERL_PROGRAM = /\bperl(?:\.exe)?\b(?:\s+-[\w.=:\/-]+)*?\s+-\w*e\s+(?:'([^']*)'|"((?:[^"\\]|\\.)*)")((?:[ \t]+(?:"?\$\{?\w+\}?"?|[\w.\/~-]+))*)/g;
 const SED_PROGRAM = /\bsed\b(?:\s+-[\w.=:\/-]+)*\s+(?:-e\s+)?(?:'([^']*)'|"((?:[^"\\]|\\.)*)")((?:[ \t]+(?:"?\$\{?\w+\}?"?|[\w.\/~-]+))*)/g;
 const AWK_PROGRAM = /\b[gm]?awk\b(?:\s+-F\S*|\s+-v\s+\S+)*\s+'([^']*)'/g;
 const SEARCH_PATTERN = /\b(?:grep|egrep|fgrep|rg)\b(?:\s+-[\w.=:-]+)*(?:\s+-e)?\s+(?:'([^']*)'|"((?:[^"\\]|\\.)*)")/g;
-const SCRIPT_OPERAND = /\b(?:node(?:js)?|deno|bun|python[\d.]*|ruby|perl|php|lua)\b((?:\s+-[^\s"'$]+)*)\s+"(\$\{?[A-Za-z_]\w*\}?)"/g;
+const SCRIPT_OPERAND = /\b(?:node(?:js)?|deno|bun|python[\d.]*|ruby|perl|php|lua)\b((?:\s+-[^\s"'$]+)*)\s+"((?:[\w.\/~@+:{}-]|\$(?=[A-Za-z_{]))+)"/g;
 function shapeText(text) {
   if (!text.includes('$')) return text;
   const inPlace = (whole, body, change) => whole.replace(body, () => change(body));
@@ -7156,6 +7157,7 @@ function shapeText(text) {
       out = out.replace(re, (m, single, double, files) => { // (the file operands that follow, a bare $NAME too, are no code)
         const body = single ?? double;
         if (body === undefined || !EDIT_PROGRAM.test(body)) return m;
+        if (re === PERL_PROGRAM && PERL_RUNS.test(body)) return m; // (perl fills @{[ ... ]}, a backtick and (?{ }) as code, also without an e flag)
         return inPlace(m.slice(0, m.length - files.length), body, (b) => b.replace(/[${}%]/g, NO_NAME)) + files.replaceAll('$', NO_NAME); // (a { } or % of the text is no format field either)
       });
     }
@@ -7164,7 +7166,7 @@ function shapeText(text) {
     out = out.replace(AWK_PROGRAM, (m, body) => (/system|getline|\||ENVIRON|\x60/.test(body) ? m : inPlace(m, body, (b) => b.replace(/[${}]/g, NO_NAME))));
   }
   out = out.replace(SEARCH_PATTERN, (m, single, double) => { const body = single ?? double; return body !== undefined && body.includes('$') ? inPlace(m, body, (b) => b.replaceAll('$', NO_NAME)) : m; });
-  out = out.replace(SCRIPT_OPERAND, (m, opts, word) => (/(?:^|\s)-(?:\w*[ceErp]\w*|-eval|-print)(?=\s|$)/.test(opts) ? m : m.replace(word, () => word.replace('$', NO_NAME))));
+  out = out.replace(SCRIPT_OPERAND, (m, opts, word) => (!word.includes('$') || /(?:^|\s)-(?:\w*[ceErp]\w*|-eval|-print)(?=\s|$)/.test(opts) ? m : m.replace(word, () => word.replaceAll('$', NO_NAME))));
   return out;
 }
 const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;

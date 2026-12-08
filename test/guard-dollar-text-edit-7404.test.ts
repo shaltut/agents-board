@@ -136,3 +136,57 @@ test('#7404: a perl backreference in a written PowerShell here-string is text', 
   for (const role of ['builder', 'lead']) if (!ask(c, role, 'powershell', true).allow) shut.push(role);
   assert.deepEqual(shut, []);
 });
+
+// the lead on 815: a quoted script path with a variable for the folder is the same script operand as the unquoted one, never after -c, -e, -r or -p
+test('#7404: a quoted script path with a variable folder is read like the unquoted form', () => {
+  const rows = [
+    `S=/tmp/x; node "${D}S/w.mjs"`,
+    `S=/tmp/x; node "${D}{S}/w.mjs"`,
+    `export S=/tmp/x; node "${D}S/w.mjs"`,
+    `S=/tmp/x; python3 "${D}S/w.py" a`,
+    `S=/tmp/x; node ${D}S/w.mjs`,
+  ];
+  const open: string[] = [];
+  for (const role of ['builder', 'reviewer', 'lead']) for (const fresh of [true, false]) for (const c of rows) if (!ask(c, role, 'bash', fresh).allow) open.push(`${role} fresh ${fresh}: ${c}`);
+  assert.deepEqual(open, []);
+});
+
+test('#7404: an unread name as the text of -c, -e, -r or -p stays refused where the shell is kept', () => {
+  const rows = [`node -e "${D}S/w.mjs"`, `python3 -c "${D}S"`, `node -p "${D}S/w.mjs"`, `ruby -e "${D}S/w.rb"`, `php -r "${D}S/w.php"`];
+  const allowed: string[] = [];
+  for (const role of ['builder', 'reviewer']) for (const c of rows) if (ask(c, role, 'bash', false).allow) allowed.push(`${role}: ${c}`);
+  assert.deepEqual(allowed, []);
+});
+
+// the file behind the path is judged as for the unquoted form: a shell script is read (#7238) and its merge or push refused; a node or python file is not read in either form
+test('#7404: the script file behind a quoted variable path is judged as for the unquoted form', () => {
+  const ranAs = (command: string, body: string) => evaluate({
+    tool: 'shell', command, role: 'builder', shell: 'bash', psTool: false, freshShell: true, protectedBranches: ['main', 'master'],
+    readScript: (p: string) => (/w\.(?:sh|mjs)$/.test(p) ? body : null),
+  }) as { allow: boolean };
+  const wrong: string[] = [];
+  for (const body of ['gh pr merge 5', 'git push origin main']) {
+    for (const c of [`S=/tmp/x; bash "${D}S/w.sh"`, `S=/tmp/x; sh "${D}{S}/w.sh"`, `S=/tmp/x; bash ${D}S/w.sh`]) if (ranAs(c, body).allow) wrong.push(`allowed: ${body} | ${c}`);
+    if (ranAs(`S=/tmp/x; node "${D}S/w.mjs"`, body).allow !== ranAs(`S=/tmp/x; node ${D}S/w.mjs`, body).allow) wrong.push(`quoted differs from bare: ${body}`);
+  }
+  assert.deepEqual(wrong, []);
+});
+
+// R2 on 815: perl fills @{[ ]}, a backtick, (?{ }) and (??{ }) of an s/// text as code, also without an e flag
+test('#7404: a perl s/// text that interpolates code keeps the refusal of main', () => {
+  const rows = [
+    `perl -pi -e 's/a/@{[system("${D}P x")]}/' f`,
+    `perl -pi -e 's/a/@{[qx(${D}P x)]}/' f`,
+    `perl -pi -e 's/a/@{[\`${D}P x\`]}/' f`,
+    `perl -pi -e 's/(?{ system("${D}P x") })a/b/' f`,
+    `perl -pi -e 's/(??{ "${D}P x" })a/b/' f`,
+  ];
+  const open: string[] = [];
+  for (const role of ['builder', 'reviewer']) for (const fresh of [true, false]) for (const c of rows) if (ask(c, role, 'bash', fresh).allow) open.push(`${role} fresh ${fresh}: ${c}`);
+  assert.deepEqual(open, []);
+});
+
+test('#7404: a perl backreference ${1} in an s/// text stays plain text', () => {
+  const c = `perl -pi -e 's/^(a)/${D}{1}b/' f`;
+  for (const role of ['builder', 'lead']) assert.equal(ask(c, role, 'bash', true).allow, true, role);
+});
