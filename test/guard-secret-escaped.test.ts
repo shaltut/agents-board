@@ -1,4 +1,5 @@
 // #5135: a secret file's name in backslash-escaped quotes inside a shell -c string is the same file as written plainly.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -33,9 +34,9 @@ test('the same names plain stay refused, templates and look-alikes in escaped qu
 
 test('a long run of escaped quotes is judged in time', () => {
   for (const c of [`bash -c "cat ${(BS + '"').repeat(100000)}"`, `bash -c "cat ${(BS + '"' + '.env' + BS + '"').repeat(20000)}"`, `echo ${(BS + BS + '"').repeat(80000)}.env`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 
