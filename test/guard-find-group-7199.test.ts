@@ -22,7 +22,7 @@ test('#7199: a cleanup of named prefixes under /tmp, grouped with \\( \\), passe
     String.raw`find /tmp -maxdepth 1 \( -name 'a*' -o \( -name 'b*' -a -user u \) \) -exec rm -rf {} +`,
     String.raw`ssh dev-vps "find /tmp -maxdepth 1 \( -name 'a*' -o -name 'b*' \) -exec rm -rf {} +"`,
     String.raw`ssh dev-vps 'find /tmp -maxdepth 1 \( -name "a*" -o -name "b*" \) -mmin +180 -exec rm -rf {} +'`,
-    "@'\nfor p in a b; do find /tmp -maxdepth 1 \\( -name \"${p}*\" -o -name \"x${p}*\" \\) -exec rm -rf {} + ; done\n'@ | ssh dev-vps \"bash -s\"",
+    "@'\nfor p in a b; do find /tmp -maxdepth 1 \\( -name \"${p}*\" -o -name \"ihop_${p}*\" \\) -exec rm -rf {} + ; done\n'@ | ssh dev-vps \"bash -s\"",
   ];
   for (const c of finds) assert.equal(check(c), null, c);
   mustAllow(finds);
@@ -33,7 +33,7 @@ test('#7199: a real root still refuses, grouped or not', () => {
     'rm -rf /', 'ssh dev-vps "rm -rf /"', 'find / -maxdepth 1 -exec rm -rf {} +', String.raw`find / \( -name 'a*' -o -name 'b*' \) -exec rm -rf {} +`,
     String.raw`find /tmp \( -name a \) -exec rm -rf / +`, String.raw`find /tmp \( -name a -o -name b \) -exec rm -rf / \;`, String.raw`rm -rf \( \) /`,
     // a lone backslash is PowerShell's root; an escaped paren beside it does not hide it
-    String.raw`find /tmp \( -name a \) -exec rm -rf \ +`, String.raw`rm -rf \`, 'Remove-Item -Recurse -Force \\', 'Remove-Item -Recurse -Force (Get-Item \\)',
+    String.raw`find /tmp \( -name a \) -exec rm -rf \ +`, 'rm -rf \\', 'Remove-Item -Recurse -Force \\', 'Remove-Item -Recurse -Force (Get-Item \\)',
     'Remove-Item -Recurse -Force ~', 'Remove-Item -Recurse -Force C:\\', 'rm -rf ~', String.raw`rm -rf \(x\) ~`,
   ];
   for (const c of roots) assert.notEqual(check(c), null, c);
