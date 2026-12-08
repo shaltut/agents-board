@@ -6860,6 +6860,22 @@ function sedPayload(script, out, literal = false) { // literal: the program is o
     || /^\/(?:[^/\\\n]|\\[^\n])*\/[pd]$/.test(script)
     || ((literal || !/[$\x60]/.test(script)) && SED_PRINT.test(script)); // #7297 (a $ or backtick the shell may fill in is a script nobody has read)
 }
+// #7407: a double-quoted sed program that holds $(grep -n PATTERN FILE | cut -d: -f1) (and maybe | head or | tail with a count) holds a number there: every line
+// grep -n prints is N:text, so the cut leaves N. Only that pipe: grep with -n and the match options F E i w x (no context option -A -B -C, which prints N-text, and
+// none that puts a file name first or changes the line: -H -r -l -o -c -Z), a pattern and ONE plain file that do not start with a dash, then cut with exactly -d: -f1, with head or tail (a count) before or after it.
+// The program is returned with each such substitution replaced by 1, and only if no other $ or backtick is left in it (a $ right before a / or at the end is text);
+// null otherwise. The substitution is still judged as the command it is, by the rules that read $( ).
+const LINE_NUMBER_SUBST = /\$\(grep((?: -[nFEiwx]+)+) (?:'(?!-)[^'"\\$`]*'|(?!-)[A-Za-z0-9_.\/:+=,@%-]+) (?!-)([A-Za-z0-9_.\/-]+)(?: \| (?:head|tail)(?: -(?:n ?)?\d{1,4})?)* \| cut (?:-d: -f1|-f1 -d:)(?: \| (?:head|tail)(?: -(?:n ?)?\d{1,4})?)*\)/g;
+const SED_DQ_WORD = /^(?:-[a-zA-Z]*e|--expression=)?"((?:[^"\\]|\\[\s\S])*)"$/;
+function sedLineNumberProgram(word) {
+  const m = SED_DQ_WORD.exec(word);
+  if (m === null) return null;
+  let found = false;
+  const inner = m[1].replace(LINE_NUMBER_SUBST, (all, opts) => { if (!opts.includes('n')) return all; found = true; return '1'; });
+  // (an option cluster without n is left in place, and its $ then stops the program)
+  if (!found || /\x60|\$(?!\/|$)/.test(inner.replace(/\\[\s\S]/g, ''))) return null;
+  return inner.replace(/\\([\\$"\x60])/g, '$1');
+}
 function filterPayloads(command) {
   if (!/(?:awk|sed)/i.test(command.replace(/["'\\\x60^]/g, ''))) return [];
   const out = [];
@@ -6878,7 +6894,11 @@ function filterPayloads(command) {
     for (const [program, at] of programs) {
       if (sed && /^\$[dp]$/.test(program) && /^(?:-[a-zA-Z]*e|--expression=)?'\$[dp]'$/.test(raw[i + 1 + at])) continue;
       if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
-      if (sed) { if (!sedPayload(program, out, /^(?:-[a-zA-Z]*e|--expression=)?'[^']*'$/.test(raw?.[i + 1 + at] ?? ''))) return FILTER_UNREAD; continue; }
+      if (sed) {
+        const word = raw?.[i + 1 + at] ?? '', number = /^(?:-[a-zA-Z]*e|--expression=)?"/.test(word) && word.includes('$(grep') ? sedLineNumberProgram(word) : null;
+        if (!(number === null ? sedPayload(program, out, /^(?:-[a-zA-Z]*e|--expression=)?'[^']*'$/.test(word)) : sedPayload(number, out, true))) return FILTER_UNREAD;
+        continue;
+      }
       if (!awkPipePayload(program, out)) return FILTER_UNREAD;
       for (const m of program.matchAll(/\bsystem\b/g)) {
         AWK_LITERAL.lastIndex = m.index + m[0].length;
