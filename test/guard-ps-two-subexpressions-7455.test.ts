@@ -47,3 +47,43 @@ test('#7455: what the subexpressions run, and a string that is run, stay refused
     for (const command of refused) assert.equal(ask(command, role).allow, false, role + ' ' + command);
   }
 });
+
+// the reported form: a .ps1 file that a PowerShell tool runs (the seat's own script, read before it runs), judged for every seat role
+const askFile = (body: string, role: string, command = '& .\\Run-Check.ps1 -DryRun | Select-Object -First 8') => evaluate({
+  tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, role, command, protectedBranches: ['main'], cwd: 'C:\\w', readScript: () => body,
+} as never) as { allow: boolean; reason?: string };
+const script = [
+  'param([switch]$DryRun)',
+  '$f = { param($s) $s.Trim() }',
+  '$r = [pscustomobject]@{ x = 1; y = 2; reason = "" }',
+  '$m = "a: $($r.x) $($r.y)"',
+  '$r.reason = "b: $($r.x) $($r.y)"',
+  'function Show($items) { $items | ForEach-Object { Write-Host $_ } }',
+  'Show @("a ($($c.x))", "b $($c.y) $($c.z)")',
+  'if ($n -gt 1) { throw "a $x b ($($p -join \', \')). C d." }',
+  'switch ($k) { default { $w = \'A\'; $m = "b \'$($c.x)\'" } }',
+  '$o.Add($part, \'file\', $q.n)',
+  '$x = & $f $c.a',
+  'Write-Host ("{0} {1}" -f $c.a, (& $f $c.b))',
+].join('\n');
+
+test('#7455: a PowerShell script file with those shapes runs for every seat role', () => {
+  const refusals = ['builder', 'reviewer', 'qa'].flatMap((role) => {
+    const r = askFile(script, role);
+    return r.allow ? [] : [role + ': ' + r.reason];
+  });
+  assert.deepEqual(refusals, []);
+});
+
+test('#7455: the same file with a real merge, a call of an unknown name, or a reassigned block stays refused', () => {
+  const held = [
+    script + '\ncb merge-green --go',
+    script + '\n& $cmd $arg',
+    script + '\n$m = "a $(cb merge-green --go) $($r.y)"',
+    script + '\n$f = $other\n& $f $c.a',
+    script.replace('$f = { param($s) $s.Trim() }', 'param($f)'),
+  ];
+  for (const role of ['builder', 'reviewer', 'qa']) {
+    for (const body of held) assert.equal(askFile(body, role).allow, false, role + ' ' + body.split('\n').slice(-2).join(' ; '));
+  }
+});

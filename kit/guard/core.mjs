@@ -915,6 +915,7 @@ function substitutionsOf(q) {
 // a payload fed to another shell and check() or stripMessages() called alone read as before
 let stripShell = null;
 let psToolStrings = false;
+let psScript = false; // #7455: the script file being read is PowerShell text (a PowerShell tool ran it, no bash named)
 // A PowerShell here-string (pwsh 7.6, by its parser): @' or @" that starts a word (a blank before the @) and ends its line
 // (blanks allowed), up to the first line starting with ' then @ (" then @), at its very start. Where it ends, the
 // position after its @; -1 to read the text as before. Fail closed: the first line that starts, after any blanks, with
@@ -2153,7 +2154,9 @@ function scriptPart(read, text) {
 }
 // #7455: word i of a PowerShell segment is a string that holds a value, not a command: the right side of an =, or the first word of a
 // statement with no call operator & before it (the words drop the &, so the text before the segment is read)
-const psValueWord = (w, i, text, at) => w[i - 1] === '=' || (i === 0 && !/(?:^|[^&])&[ \t]*$/.test(text.slice(Math.max(0, at - 16), at)));
+const PS_RUNS_STRING = new Set(['.', 'iex', 'invoke-expression', 'icm', 'invoke-command', 'start-process', 'saps', 'start', 'ssh', ...SHELLS]);
+const psValueWord = (w, i, text, at) => w[i - 1] === '=' || (i === 0 ? !/(?:^|[^&])&[ \t]*$/.test(text.slice(Math.max(0, at - 16), at))
+  : !w.slice(0, i).some((x) => PS_RUNS_STRING.has(cmdName(x).toLowerCase())));
 // (the text of that string with each $( ) read as a ( ) group, a plain word _ after its ) so the words past it are no argument of the command
 // inside it; null when it holds none)
 function psGroups(raw) {
@@ -2239,6 +2242,8 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     const w = plain.slice();
     if (grouped.size) w.grouped = grouped; // #6928 (only then: most segments have none)
     w.raw = raw; // #6972: the words as written, where a backslash is a path separator and unquote has dropped it
+    // #7455: a PowerShell statement that opens with a variable is an expression (a method call, a value), not a command, unless & is before it
+    if (psToolStrings && stripShell === 'powershell' && (!scriptText || psScript) && raw[0]?.[0] === '$') w.psCalled = /(?:^|[^&])&[ \t]*$/.test(text.slice(Math.max(0, active[k].index - 16), active[k].index));
     if (!found) {
       found = [];
       for (let i = 0; i < w.length; i++) if (isHit(w, name, i)) found.push(i);
@@ -2287,7 +2292,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         if (!nested && (kind === 'expands' ? (terminal ??= printsToTerminal(text) && !REDEFINES_PRINT.test(cmd) && onlyPrints(String(cmd))) : kind === true && storedText(raw, i, text, String(cmd)))) runs = wordSubstitutions(raw[i]) ?? runs;
         // #7455: a whole double-quoted PowerShell string that is assigned, printed or starts a statement without & is a value: only the
         // text of each $( ) is read, as a group of its own, so the words after one ) are no argument of the command inside the one before
-        if (psToolStrings && stripShell === 'powershell' && !scriptText && /^"(?:`[\s\S]|[^"`])*"$/.test(raw[i])
+        if (psToolStrings && stripShell === 'powershell' && (!scriptText || psScript) && /^"(?:`[\s\S]|[^"`])*"$/.test(raw[i])
           && (kind === 'expands' || (kind === true && psValueWord(w, i, text, active[k].index)))) runs = psGroups(raw[i]) ?? runs;
         const innerFed = piped[k] || fed || feeds(k);
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
@@ -10154,7 +10159,21 @@ function mergeGreenRun(command, psForeachValue) {
   if (aliasMerge(ALIAS_MAKE.test(prose) || ALIAS_FILE.test(prose) ? text : prose)) return MERGE_GREEN;
   return mergeGreenWords(spacedStaticAssign(text), CB_NAMES, psForeachValue);
 }
+// #7455: the names of PowerShell script blocks the text holds: $f = { ... } once, and every other $f in it is a call (& $f ...), so what & $f
+// runs is a block written here, read where it stands
+function psBlocks(text) {
+  const names = new Set();
+  let n = 0;
+  for (const m of text.matchAll(/(?<![\w$])\$([A-Za-z_]\w*)[ \t]*=[ \t]*\{/g)) {
+    if (++n > 16) return new Set(); // (linear: a text with more blocks than this reads none)
+    const all = [...text.matchAll(new RegExp(String.raw`\$\{?${m[1]}(?![\w])`, 'g'))];
+    if (all.length > 1 && all.every((x) => x.index === m.index || /(?:^|[^&])&[ \t]*$/.test(text.slice(Math.max(0, x.index - 16), x.index)))) names.add(m[1]);
+    else names.delete(m[1]);
+  }
+  return names;
+}
 function mergeGreenWords(command, names, psForeachValue) {
+  const blocks = psToolStrings && stripShell === 'powershell' && (!scriptText || psScript) && /=[ \t]*\{/.test(command) ? psBlocks(command) : null;
   // (a PowerShell escape inside a word is the word without it; R2: a ( that starts a word is a PowerShell grouping
   // expression the words split off as its own command: a filled word @G is left in its place, which is no program; round 2:
   // round 3: every brace outside a ${name} may be a placeholder xargs -I, find -exec or parallel fills in ({}, {x}, {1}), a
@@ -10201,7 +10220,8 @@ function mergeGreenWords(command, names, psForeachValue) {
       }
     }
     return appended ? MERGE_GREEN : null;
-  }, runnerArg, (w, name, i) => names.has(name[i]) || (!psForeachValue && filledCb(w, i)));
+  }, runnerArg, (w, name, i) => names.has(name[i]) || (!psForeachValue && !(i === 0 && (w.psCalled === false || (w.psCalled && blocks?.has(w[0].slice(1)))))
+    && filledCb(w, i)));
 }
 
 // #4964: the board's Pi extension is loaded only by the command line cb squad up starts a seat with, so a Pi a seat starts
@@ -11215,6 +11235,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       // text even when the hook names no shell (or names another): \" stays an escaped quote there
       const bodyShell = pending[i].shell === 'bash' || /^#![^\n]*[/ \t]bash(?=\s|$)/.test(text) ? 'bash' : shell;
       const read = readings(text, bodyShell);
+      psScript = psToolStrings && stripShell === 'powershell' && bodyShell === 'powershell';
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       {
         const why = scriptTextWhy(text, role, hostList, vps, protectedBranches, bodyShell);
@@ -11228,7 +11249,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       const named = /\r(?!\n)/.test(text) ? read : read.slice(-1);
       for (const t of named) pending.push(...calledIn(t, cwd, vps));
     }
-    } finally { scriptText = false; }
+    } finally { scriptText = false; psScript = false; }
   }
   const secret = secretRead(String(command ?? ''), shell);
   if (secret) return secret;
