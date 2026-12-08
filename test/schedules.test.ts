@@ -67,6 +67,15 @@ test('the lead or an architect adds a schedule; a builder may not; list shows it
   assert.equal(c[0].r.created_by, 'ahmed');
 });
 
+test('a branch schedule cannot run review even when the runner offers it', async () => {
+  const { pc, sql, add } = await setup();
+  const recipes = [{ project: 'demo', recipe: 'review', params: { agent: { min: 1, max: 1 } }, db: false }];
+  await pc`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${pc.json(recipes)}, caps => ${pc.json(['pr', 'ref'])})`;
+  await assert.rejects(add('L1@mac', '02:00', { recipe: 'review', params: { agent: ['reviewer'] } }),
+    refusal(/a review runs on a pull request/));
+  assert.equal((await sql`select id from cb.schedules`).length, 0);
+});
+
 test('a schedule is checked as it is added: time, zone, ref, period and recipe', async () => {
   const { add } = await setup();
   await assert.rejects(add('L1@mac', '24:00'), refusal(/--at takes HH:MM/));
