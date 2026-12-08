@@ -1091,11 +1091,37 @@ const FIND_END = '\x01';
 // the temp root as a find starting point (/tmp, /tmp/, /tmp/*, /var/tmp, /private/tmp, $TMPDIR, quoted), and the tests that narrow a find to named entries
 const TEMP_WORD = new RegExp(String.raw`^["']*${TEMP_ROOT}["']*$`, 'i');
 const FIND_NARROW = /^-(?:i?name|i?path|i?wholename|i?regex|i?lname)$/i;
+// A find over the temp root is the prefix cleanup only when what it deletes is narrowed to named entries (R2 on PR 701): a positive, unnegated
+// name, path or regex test whose pattern starts with a literal (not * ? [), and that does not cover the whole root ('/tmp/*', '.*'). With -o
+// (OR) every branch that deletes needs one: find /tmp -name 'a*' -o -delete deletes everything the first test does not select. -maxdepth 0
+// makes the root itself the target, which no name narrows
+const FIND_DELETES = /^-(?:delete|exec|execdir|ok|okdir)$/;
+const FIND_NEGATION = /^(?:!|\\!|-not)$/;
+function findPatternNarrows(option, pattern) {
+  const p = (pattern ?? '').replace(/^["']+|["']+$/g, '');
+  if (p === '' || /^[*?[]/.test(p) || p.startsWith('-')) return false;
+  if (/^-(?:i?path|i?wholename|i?regex)$/i.test(option)) {
+    const rest = p.replace(/^\/+(?:private\/)?(?:var\/)?tmp\/*/i, '');
+    if (rest === '' || /^(?:\.?[*+]+|\*+)$/.test(rest)) return false;
+  }
+  return true;
+}
+function findNarrowedEverywhere(words, zeroDepth) {
+  if (zeroDepth) return false;
+  const branches = [[]];
+  for (const raw of words) {
+    const w = raw.replace(/^['"]+|['"]+$/g, ''); // a find inside a quoted ssh command: 'find ... -delete'
+    if (w === '-o' || w === '-or') branches.push([]);
+    else branches.at(-1).push(w);
+  }
+  const deleting = branches.filter((b) => b.some((w) => FIND_DELETES.test(w) && (w !== '-exec' && w !== '-execdir' && w !== '-ok' && w !== '-okdir' ? true : b.some((x) => REMOVER_WORD.test(x)))));
+  if (deleting.length === 0) return false;
+  return deleting.every((b) => b.some((w, k) => FIND_NARROW.test(w.replace(/["']/g, '')) && !FIND_NEGATION.test(b[k - 1] ?? '') && findPatternNarrows(w.replace(/["']/g, ''), b[k + 1])));
+}
 function findRemovesRoot(segment) {
-  let starts = false, root = false, running = false, windows = false, removes = false;
+  let starts = false, root = false, temp = false, running = false, windows = false, removes = false;
   const words = segment.split(/\s+/);
   // #7203: a temp root as a starting point counts unless a name or path test narrows the find (the prefix cleanup), or -maxdepth 0 makes the root itself the target
-  const narrowed = words.some((x) => FIND_NARROW.test(x.replace(/["']/g, "")));
   const zeroDepth = words.some((x, k) => /^-maxdepth$/.test(x) && words[k + 1] === "0");
   for (let k = 0; k < words.length; k++) {
     if (running) {
@@ -1114,9 +1140,11 @@ function findRemovesRoot(segment) {
     if (!starts) continue;
     if (FIND_GLOBAL.test(word)) { if (word === '-D') k++; continue; }
     if (FIND_EXPRESSION.test(words[k].replace(/["']/g, ''))) { starts = false; continue; }
-    root ||= FIND_ROOT.test(word) || (TEMP_WORD.test(word) && (!narrowed || zeroDepth)); // #7203
+    root ||= FIND_ROOT.test(word);
+    temp ||= TEMP_WORD.test(word); // #7203
   }
-  return root && (removes || FIND_DELETE_WORD.test(segment));
+  const deletes = removes || FIND_DELETE_WORD.test(segment);
+  return deletes && (root || (temp && !findNarrowedEverywhere(words, zeroDepth)));
 }
 // \; or a quoted ; ends an -exec, not the command. The text is read a second time with the separators inside quotes
 // blanked, so a shell string with a ; in it stays with its find
