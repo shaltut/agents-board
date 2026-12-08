@@ -76,6 +76,19 @@ test('#7204: COM object creation needs merge rights regardless of the ProgID', (
   assert.equal(judge("Write-Output 'New-Object -ComObject Example.Component'").allow, true);
 });
 
+test('#7204: Visual Basic activation and launch methods and Marshal moniker binding need merge rights', () => {
+  const methods = [
+    "[Microsoft.VisualBasic.Interaction]::CreateObject('Example.Component')",
+    "[System.Runtime.InteropServices.Marshal]::BindToMoniker('example:sample')",
+    "[Runtime.InteropServices.Marshal]::'BindToMoniker'('example:sample')",
+    "[Microsoft.VisualBasic.Interaction]::Shell('')",
+  ];
+  assert.deepEqual(methods.filter(command => judge(command).allow), []);
+  assert.equal(judge(methods[0], 'merge').allow, true);
+  assert.equal(judge("[Microsoft.VisualBasic.Interaction]::Choose(1, 'sample')").allow, true);
+  assert.equal(judge("Write-Output '[Microsoft.VisualBasic.Interaction]::Shell()'").allow, true);
+});
+
 test('#7182: literal type names, assembly loads, reflection inspection and messages stay allowed', () => {
   for (const command of [
     "[string].GetMethods()", "[type]::GetType('System.String')",
