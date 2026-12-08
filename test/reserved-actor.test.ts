@@ -1,0 +1,83 @@
+// #7314 step 1: cb.set_actor refuses a NAMED actor that is the board's own: 'board' from any client, 'runner' from any connection but the
+// runner's (cb-runner%), 'supervisor' from any but the supervisor's (cb-supervisor%). The board's own SQL (the approval trigger, the runner's
+// notices) sets cb.actor itself and still works on a seat's connection. 'github' and 'relay' stay open until step 2 (they share a connection name).
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { freshDb, postgres, TEST_URL } from './helpers.ts';
+
+const clients: any[] = [];
+after(() => Promise.all(clients.map((c) => c.end())));
+const conn = (app: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: app } }); clients.push(c); return c; };
+const OWN = /is the board's own name: write as yourself/;
+
+async function setup() {
+  const sql = await freshDb(); clients.push(sql); // cb-web
+  await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder'), ('mac','p3','B2@mac','demo','builder'), ('pc','p4','orch@pc','demo','lead')`;
+  return { sql, seat: conn('claude-session') };
+}
+const log = (c: any, actor: string) => c`select cb.log('demo', 'a note', null, '{}'::jsonb, ${actor})`;
+const tell = (c: any, actor: string) => c`select cb.tell('B2@mac', 'hello', ${actor})`;
+
+test('#7314: a seat cannot write as board, runner or supervisor, with log or tell; its own name and the still-open names work', async () => {
+  const { sql, seat } = await setup();
+  for (const who of ['board', 'runner', 'supervisor']) {
+    await assert.rejects(log(seat, who), OWN);
+    await assert.rejects(tell(seat, who), OWN);
+    await assert.rejects(log(sql, who), OWN, 'the dashboard connection is no part of the board either');
+  }
+  await log(seat, 'B1@mac'); await tell(seat, 'B1@mac');
+  await log(seat, 'github'); await log(seat, 'relay'); // step 2
+  assert.equal((await sql`select count(*)::int as n from cb.events where actor in ('board', 'runner', 'supervisor') and summary = 'a note'`)[0].n, 0);
+});
+
+test('#7314: the runner connection writes as runner, the supervisor connection as supervisor, and neither as the other or as board', async () => {
+  const { sql } = await setup();
+  const runner = conn('cb-runner/test'), sup = conn('cb-supervisor/test');
+  await log(runner, 'runner'); await log(sup, 'supervisor');
+  await assert.rejects(log(runner, 'board'), OWN);
+  await assert.rejects(log(runner, 'supervisor'), OWN);
+  await assert.rejects(log(sup, 'runner'), OWN);
+  await assert.rejects(log(sup, 'board'), OWN);
+  assert.deepEqual((await sql`select actor from cb.events where summary = 'a note' order by id`).map((r: any) => r.actor), ['runner', 'supervisor']);
+});
+
+// the board's own writes from SQL that runs on a seat's connection must keep working, and must not leave the borrowed name behind
+test('#7314: the approval trigger asks as board and a lead\'s job cancel tells as runner, both on a seat connection', async () => {
+  const { sql, seat } = await setup();
+  await sql`update cb.projects set pipeline = true where slug = 'demo'`;
+  await sql`insert into cb.tasks (project, title) values ('demo', 'first card')`;
+  await seat.begin(async (tx: any) => {
+    await tx`select cb.set_actor('B1@mac')`;
+    await tx`update cb.tasks set stage = 'approval', status = 'review' where id = 1`;
+    const [{ who }] = await tx`select current_setting('cb.actor') as who`;
+    assert.equal(who, 'B1@mac', 'cb.actor is put back after the board asked');
+  });
+  const [qrow] = await sql`select asked_by from cb.questions where approval_for = 1`;
+  assert.equal(qrow.asked_by, 'board');
+
+  const runner = conn('cb-runner/test');
+  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([{ project: 'demo', recipe: 'test', params: {}, db: false }] as any)})`;
+  const [{ r }] = await seat`select cb.job_add('demo', 'test', 'abcdef1111', '{}'::jsonb, null, 'B1@mac') as r`;
+  await seat.begin(async (tx: any) => {
+    await tx`select cb.job_cancel(${Number(r.id)}, 'orch@pc')`;
+    const [{ who }] = await tx`select current_setting('cb.actor') as who`;
+    assert.equal(who, 'orch@pc', 'cb.actor is put back after the runner notice');
+  });
+  // the job's own result notice (cb._job_tell_one)
+  const told = await sql`select data ->> 'to' as to_, summary from cb.events where kind = 'message' and actor = 'runner'`;
+  assert.equal(told.length, 1);
+  assert.equal(told[0].to_, 'B1@mac');
+  assert.match(told[0].summary, /^job #\d+ test at abcdef1: cancelled/);
+  // and the lead's bulk cancel names who cancelled (cb.job_cancel_many)
+  await seat`select cb.job_add('demo', 'test', 'abcdef2222', '{}'::jsonb, null, 'B1@mac')`;
+  await seat.begin(async (tx: any) => {
+    await tx`select cb.job_cancel_many('abcdef2', null, false, 'orch@pc')`;
+    const [{ who }] = await tx`select current_setting('cb.actor') as who`;
+    assert.equal(who, 'orch@pc');
+  });
+  const bulk = await sql`select summary from cb.events where kind = 'message' and actor = 'runner' and summary like '%cancelled your queued job%'`;
+  assert.equal(bulk.length, 1);
+  assert.match(bulk[0].summary, /^orch@pc cancelled your queued job/);
+});
