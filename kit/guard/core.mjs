@@ -9852,17 +9852,18 @@ const MERGE_GREEN = `cb merge-green --go merges pull requests (cb runs gh pr mer
 const cbFilled = (x) => filledPart(x) || x.startsWith('@') || x.startsWith('(') || x.includes('{');
 const STARTS = new Set(['start-process', 'start', 'saps']);
 const isMergeGreen = (x) => x.toLowerCase() === 'merge-green';
-// per segment, from each word on: some word (split at blanks and commas) is merge-green [0], is --go or filled in [1], is filled in [2]
+// per segment, from each word on: some word (split at blanks and commas) is merge-green [0], is --go or filled in [1], is filled in [2], is --go [3]
 const LATER = new WeakMap();
 function later(w) {
   let r = LATER.get(w);
   if (!r) {
-    r = [new Uint8Array(w.length + 1), new Uint8Array(w.length + 1), new Uint8Array(w.length + 1)];
+    r = [new Uint8Array(w.length + 1), new Uint8Array(w.length + 1), new Uint8Array(w.length + 1), new Uint8Array(w.length + 1)];
     for (let k = w.length - 1; k >= 0; k--) {
       const xs = w[k].split(/[\s,]+/);
       r[0][k] = r[0][k + 1] || xs.some(isMergeGreen) ? 1 : 0;
       r[2][k] = r[2][k + 1] || xs.some(cbFilled) ? 1 : 0;
       r[1][k] = r[2][k] || r[1][k + 1] || xs.some((x) => /^--go(?:=|$)/i.test(x)) ? 1 : 0;
+      r[3][k] = r[3][k + 1] || xs.some((x) => /^--go(?:=|$)/i.test(x)) ? 1 : 0; // #7385: --go written out, from this word on
     }
     LATER.set(w, r);
   }
@@ -9952,8 +9953,8 @@ function mergeGreenWords(command, names, psForeachValue) {
   // brace expansion ({a,b}, {1..2}) or a group: a filled word @B stands beside it, so after merge-green it may be --go)
   // Keep paired backticks intact for scanCommands; only an unpaired tick can escape the next letter.
   return scanCommands(command.replace(/\x60\x60|\x60(?=\w)/g, (ticks) => ticks.length === 2 ? ticks : '').replace(/(?<=[ \t])\(/g, '@G (')
-    .replace(/\$\{[^{}]*\}|[{}]/g, (m) => (m.length > 1 ? m : ` @B ${m} `)), names, (w, i) => {
-    const [green, goes, filled] = later(w);
+    .replace(/\$\{[^{}]*\}|[{}]/g, (m) => (m.length > 1 ? ' @B ' : ` @B ${m} `)), names, (w, i) => {
+    const [green, goes, filled, literalGo] = later(w);
     // after Start-Process the subcommand is not placed (past FILLED_REACH words, fail closed, the same)
     const before = i < FILLED_REACH ? w.slice(0, i).map(cmdName) : null;
     if (!before || before.some((x) => STARTS.has(x))) return (green[i + 1] || filled[i + 1]) && goes[i + 1] ? MERGE_GREEN : null;
@@ -9962,10 +9963,29 @@ function mergeGreenWords(command, names, psForeachValue) {
     // the subcommand, past the options before it and their values; past FILLED_REACH such words, fail closed as filled
     let go = false, value = false, n = 0;
     for (let j = i + 1; j < w.length; j++) {
+      // #7385: cb takes one whole argument as an option's value (parseArgs), so an empty value or one with blanks or a comma is still one
+      // value, and an option written whole (--as=a b, -ta b) carries its own: only the word that is the subcommand is read in pieces (fail
+      // closed). A value the shell fills in may be several words or none: it is read as a filled word, refused when --go follows
+      if (value || w[j].startsWith('-')) {
+        const pieces = w[j].split(/[\s,]+/);
+        if (pieces.some((x) => /^--go(?:=|$)/i.test(x))) go = true;
+        if (value) {
+          value = false;
+          // a value the shell fills in may be several words, the second of them merge-green; one that holds blanks or a comma is one value for
+          // cb, but the guard keeps reading its second piece as the subcommand, as before (stricter only)
+          const ps = pieces.filter(Boolean);
+          if (pieces.some(cbFilled)) return go || literalGo[j + 1] ? MERGE_GREEN : null;
+          if (ps.length > 1 && isMergeGreen(ps[1])) return go || goes[j + 1] ? MERGE_GREEN : null;
+          continue;
+        }
+        if (pieces.some(cbFilled) || ++n > FILLED_REACH) return goes[j] ? MERGE_GREEN : null;
+        value = CB_VALUE_OPTIONS.has(w[j]);
+        continue;
+      }
       for (const x of w[j].split(/[\s,]+/)) {
         if (!x) continue;
         if (/^--go(?:=|$)/i.test(x)) go = true;
-        if (value) { value = false; continue; } // (a filled value of --as cannot be --go: cb takes it as the value)
+        if (value) { value = false; continue; }
         if (cbFilled(x) || ++n > FILLED_REACH) return goes[j] ? MERGE_GREEN : null; // may be merge-green, and --go after it
         if (x.startsWith('-')) { value = CB_VALUE_OPTIONS.has(x); continue; }
         if (appended && x.startsWith(':::')) return MERGE_GREEN; // parallel's argument lists: the subcommand comes from them
