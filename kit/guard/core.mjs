@@ -7695,6 +7695,33 @@ const PARAM_LEFT = new RegExp(String.raw`\$\{${PARAM_DEFAULT_NAME}:?[-=+?][^{}]*
 // what is left after the passes (a nesting deeper than PARAM_PASSES): the openers and braces are blanked so the word between them is judged
 const PARAM_OPEN = new RegExp(String.raw`\$\{${PARAM_DEFAULT_NAME}:?[-=+?]|[{}]`, 'g');
 const PARAM_PASSES = 8;
+const PATH_PARAM = new RegExp(String.raw`\$\{(?:!([A-Za-z_]\w*)\}|${PARAM_DEFAULT_NAME}\/\/?)`, 'g');
+function parameterPaths(text) {
+  if (!text.includes('${!') && !text.includes('/')) return text;
+  const read = maskLiteral(text);
+  let ends, vars, from = 0, out = '';
+  for (const match of read.matchAll(PATH_PARAM)) {
+    if (match.index < from) continue;
+    ends ??= substitutionEnds(read).closeBrace;
+    const end = ends.get(match.index);
+    if (end === undefined) continue;
+    let value;
+    if (match[1]) {
+      vars ??= literalAssignments(text).vars;
+      const target = vars.get(match[1]);
+      if (!target || !/^[A-Za-z_]\w*$/.test(target)) continue;
+      value = '${' + target + '}';
+    } else {
+      // The unescaped slash after the pattern starts the possible replacement path.
+      let slash = match.index + match[0].length;
+      while (slash < end - 1 && read[slash] !== '/') slash++;
+      value = text.slice(slash + 1, end - 1);
+    }
+    out += text.slice(from, match.index) + value;
+    from = end;
+  }
+  return from ? out + text.slice(from) : text;
+}
 function paramDefaults(text) {
   let out = text;
   for (let i = 0; i < PARAM_PASSES && out.includes('${'); i++) {
@@ -7796,19 +7823,23 @@ function unresolvedFenceWrite(text) {
   }
   return false;
 }
-function fenceWriteOne(command, statements = false, cwd = null, filledOnce = false) {
+function fenceWriteOne(command, statements = false, cwd = null, filledOnce = false, pathsRead = false) {
   if (!statements && command.includes('${')) {
     const plain = paramDefaults(command);
     if (plain !== command) {
       if (PARAM_LEFT.test(plain)) {
         if (fencePath(plain.replace(PARAM_OPEN, ' '))) return FENCE;
-      } else if (fenceWriteOne(plain, false, cwd)) return FENCE;
+      } else if (fenceWriteOne(plain, false, cwd, false, pathsRead)) return FENCE;
+    }
+    if (!pathsRead) {
+      const paths = parameterPaths(command);
+      if (paths !== command && fenceWriteOne(paths, false, cwd, false, true)) return FENCE;
     }
   }
   if (!statements && !filledOnce && command.includes('$')) {
     if (redirectsUnsafe(command)) return FENCE;
     const filled = fillVars(command);
-    if (filled !== command && fenceWriteOne(filled, false, cwd, true)) return FENCE;
+    if (filled !== command && fenceWriteOne(filled, false, cwd, true, pathsRead)) return FENCE;
     if (unresolvedFenceWrite(filled)) return FENCE;
   }
   const stands = standing(cwd);
