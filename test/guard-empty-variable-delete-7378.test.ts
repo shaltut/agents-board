@@ -21,6 +21,9 @@ const REFUSED = [
   // R2 on the draft: a . segment, the default of ${T:-...}, and a link followed through a trailing slash
   'rm -rf $T/./etc', 'rm -rf $T/./home/x', 'rm -rf $T/././usr', 'rm -rf "$T"/./etc', 'rm -rf ${T:-/}etc', 'rm -rf ${T:-/etc}', 'rm -rf ${T-/etc}', 'rm -rf "${T:-/home}/x"', 'rm -rf ${T:=/etc}', 'T=$(mktemp -d); cd /; rm -rf $T/./home',
   'T=$(mktemp -d); ln -s /home $T/h; rm -rf $T/h/', 'T=$(mktemp -d); ln -sfn /etc "$T/e"; rm -rf "$T/e/"', 'ln --symbolic /usr x; rm -rf x/',
+  // R2 on 45457fb2: :+ gives its alternate, a name in a default is the path too, and a path under a link's name goes through the link
+  'rm -rf ${T:+/etc}', 'rm -rf ${T+/etc}', 'rm -rf "${T:+/home}/x"', 'rm -rf ${T:-$U/etc}', 'rm -rf "${T:-${U}/etc}"', 'rm -rf ${T:-$(echo x)/home}', 'rm -rf ${T:-$U/./usr/lib}',
+  'T=$(mktemp -d); ln -s /home $T/h; rm -rf $T/h/x', 'T=$(mktemp -d); ln -s /home $T/h; rm -rf $T/h/*', 'ln -s /etc x; rm -rf x/y', 'T=$(mktemp -d); ln -sfn /usr "$T/l"; rm -rf "$T/l/lib"', 'cd /tmp/w; ln -s /home h; rm -rf ./h/x',
   // a literal in a variable, and the folders themselves
   'T=/home; cd /; rm -rf $T', 'declare -- T=/home; cd /; rm -rf $T', 'T=/etc; rm -rf $T', 'T=/usr; rm -rf "$T"', 'T=/var; cd /; rm -rf ${T}', 'rm -rf /etc', 'rm -rf /usr', 'rm -rf /var', 'rm -rf /etc/', 'rm -rf /etc/*', 'rm -rf /usr/*',
   'rm -rf /bin /usr', 'rm -rf /opt', 'rm -rf /boot', 'rm -rf /Library', 'rm -rf /System', 'rm -rf /dev',
@@ -34,6 +37,8 @@ const ALLOWED = [
   'rm -rf $HOME/etc', 'rm -rf "$PWD/usr"', 'rm -rf $TMPDIR/etc', 'rm -rf $T/build', 'rm -rf $OUT/dist', 'rm -rf "$T/x/etc"', 'cd /; rm -rf $T/x', 'rm -rf $T/etcetera',
   // a default that is no system folder, a . segment that hides nothing, a link made and a delete without the slash
   'rm -rf ${T:-/x}', 'rm -rf "${T:-build}/out"', 'rm -rf $T/./build', 'T=$(mktemp -d); ln -s /home $T/h; rm -rf $T/h', 'T=$(mktemp -d); ln -s a b; rm -rf $T', 'ln -s a b; rm -rf build',
+  // an alternate or a default that is no system folder; a path that is not under the link's name
+  'rm -rf ${T:+build}', 'rm -rf ${T:-$U/build}', 'rm -rf "${T:-${U}/out}"', 'T=$(mktemp -d); ln -s /home $T/h; rm -rf $T/other/x', 'ln -s a b; rm -rf c/d', 'ln -s /home h; rm -rf hx/y',
   // a path below a system folder, or another name
   'rm -rf /usr/local/x', 'rm -rf /var/tmp/x', 'rm -rf /opt/x/y', 'rm -rf /etcetera', 'rm -rf /etc/x', 'rm -rf /dist', 'rm -rf /home/u/x', 'rm -rf build', 'S=/tmp/s; rm -rf "$S/etc"', 'T=/home/u/x; rm -rf $T',
 ];
