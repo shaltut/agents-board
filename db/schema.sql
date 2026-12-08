@@ -8557,7 +8557,7 @@ end $$;
 
 -- #4527: nothing while the runner is paused or draining; nothing past Ahmed's slot setting, and no DB job past his lane
 -- setting, counted from this runner's running jobs (a lower setting applies here at once; a higher one needs the runner
--- to restart, as it read its slots at start); never a held project's job; the lowest key first (a moved job's pos).
+-- to restart, as it read its slots at start); never a held project's job.
 -- A DB job at the front is still passed over while no lane is free, and the plain jobs behind it start.
 create function cb.job_claim(runner text, allow_db boolean) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
@@ -8600,7 +8600,17 @@ begin
     and not exists (select 1 from cb.projects pr where pr.slug = x.project and pr.state <> 'enabled')
     -- #6841: a low job waits while any normal job of its project is queued, even one only another runner can take
     and not cb._job_deferred(x)
-  order by coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;
+  -- #7147: give this runner's exclusive work first claim on it. Busy peers still share work as their slots turn over.
+  order by (x.pin is null and exists (
+    select 1 from cb.runner_recipes o join cb.runners peer on peer.name = o.runner
+    where o.runner <> job_claim.runner and o.project = x.project and o.repo = x.repo and o.recipe = x.recipe
+      and cb._runner_live(peer) and cb._recipe_takes(o.params, x.params)
+      and (x.pr is null or 'localmerge' = any(peer.caps))
+      and (not x.fresh or 'fresh' = any(peer.caps))
+      and (x.train is null or 'train' = any(peer.caps))
+      and (x.recipe <> 'review' or 'review' = any(peer.caps))
+      and (not o.db or (peer.docker_down_at is null and peer.db_held_free_mb is null and coalesce(least(peer.db_lanes, peer.lanes_set), 1) > 0))
+  )), coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;
   if not found then return null; end if;
   update cb.jobs x set state = 'running', runner = job_claim.runner, started_at = now() where x.id = jid returning x.* into j;
   return to_jsonb(j) || jsonb_build_object('db', d);
