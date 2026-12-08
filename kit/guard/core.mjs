@@ -2167,10 +2167,11 @@ function checkProtectedPush(cmd, list, checkedSegments) {
     for (const body of bodies) {
       budget.left -= body.length;
       if (budget.left < 0) return '$';
-      if (body === lastLeaf) continue; // An identical checked leaf consumed only the budget charged above.
+      if (body === lastLeaf || checkedSegments?.leaves.has(body)) continue; // A checked leaf consumes only the budget charged above.
       const inner = walk(body, depth + 1);
       if (inner) return inner;
       lastLeaf = /\$\(|\x60/.test(body) ? null : body;
+      if (lastLeaf !== null && checkedSegments && body.length <= 2048 && checkedSegments.leaves.size < 1024) checkedSegments.leaves.add(body);
     }
     return null;
   };
@@ -4709,8 +4710,7 @@ function hiddenNameref(raw) {
 // #7046: an assigner word inside quotes was matched from the middle of the string, so the closing quote opened another
 // and a later parameter was read as a name the guard cannot read. The string's own text is read instead, as the program
 // it may be (sh -c '...', ssh host '...'): each quoted string once per level, a few levels deep, so it stays linear. A
-// quote this walk does not close runs to the end, as the shell's string does. quoted[i]: 1 + the start of the string
-// holding i, 0 outside quotes
+// quote this walk does not close runs to the end, as the shell's string does.
 const QUOTED_PROGRAM_DEPTH = 4;
 function quoteAt(raw) {
   const spans = raw.matchAll(/\\[\s\S]|'[^']*(?:'|$)|"(?:[^"\\]|\\[\s\S])*["\\]?/g);
@@ -4835,7 +4835,7 @@ function envChangesSeat(seg) {
   return false;
 }
 // env clearing or changing a seat variable in any segment of a command line
-const envCleared = (text) => (text.match(SEGMENTS) ?? []).some((seg) => ENV_WORD.test(seg) && envChangesSeat(seg));
+const envCleared = (text) => ENV_WORD.test(text) && (text.match(SEGMENTS) ?? []).some((seg) => ENV_WORD.test(seg) && envChangesSeat(seg));
 // #4669 [2][3][4]: builtins that write a variable named in their arguments: read's, mapfile's and readarray's names (and
 // -a's), printf -v's, getopts's. A seat variable there, or a name the guard cannot read, counts
 const ENV_WORD = /env/i;
@@ -5193,7 +5193,7 @@ function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   if (quotedSeatSet(raw, ps)) return SEAT_VARS_CHANGE;
   if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t) || seatVarArray(t) || seatVarExpansion(raw)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;
-  for (const seg of t.match(SEGMENTS) ?? []) {
+  for (const seg of /cb_|unset/i.test(t) ? t.match(SEGMENTS) ?? [] : []) {
     const r = SEAT_VAR_REMOVER.exec(seg);
     if (r && SEAT_VAR_NAMED.test(seg.slice(r.index))) return SEAT_VARS_CHANGE;
     const u = UNSET.exec(seg);
@@ -5204,10 +5204,10 @@ function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   const takers = takerText === command ? raw : stripMessages(takerText);
   // #4952: and cut quote-aware too, as a quoted ; | & in an earlier value (x="a;b" read "$n") cuts the plain split inside its string
   for (const seg of [...(takers.match(SEGMENTS) ?? []), ...(TAKER_WORD.test(takers) ? quotedSegments(takers) : [])]) {
-    if (TAKER_WORD.test(seg) && nameTakers(seg)) return SEAT_VARS_CHANGE;
+    if (TAKER_WORD.test(seg) && scriptPart(nameTakers, seg)) return SEAT_VARS_CHANGE;
   }
   // the Env: drive and .NET take the name as text: judged unblanked (Remove-Item ("Env:" + $n), Env:CB_*)
-  for (const seg of raw.match(SEGMENTS) ?? []) {
+  for (const seg of /env:|setenvironmentvariable/i.test(raw) ? raw.match(SEGMENTS) ?? [] : []) {
     if (ENV_DRIVE_WRITER.test(seg)) {
       for (const m of seg.matchAll(ENV_DRIVE)) {
         const name = m[1].replace(/["')]+$/, '');
@@ -9184,7 +9184,7 @@ function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) 
   const freshChecked = new Set();
   const freshLeaves = new Set();
   // The branch list is fixed here. Hidden pushes reuse word positions, then judge them against each whole reading.
-  const pushSegments = { direct: new Set(), hidden: new WeakMap() };
+  const pushSegments = { direct: new Set(), hidden: new WeakMap(), leaves: new Set() };
   const seatChecked = new Set();
   const judgeOne = (text) => {
     if (seatChecked.has(text)) return null;
