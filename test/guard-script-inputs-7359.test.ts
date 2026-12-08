@@ -44,6 +44,12 @@ for (const role of ['builder', 'architect']) {
     assert.equal(result.allow, true, result.reason);
   });
 
+  test(`#7359: ${role} must identify the program selected from the filesystem before running it`, () => {
+    const body = 'program=$(ls -d packages/report-*/bin/report | tail -1)\n"$program" "$input" --format=text';
+    const result = judge('bash report.sh', { 'report.sh': body }, role);
+    assert.equal(result.allow, false);
+  });
+
   test(`#7359: ${role} can pass a shell file as data to a Node text reader`, () => {
     const files = {
       'reader.mjs': 'import { readFileSync } from "node:fs"; console.log(readFileSync(process.argv[4], "utf8").length);',
