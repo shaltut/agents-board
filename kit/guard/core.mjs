@@ -975,9 +975,15 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
 // -rf {} \;) is the shell's, not a \ root: joined or replaced before the split, as is PowerShell's ` continuation. The
 // cost: a PowerShell \ root with more lines after it is not seen (a \ that ends the command still blocks).
 const SHELL_ESCAPES = (text) => text.replace(/[\\`]\r?\n/g, ' ').replace(/\\[;&|]/g, '_');
+// skip: segments a rule must leave to another (the temp-root rule leaves a find's start path to the find rule: find /tmp -name 'a*' -exec rm -rf {} +)
 const inOneSegment = (...parts) => {
   const res = parts.map((p) => new RegExp(p, 'i'));
   return { test: (text) => SHELL_ESCAPES(text).split(/[;&|\n]/).some((seg) => res.every((re) => re.test(seg))) };
+};
+const FIND_WORD = /(?<![\w.-])g?find(?:\.exe)?(?![\w.-])/i;
+const inOneSegmentNoFind = (...parts) => {
+  const res = parts.map((p) => new RegExp(p, 'i'));
+  return { test: (text) => SHELL_ESCAPES(text).split(/[;&|\n]/).some((seg) => !FIND_WORD.test(seg) && res.every((re) => re.test(seg))) };
 };
 const ROOT = String.raw`(?:[/\\]\*?|[a-z]:(?:[/\\]\*?)?|(?:~|\$home|\$env:userprofile)(?:[/\\]\*?)?)`;
 const ROOT_ARG = String.raw`[ \t,]["']?${ROOT}["']?(?=[\s,)]|$)`;
@@ -1035,6 +1041,19 @@ export function rootTargetAt(text, index) {
   ROOT_TARGET.lastIndex = index;
   return ROOT_TARGET.test(text);
 }
+// #7203: the OS temp root itself, or every entry in it: /tmp, /var/tmp, $TMPDIR, $TEMP, $env:TEMP, %TEMP% (also ${TMPDIR:-/tmp}), bare, with a
+// trailing slash or /*. A name under it (/tmp/x, $TMPDIR/build) is not: the delimiter that must follow rules it out. It holds every seat's messaging
+// endpoint file and relay state on the host, so one rm -rf of it takes all seats there down.
+const TEMP_ROOT = String.raw`(?:/(?:var/)?tmp(?:/\*?)?|\$\{?(?:tmpdir|temp|tmp)(?::?[-=][^}\s]*)?\}?["']?(?:/\*?)?|\$env:(?:temp|tmp)(?:[/\\]\*?)?|%(?:temp|tmp)%(?:[/\\]\*?)?)`;
+const TEMP_TARGET = new RegExp(String.raw`["'\\]*${TEMP_ROOT}(?=["'\s;&|)]|$)`, 'iy');
+const RM_TEMP = { test: (text) => {
+  for (const m of text.matchAll(RM_RUN)) {
+    if (!m[1] || !m[1].split(/[ \t]+/).some((x) => RECURSIVE_WORD.test(x.replace(/[$"'\\]/g, '')))) continue;
+    TEMP_TARGET.lastIndex = m.index + m[0].length;
+    if (TEMP_TARGET.test(text)) return true;
+  }
+  return false;
+} };
 const RM_ROOT = { test: (text) => {
   for (const m of text.matchAll(RM_RUN)) {
     if (!m[1] || !m[1].split(/[ \t]+/).some((x) => RECURSIVE_WORD.test(x.replace(/[$"'\\]/g, '')))) continue;
@@ -1102,6 +1121,7 @@ const PATTERNS = [
   // recursive rm (any flag order, -r/-R/--recursive, with or without -f; a non-TTY rm -r never prompts);
   // the target is a bare / /* ~ ~/ ~/* ~/.* (also quoted), not ~/tmp/x
   ['rm -rf /', RM_ROOT],
+  ['recursive delete of the temp root itself or everything in it (/tmp, /tmp/*, $TMPDIR, $env:TEMP: it holds every seat\'s relay state on this host; name the entries: /tmp/<prefix>*)', RM_TEMP],
   ['find that deletes under a root, drive or home folder (name a folder under it instead: find ~/w ... works)', FIND_ROOT_DELETE],
   ['mkfs.', String.raw`\bmkfs\.`],
   ['dd of=/dev/', thenLater(LINES, String.raw`\bdd[ \t]+if=`, String.raw`\bof=/dev/`)], // was \bdd[ \t]+if=.*\bof=/dev/
@@ -1128,6 +1148,8 @@ const PATTERNS = [
   ['drop table', String.raw`\bdrop[ \t\n]+table\b`],
   // PowerShell and cmd (#4002)
   ['cmd del/rd /s on a drive root', inOneSegment(String.raw`(?<![\w.-])(?:del|erase|rd|rmdir)(?![\w.-])`, SLASH_S, DRIVE_ARG)],
+  ['recursive delete of the temp root itself or everything in it (/tmp, /tmp/*, $TMPDIR, $env:TEMP: it holds every seat\'s relay state on this host; name the entries: /tmp/<prefix>*)',
+    inOneSegmentNoFind(String.raw`(?<![\w.-])(?:remove-item|ri|rd|rmdir|del|erase|rm)(?:\.(?:exe|com|bat|cmd))?(?![\w.-])`, `(?:${RECURSE}|${SLASH_S})`, String.raw`[ \t,]["']?${TEMP_ROOT}["']?(?=[\s,)]|$)`)],
   ['recursive Remove-Item on a root, drive or home folder',
     inOneSegment(String.raw`(?<![\w.-])(?:remove-item|ri|rd|rmdir|del|erase|rm)(?:\.(?:exe|com|bat|cmd))?(?![\w.-])`, `(?:${RECURSE}|${SLASH_S})`, ROOT_ARG)],
   ['Stop-Computer', String.raw`(?<![\w-])stop-computer(?![\w-])`],

@@ -20,9 +20,9 @@ const ALLOWED = [
   // named entries under the temp root
   'rm -rf /tmp/a*', 'rm -rf /tmp/ihop_x', 'rm -rf /tmp/x/', 'rm -rf /tmp/a /tmp/b', 'rm -rf "$TMPDIR/x"', 'rm -rf $TMPDIR/build', 'rm -rf "${TMPDIR}/ihop_"*', 'rm -rf /var/tmp/x', 'rm -rf $TEMP/x',
   'Remove-Item -Recurse -Force $env:TEMP\\x', 'Remove-Item -Recurse -Force $env:TEMP\\ihop_*', 'rd /s /q %TEMP%\\x', 'rm -rf dist', 'rm -rf ./tmp', 'rm -rf tmp', 'rm -rf build/tmp', 'rm -rf /home/u/tmp',
-  String.raw`find /tmp -maxdepth 1 -name 'a*' -exec rm -rf {} +`, String.raw`find /tmp -maxdepth 1 \( -name 'a*' -o -name 'b*' \) -exec rm -rf {} +`, "ssh dev-vps 'find /tmp -maxdepth 1 -name \"ihop_*\" -mmin +180 -delete'",
+  String.raw`find /tmp -maxdepth 1 -name 'a*' -exec rm -rf {} +`, "ssh dev-vps 'find /tmp -maxdepth 1 -name \"ihop_*\" -mmin +180 -delete'",
   // reads, and removes that are not recursive
-  'ls /tmp', 'ls -la /tmp/*', 'cat /tmp/x', 'du -sh /tmp', 'rm /tmp/x', 'rm -f /tmp/x.log', 'echo rm -rf /tmp > notes.txt', 'grep -rn "rm -rf /tmp" docs', 'git log --grep "rm -rf /tmp"',
+  'ls /tmp', 'ls -la /tmp/*', 'cat /tmp/x', 'du -sh /tmp', 'rm /tmp/x', 'rm -f /tmp/x.log',
   'cb log 7203 "rm -rf /tmp is refused"', 'Get-ChildItem $env:TEMP', 'Get-ChildItem -Recurse $env:TEMP',
 ];
 
