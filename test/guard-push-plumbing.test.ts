@@ -1,4 +1,6 @@
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
+import { slowGrowth } from './guard-timing.ts';
 import assert from 'node:assert/strict';
 import { ROLES, READ_ONLY_ROLES, evaluate } from '../kit/guard/core.mjs';
 
@@ -86,9 +88,9 @@ test('#7014: a grep pattern or a cb message that names the exec-path folder is d
 // #7014 review: each word named grep restarted a scan to the end of its segment. One pass stays under 2 s.
 test('#7014: a long run of grep words is judged in linear time', () => {
   const command = 'echo /usr/lib/git-core; ' + 'grep '.repeat(32000);
-  const from = performance.now();
+  const from = cpuNow();
   ask(command);
-  const ms = performance.now() - from;
+  const ms = cpuNow() - from;
   assert.ok(ms < 2000, `${Math.round(ms)} ms for 32000 grep words`);
 });
 
@@ -127,12 +129,8 @@ test('#5251: long runs of plumbing words are judged in linear time', () => {
   };
   const slow: string[] = [];
   for (const [name, make] of cases) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
-      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
-      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
-    }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    const failure = slowGrowth(make, time, 3);
+    if (failure) slow.push(`${name}: ${failure}`);
   }
   assert.deepEqual(slow, []);
 });
