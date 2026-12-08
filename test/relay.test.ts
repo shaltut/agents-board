@@ -27,6 +27,9 @@ const spawn = (cmd: string, args: string[], o: SpawnOptions) =>
   spawnChild(cmd, args, onKey && args[0] === 'cli/relay.ts' ? { ...o, env: { ...(o.env ?? process.env), ...onKey } } : o);
 
 const clients: any[] = [];
+// #7314: a named runner or supervisor is refused from any connection but theirs, so the notices these tests fabricate come from such connections
+const asApp = (app: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: app } }); clients.push(c); return c; };
+const fromRunner = asApp('cb-runner/test'), fromSupervisor = asApp('cb-supervisor/test');
 after(async () => {
   await Promise.all(clients.map((c) => c.end()));
   await worker?.close();
@@ -145,7 +148,7 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
     await new Promise((r) => setTimeout(r, 1200));
     assert.equal(inbox.got.length, 2, 'message must not be pushed twice');
     // the job runner's messages (#3600) carry no reply hint: nobody reads replies to it. They wait for the window (#3221)
-    await sql`select cb.tell(${me}, 'job #4 test at abcdef1: passed (exit 0). 1 passed', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #4 test at abcdef1: passed (exit 0). 1 passed', 'runner')`;
     await waitFor(async () => (await sql`select hold_at from cb.sessions where machine = 'testbox' and pane = ${pane}`)[0]?.hold_at != null);
     assert.equal(inbox.got.length, 2, 'a job result waits');
     ({ relay } = await expireHold(sql, pane, relay, env));
@@ -153,7 +156,7 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
     assert.match(inbox.got.at(-1).message.content, /Message from runner: job #4/);
     assert.doesNotMatch(inbox.got.at(-1).message.content, /cb tell runner/);
     // nor do the supervisor's (#3601)
-    await sql`select cb.tell(${me}, 'sv-B1@macbook waits on a startup dialog', 'supervisor')`;
+    await fromSupervisor`select cb.tell(${me}, 'sv-B1@macbook waits on a startup dialog', 'supervisor')`;
     await waitFor(() => /startup dialog/.test(inbox.got.at(-1)?.message.content ?? ''));
     assert.match(inbox.got.at(-1).message.content, /Message from supervisor: sv-B1@macbook waits/);
     assert.doesNotMatch(inbox.got.at(-1).message.content, /cb tell supervisor/);
@@ -298,7 +301,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
   try {
     await wait(1500);
     // three job results: held, not pushed; then one push at the window's end, still one line per job (Q2996)
-    for (const n of [1, 2, 3]) await sql`select cb.tell(${me}, ${`job #${n} test at abcdef1: passed (exit 0).`}, 'runner')`;
+    for (const n of [1, 2, 3]) await fromRunner`select cb.tell(${me}, ${`job #${n} test at abcdef1: passed (exit 0).`}, 'runner')`;
     assert.ok(await upTo(async () => (await held()) !== null, 5000), 'the hold is on the board');
     assert.equal(inbox.got.length, 0, `runner results must wait: ${JSON.stringify(pushes())}`);
     ({ relay, exited } = await expireHold(sql, pane, relay, env));
@@ -320,7 +323,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
     // a restart mid-hold: the new relay finds the hold on the board, reads the held items again (the memory change from
     // the hold's cursor), keeps the window's clock (12 s left here), and its own timer pushes them once when it ends:
     // nothing else arrives to wake it, and its 30 s poll is later
-    await sql`select cb.tell(${me}, 'job #9 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #9 lint at abcdef1: passed (exit 0).', 'runner')`;
     await sql`select cb.mem_add(project => 'demo', title => 'Second look fact', kind => 'fact', actor => 'W5@pc')`;
     assert.ok(await upTo(async () => (await held()) !== null, 5000), 'the hold is on the board');
     assert.equal(inbox.got.length, 2);
@@ -356,7 +359,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
     assert.match(pushes()[3]!, /stall nudge[\s\S]*back with you at build/);
     // review I1: a teammate's note on my card (with no settle window here, it goes at once) takes a held job result
     // along; handing the card on after it loses nothing
-    await sql`select cb.tell(${me}, 'job #10 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #10 lint at abcdef1: passed (exit 0).', 'runner')`;
     await wait(1200);
     assert.equal(inbox.got.length, 4, 'a job result waits');
     await sql`select cb.log('demo', 'careful: the fixture is broken', '1', '{}', 'orch')`;
@@ -364,7 +367,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
     assert.match(pushes()[4]!, /Message from runner: job #10 lint[\s\S]*orch noted on #1 "mine" \(now in_progress\): careful: the fixture is broken/);
     assert.ok(await cleared());
     // review M1: the lead cancelling my card goes at once
-    await sql`select cb.tell(${me}, 'job #11 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #11 lint at abcdef1: passed (exit 0).', 'runner')`;
     await wait(1200);
     assert.equal(inbox.got.length, 5, 'a job result waits');
     await sql`select cb.task_move('1', 'cancelled', 'duplicate of #7', 'orch')`;
@@ -658,7 +661,7 @@ test('the hold ends right after the push, before the bookkeeping; a bind to anot
     await sql`create or replace function public.slow_deliver() returns trigger language plpgsql as $$ begin perform pg_sleep(4); return new; end $$`;
     await sql`create trigger slow_deliver before update on cb.questions for each row when (new.status = 'delivered') execute function public.slow_deliver()`;
     const [{ q }] = await sql`select cb.ask(project => 'demo', body => 'which one?', reply_to => ${sql.json({ machine: 'testbox', pane })}, actor => ${me}) as q`;
-    await sql`select cb.tell(${me}, 'job #1 test at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #1 test at abcdef1: passed (exit 0).', 'runner')`;
     await wait(1500);
     assert.equal(inbox.got.length, 0, 'the job result waits');
     assert.notEqual(await held(), null);
@@ -672,7 +675,7 @@ test('the hold ends right after the push, before the bookkeeping; a bind to anot
     await sql`drop trigger slow_deliver on cb.questions`;
     // I1, the rename case: a job result held for W9, then the pane is bound to another name (its mark starts again,
     // the hold is cleared); the next read, as the new name, pushes what was held for the old one, once
-    await sql`select cb.tell(${me}, 'job #2 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #2 lint at abcdef1: passed (exit 0).', 'runner')`;
     await wait(1500);
     assert.equal(inbox.got.length, 1, 'the job result waits');
     await sql`select cb.iam('testbox', ${pane}, 'R9@testbox', 'demo')`;
@@ -1422,7 +1425,7 @@ test('a new agent session mid-hold gets the held notices once it binds under the
   try {
     assert.ok(await until(() => fs.existsSync(f.bridge), 10_000), 'relay up');
     assert.ok(await sidIs('S1'));
-    await sql`select cb.tell('W1@test', 'job #5 test at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell('W1@test', 'job #5 test at abcdef1: passed (exit 0).', 'runner')`;
     assert.ok(await until(async () => (await held()) !== null, 5000), 'hold recorded');
     assert.equal(boxA.got.length, 0, 'held');
     // a new Claude in the pane: the row starts again under the seat's own name, the hold cleared
@@ -1437,7 +1440,7 @@ test('a new agent session mid-hold gets the held notices once it binds under the
     await wait(1200);
     assert.equal(text(boxB).match(/job #5 test/g)?.length, 1, 'once');
     // again, but the next session binds under another name: dropped, and the log says how many, never what
-    await sql`select cb.tell('W1@test', 'job #6 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell('W1@test', 'job #6 lint at abcdef1: passed (exit 0).', 'runner')`;
     assert.ok(await until(async () => (await held()) !== null, 5000), 'hold recorded for job #6');
     assert.ok(!text(boxB).includes('job #6'), 'held');
     writeClaudeEndpoint(M, pane, { socket: third, token: 'tok3', sessionId: 'S3' });
@@ -1450,7 +1453,7 @@ test('a new agent session mid-hold gets the held notices once it binds under the
     assert.ok(!text(boxC).includes('job #6'), 'not pushed to another name');
     // round 3 R1, #4630: the agent dies mid-hold: the relay leaves its copy in the seat's held file for the next relay in
     // the pane, logging how many, never what
-    await sql`select cb.tell('R1@test', 'job #7 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell('R1@test', 'job #7 lint at abcdef1: passed (exit 0).', 'runner')`;
     assert.ok(await until(async () => (await held()) !== null, 5000), 'hold recorded for job #7');
     assert.ok(!text(boxC).includes('job #7'), 'held');
     await boxC.close();
@@ -1778,7 +1781,7 @@ test('held notices survive a relay restart: the old agent dies, its relay leaves
   try {
     assert.ok(await until(() => fs.existsSync(f.bridge), 10_000), 'relay up');
     await wait(1500);
-    await sql`select cb.tell('W1@test', 'job #7 test at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell('W1@test', 'job #7 test at abcdef1: passed (exit 0).', 'runner')`;
     assert.ok(await until(async () => (await sql`select hold_at from cb.sessions where machine = ${M} and pane = ${pane}`)[0]?.hold_at != null, 5000), 'hold recorded');
     assert.equal(boxA.got.length, 0, 'held');
     await boxA.close(); // the old Claude dies; its endpoint still names its socket
