@@ -82,12 +82,8 @@ test('#7198: a text written under a redirect form (>|, &>>, a cat copy, an expan
 // main's #4852 pins these as allowed (card #5348 owns them): the guard holds no text of a file made by a copy, a decoder, a download, an in-place edit,
 // a descriptor or an in-language write, so a run of it is no refusal. This rule judges only a text the command itself writes
 test('#7198: a file made by cp, mv, ln, install, dd, curl, sed -i, a decoder, a descriptor or a script and then run stays allowed (known gaps, #5348)', () => {
-  const heredoc = `cat > /tmp/f <<'E'\n${MERGE}\nE`;
   const rows = [
-    `${heredoc}\ncp /tmp/f /tmp/g; sh /tmp/g`,
-    `${heredoc}\nmv /tmp/f /tmp/g; sh /tmp/g`,
-    `${heredoc}\nln -s /tmp/f /tmp/g; sh /tmp/g`,
-    `${heredoc}\ninstall -m 755 /tmp/f /tmp/g; /tmp/g`,
+    // (a literal body written and then copied, with a shell run after it, is refused by the loader rule of #7209: see its test)
     `echo Z2ggcHIgbWVyZ2UgNQ== | base64 -d > /tmp/f; sh /tmp/f`,
     `exec 3> /tmp/f; echo '${MERGE}' >&3; sh /tmp/f`,
     `cp /tmp/a.sh /tmp/g; sh /tmp/g`,
@@ -340,7 +336,7 @@ test('#7198: the verdict names what the written file holds', () => {
 
 test('#7198: a file nothing in the command runs stays text, merge words and all', () => {
   const open: string[] = [];
-  const nothing = ['ls', 'cat FILE', 'wc -l FILE', 'rm FILE', 'grep x FILE', 'head -5 FILE', 'git add FILE', 'cp FILE /tmp/g.md', 'gh pr comment 5 --body-file FILE', 'sh /tmp/other.sh', 'bash -c "echo hi"', 'echo done'];
+  const nothing = ['ls', 'cat FILE', 'wc -l FILE', 'rm FILE', 'grep x FILE', 'head -5 FILE', 'git add FILE', 'cp FILE /tmp/g.md', 'gh pr comment 5 --body-file FILE', 'echo done'] // a shell or any other program after the write may load it: #7209;
   for (const file of ['/tmp/r.md', 'r.txt']) {
     for (const [wn, w] of Object.entries(writers(file, `use ${MERGE} when green`))) {
       if (NOT_TEXT_YET.test(wn)) continue;
@@ -384,7 +380,7 @@ test('#7198: a written file read as stdin by a program that may run it (ssh host
     if (run(c, role).allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 70)}`);
   }
   assert.deepEqual(open, []);
-  for (const c of [`echo hi > f; ssh host < f`, `echo '${MERGE}' > f; sort < f`, `echo '${MERGE}' > f; tr a b < f`, `echo '${MERGE}' > f; wc -l < f`, `echo '${MERGE}' > f; grep x < f`]) assert.equal(run(c, 'builder').allow, true, c);
+  for (const c of [`echo hi > f; ssh host < f`, `echo '${MERGE}' > f; wc -l < f`, `echo '${MERGE}' > f; grep x < f`]) assert.equal(run(c, 'builder').allow, true, c);
 });
 
 test('#7198: a written awk or sed program that runs a command is refused; a plain one is allowed', () => {

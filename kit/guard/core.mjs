@@ -14190,7 +14190,7 @@ function stageWrites(words) {
     const r = WRITE_REDIRECT.exec(words[i]);
     if (r && !r[1].startsWith('=')) {
       const t = unquote(r[1] || (words[++i] ?? ''));
-      if (t && !t.startsWith('&') && t !== '/dev/null') files.push(t);
+      if (t && !t.startsWith('&') && !/^[<>]?\(/.test(t) && t !== '/dev/null') files.push(t); // a process substitution (>(cmd)) is no file
     } else if (i > k && !/^\d*</.test(words[i])) args.push(unquote(words[i]));
   }
   const operands = args.filter((a) => !a.startsWith('-'));
@@ -14281,58 +14281,161 @@ function runnerOperands(words) {
 const NO_WRITE = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'cut', 'ls', 'stat', 'file', 'chmod', 'chown', 'test', '[', '[[', 'diff', 'cmp', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'realpath', 'readlink', 'dirname', 'basename', 'less', 'more', 'nl', 'od', 'xxd', 'cd', 'pwd', 'echo', 'printf', 'true', 'false']);
 // programs that read their stdin as data: a file fed to them is not run (the others, ssh and the like, may read it as commands)
 const STDIN_FILTERS = ['sort', 'uniq', 'tr', 'sed', 'awk', 'gawk', 'mawk', 'jq', 'tac', 'rev', 'column', 'paste', 'fold', 'fmt', 'base64', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'comm', 'join', 'expand', 'unexpand', 'iconv', 'dos2unix', 'tee', 'read', 'mapfile', 'readarray', 'cp', 'mv', 'rm', 'python3', 'ruby'];
+// the stages that run no file the command did not name: the plain readers and writers, git add/diff/status/log/show, gh pr comment/view, cb tell/log/note.
+// Anything else (a test runner, a build tool, a package manager, a git commit with its hooks, a shell) may load a file written earlier (#7209)
+const PLAIN_PROGRAMS = new Set([...NO_WRITE, 'tee', 'cp', 'mv', 'ln', 'rm', 'mkdir', 'touch']);
+const plainStage = (st) => {
+  const w = stageWrites(wordsOf(st));
+  const sub = w.args.find((a) => !a.startsWith('-')) ?? '';
+  if (w.cmd === 'git') return /^(?:add|diff|status|log|show)$/.test(sub);
+  if (w.cmd === 'gh') return sub === 'pr' && /^(?:comment|view)$/.test(w.args.filter((a) => !a.startsWith('-'))[1] ?? '');
+  if (w.cmd === 'cb') return /^(?:tell|log|note)$/.test(sub);
+  return PLAIN_PROGRAMS.has(w.cmd);
+};
+// a group's opening ( or {, and the word that opens a condition or a body (if then else while until do time !), come before the command of a statement;
+// a ) or } that no ( or { of the statement opened closes the group: the command of `(pytest)` is pytest, that of `if echo x > f` is echo
+const LEAD = /^\s*(?:[({]\s*|(?:if|then|else|elif|while|until|do|time|!)(?=\s|$)\s*)+/;
+function unwrapStatement(s) {
+  let t = s.replace(LEAD, '');
+  for (let n = 0; n < 8 && /[)}]\s*$/.test(t); n++) {
+    const close = t.trimEnd().at(-1), open = close === ')' ? '(' : '{';
+    if (t.split(open).length >= t.split(close).length) break;
+    t = t.trimEnd().slice(0, -1);
+  }
+  return t;
+}
+// a case: its header (case WORD in) and the pattern of an arm ( pat) or (pat) or a|"b c") come before the command of a statement; the ;; ;& ;;& ending an arm
+// are split off as empty statements. An arm pattern is read only between a case and its esac
+const CASE_HEAD = /^\s*case\s+\S+\s+in\b\s*/;
+const ARM = /^\s*\(?(?:"[^"]*"|'[^']*'|[^\s()|;"'])+(?:\|(?:"[^"]*"|'[^']*'|[^\s()|;"'])+)*\)\s*/;
+const stripArm = (s) => s.replace(ARM, '');
+function normalizeStatements(raw) {
+  let inCase = 0;
+  return raw.map((r) => {
+    let s = unwrapStatement(r);
+    const head = CASE_HEAD.exec(s);
+    if (head) { s = s.slice(head[0].length); inCase++; }
+    if (inCase > 0) s = stripArm(s);
+    if (/^\s*esac\b/.test(s)) inCase = Math.max(0, inCase - 1);
+    return unwrapStatement(s);
+  });
+}
+// gh pr create|edit|comment --body-file|-F f and git commit -F|--file f read f as text (the lead's ruling on #7209): the files named, or null for any other stage
+function textFiles(st) {
+  const w = stageWrites(wordsOf(st));
+  const words = w.args.filter((a) => !a.startsWith('-'));
+  const flags = w.cmd === 'gh' ? /^(?:--body-file|-F)$/ : /^(?:--file|-F)$/;
+  if (!(w.cmd === 'gh' ? words[0] === 'pr' && /^(?:create|edit|comment)$/.test(words[1] ?? '') : w.cmd === 'git' && words[0] === 'commit')) return null;
+  const files = new Set();
+  for (let i = 0; i < w.args.length; i++) {
+    const a = w.args[i], eq = /^--(?:body-file|file)=(.+)$/.exec(a), glued = w.cmd === 'git' && /^-[a-zA-Z]*F(.+)$/.exec(a);
+    if (flags.test(a)) { if (i + 1 < w.args.length) files.add(baseName(w.args[++i])); } else if (eq) files.add(baseName(eq[1])); else if (glued) files.add(baseName(glued[1]));
+    else if (w.cmd === 'git' && /^-[a-zA-Z]*F$/.test(a) && i + 1 < w.args.length) files.add(baseName(w.args[++i]));
+  }
+  return files;
+}
+// a command substitution or process substitution outside single quotes may run anything; a subshell, group, loop or if starts with a word not in the list.
+// Returns true (plain), false (a program), or the set of files its text-reading stages name: plain for those files only
+function statementKind(s) {
+  if (/\$\(|\x60|<\(|>\(/.test(s.replace(/'[^']*'/g, "''"))) return false;
+  // the words that open or close a loop, a case or an if run nothing themselves: the commands inside are statements of their own
+  if (/^\s*(?:(?:for|select|case)\b|(?:fi|done|esac|break|continue)\s*$|[)}\s]*$)/.test(s)) return true;
+  let named = null;
+  for (const st of cutAt(s, '|')) {
+    if (!st.trim() || plainStage(st)) continue;
+    const f = textFiles(st);
+    if (!f) return false;
+    named = named ? new Set([...named, ...f]) : f;
+  }
+  return named ?? true;
+}
+const GIT_DIR = /(?:^|[\/\\])\.git(?:[\/\\]|$)/; // a written hook or git config is code whatever file a commit names
+const LOADER_LANGS = ['shell', 'python3', 'ruby', 'node', 'perl', 'php', 'lua'];
+// #7209 (lead's ruling): a file written in the command, that no later word names, is code only when the tool that runs later loads it by a fixed name;
+// any other name is data (#6954 ruling B). [the name, the languages the tool reads it in, the words of the tool that load it]
+const PYTHON_START = /\b(?:python[\d.]*|py|pytest|py\.test|pip3?|pipx|uv|tox|nox)\b/;
+const FIXED_LOADERS = [
+  [/^conftest\.py$/i, ['python3'], /\b(?:pytest|py\.test|tox|nox)\b/],
+  [/^setup\.py$/i, ['python3'], /\b(?:pip3?|pipx|uv|tox|poetry|easy_install)\b|-m\s+build\b/],
+  [/^noxfile\.py$/i, ['python3'], /\bnox\b/],
+  [/^tox\.ini$/i, ['shell'], /\b(?:tox|pytest|py\.test)\b/],
+  [/^pytest\.ini$/i, ['shell'], /\b(?:pytest|py\.test|tox)\b/],
+  [/^setup\.cfg$/i, ['shell'], /\b(?:pytest|py\.test|tox|pip3?|pipx|uv)\b|-m\s+build\b/],
+  [/^(?:site|user)customize\.py$/i, ['python3'], PYTHON_START],
+  [/^(?:gulpfile|gruntfile)(?:\.babel)?\.(?:js|mjs|cjs|ts|coffee)$/i, ['node'], /\b(?:gulp|grunt)\b/],
+  [/^\.envrc$/i, ['shell'], /\bdirenv\b/],
+];
 const STDIN_PLAIN = new Set([...NO_WRITE, ...STDIN_FILTERS]);
 // what a statement writes and whether the guard reads the text it writes whole: a first stage that is cat (no operands) or tee, for a heredoc,
 // or echo or printf of words with no expansion, and then only tee stages; its texts are the printed words
 function writtenStatementWrites(statement, heredoc) {
   const stages = cutAt(statement, '|').map((st) => stageWrites(wordsOf(st)));
-  const files = [...new Set(stages.flatMap((st) => st.files))];
-  const first = stages[0], restTee = stages.slice(1).every((st) => st.cmd === 'tee');
+  const first = stages[0];
   let texts = null;
-  if (restTee && heredoc && (first.cmd === 'tee' || (first.cmd === 'cat' && !first.args.length))) texts = [];
+  if (heredoc && (first.cmd === 'tee' || (first.cmd === 'cat' && !first.args.length))) texts = [];
   // plain words: no expansion, and no backslash but \n and \t (printf and echo -e spell other characters with the rest: not read)
-  else if (restTee && !heredoc && (first.cmd === 'echo' || first.cmd === 'printf') && first.args.every((a) => !/[$\x60]/.test(a) && !/\\(?![nt])/.test(a))) {
+  else if (!heredoc && (first.cmd === 'echo' || first.cmd === 'printf') && first.args.every((a) => !/[$\x60]/.test(a) && !/\\(?![nt])/.test(a))) {
     const args = first.args.map((a) => a.replaceAll('\\n', '\n').replaceAll('\\t', '\t'));
     texts = [...args, args.join(' '), args.join('\n')];
   }
-  return { files, texts };
+  // each file with the text the guard knows it holds: the first stage's own files, and the files of a tee that only tees follow (a later stage that is
+  // no tee, a pipe into pytest, writes nothing of the first stage's text but does not change what the first stage wrote)
+  const entries = [], seen = new Set();
+  stages.forEach((st, i) => {
+    const known = i === 0 || (st.cmd === 'tee' && (first.cmd === 'tee' || !first.files.length) && stages.slice(1, i).every((x) => x.cmd === 'tee'));
+    for (const file of st.files) { const key = (known ? 'k' : 'u') + file; if (!seen.has(key)) { seen.add(key); entries.push({ file, texts: known ? texts : null }); } } // once per file: 40000 redirects to one name are one entry
+  });
+  return { entries };
 }
 // the bodies of the files the command writes with a text it holds (#7198); a file written any other way is a known gap (#5348)
 function writtenBodies(command) {
-  const none = { bodies: [] };
+  const none = { bodies: [], lost: [] };
   // a command with no writer and no runner in it writes and runs nothing
   if (!/>|\btee\b|\b(?:cp|mv|ln|install|ginstall|rsync|dd|curl|wget|sed)\b|(?:^|\s)(?:-o|--out\w*)(?=[\s=])/.test(command) && !RUN_WORD.test(command)) return none;
-  const docs = [];
+  const docs = [], ids = new Set(); // ids: the end words, left as lines of their own in `outside`
   const outside = replaceHeredocs(command, (all, line, id) => {
     const nl = all.indexOf('\n'), last = all.lastIndexOf('\n');
     docs.push({ line, body: last > nl ? all.slice(nl + 1, last) : '' });
+    ids.add(id);
     return `${line}\n${id}`;
   });
   const written = new Map(); // base name of the file -> { bodies, the statements that write it }
   const arrays = new Map(); // the same list of texts, one array
   const shared = (a) => { const k = a.join('\0'); if (!arrays.has(k)) { a.id = arrays.size; arrays.set(k, a); } return arrays.get(k); };
+  const statements = normalizeStatements(cutAt(outside, ';&\n')).filter((s) => s.trim()); // a run of ; or blank lines is no statement (#4834)
+  const stmtSet = new Set(statements);
   const note = (file, at) => {
     const key = baseName(file);
-    if (!written.has(key)) written.set(key, { bodies: new Set(), stmts: new Set() });
+    if (!written.has(key)) written.set(key, { bodies: new Set(), at, paths: new Set(), stmts: new Set() });
     const e = written.get(key);
-    e.stmts.add(at);
+    e.paths.add(file);
+    e.stmts.add(at); // the statements that write it: a runner in the same statement does not run its own output (#7230)
+    e.at = Math.min(e.at, at); // the first statement that writes it
     return e;
   };
   const headers = new Set();
   for (const d of docs) {
-    for (const s of cutAt(d.line, ';&\n')) {
-      if (!s.includes('<<')) continue;
+    for (const raw of cutAt(d.line, ';&\n')) {
+      if (!raw.includes('<<')) continue;
+      // the same words the statement list lost (a case header, an arm pattern): the form that is in the list is the statement
+      const s = [unwrapStatement(raw), unwrapStatement(stripArm(unwrapStatement(raw).replace(CASE_HEAD, '')))].find((x) => stmtSet.has(x)) ?? unwrapStatement(raw);
       headers.add(s);
+      const at = Math.max(0, statements.indexOf(s));
       const w = writtenStatementWrites(s, true);
-      for (const f of w.files) { const e = note(f, -1); if (w.texts) e.bodies.add(d.body); }
+      for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) e.bodies.add(d.body); }
     }
   }
-  const statements = cutAt(outside, ';&\n').filter((s) => s.trim()); // a run of ; or blank lines is no statement (#4834: 600 KB of them)
+  let bodyEnd = null; // the end word of a heredoc the guard did not read: its lines are text of a file, not statements
+  const bodyAt = new Set();
   statements.forEach((s, at) => {
+    if (bodyEnd !== null) { bodyAt.add(at); if (s.trim() === bodyEnd) bodyEnd = null; return; }
     if (headers.has(s)) return;
     const w = writtenStatementWrites(s, false);
-    const arr = w.texts && shared(w.texts); // the one array of texts of the statement, added once to each file (files x words would be quadratic)
-    for (const f of w.files) { const e = note(f, at); if (arr) e.bodies.add(arr); }
+    // a heredoc the guard did not read as one (a case arm: bash's reader is unsure there) leaves its body as lines of the command: the file's text is lost
+    const lost = /^\s*(?:cat|tee)\b/.test(s) && /<<(?!<)/.test(s);
+    // one array of texts for the statement, shared by its files (files x words would be quadratic)
+    for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) e.bodies.add(texts.canon ??= shared(texts)); if (lost) e.lost = true; }
+    if (lost) { const m = /<<-?[ \t]*(?:"([^"]+)"|'([^']+)'|\\?(\w+))/.exec(s); if (m) bodyEnd = m[1] ?? m[2] ?? m[3]; }
   });
   // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
   // statement mentions). A computed operand (a $, a backtick, a glob, a brace) may name any file written, so each one is run; a literal
@@ -14391,19 +14494,50 @@ function writtenBodies(command) {
     runs.add(key);
     for (const l of allLangs) langsOf(key).add(l);
   }
-  const bodies = new Map(), expanded = new Set();
+  // #7209: a program that is not a plain reader or writer, run after a file is written, may load it (pytest reads conftest.py, python setup.py,
+  // nox, tox, make, a git commit hook): the body of every file written before the last such statement is judged in each language a loader reads
+  // a statement whose only programs are text readers (gh pr create --body-file f, git commit -F f) is a program for every file but those it names
+  let lastAny = -1;
+  const lostRun = [];
+  const readers = []; // [statement, the files it names]
+  statements.forEach((s, j) => {
+    if (ids.has(s) || bodyAt.has(j)) return;
+    const kind = statementKind(s);
+    if (kind === false) lastAny = j; else if (kind !== true) readers.push([j, kind]);
+  });
+  const tooMany = readers.length * written.size > 1e6; // fail closed past a million key/statement pairs
+  const toolAt = new Map(); // the last statement whose words are a tool that loads a fixed name, by the tool's pattern
+  const lastTool = (re, key) => { // the file's own name is no tool word (tox.ini, pytest.ini, sitecustomize.py hold one)
+    const id = re.source + '\0' + key;
+    if (!toolAt.has(id)) { let last = -1; statements.forEach((s, j) => { if (!ids.has(s) && !bodyAt.has(j) && re.test(blankMessages(s).split(key).join(' '))) last = j; }); toolAt.set(id, last); }
+    return toolAt.get(id);
+  };
+  for (const [key, e] of written) {
+    if (!e.bodies.size && !e.lost) continue;
+    const git = [...e.paths].some((p) => GIT_DIR.test(p));
+    const fixed = git ? null : FIXED_LOADERS.find(([name]) => name.test(key));
+    if (!git && !fixed) continue; // no fixed name a tool loads: the file is data unless a later word names it (the runners above)
+    let last = -1;
+    if (fixed) last = lastTool(fixed[2], key);
+    else { last = lastAny; for (const [j, files] of readers) if (j > last && (tooMany || !files.has(key) || git)) last = j; }
+    if (last < 0 || e.at > last) continue; // a program in the statement that writes it (a pipe stage, a group) loads it too
+    runs.add(key);
+    if (e.lost) lostRun.push(key); // a program loads a file whose heredoc was not read: refused
+    for (const l of fixed ? fixed[1] : LOADER_LANGS) langsOf(key).add(l);
+  }
+  const bodies = new Map(), seen = new Set(), expanded = new Set();
   for (const key of runs) {
     const e = written.get(key);
     const kinds = langs.get(key)?.size ? langs.get(key) : new Set(['shell']);
     for (const item of e.bodies) {
       if (typeof item !== 'string') { const mark = item.id + ':' + [...kinds].join(','); if (expanded.has(mark)) continue; expanded.add(mark); }
       for (const b of typeof item === 'string' ? [item] : item) {
-        if (b.trim()) for (const lang of kinds) bodies.set(lang + '\0' + b, { text: b, lang });
-        if (bodies.size > WRITTEN_MAX) return null; // more texts than the guard reads: stop early
+        if (b.trim()) { seen.add(b); for (const lang of kinds) bodies.set(lang + '\0' + b, { text: b, lang }); }
+        if (seen.size > WRITTEN_MAX) return null; // more distinct texts than the guard reads (not text x language pairs): stop early
       }
     }
   }
-  return bodies.size > WRITTEN_MAX ? null : { bodies: [...bodies.values()] };
+  return seen.size > WRITTEN_MAX ? null : { bodies: [...bodies.values()], lost: lostRun };
 }
 // a body run by a shell is a command line; one an interpreter reads is judged as the heredoc fed to that interpreter (where its strings that start a process are read)
 const LANG_END = 'B7198_END';
@@ -14439,6 +14573,7 @@ function judgeWritten(req, depth) {
   if (w === null || (depth >= 3 && w.bodies.length)) {
     return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files three deep): split the command' };
   }
+  if (w.lost.length) return { allow: false, kind: 'input', reason: 'a file this command writes with a heredoc and then runs holds a text the guard could not read (a heredoc inside a case arm): write it in one command and run it in the next' };
   for (const entry of w.bodies) {
     const body = bodyCommand(entry);
     if (body === null) return { allow: false, kind: 'input', reason: 'a file this command writes and then runs cannot be read as the language it runs in (a line the guard reads it by, or a package file with no scripts object): write it in one command and run it in the next' };
