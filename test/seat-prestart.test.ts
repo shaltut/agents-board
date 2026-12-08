@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { getPriority, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { paneShell, prestartLine, startOne, type Launch, type Runner } from '../cli/squad-up.ts';
@@ -312,7 +312,7 @@ test('startOne, Codex: the agent starts in a pane whose real env has no Claude-o
   assert.ok(p.agent, 'the agent ran');
   assert.deepEqual(p.agent!.names.filter(isClaudeOnly), []);
   assert.ok(p.agent!.names.includes('CB_KEEP_ME'));
-  if (process.platform === 'linux') assert.deepEqual(p.agent!.scheduling, [5, 500]);
+  if (process.platform === 'linux') assert.deepEqual(p.agent!.scheduling, [getPriority(), 500]);
 });
 
 test('startOne, OpenCode: the password is made in the pane, reaches the agent, sits in a 0600 file, and is on no herdr argv', { skip: !bashOk && 'no bash' }, (t) => {
@@ -370,8 +370,23 @@ test('startOne, Claude: only a POSIX pane prepares Linux scheduling before the a
     if (posix) {
       const line = calls.find(c => c[1] === 'run')![3]!;
       assert.match(line, /500.*>.*oom_score_adj/);
-      assert.match(line, /renice -n 5 -p "?\$\$/);
+      assert.doesNotMatch(line, /\brenice\b/);
     }
+  }
+});
+
+test('a fresh relay and its restarted child reset an inherited Linux OOM adjustment (#6901)', { skip: process.platform !== 'linux' }, () => {
+  const preload = `import fs from 'node:fs';
+    const path = '/proc/self/oom_score_adj';
+    fs.writeFileSync(path, '500');
+    process.on('exit', () => fs.writeSync(1, fs.readFileSync(path))); `;
+  for (const flags of [[], ['--child']]) {
+    // An empty pane makes the real entry point exit before it can connect to a board.
+    const relay = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), 'cli/relay.ts', ...flags], {
+      cwd: BOARD, env: { ...process.env, HERDR_PANE_ID: '' }, encoding: 'utf8',
+    });
+    assert.equal(relay.status, 0, relay.stderr);
+    assert.equal(relay.stdout.trim(), '0', flags.join(' ') || 'fresh');
   }
 });
 
