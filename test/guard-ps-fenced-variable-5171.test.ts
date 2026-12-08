@@ -31,6 +31,9 @@ test('#5171: a write through a PowerShell variable the command sets, where it na
     `sv a '${F}'; Remove-Item $a`, `New-Variable a '${F}'; Remove-Item $a`, `nv -Name a -Value '${F}'; Remove-Item $a`,
     `$a='${F}'; 'x' | Out-File $a`, `$a='${F}'; Add-Content $a x`, `$a='${F}'; 'x' | Tee-Object -FilePath $a`,
     `$a='${F}'; Copy-Item x -Destination $a`, `$a='${F}'; echo x > $a`,
+    // a computed value is no literal, though it starts with a word (R3 on b01aad13): it is set at run time
+    `$p = Join-Path ~ ${F}; Set-Content $p x`, `$p = Join-Path $HOME '${F}'; Remove-Item $p`, `$f = Get-ChildItem ${F}; Remove-Item $f`,
+    `$p = '~' + '/${F}'; Remove-Item $p`, `$p = x ${F}; Remove-Item $p`,
     // the card's second shape: refused on main already
     `Set-Location ~/.config; Set-Content opencode/opencode.json '{}'`, `cd ~/.config; Remove-Item opencode/opencode.json`,
     `sl ~/.config; ni opencode/opencode.json -Force`,
@@ -45,7 +48,7 @@ test('#5171: ordinary variables, a fenced file only read, and a repo .gemini sta
     `$a='${F}'; Get-Content $a`, `$a = '${F}'; Get-Content $a; Remove-Item tmp.txt`, `Set-Location src; Set-Content a.txt x`,
     `foreach ($f in Get-ChildItem *.log) { Remove-Item $f }`, `Set-Content .gemini/styleguide.md x`,
     // a fenced file read into a variable's literal target: the literal is its value, as #7010 reads bash
-    `$out='report.txt'; Get-Content ${F} > $out`, `$out = 'a.txt'; Get-Content ${F} | Set-Content b.txt; Remove-Item $out`,
+    `$out='report.txt'; Get-Content ${F} > $out`, `$p = Join-Path src a.txt; Set-Content $p x`, `$n = 1 + 2; Remove-Item "out$n.txt"`, `$out = 'a.txt'; Get-Content ${F} | Set-Content b.txt; Remove-Item $out`,
   ]) for (const shell of SHELLS) if (!ask(c, 'builder', shell)) shut.push(`${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(shut, []);
 });
