@@ -36,6 +36,18 @@ export async function fetchOrigin(git: Git, args: string[], stop: AbortSignal, l
     if (stop.aborted) return r;
   }
 }
+/** #7436: whether a commit is on a branch of origin (refs/remotes/origin/ alone: a fork's head is on none). The slot fetched the
+ *  branches before the PR's head: a push to the PR's branch in between leaves the new head on none it knows, so before saying no the
+ *  branches are fetched once more and asked again. null: stopped. */
+export async function onOriginBranch(git: Git, sha: string, stop: AbortSignal, retry: Retry): Promise<boolean | null> {
+  const on = async () => { const r = await git(['for-each-ref', '--count=1', '--contains', sha, '--format=%(refname)', 'refs/remotes/origin/'], true); return r.code === 0 && !!r.out.trim(); };
+  if (await on()) return true;
+  if (stop.aborted) return null;
+  await fetchOrigin(git, ['fetch', '--prune', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*'], stop, retry.log, retry.waits);
+  if (stop.aborted) return null;
+  const again = await on();
+  return stop.aborted ? null : again;
+}
 /** #7420: whether origin has a pull request's head: true when it answered and named none (ls-remote --exit-code: 2), false when
  *  it named one, null when it did not answer */
 export async function pullMissing(git: Git, n: number): Promise<boolean | null> {
@@ -106,9 +118,9 @@ export async function mergeOnMain(git: Git, prs: number[], stop: AbortSignal, re
       const h = await git(['rev-parse', '--verify', '--quiet', `refs/cb-train/${n}^{commit}`], true);
       if (stop.aborted) return null;
       if (h.code !== 0 || !FULL.test(h.out.trim())) return { error: `error: PR #${n} has no head on origin: check the number` };
-      const on = await git(['for-each-ref', '--count=1', '--contains', h.out.trim(), '--format=%(refname)', 'refs/remotes/origin/'], true);
-      if (stop.aborted) return null;
-      if (on.code !== 0 || !on.out.trim()) return { error: `error: PR #${n} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): only this repo's branches are run` };
+      const on = await onOriginBranch(git, h.out.trim(), stop, retry); // #7436: a push in between is fetched, not refused
+      if (on === null) return null;
+      if (!on) return { error: `error: PR #${n} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): only this repo's branches are run` };
       heads.push({ pr: n, sha: h.out.trim() });
     }
     if (train) {
