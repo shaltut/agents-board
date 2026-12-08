@@ -42,7 +42,12 @@ test('#7240: literal code, a script, a set variable and a launcher that starts n
     'find . -name sh -exec grep -l "$s" {} +', 'parallel echo "$s" ::: a', "s='console.log(1)'; timeout 5 node -e \"$s\"", "s='echo hi'; stdbuf -oL sh -c \"$s\"",
     'python3 -c"print(1)"', "python3 -c'print(1)'", 'node -e"console.log(1)"', 'bash -c"echo hi"',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
+  // find's own . (its start folder) is no source command: a variable set to one string behind find -exec reads as that text (R1 on PR 720)
+  for (const c of [`s='ls'; find . -exec bash -c "$s" \\;`, `s='ls'; find . -type f -exec sh -c "$s" {} +`]) for (const shell of SHELLS) if (!ask(c, 'builder', shell)) shut.push(`builder/${shell ?? 'unnamed'}: ${c}`);
   // freshShell: an unbound name is the seat's environment, as at a command position (#6946)
-  for (const c of ['timeout 5 bash -c "$SCRIPT"', 'find /tmp -exec sh -c "$CMD" \\;', 'python3 -c"$PY_SNIPPET"']) if (!ask(c, 'builder', 'bash', true)) shut.push(`fresh: ${c}`);
+  for (const c of ['timeout 5 bash -c "$SCRIPT"', 'find /tmp -exec sh -c "$CMD" \\;', 'find . -exec sh -c "$CMD" \\;', 'python3 -c"$PY_SNIPPET"']) if (!ask(c, 'builder', 'bash', true)) shut.push(`fresh: ${c}`);
+  // a real source of a file can set any name: an unbound name after it is not the environment's own
+  for (const c of ['. ./env.sh; bash -c "$S"', 'X=1 . ./env.sh; timeout 5 bash -c "$S"', 'true && . ./env.sh; sh -c "$S"', 'if true; then . ./e.sh; fi; bash -c "$S"'])
+    if (ask(c, 'builder', 'bash', true)) shut.push(`source then unbound, fresh: ${c}`);
   assert.deepEqual(shut, []);
 });
