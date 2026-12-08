@@ -5044,6 +5044,8 @@ const builtName = (raw, bare = false) => {
     return /[\w{]/.test(unquote(head.replace(/\$\{[^{}]*\}|\x60[^\x60]*\x60|\$\w+/g, '')));
   }
   const name = eq < 0 ? word : word.slice(0, eq);
+  // An awk pattern ending in / followed by {name= has a literal slash in the apparent assignment name.
+  if (/^[\w./-]*\/\{[A-Za-z_]\w*$/.test(name)) return false;
   const sub = /^([A-Za-z_]\w*)\[.*\]\+?$/.exec(name);
   return sub ? SEAT_VAR.test(sub[1]) : /[$\x60{]/.test(name);
 };
