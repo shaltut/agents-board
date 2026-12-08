@@ -272,7 +272,7 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
     // no match from here: a later ^ on this line (after \r) only reaches some of the same <<, so none matches either
     if (!found) { s = nl + 1; continue; }
     out += text.slice(pos, s);
-    const kept = fn(text.slice(s, found.end), line, found.id, (o) => bash.starts[s + o] === 1);
+    const kept = fn(text.slice(s, found.end), line, found.id, (o) => bash.starts[s + o] === 1, found.at - s); // the last: the header's offset in the line
     const base = out.length - s;
     docs.push({ at: base + found.at, header: found.header, nl: base + nl, end: out.length + kept.length, lost: bash.unsure });
     out += kept;
@@ -9132,17 +9132,16 @@ const pipedToReaders = (line) => !line.includes('$((') && [...line.matchAll(/(?<
 });
 // and the heredoc's own command, found with main's map of where commands start (isStart: quotes and separators read as bash
 // reads them), must be a reader: bash <<'EOF', bash -c '..; cat' <<'EOF' and python3 x && bash <<'EOF' keep their bodies
-function readerHeredoc(line, id, isStart) {
-  const at = line.lastIndexOf('<<');
-  if (at < 0 || !new RegExp(String.raw`^<<-?[ \t]*\\?(['"]?)${id}\1`).test(line.slice(at))) return false;
+// at: the header's own offset, as main's parser placed it (a later '<<EOF' in quotes on the line is no header)
+function readerHeredoc(line, at, isStart) {
   let k = at - 1;
   while (k >= 0 && !isStart(k)) k--;
   if (k < 0) return false;
   SUB_READER_AT.lastIndex = k;
   return SUB_READER_AT.test(line);
 }
-const heredocBodiesBlanked = (text) => (text.includes('<<') ? replaceHeredocs(text, (all, line, id, isStart) =>
-  (all.startsWith(line) && all.endsWith(id) && pipedToReaders(line) && readerHeredoc(line, id, isStart)
+const heredocBodiesBlanked = (text) => (text.includes('<<') ? replaceHeredocs(text, (all, line, id, isStart, at) =>
+  (all.startsWith(line) && all.endsWith(id) && pipedToReaders(line) && readerHeredoc(line, at, isStart)
     ? line + all.slice(line.length, all.length - id.length).replace(/[^\n]/g, ' ') + id : all)) : text);
 // a redirect may stand before the program (2>/dev/null $(x) -c ..., > out $(x)): it and its separate target are skipped too
 const SUB_REDIRECT = /^(?:\d*|&)[<>]/;
@@ -9191,7 +9190,29 @@ function substitutionBuildsCommand(source, depth = 0) {
   if (depth >= SUB_DEPTH) return true;
   const data = dataBodyBlanked(text);
   // an ANSI-C string ($'it\'s') is read both ways, plain quotes and bash's, and either reading that finds a built program counts
-  return builtWith(text, maskLiteral(data), depth) || (text.includes("$'") && builtWith(text, maskLiteral(data, false, true), depth));
+  if (builtWith(text, maskLiteral(data), depth) || (text.includes("$'") && builtWith(text, maskLiteral(data, false, true), depth))) return true;
+  // a quote in an unquoted heredoc body is a character (it's): read once more with those blanked, so none opens a string
+  // past the end line and hides what runs after it
+  const plain = unquotedBodyQuotesBlanked(text);
+  return plain !== null && builtWith(plain, maskLiteral(dataBodyBlanked(plain)), depth);
+}
+// The bodies of heredocs with an unquoted delimiter (cat <<EOF), found line by line, with their quote characters blanked,
+// lengths kept; null when there is none. Only an extra reading: a line taken wrongly for a body can only refuse more
+const SUB_OPEN_HEREDOC = /(?<!<)<<(-?)[ \t]*([A-Za-z_]\w*)(?![\w'"])/g;
+function unquotedBodyQuotesBlanked(text) {
+  if (!text.includes('<<')) return null;
+  const lines = text.split('\n'), open = [];
+  let changed = false;
+  for (let k = 0; k < lines.length; k++) {
+    if (open.length > 0) {
+      const [dash, id] = open[0];
+      if ((dash ? lines[k].replace(/^\t+/, '') : lines[k]).replace(/\r$/, '') === id) open.shift();
+      else if (/['"]/.test(lines[k])) [lines[k], changed] = [lines[k].replace(/['"]/g, ' '), true];
+      continue;
+    }
+    for (const m of lines[k].matchAll(SUB_OPEN_HEREDOC)) open.push([m[1], m[2]]);
+  }
+  return changed ? lines.join('\n') : null;
 }
 function builtWith(text, read, depth, cut = -1) {
   // a ) inside a backtick span closes no $( ) ("$(echo `echo )`; date)"): the spans are blanked for the pairing, lengths kept
