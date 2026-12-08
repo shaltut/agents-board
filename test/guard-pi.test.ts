@@ -1,5 +1,6 @@
 // The Pi guard shim and extension (#4964): tool mapping, the paths as Pi itself opens them, and fail-closed behaviour.
 // Pure: no database, no Pi. Every command string here is only asked of the guard, never run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -590,9 +591,9 @@ test('a long command of words that name Pi is judged in time', () => {
     // pipelines: many stages, and many loops with nothing to read in them
     `ls ~/.pi/agent ${'| sort '.repeat(20000)}`, 'ls ~/.pi/agent | while x; '.repeat(8000), `ls ~/.pi/agent |${' '.repeat(200000)}x`];
   for (const c of long) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     judge(c);
-    const ms = Number(process.hrtime.bigint() - t) / 1e6;
+    const ms = cpuNow() - t;
     assert.ok(ms < 5000, `${ms.toFixed(0)} ms for ${c.slice(0, 30)}`);
   }
 });

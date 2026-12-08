@@ -2,6 +2,7 @@
 // gi\<newline>t push origin main runs git push origin main. The guard read the break as a blank and saw gi and t. Under bash (and
 // with no shell named), the command is judged joined too, never instead. PowerShell keeps a backslash as a plain character.
 // Pure: every string is only asked of the guard, never run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, ROLES } from '../kit/guard/core.mjs';
@@ -39,7 +40,7 @@ test('#6911: a line continuation between words and an escaped backslash still pa
 });
 
 test('#6911: long runs of backslash-newlines are judged in linear time', () => {
-  const started = Date.now();
+  const started = cpuNow();
   for (const c of [`gi${NL}`.repeat(30000) + 't status', `echo ${'a' + NL}`.repeat(20000), `'${NL}`.repeat(20000)]) ask(c, 'builder', 'bash');
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 4000, `took ${cpuNow() - started} ms`);
 });

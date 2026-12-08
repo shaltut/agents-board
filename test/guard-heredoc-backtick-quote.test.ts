@@ -1,6 +1,7 @@
 // #7004: a quoted heredoc fed to a script file (python3 x.py <<'E') is read as commands, since the script may run its stdin.
 // A backtick pair holding a lone quote opened a quoted run in that reading that hid the next body line (a merge, a push).
 // Such a body is unsure: refused, fail closed. Pure: every string is only asked of the guard, none is run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -60,7 +61,7 @@ test('#7004: the same body without the backtick quote is refused as before; plai
 
 test('#7004: long bodies with backtick quotes are judged in linear time', () => {
   const body = Array.from({ length: 20_000 }, (_, i) => (i % 2 ? `a ${T}${Q}${T} b` : 'x = 1')).join('\n');
-  const t = Date.now();
+  const t = cpuNow();
   ask(`python3 x.py <<'E'\n${body}\nE`, 'bash');
-  assert.ok(Date.now() - t < 5000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 5000, `took ${cpuNow() - t} ms`);
 });

@@ -1,6 +1,7 @@
 // #4849: a command fed to a shell on its stdin (printf '...' | bash, bash <<< '...') is judged by every rule a typed command
 // gets (danger, protected push, role rules, an unplaceable redirect), not a subset; a payload the guard cannot read refuses.
 // Pure: evaluate() only; every command here is asked of the guard, never run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -70,11 +71,11 @@ test('ordinary pipes and shells that read their input as data stay allowed', () 
 });
 
 test('the payload walk stays linear on a long pipeline and a long payload', () => {
-  const t0 = Date.now();
+  const t0 = cpuNow();
   ask(`${"echo 'ls' | ".repeat(2000)}bash`);
   ask(`printf '${'ls\n'.repeat(20000)}' | bash`);
   ask(`bash <<< '${'ls; '.repeat(20000)}'`);
-  assert.ok(Date.now() - t0 < 8000, `took ${Date.now() - t0} ms`);
+  assert.ok(cpuNow() - t0 < 8000, `took ${cpuNow() - t0} ms`);
 });
 
 // PR 364 review: a payload is passed on the way bash passes it (single quotes verbatim; in double quotes only \$, a backtick,
@@ -186,7 +187,7 @@ test('a printf with one # argument and 50,000 arguments into sh costs under thre
 });
 
 test('a command with no pipe, here-string or process substitution costs what it did before (no strip for the payload judge)', () => {
-  const best = (c: string) => { let b = Infinity; for (let i = 0; i < 3; i++) { const t = process.hrtime.bigint(); ask(c); b = Math.min(b, Number(process.hrtime.bigint() - t) / 1e6); } return b; };
+  const best = (c: string) => { let b = Infinity; for (let i = 0; i < 3; i++) { const t = cpuNow(); ask(c); b = Math.min(b, cpuNow() - t); } return b; };
   const long = `echo ${BSL.repeat(400000)}x`, withPipe = `${long} | cat`;
   assert.ok(best(long) < 2500, `${Math.round(best(long))} ms`);
   assert.ok(best(withPipe) < 8000, `${Math.round(best(withPipe))} ms with a pipe`);

@@ -2,6 +2,7 @@
 // tab, a newline or |. The rules that read $( ) read it only for some commands (push, reboot and secret reads yes; gh pr merge, at, batch, sudo -i
 // not). A second reading of the command with every such group written as $( ) is judged beside the first, so it only adds refusals. Pure:
 // every string is only asked of the guard.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -33,7 +34,7 @@ test('#6932: groups that run nothing a rule refuses, a single-quoted one and an 
 });
 
 test('#6932: long runs of groups, braces and quotes are judged in time', () => {
-  const t = Date.now();
+  const t = cpuNow();
   for (const c of ['echo "' + '${ echo a; } '.repeat(8000) + '"', 'echo "' + '${ '.repeat(30000), 'echo ' + '${ { '.repeat(20000), 'echo "' + '${ echo "x" '.repeat(8000), 'echo ' + "${ ' ".repeat(20000)]) ask(c, 'builder', 'bash');
-  assert.ok(Date.now() - t < 10000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 10000, `took ${cpuNow() - t} ms`);
 });

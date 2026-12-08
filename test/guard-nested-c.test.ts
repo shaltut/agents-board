@@ -1,5 +1,6 @@
 // #5142: a redirect or tee inside sh -c / bash -lc $'...' / pwsh -c, at any quote depth, into a fenced file is refused.
 // Each row writes in a real Git Bash (checked in a temp folder when the rows were written); evaluate() only here.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -75,8 +76,8 @@ test('long and wide -c commands are judged in time', () => {
   let wide = '';
   for (let i = 0; i < 3000; i++) wide += `bash -c 'echo ${i} > .claude/settings.json' ; `;
   for (const c of [big, wide]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });

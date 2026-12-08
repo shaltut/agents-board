@@ -1,5 +1,6 @@
 // #5141: git settings that run code, or point git at another git folder, set by an earlier export in the same command, by
 // PowerShell's $env:, by a computed key, include.path, core.fsmonitor, GIT_DIR, --git-dir or HOME. evaluate() only.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -49,9 +50,9 @@ test('ordinary settings and variables, reads and messages stay allowed', () => {
 
 test('the edit fence is judged in time on long runs of dots', () => {
   for (const p of ['.'.repeat(40000), '.git' + '.'.repeat(40000) + '/config', 'a/' + '..'.repeat(40000) + '/x', '.'.repeat(200000) + '/x']) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     evaluate({ tool: 'edit', role: 'builder', paths: [p] } as never);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 1000, p.slice(0, 20) + p.length);
+    assert.ok(cpuNow() - t < 1000, p.slice(0, 20) + p.length);
   }
 });
 
@@ -111,18 +112,18 @@ test('quoted and option-led setters are refused again', () => {
 
 test('many setters and matches are judged in linear time', () => {
   for (const c of [`${'GIT_DIR=.git '.repeat(30000)}git status`, `${'echo GIT_DIR=x '.repeat(30000)}`, `${'export HOME_X=1 '.repeat(30000)}; git status`, `x ${'HOME=a '.repeat(40000)}`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 4000, c.slice(0, 30));
+    assert.ok(cpuNow() - t < 4000, c.slice(0, 30));
   }
 });
 
 // PR 349 round four
 test('read, mapfile and the PowerShell setters are read in linear time, and a persistent setx is no own-folder exemption', () => {
   for (const c of [`${'read '.repeat(25000)}`, `${'mapfile '.repeat(15000)}`, `${'Set-Item '.repeat(12000)}`, `${'si '.repeat(30000)}x`, `${'read a '.repeat(15000)}HOME`, `${'echo HOME '.repeat(15000)}`, `${'ni '.repeat(20000)}env:X`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 2500, c.slice(0, 30));
+    assert.ok(cpuNow() - t < 2500, c.slice(0, 30));
   }
   refused([`setx GIT_DIR .git`, `setx GIT_CONFIG_GLOBAL NUL`, `read -r a b GIT_DIR <<< x; git status`, `mapfile -t GIT_DIR < f; git status`, `Set-Item env:GIT_DIR C:/tmp/o.git; git status`, `ni env:HOME -Value C:/h; git status`]);
   for (const c of [`GIT_DIR=.git git log`, `git --git-dir=.git log`, `read -r a b; echo HOME`, `Set-Item env:PATH x`]) assert.equal(run('builder', c).allow, true, c);
@@ -133,9 +134,9 @@ test('read, read -r, mapfile and readarray beside a GIT_CONFIG_ name: refused, a
   refused([`read -r GIT_CONFIG_PARAMETERS < p; git status`, `readarray GIT_CONFIG_KEY_0 < p; git status`, `mapfile -t GIT_CONFIG_PARAMETERS < p; git status`, `read a b GIT_CONFIG_KEY_1 <<< x; git status`, `readarray -t HOME < p; git status`]);
   for (const verb of ['read ', 'read -r ', 'mapfile ', 'readarray ', 'read a ']) {
     for (const c of [`${verb.repeat(15000)}x`, `${verb.repeat(15000)}GIT_CONFIG_COUNT`, `${'echo GIT_CONFIG_KEY_0 '.repeat(8000)}`]) {
-      const t = process.hrtime.bigint();
+      const t = cpuNow();
       run('builder', c);
-      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 2500, c.slice(0, 30));
+      assert.ok(cpuNow() - t < 2500, c.slice(0, 30));
     }
   }
   assert.equal(run('builder', `read -r a b; echo GIT_CONFIG_COUNT`).allow, true);

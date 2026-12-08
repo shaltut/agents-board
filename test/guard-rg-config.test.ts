@@ -2,6 +2,7 @@
 // program on each file it searches, and the guard (which reads rg --pre on the command line) never sees it. Setting the
 // variable, however it is spelled, is refused for every role; reading it, and naming it as text, still pass.
 // Pure: every string is only asked of the guard.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, ROLES } from '../kit/guard/core.mjs';
@@ -40,8 +41,8 @@ test('#6956: reading it, naming it as text, and rg itself still pass', () => {
 
 test('#6956: long text naming the variable is judged in linear time', () => {
   for (const c of ['echo ' + '$RIPGREP_CONFIG_PATH '.repeat(20000), 'rg ' + 'RIPGREP_CONFIG_PATH '.repeat(20000), 'export ' + 'x '.repeat(40000) + 'RIPGREP_CONFIG_PATH']) {
-    const t = performance.now();
+    const t = cpuNow();
     ask(c, 'builder', 'bash');
-    assert.ok(performance.now() - t < 3000, `${c.slice(0, 30)}... took ${Math.round(performance.now() - t)} ms`);
+    assert.ok(cpuNow() - t < 3000, `${c.slice(0, 30)}... took ${Math.round(cpuNow() - t)} ms`);
   }
 });

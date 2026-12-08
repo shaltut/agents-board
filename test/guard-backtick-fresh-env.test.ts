@@ -2,6 +2,7 @@
 // of echo "x $(at now)" but not the backtick form of it, so the scheduler (or sudo, tmux new -d, batch) started unseen. Every role is asked the
 // same: the substitution forms are refused wherever the hook says bash or says nothing; PowerShell, where the backtick is the escape
 // character, is read as before; text that only prints the words (no substitution) stays allowed. Pure: every string is only asked of the guard.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, ROLES } from '../kit/guard/core.mjs';
@@ -36,9 +37,9 @@ test('#6622: printed-only forms stay allowed: no substitution, single quotes, an
 
 test('#6622: the $( ) forms stay refused, and a long run of backticks is judged in time', () => {
   for (const role of ROLES) for (const body of LAUNCHERS) assert.equal(ask(`echo "x $(${body})"`, role, 'bash').allow, false, `${role}: ${body}`);
-  const t = Date.now();
+  const t = cpuNow();
   for (const c of [`echo "${TICK.repeat(20000)}"`, `echo "${`\${TICK}`.repeat(20000)}"`, `echo "${`${TICK} `.repeat(10000)}`]) ask(c, 'builder', 'bash');
-  assert.ok(Date.now() - t < 5000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 5000, `took ${cpuNow() - t} ms`);
 });
 
 test('#6622: a $( ) with no space in its word is read too ("$(batch)" runs batch), and a harmless one is not', () => {
@@ -70,8 +71,8 @@ test('#6622: many heredocs, on one line or nested in shell heredocs, are judged 
   const lines = Array.from({ length: 4000 }, (_, i) => `cat <<D${i}${NL}x${NL}D${i}`).join(NL);
   const nested = `${Array.from({ length: 300 }, (_, i) => `sh <<'N${i}'`).join(NL)}${NL}echo "${TICK}date${TICK}"${NL}${Array.from({ length: 300 }, (_, i) => `N${299 - i}`).join(NL)}`;
   for (const c of [`cat ${many}${NL}echo "${TICK}date${TICK}"`, `${lines}${NL}echo "${TICK}date${TICK}"`, nested]) {
-    const t = Date.now();
+    const t = cpuNow();
     ask(c, 'builder', 'bash');
-    assert.ok(Date.now() - t < 8000, `took ${Date.now() - t} ms`);
+    assert.ok(cpuNow() - t < 8000, `took ${cpuNow() - t} ms`);
   }
 });

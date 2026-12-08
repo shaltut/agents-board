@@ -1,6 +1,7 @@
 // #4859: more spellings of a command fed to a shell on its stdin (on top of #4849's payload rules): BASH_ENV or ENV naming
 // stdin, printf and echo -e escapes (\xHH, octal, \u), printf's precision, a here-string of escaped words, script -c.
 // Pure: evaluate() only; every command here is asked of the guard, never run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -72,10 +73,10 @@ test('other ways of handing text to a shell are judged too (pins)', () => {
 });
 
 test('decoding stays linear', () => {
-  const t0 = Date.now();
+  const t0 = cpuNow();
   const hex = String.fromCharCode(92) + 'x6c', oct = String.fromCharCode(92) + '0154';
   ask(`printf '${hex.repeat(30000)}' | bash`);
   ask(`echo -e '${oct.repeat(30000)}' | bash`);
   ask(`printf '${'%.1s'.repeat(5000)}' ${"'abc' ".repeat(5000)} | bash`);
-  assert.ok(Date.now() - t0 < 8000, `took ${Date.now() - t0} ms`);
+  assert.ok(cpuNow() - t0 < 8000, `took ${cpuNow() - t0} ms`);
 });

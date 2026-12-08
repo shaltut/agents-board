@@ -2,6 +2,7 @@
 // The text of its quoted arguments is then data like any other message text, so the words CB_ROLE, CB_AGENT or env in it are no seat-variable change.
 // Read so only where the hook says the shell is bash: PowerShell, or no shell named, has no such continuation and keeps the refusal. What follows
 // the arguments is still read as code. Pure: every string is only asked of the guard.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -41,10 +42,10 @@ test('#6859: what follows the continued arguments is still code under bash', () 
 });
 
 test('#6859: a long run of continued lines is judged in time', () => {
-  const t = Date.now();
+  const t = cpuNow();
   ask('cb log 1 "x"' + ` ${BS}\n "a"`.repeat(20000), 'builder', 'bash');
   ask('cb log 1 "x"' + ` ${BS}\n`.repeat(40000), 'builder', 'bash');
-  assert.ok(Date.now() - t < 8000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 8000, `took ${cpuNow() - t} ms`);
 });
 
 // PR 503 review (R2): GNU bash on Linux reads a backslash then CR as an escaped CR, not a line join, so the next line runs

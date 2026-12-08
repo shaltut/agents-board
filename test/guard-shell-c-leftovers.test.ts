@@ -1,6 +1,7 @@
 // #4789: what PR 142's review left (#4741), and the exec forms the walk did not follow: fish --command= after text that throws the
 // quote count off, find's -exec family, Windows PowerShell's bare command, and nothing after the end of rg's options is --pre.
 // evaluate() only.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -39,9 +40,9 @@ test('#4789: a find or an action spelled with quotes or a backslash is still one
 
 test('#4789: a long run of find actions is read in linear time, and past a handful with no end mark is refused', () => {
   for (const action of ['true', 'eval true', 'env -S true', 'sh -c true', 'powershell x']) {
-    const t = performance.now();
+    const t = cpuNow();
     assert.deepEqual(verdict('find .' + ` -exec ${action} \\;`.repeat(1600)), { allow: true }, action);
-    assert.ok(performance.now() - t < 5000, `1600 actions of ${action}`);
+    assert.ok(cpuNow() - t < 5000, `1600 actions of ${action}`);
   }
   letThrough(['find .' + ' -exec grep -e x'.repeat(5)]);
   refused(['find .' + ' -exec eval true'.repeat(40)]);

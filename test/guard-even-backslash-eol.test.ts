@@ -2,6 +2,7 @@
 // backslash and ends the line there, so the next line runs as its own command. The guard joined every backslash-newline, the
 // second of an escaped pair too, and read the next line as arguments of the first: echo x \\<LF>git push origin main passed. R2's
 // rows (found in the PR 503 review). Pure: every string is only asked of the guard, never run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, ROLES } from '../kit/guard/core.mjs';
@@ -36,7 +37,7 @@ test('#6926: a real continuation (one or three backslashes) still joins, and an 
 });
 
 test('#6926: long runs of backslashes before line ends are judged in linear time', () => {
-  const started = Date.now();
+  const started = cpuNow();
   for (const c of [`${'\\'.repeat(100000)}\nx`, `a${BS2}\n`.repeat(30000), `${'\\'.repeat(3)}\n`.repeat(30000)]) ask(c, 'builder', 'bash');
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 4000, `took ${cpuNow() - started} ms`);
 });

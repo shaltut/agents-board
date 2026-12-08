@@ -2,6 +2,7 @@
 // quotes) as the stop-parsing word, so the rest of its line is one verbatim argument and a quote the line seems to open closes nothing: the
 // next line runs. Plain --% was refused; these spellings were allowed (PR 501 round 3 fixed the heredoc reader only). Pure: every string is only
 // asked of the guard, under both shells.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -29,7 +30,7 @@ test('#6924: look-alikes and plain percent signs stay allowed', () => {
 });
 
 test('#6924: long runs of dashes and quotes are judged in time', () => {
-  const t = Date.now();
+  const t = cpuNow();
   for (const c of [`cb log 1 ${"-'".repeat(30000)}x`, `cb log 1 ${"-".repeat(60000)}x`, `cb log 1 -${"'".repeat(60000)}-${"'".repeat(60000)}x`, `cb log 1 ${"--'".repeat(20000)}x`]) for (const shell of ['powershell', 'bash']) ask(c, 'builder', shell);
-  assert.ok(Date.now() - t < 10000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 10000, `took ${cpuNow() - t} ms`);
 });

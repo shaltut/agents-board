@@ -1,6 +1,7 @@
 // #6681: cb merge-green --go merges pull requests (cb runs gh pr merge itself, so the guard sees only the cb command). Every role
 // but the lead is refused it as gh pr merge is; the lead may; a dry run (no --go) stays allowed for every role. Rows asked of
 // evaluate() only (nothing is run).
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -193,9 +194,9 @@ test('a long cb command is judged in time', () => {
     // rv453: many cb words, each read for its subcommand; long option runs; Start-Process; a filled program
     'cb merge-green '.repeat(30000), 'cb '.repeat(100000), `cb ${'--as x '.repeat(50000)}merge-green --go`, `Start-Process ${'cb '.repeat(50000)}`,
     '$x merge-green '.repeat(30000), `${'cb --as '.repeat(50000)}`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 

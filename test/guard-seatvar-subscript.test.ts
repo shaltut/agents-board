@@ -1,6 +1,7 @@
 // #6962: an array subscript on a seat variable (CB_ROLE[0]=lead) is an assignment the shell takes as the array element; bash exports no arrays,
 // so a child of that shell has no CB_ROLE at all, which is what the refused export -n CB_ROLE does. Every setter and the bare form are refused like
 // the plain name. Reads and plain words stay allowed. Pure: every string is only asked of the guard.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -53,9 +54,9 @@ test('#6962: reads and plain words with a subscript that assign nothing stay all
 });
 
 test('#6962: a long run of subscripts is judged in time', () => {
-  const t = Date.now();
+  const t = cpuNow();
   for (const c of ['echo ' + 'CB_ROLE['.repeat(30000), 'echo ' + 'CB_ROLE[0] '.repeat(20000), 'CB_ROLE' + '['.repeat(100000), 'echo ' + 'CB_ROLE[ '.repeat(20000) + '=', 'declare ' + '-a '.repeat(60000), 'declare -a ' + 'CB_ROLE '.repeat(30000), '((' + 'CB_ROLE++ '.repeat(30000), 'echo ' + 'CB_ROLE[x] '.repeat(20000)]) ask(c, 'builder', 'bash');
-  assert.ok(Date.now() - t < 12000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 12000, `took ${cpuNow() - t} ms`);
 });
 
 test('#6962: an escaped backslash before the dollar leaves the expansion live, so it is refused', () => {

@@ -2,6 +2,7 @@
 // merge 5. The gh rules read it as bash's substitution, which split the word. Where the shell is PowerShell, or is not named on a Windows
 // machine, the gh rules read the command once more with those backticks taken out (and a line continuation joined); a backtick inside a
 // gh word is never trusted. bash is read as before. Pure: every string is only asked of the guard.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, ROLES } from '../kit/guard/core.mjs';
@@ -38,9 +39,9 @@ test('#6655: bash is read as before: a substitution in a gh read stays allowed',
 });
 
 test('#6655: a long run of backticks is judged in time', () => {
-  const t = Date.now();
+  const t = cpuNow();
   ask(`gh pr view ${row('|a').repeat(20000)}`, 'builder', 'powershell');
-  assert.ok(Date.now() - t < 8000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 8000, `took ${cpuNow() - t} ms`);
 });
 
 // #6678: the same for az: a backtick inside a word of az repos pr spells the completion the merge rule looks for

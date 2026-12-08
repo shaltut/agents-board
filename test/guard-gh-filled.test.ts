@@ -2,6 +2,7 @@
 // xargs reads from stdin, or an alias or extension name behind a wrapper the guard does not know. Every role but the lead is
 // refused; gh as it is used, and gh as a word other programs take (which gh, apt install gh, grep gh docs), still pass.
 // Pure: every string is only asked of the guard.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, ROLES } from '../kit/guard/core.mjs';
@@ -49,8 +50,8 @@ test('#6656: find . -name gh -type f stays refused, as before', () => {
 
 test('#6656: long runs of gh words, after a data program, a wrapper or xargs, are judged in linear time', () => {
   for (const c of ['ls ' + 'gh '.repeat(40000), 'echo ' + 'gh view '.repeat(20000), 'caffeinate ' + 'gh pr view '.repeat(15000), 'xargs ' + 'gh '.repeat(40000)]) {
-    const t = performance.now();
+    const t = cpuNow();
     ask(c, 'builder', 'bash');
-    assert.ok(performance.now() - t < 3000, `${c.slice(0, 30)}... took ${Math.round(performance.now() - t)} ms`);
+    assert.ok(cpuNow() - t < 3000, `${c.slice(0, 30)}... took ${Math.round(cpuNow() - t)} ms`);
   }
 });

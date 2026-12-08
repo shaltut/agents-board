@@ -1,6 +1,7 @@
 // #6675: a PowerShell braced variable may hold any character in its name, a here-string opener or closer among them: ${@'<LF>}
 // and ${<LF>'@} are two variables, not a here-string. The guard read the span between them as quoted text, so the statement in
 // the middle was not judged; pwsh runs it. Pure: every string is only asked of the guard, never run.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, ROLES } from '../kit/guard/core.mjs';
@@ -42,7 +43,7 @@ test('#6675: a real here-string still holds text, and braced variables still pas
 });
 
 test('#6675: long runs of braced variables and here-string marks are judged in linear time', () => {
-  const started = Date.now();
+  const started = cpuNow();
   for (const c of ["${@'\n}".repeat(20000), "@'\n".repeat(20000) + 'x', '${'.repeat(40000), "${a}@'".repeat(20000)]) ask(c, 'builder', 'powershell');
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 4000, `took ${cpuNow() - started} ms`);
 });
