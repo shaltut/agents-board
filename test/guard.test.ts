@@ -4321,7 +4321,9 @@ test('#4852: the reader reads ~ as the home folder; bash -n of a missing script 
     const readScript = scriptReader(cwd, { readFileSync, statSync, resolve, homedir: () => home });
     const ask = (command: string) => evaluate({ tool: 'shell', command, role: 'builder', shell: 'bash', readScript, protectedBranches: ['main'] }).allow;
     const wrong: string[] = [];
-    for (const c of ['. ~/.bashrc', 'source ~/.bashrc', 'source ~/.profile && echo ok', 'bash ~/x.sh', 'bash -n scripts/missing.sh', 'sh -n ~/nope.sh'])
+    // and a string a script hands on (#6629) is read with its argv[0] too, so execv's 'sh' there is no missing script (R1, #44619)
+    for (const c of ['. ~/.bashrc', 'source ~/.bashrc', 'source ~/.profile && echo ok', 'bash ~/x.sh', 'bash -n scripts/missing.sh', 'sh -n ~/nope.sh',
+      `python3 -c "import os; os.execv('/bin/sh', ('sh', '-c', 'ls'))"`])
       if (!ask(c)) wrong.push(`must allow: ${c}`);
     // R1 on 8a8a0d09: the -n skip is decided per call, never by finding the resolved path in the text (a cd, a ./ or a split
     // quote spells it otherwise)
