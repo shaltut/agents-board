@@ -458,8 +458,8 @@ const joinLen = (text, k) => (!bashOnly || text[k] !== '\\' ? 0 : text[k + 1] ==
 function fedOf(cmd) { // F5: the whole command's verdict
   const docs = [];
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (writesText(line, startsAt) ? `${line}\n${id}` : all), docs);
-  const shifts = [];
-  return messageFed(stripMessageArgs(text, docs, false, shifts), strippedDocs(docs, shifts));
+  const shifts = [], literalMessages = new Set();
+  return messageFed(stripMessageArgs(text, docs, false, shifts, literalMessages), strippedDocs(docs, shifts), literalMessages);
 }
 // the command with each heredoc body that is message text left out, as stripMessages reads it first (docs: filled as replaceHeredocs fills it)
 function withoutTextDocs(cmd, inner, docs) {
@@ -479,12 +479,12 @@ function stripMessagesOnce(cmd, inner) {
   if (STOP_WORD.test(cmd)) return cmd;
   const docs = [];
   const text = withoutTextDocs(cmd, inner, docs);
-  const shifts = [];
-  const out = stripMessageArgs(text, docs, inner, shifts);
+  const shifts = [], literalMessages = new Set();
+  const out = stripMessageArgs(text, docs, inner, shifts, literalMessages);
   if (out === cmd) return cmd;
   // #6276: a message command's output is not always text: git commit prints its subject line, which a shell it is piped to
   // (or eval, sh -c, source, xargs) runs. Then none of the text is dropped: it is read as the code it may be.
-  return messageFed(out, strippedDocs(docs, shifts)) ? cmd : out;
+  return messageFed(out, strippedDocs(docs, shifts), literalMessages) ? cmd : out;
 }
 
 // #6276: where the output of a message command goes. The text of a message command is dropped only when its output goes
@@ -719,7 +719,11 @@ function onlyPrinted(text, p) {
   const rest = /^[^;&\n]{0,400}/.exec(text.slice(p, p + 401))[0];
   return rest.length < 400 && !/[|<>`]|\$\(/.test(rest) && !/[|<>`]|\$\(/.test(head[0]);
 }
-function messageFed(text, docs) {
+// A literal notification may end in a display or output command. Keep parsing everything after its message.
+const BOARD_ARGS = /[ \t]+[\w@.:-]+[ \t]+/y;
+const MESSAGE_PIPE = /""(?:[ \t]+--(?:json|free))*[ \t]*\|/y;
+const BOARD_SINK = /[ \t]*(?:(?:Out-Null|Out-Host|Out-File|Where-Object|Select-Object|tee|sort|findstr|more)|Select-String(?:[ \t]+-NotMatch)?(?:[ \t]+(?:'[\w .:-]+'|[\w.:-]+))?)[ \t]*(?=$|[;\n])/iy;
+function messageFed(text, docs, literalMessages) {
   const heads = new RegExp(MESSAGE_HEAD, 'g');
   if (!heads.test(text)) return false;
   if (STAND_IN.test(text)) return true;
@@ -797,7 +801,13 @@ function messageFed(text, docs) {
       if (s.sep === 'pipe') {
         PIPE_WORD.lastIndex = s.after;
         const w = PIPE_WORD.exec(text);
-        if (!SHOWS_ONLY.test(w[1])) return true;
+        if (!SHOWS_ONLY.test(w[1])) {
+          BOARD_ARGS.lastIndex = m.index + m[0].length;
+          if (strict || depth || !/^cb[ \t]+(?:tell|log|ask)$/.test(m[0]) || !BOARD_ARGS.test(text) || !literalMessages.has(BOARD_ARGS.lastIndex)) return true;
+          MESSAGE_PIPE.lastIndex = BOARD_ARGS.lastIndex;
+          BOARD_SINK.lastIndex = s.after;
+          if (!MESSAGE_PIPE.test(text) || MESSAGE_PIPE.lastIndex !== s.after || !BOARD_SINK.test(text)) return true;
+        }
         from = PIPE_WORD.lastIndex;
         strict = true;
         continue;
@@ -923,7 +933,7 @@ function hereStringEnd(text, i) {
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
 // its text, must be code to bashReader: not in a comment, not inside a quoted word, and not past something the reader
 // cannot follow (from there the text is judged as commands). docs: the heredocs already read, which it steps over.
-function stripMessageArgs(text, docs, inner, shifts = []) {
+function stripMessageArgs(text, docs, inner, shifts, literalMessages) {
   const bash = bashReader(text);
   const cur = { k: 0 };
   const isCode = (at) => {
@@ -976,6 +986,7 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
           shown = substitutionsOf(q);
           if (shown === null) continue;
         }
+        if (q.startsWith("'")) literalMessages.add(out.length + i - done);
         out += text.slice(done, i) + shown;
         done = i + q.length;
         shifts.push([done, out.length - done]); // strippedDocs: from here a text position is this far from its place in out
@@ -2180,7 +2191,51 @@ const bothFilled = (word, first) => `${word.slice(0, 40)} ${first.slice(0, 40)}:
 // ( glued: $G=[x]::y $p stays a filled command
 const STATIC_ASSIGN = /(^|[\s;&|({])(\$[A-Za-z_][\w:]*)=(?=(\[[\w.]+\]::\w+)\()/g;
 const spacedStaticAssign = (text) => text.replace(STATIC_ASSIGN, (_m, before, name) => `${before}${name} = `);
-const gitOrFilled = (w, name, i) => GIT.has(name[i]) || filledGit(w, i) >= 0;
+// #7012: git dispatches on argv[0] when its base name is git-<command> (exec -a, os.execv, perl's exec with a block,
+// or the program's own name). The words after the program are that command's arguments, not git's global options.
+// The lookback is capped: exec's own options are a few words, and a long line stays linear.
+function execArgv0(w, at) {
+  const from = Math.max(0, at - 8);
+  let e = -1;
+  for (let k = at - 1; k >= from; k--) {
+    if (cmdName(w[k]) === 'exec' && isCommandWord(w, k)) { e = k; break; }
+  }
+  if (e < 0) return undefined;
+  let argv0 = null, saw = false, k = e + 1;
+  while (k < at) {
+    const o = w[k];
+    if (o === '--') { k++; break; }
+    if (o === '-a') {
+      if (k + 1 >= at) return undefined;
+      argv0 = w[k + 1]; saw = true; k += 2; continue;
+    }
+    if (/^-a.+/.test(o)) { argv0 = o.slice(2); saw = true; k++; continue; }
+    if (/^-[cl]+$/.test(o)) { k++; continue; }
+    return undefined;
+  }
+  if (k !== at || !saw) return undefined;
+  return argv0 ?? '';
+}
+function gitArgvSub(program, argv0) {
+  const prog = cmdName(String(program ?? '')), arg = cmdName(String(argv0 ?? ''));
+  const m = /^git-([\w.-]+)$/.exec(arg);
+  // the git binary, or a helper invoked under its own dashed name (argv[0] defaults to that name)
+  if (!m || (prog !== 'git' && prog !== arg)) return null;
+  return m[1];
+}
+function dashedGitWords(w, i) {
+  if (w[i - 1] === '-a') return null; // exec -a's argv[0]; the program word carries the dispatch
+  const argv0 = execArgv0(w, i);
+  if (argv0 !== undefined) {
+    const sub = gitArgvSub(w[i], argv0);
+    return sub ? ['git', sub, ...w.slice(i + 1)] : null;
+  }
+  // the program's own name (git-push …). A plain git word is not this: its argv[0] is git.
+  if (!/^git-[\w.-]+$/.test(cmdName(w[i])) || !isCommandWord(w, i)) return null;
+  const sub = gitArgvSub(w[i], w[i]);
+  return sub ? ['git', sub, ...w.slice(i + 1)] : null;
+}
+const gitOrFilled = (w, name, i) => GIT.has(name[i]) || filledGit(w, i) >= 0 || /^git-[\w.-]+$/.test(name[i]);
 // what the block adds for such a word, and the mark protectedPush puts on its branch so pushReason can add it
 const filledNote = (word) => ` (${word.slice(0, 40)} is filled in by the shell and read as git: write the command's own name)`;
 const FILLED_MARK = '\u0002';
@@ -2257,6 +2312,9 @@ function pushIn(text, hit, list, checkedSegments) {
     return null;
   };
   return scanCommands(text, GIT, (w, i) => {
+    const syn = dashedGitWords(w, i); // #7012: argv[0] of git-<command> is that command
+    if (syn) return syn[1] === 'push' ? pushed(syn, 1) : syn[1] === 'subtree' ? subtreePush(syn, 1, hit) : null;
+    if (/^git-[\w.-]+$/.test(cmdName(w[i]))) return null; // a dashed name that is not the program git runs
     const filled = filledGit(w, i); // #4815
     const j = filled < 0 ? gitSub(w, i) : filled;
     if (filled < 0) return w[j] === 'push' ? pushed(w, j) : subtreePush(w, j, hit); // #4661 S1
@@ -6599,14 +6657,8 @@ const F_FIELD = /\{[^{}\n]{0,200}\}/g;
 // a format's fields ("git push {} origin x".format("-f"), "%s push" % g) read as filled words too
 const FORMAT_FIELD = /\{[^{}\n]{0,200}\}|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
 const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
-// git runs `git-<command>` in argv[0] as that command (exec -a, os.execv, executable=). The guard had dropped argv[0].
-function gitArgvSub(program, argv0) {
-  const prog = cmdName(String(program ?? '')), arg = cmdName(String(argv0 ?? ''));
-  const m = /^git-([\w.-]+)$/.exec(arg);
-  if (!m || (prog !== 'git' && prog !== arg)) return null;
-  return m[1];
-}
 function emitArgList(list, executables, out) {
+  if (list.some((r) => r.words)) list = list.flatMap((r) => r.words ? r.words.map((decoded) => ({ decoded })) : [r]);
   if (!list.some((r) => r.repeatsPath)) out.add(list.map((r) => shellWord(r.decoded)).join(' '));
   const argv0 = list.find((r) => r.argvZero);
   if (argv0) {
@@ -6685,6 +6737,47 @@ function scriptLangAt(text) {
   }
   return false;
 }
+// POSIX shlex.split with its default comments=False. Quoted empty strings are arguments too.
+function shlexWords(value) {
+  const words = [];
+  let word = '', quote = '', started = false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (!quote && /[ \t\r\n]/.test(c)) {
+      if (started) words.push(word);
+      word = ''; started = false;
+      continue;
+    }
+    started = true;
+    if (quote && c === quote) quote = '';
+    else if (!quote && (c === '"' || c === "'")) quote = c;
+    else if (c === '\\' && quote !== "'") {
+      if (++i === value.length) return null;
+      const next = value[i];
+      word += quote && next !== quote && next !== '\\' ? '\\' + next : next;
+    } else word += c;
+  }
+  if (quote) return null;
+  if (started) words.push(word);
+  return words;
+}
+const LIST_PLUS_SPLIT = /^\s*(?:,\s*)?\]\s*\+\s*(?:(shlex)\s*\.\s*split\s*\(\s*)?$/;
+const METHOD_DOT = /\s*\./y;
+const SPLIT_METHOD = /\s*(splitlines|rsplit|split)\s*\(/y;
+const SPLIT_ARGUMENT = /\s*(?:(?:None|"([^"\\\r\n]+)"|'([^'\\\r\n]+)')\s*,?\s*)?\)/y;
+const EMPTY_CLOSE = /\s*\)/y;
+function splitWords(value, method, separator) {
+  if (method === 'splitlines') {
+    const lines = value.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/u);
+    if (lines.at(-1) === '') lines.pop();
+    return lines;
+  }
+  if (separator === undefined) return value.split(/[\p{White_Space}\x1c-\x1f]+/u).filter(Boolean);
+  if (method === 'split' || separator.length === 1) return value.split(separator, SCRIPT_STRINGS_MAX + 1);
+  // Overlapping separators match from the right in rsplit.
+  const reverse = (s) => Array.from(s).reverse().join('');
+  return reverse(value).split(reverse(separator), SCRIPT_STRINGS_MAX + 1).reverse().map(reverse);
+}
 // The strings of one reading of the text: each literal as a string (raw and decoded), each run joined by + . .. or nothing, and
 // each comma list of them as a command of quoted words. Calls itself on each string, depth levels down; room bounds the work.
 // line: the reading is one line, whose strings are also read joined by blanks (os.system("git push" + chr(32) + "-f ..."))
@@ -6761,6 +6854,28 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
     raw = raw.replace(INTERPOLATION, '$X');
     const decoded = codeEscapes(raw); // a raw string's text is raw itself, read too
     const gap = end < 0 ? null : text.slice(end, m.index);
+    end = Math.min(text.length, to + quote.length);
+    const joined = run && gap && LIST_PLUS_SPLIT.exec(gap);
+    if (joined) {
+      METHOD_DOT.lastIndex = end;
+      if (joined[1] || METHOD_DOT.test(text)) {
+        SPLIT_METHOD.lastIndex = METHOD_DOT.lastIndex;
+        const method = joined[1] || SPLIT_METHOD.exec(text)?.[1];
+        if (!method) return false;
+        const suffix = method === 'shlex' || method === 'splitlines' ? EMPTY_CLOSE : SPLIT_ARGUMENT;
+        suffix.lastIndex = joined[1] ? end : SPLIT_METHOD.lastIndex;
+        const argument = suffix.exec(text);
+        if (!argument) return false;
+        const value = /r/i.test(prefix) ? raw : decoded;
+        const separator = argument[1] ?? argument[2];
+        const words = joined[1] ? shlexWords(value) : splitWords(value, method, separator);
+        if (!words || words.length > SCRIPT_STRINGS_MAX) return false;
+        list.push(run);
+        run = { raw, decoded, words };
+        LITERAL_OPEN.lastIndex = end = suffix.lastIndex;
+        continue;
+      }
+    }
     // the code argument itself (python -c '...', node -e "..."): the script, whose own strings are read, not a string of it
     if (!prefix && CODE_FLAG_BEFORE.test(text.slice(Math.max(0, m.index - 24), m.index))) {
       close();
@@ -6768,6 +6883,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
     } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
     else if (run?.execPath && /^\s*(?:,\s*[[(]?|})\s*$/.test(gap)) {
       // The name can also denote a user function that consumes every argument. Keep both readings for a distinct argv[0].
+      // emitArgList puts a git-<command> argv[0] back as the subcommand (#7012, the same gitArgvSub as the shell).
       list.push(run);
       run = { raw, decoded, argvZero: true, repeatsPath: decoded === run.decoded };
     }
@@ -6778,7 +6894,6 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
       const before = text.slice(Math.max(0, m.index - 64), m.index);
       run = { raw, decoded, execPath: execPaths.has(m.index), executable: /(?<![\w.])executable\s*=\s*$/.test(before) };
     }
-    end = Math.min(text.length, to + quote.length);
     LITERAL_OPEN.lastIndex = end;
     if (out.size > SCRIPT_STRINGS_MAX) return false;
   }
@@ -10454,6 +10569,9 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
     return null;
   };
   const gitScan = (text, both) => scanCommands(unbrace(spacedStaticAssign(text)), GIT, (w, i) => {
+    const syn = dashedGitWords(w, i); // #7012
+    if (syn) return gitHides(syn, 0, 1, role, command) ?? (syn[1] === 'push' ? pushRules(syn, 1) : null);
+    if (/^git-[\w.-]+$/.test(cmdName(w[i]))) return null; // a dashed name that is not the program git runs
     const filled = filledGit(w, i); // #4815: a command the shell fills in, read as git
     const j = filled < 0 ? gitSub(w, i) : filled;
     if (filled >= 0 && filledPart(w[j] ?? '')) return both && isProgram(w, i) ? bothFilled(w[i], w[j]) : null;
@@ -13582,6 +13700,8 @@ function unwrapLaunchers(command) {
 }
 // #7294: keep the loop assignment visible and judge each literal board read at its normal command position.
 const BOARD_READ_LOOP = /^([ \t]*for[ \t]+([a-z][a-z0-9_]*)[ \t]+in((?:[ \t]+(?:brief|mine|sessions|jobs))+)[ \t]*;[ \t]*do[ \t]+)cb[ \t]+\$\2[ \t]+--json([ \t]*;[ \t]*done[ \t]*;?[ \t]*)$/;
+// Only a fresh PowerShell process proves a local message variable has no later reader.
+const PS_TELL_LITERAL = /^[ \t]*\$(?<name>m|msg|message|note|body)[ \t]*=[ \t]*(?<literal>'[^'\x00-\x1f\u2018-\u201f]*')[ \t]*(?:;|\r?\n)[ \t]*(?<tell>cb[ \t]+tell[ \t]+[A-Za-z0-9_][A-Za-z0-9_.@-]*[ \t]+)\$\k<name>[ \t]*(?![\s\S])/i;
 // #6720: the strings of pwsh and powershell -c / -Command / -EncodedCommand are PowerShell code, whatever shell the hook names: each is
 // judged again as a command typed in PowerShell, once the command itself is allowed (the state evaluateBase keeps is per call)
 export function evaluate(req) {
@@ -13597,6 +13717,10 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
       const reads = loop[3].trim().split(/[ \t]+/).map(word => `cb ${word} --json`);
       req = { ...req, command: loop[1] + reads.join('; ') + loop[4] };
     }
+  }
+  if (req?.tool === 'shell' && req.shell === 'powershell' && req.freshShell === true && typeof req.command === 'string') {
+    const message = PS_TELL_LITERAL.exec(req.command);
+    if (message) req = { ...req, command: message.groups.tell + message.groups.literal };
   }
   // #6375: where the tool itself is PowerShell (psTool: the Claude PowerShell tool, OpenCode's powershell tool; never a shim's
   // guess from the platform, whose command may run under bash), a single-quoted here-string is written as the '...' string it is
