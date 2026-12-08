@@ -12087,6 +12087,34 @@ const IS_ASSIGN = /^[A-Za-z_]\w*=/;
 const WRITE_REDIRECT = /^(?:\d*|&)(?:>\||>>?|<>)(.*)$/;
 // what one stage of a statement writes: the files (a redirect of any kind, tee, the destination of cp mv ln install rsync, dd of=, curl -o,
 // wget -O, sed -i), its command word, and its plain words (redirects and heredoc marks left out)
+// #7257: a wrapper word before the writer (nice cp evil.sh x.sh | bash x.sh): the words that start another command, with the options of each and the
+// values of those that take one in the next word (nice -n 5, timeout -s KILL 5, ionice -c 2 -n 7, env -u X, xargs -I {}, sudo -u me). An attached value
+// (-n5, -oL, -I{}, --adjustment=5) is one word. After the -- the command starts. The wrapper's own stage keeps its name; the writer behind it only adds files
+const WRAPPER_NAMES = /^(?:nice|nohup|timeout|stdbuf|ionice|env|command|exec|builtin|xargs|setsid|time|sudo|doas|chronic|unbuffer|flock)$/;
+const WRAPPER_VALUED = {
+  nice: ['-n', '--adjustment'], timeout: ['-s', '--signal', '-k', '--kill-after'], ionice: ['-c', '-n', '-p', '-P', '-u', '-t', '--class', '--classdata'], env: ['-u', '--unset', '-C', '--chdir', '-S', '--split-string'],
+  xargs: ['-a', '-d', '-E', '-I', '-i', '-L', '-l', '-n', '-P', '-s', '-R', '-S', '--arg-file', '--delimiter', '--max-args', '--max-procs', '--max-chars', '--max-lines', '--replace'],
+  sudo: ['-u', '-g', '-h', '-p', '-C', '-U', '-r', '-t', '-D', '-R'], doas: ['-u', '-C'], exec: ['-a'], stdbuf: ['-i', '-o', '-e'], flock: ['-w', '-E', '-c'],
+};
+function afterWrappers(words, from) {
+  let k = from;
+  for (let n = 0; n < 8 && k < words.length; n++) {
+    const w = unquote(words[k]).replace(/^[({]+/, '').replace(/^.*\//, '');
+    if (!WRAPPER_NAMES.test(w)) break;
+    const valued = WRAPPER_VALUED[w] ?? [];
+    k++;
+    let positional = w === 'timeout' || w === 'flock'; // timeout's duration, flock's lock file: one plain word before the command
+    while (k < words.length) {
+      const o = unquote(words[k]);
+      if (o === '--') { k++; break; }
+      if (o.startsWith('-') && o.length > 1) { k += valued.includes(o) ? 2 : 1; continue; }
+      if (IS_ASSIGN.test(words[k]) && (w === 'env' || w === 'sudo' || w === 'doas')) { k++; continue; }
+      if (positional) { positional = false; k++; continue; }
+      break;
+    }
+  }
+  return Math.min(k, words.length);
+}
 function stageWrites(words) {
   const files = [];
   let k = 0;
@@ -12115,6 +12143,15 @@ function stageWrites(words) {
     if (/^(?:-o|--output|--out|--outfile)$/.test(args[i]) && i + 1 < args.length && !(shellWord && args[i] === '-o') && !(args[i] === '-o' && /^\w+=/.test(args[i + 1]))) files.push(args[i + 1]);
     const m = /^--(?:output|out|outfile)=(.+)$/.exec(args[i]);
     if (m) files.push(m[1]);
+  }
+  // the writer behind wrapper words (#7257): its files are this stage's too
+  if (WRAPPER_NAMES.test(cmd)) {
+    const inner = afterWrappers(words, k);
+    // (not a download: curl -o and wget -O are the known gap #5348 unwrapped, and a wrapped one was refused only by accident; kept as it was)
+    if (inner > k && inner < words.length) {
+      const behind = stageWrites(words.slice(inner));
+      if (!/^(?:curl|wget)$/.test(behind.cmd)) for (const f of behind.files) if (!files.includes(f)) files.push(f);
+    }
   }
   return { files, cmd, args };
 }
@@ -12171,6 +12208,15 @@ function runnerOperands(words) {
       ops.push(w);
     }
     if (name in IMPLICIT_FILES && !explicit) ops.push(...IMPLICIT_FILES[name]);
+    // #7257: a wrapper's operands include the command behind it and that command's words: a file the wrapped writer makes is its output, not a file the wrapper runs
+    if (WRAPPER_NAMES.test(name)) {
+      const from = afterWrappers(words, i);
+      if (from > i && from < words.length) {
+        const behind = stageWrites(words.slice(from));
+        const made = new Set(/^(?:curl|wget)$/.test(behind.cmd) ? [] : behind.files.map((f) => unquote(f)));
+        for (let q = ops.length - 1; q >= 0; q--) if (made.has(unquote(ops[q]))) ops.splice(q, 1);
+      }
+    }
     ops.lang = langOf(name);
     out.push(ops);
   }
