@@ -6317,7 +6317,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   const raw = flat ? stripped : blankComments(stripped);
   const vars = new Map(deployHost === undefined ? [] : [['VPS', deployHost]]);
   // variables are tracked on the text without comments in both readings (same positions): what is set is bash's to say
-  const writes = varWrites(blankComments(stripped));
+  let writes;
   let written = 0, finds = false, after = 0; // finds: inside a find command; after: where the segment before ended (#4789)
   const segments = [...raw.matchAll(flat ? SEGMENTS : SEGMENT)];
   const fed = raw.includes('|') || raw.includes('<<<') ? stdinFed(raw, segments) : () => false;
@@ -6351,6 +6351,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     after = segment.index + seg.length;
     if (/win32_process|\bwmic\b/i.test(seg) && /\bcreate\b/i.test(seg)) return FRESH_ENV('WMI Win32_Process Create');
     if (fed(k)) {
+      writes ??= varWrites(flat ? blankComments(stripped) : raw);
       while (written < writes.length && writes[written].at <= segment.index) applyWrite(vars, writes[written++]);
       const text = fedLines(seg);
       if (text === null) return FRESH_ENV('a printf into a shell whose output is longer than the guard reads');
@@ -6363,6 +6364,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       if (!FRESH_NAME.test(plain) && !CODE_CARRIER.test(plain) && !FRESH_FIND_WORD.test(plain) && !FRESH_NAME.test(unhide(seg))) continue;
     }
     // flat: a quote the cut left alone is dropped, never read as opening a word that swallows the rest
+    writes ??= varWrites(flat ? blankComments(stripped) : raw);
     const tokens = [...seg.matchAll(flat ? WORD : GIT_TOKEN)], w = tokens.map((m) => m[0]);
     const u = w.map(unquote), names = w.map(cmdName);
     const runsQuote = runnerArg(w, u, names, false);
