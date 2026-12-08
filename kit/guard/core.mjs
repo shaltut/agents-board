@@ -9096,11 +9096,12 @@ const isCFlag = (w) => C_FLAG.test(w) && /[ck]/i.test(w);
 function layeredCommands(raw, shellsOnly = false) {
   const found = new Set(), out = [], limit = 8 * raw.length + 4096;
   let spent = 0, over = false;
-  const queue = [[raw, 1, false], [raw, 1, true]];
+  const queue = shellsOnly ? [[raw, 1, false]] : [[raw, 1, false], [raw, 1, true]]; // shellsOnly: bash's reading of the words, bash-family strings
   while (queue.length) {
     const [text, depth, ps] = queue.pop();
     let shell = null, takes = false, childPs = false, childCmd = false, args = [], i = 0;
     const add = (given) => {
+      if (shellsOnly && (childPs || childCmd)) return;
       const value = childCmd ? given.replace(/"/g, '').replace(CMD_EMPTY, '').replace(CMD_CARET, '$1') : given; // cmd drops its escape ^ before it runs the string
       const key = `${childPs ? 'p' : 'b'}${value}`;
       if (!value || found.has(key)) return;

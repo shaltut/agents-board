@@ -38,6 +38,7 @@ const ALLOWED = [
   `bash -lc 'echo "$(date)" | tee out.txt'`, `bash -lc 'echo $(date) | wc -c'`, `bash -c 'echo hi'`, `sh -c 'true'`,
   // the first run at f6b304b7 refused these two (test/guard-iex-scriptblock.test.ts): an eval word's string and message text are no -c program
   `s='ls'; eval "$s -la"`, `cb log 1 <<'EOF'\nthe eval $s rule\nEOF`, `bash -lc 'eval "ls -la"'`, `bash -c 'cb log 1 "the eval $s rule"'`,
+  `bash -lc $'cat .claude/settings.json'`, // the second run (test/guard-nested-c.test.ts): PowerShell's reading of $'..' is no -c program
 ];
 test('#7422: the other programs of a -c word stay allowed, for every role', () => {
   const shut: string[] = [];
