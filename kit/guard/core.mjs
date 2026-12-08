@@ -6584,11 +6584,12 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
     let vps = vars.get('VPS'); // this command's: a VPS= prefix sets it for this one alone
     const raw = seg.match(WORD) ?? [], w = raw.map(pathWord);
     const prefix = (word) => { const set = /^VPS=([\s\S]*)$/.exec(word ?? ''); if (set) vps = sshValue('VPS', set[1], vps); };
-    const add = (p, via) => {
+    const add = (p, via, checkOnly = false) => {
       if (!p || /[$`*?]/.test(p)) return;
       if (out.length >= 32) throw new Error(TOO_MANY_SCRIPTS);
-      // #7046: bash file.sh is bash text whatever shell the hook named, including none
-      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, ...(via === 'bash' ? { shell: 'bash' } : {}) });
+      // #7046: bash file.sh is bash text whatever shell the hook named, including none.
+      // PR 618 review: checkOnly marks a script a shell is given with -n (bash -n x.sh): read, never run
+      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, ...(via === 'bash' ? { shell: 'bash' } : {}), ...(checkOnly ? { checkOnly } : {}) });
     };
     let i = 0;
     for (;;) {
@@ -6622,6 +6623,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
     if (SCRIPT_SHELLS.has(n)) {
       if (piped) { out.push(...feed); feed = []; }
       for (const r of seg.matchAll(/(?:^|\s)0?<[ \t]*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)) add(pathWord(r[1]), n);
+      let checkOnly = false;
       for (let j = 0; j < a.length; j++) {
         if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a[j])) { // the code it is given may run a script too
           let c = j + 1;
@@ -6631,9 +6633,9 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
           break;
         }
         if (/^[-+]O$|^[-+]o$|^--(?:rcfile|init-file)$/.test(a[j])) { j++; continue; }
-        if (/^[-+]/.test(a[j])) continue;
+        if (/^[-+]/.test(a[j])) { if (/^-[A-Za-z]*n[A-Za-z]*$/.test(a[j])) checkOnly = true; continue; }
         if (/^\d*[<>]/.test(a[j])) break;
-        add(a[j], n);
+        add(a[j], n, checkOnly);
         break;
       }
     } else if (n === 'pwsh' || n === 'powershell') {
@@ -6658,19 +6660,25 @@ function binaryFile(f, fs) {
   const start = head.subarray(0, n), nul = start.indexOf(0), line = start.indexOf(10);
   return start.toString('latin1', 0, 2) !== '#!' && nul >= 0 && (line < 0 || nul < line);
 }
+// a shell given -n (bash -n x.sh) reads its script and runs nothing: that statement, to its end, is taken out where runs are looked for
+const SH_CHECK_ONLY = /\b(?:ba|z|da|k)?sh[ \t]+-n\b[^\n;&|]*/g;
 /** The shims' readScript: a missing file is null; an existing script beyond the read limit fails closed. */
 export function scriptReader(cwd, fs) {
   return (p) => {
     let f, st;
     // #5208: a script on a network share can stall a read for minutes: not read, so the command is refused
     if (/^[\\/]{2}[^\\/?.]/.test(String(p)) || /^[\\/]{2}[^\\/?.]/.test(String(cwd ?? ''))) throw new Error('a script on a network path (//host or \\host) is not read by the guard: copy it into the workspace first');
+    // PR 618 review: a leading ~ is the home folder (the shim's homedir, else HOME or USERPROFILE), not a folder named ~ under the cwd.
+    // With no home known it stays as written: read as missing, so refused (fail closed)
+    const home = typeof fs.homedir === 'function' ? fs.homedir() : (process.env.HOME || process.env.USERPROFILE || '');
+    const at = home && /^~(?=$|[\\/])/.test(String(p)) ? home + String(p).slice(1) : p;
     try {
-      f = fs.resolve(cwd || '.', p);
+      f = fs.resolve(cwd || '.', at);
       st = fs.statSync(f);
     } catch { return null; }
     if (!st.isFile()) return null;
     if (st.size > 256 * 1024) {
-      if (!SCRIPT_EXT.test(f) && binaryFile(f, fs)) return null; // a large program run by its path is not a script
+      if (!SCRIPT_EXT.test(f) && binaryFile(f, fs)) return ''; // a large program is not a script. '' is read and allowed; null would be "cannot read" (#4852)
       throw new Error('shell script exceeds the guard read limit (256 KB): split it before running');
     }
     return fs.readFileSync(f, 'utf8');
@@ -8836,6 +8844,21 @@ function aboveRead(command, cwd, shell) {
 /** A folder a native search tool reads downwards (OpenCode grep, Pi grep): one above a protected folder. */
 export const aboveProtected = (path) => typeof path === 'string' && path !== '' && isAbove(path, null);
 
+// #4852: the text of a script (a file the command runs, or a heredoc body it writes and runs) judged as the commands it
+// holds: the seat-variable and fresh-environment rules, and the dangerous-command and push rules the same text typed in the
+// pane would meet
+function scriptTextWhy(text, role, hostList, vps, protectedBranches) {
+  for (const r of readings(text).flatMap((x) => unredirected(x))) {
+    const inner = innerCommands(stripMessages(r));
+    if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
+    for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
+      const why = (role ? judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps) : null) ?? check(t)
+        ?? ((b) => (b ? pushReason(b) : null))(protectedPush(t, protectedBranches));
+      if (why) return why;
+    }
+  }
+  return null;
+}
 // #4923, #5061: text inside a search pattern is not a command. When the whole command is a read-only search (grep, rg,
 // findstr, Select-String, perhaps after a cd, fed by cat or ls or by any command that starts its pipeline (#6375: that command
 // is still judged as written), cut by head, tail, wc or cut, joined by ; && || | or a new
@@ -9016,7 +9039,8 @@ function psUnticked(command, shell) {
   // a command that names neither gh nor az (quotes and escapes taken out) holds nothing the second scan reads
   return text === command || !/gh|az/i.test(text.replace(/[\x22\x27\\^]/g, '')) ? null : text;
 }
-export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
+// fromScript: command is a string a script may hand to a shell (#6629), not a line the seat typed
+export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -9034,11 +9058,23 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     try {
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
-      const { path: p, cwd, deployHost: vps } = pending[i], key = `${cwd}\n${p}\n${vps}`;
+      const { path: p, cwd, deployHost: vps, checkOnly } = pending[i], key = `${cwd}\n${p}\n${vps}\n${checkOnly === true}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const text = readScript(p);
-      if (typeof text !== 'string') continue;
+      // #4852: the hook's reader returns null when the file is not there (written by this same command, or never there,
+      // as bash nonexist.sh). That is not "nothing to judge": the script the command will run was not read. A device
+      // (/dev/null on the same line) is not a script.
+      if (typeof text !== 'string') {
+        // a device, or a feed's numeric argument (tail -n 5 ok.sh | sh): not a script. Anything else the command
+        // runs and the reader cannot open is the script that will run, unread (#4852)
+        if (/^(?:\/dev\/|\/proc\/)/.test(p) || /^(?:nul|\$null)$/i.test(p) || /^[+-]?\d+$/.test(p)) continue;
+        // PR 618 review (LOW): one named only after sh -n or bash -n is read, never run
+        // PR 618 review: nor in a string a script hands on (fromScript), whose words are read two ways: execv('/bin/sh',
+        // ('sh', '-c', 'ls')) is also read with its argv[0], so sh there would be a script; a missing file there stays as on main
+        if (checkOnly || fromScript) continue;
+        return `running ${p.slice(0, 120)}: the guard reads a script before the command runs, so it cannot see this one's text. Write the file in one command and run it in the next, or use your file editing tool`;
+      }
       bytes += text.length;
       if (bytes > 1024 * 1024) return 'shell scripts exceed the guard read limit (1 MB): split the command';
       // #4776: bash drops a script's carriage returns too. #7046: a file bash runs, or whose shebang is bash, is bash
@@ -9046,13 +9082,10 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       const bodyShell = pending[i].shell === 'bash' || /^#![^\n]*[/ \t]bash(?=\s|$)/.test(text) ? 'bash' : shell;
       const read = readings(text, bodyShell);
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
-      for (const r of read.flatMap((x) => unredirected(x))) {
-        const inner = innerCommands(stripMessages(r));
-        if (inner.length > MAX_SPLIT_STRINGS) return `running ${p.slice(0, 120)}: ${TOO_MANY_STRINGS}`;
-        for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
-          const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps);
-          if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
-        }
+      {
+        const why = scriptTextWhy(text, role, hostList, vps, protectedBranches);
+        if (why === TOO_MANY_STRINGS) return `running ${p.slice(0, 120)}: ${why}`;
+        if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
       // other languages quote their own way, so only a shell's script is held to this
       if (shellScript(p, text) && read.some(unplacedRedirect)) return `running ${p.slice(0, 120)}: ${UNPLACED}`;
@@ -10874,13 +10907,148 @@ const outputOnly = (redirect) => (/^(?:\d+|\*|&|\{\w+\})?>/.test(redirect) ? ' '
 function calledIn(text, cwd, deployHost) {
   const calls = scriptCalls(text, cwd, deployHost), [, ...bare] = unredirected(text);
   if (bare.length === 0) return calls;
-  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}`, listed = new Set(calls.map(key));
+  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}\n${c.checkOnly === true}`, listed = new Set(calls.map(key));
   for (const call of bare.flatMap((b) => scriptCalls(b, cwd, deployHost))) {
     if (listed.has(key(call))) continue;
     listed.add(key(call));
     calls.push(call);
   }
   return calls;
+}
+
+// #4852: the guard reads a script before the command runs, so a file the same command writes is not there to read.
+// What it protects (narrowed by the lead): literal text in the command (a heredoc, a here-string, echo, printf, cat, tee)
+// written to a file with a literal name that a LATER statement runs by that name: the file is the script of a shell or an
+// interpreter (after any wrapper and its option values), is sourced, eval'd, read into a run ($(cat x), <(cat x), < x, iex),
+// started, or called as ./x. A redirect on the run's own statement is never the writer. A heredoc body written to a file that
+// is run, or piped to a shell, is returned to be judged as the commands it is. Known gaps (card #5348): copies and renames,
+// text through another stage, other writers, names the guard cannot read, further run forms. One forward pass: linear
+const HEREDOC_HEAD = /<<-?[ \t]*(["']?)([A-Za-z_]\w*)\1/;
+const FILE_WORD = (w) => w.replace(/^["']|["']$/g, '').replace(/^\.[\\/]/, '');
+// the name a path ends in, which is how a write and a run are matched: a cd before one of them moves only that one's path
+const BASE_OF = (w) => {
+  // by hand: a /[\\/]+$/ scan is read again from every slash of a long run
+  let t = FILE_WORD(w), e = t.length;
+  while (e > 0 && (t[e - 1] === '/' || t[e - 1] === '\\')) e--;
+  t = t.slice(0, e);
+  return t.slice(Math.max(t.lastIndexOf('/'), t.lastIndexOf('\\')) + 1).toLowerCase();
+};
+const UNREADABLE = /[$`*?]|^~|^\(/;
+const NOT_A_FILE = /^(?:&|\d*>|\/dev\/|nul$|\$null$)/i;
+const SHELL_WORDS = /^(?:ba|z|da|k|mk|a|c|tc|fi)?sh(?:\.exe)?$/i;
+const INTERP_WORDS = /^(?:python[\d.]*|py|node|nodejs|deno|bun|perl|ruby|php|lua|pwsh|powershell|cmd|cscript|wscript)(?:\.exe)?$/i;
+const PS_HOSTS = /^(?:pwsh|powershell|cmd)$/i;
+const RUN_WORDS = /^(?:source|\.|eval|iex|invoke-expression|&|call|start-process|start|saps|invoke-command|icm)$/i;
+const WRAP_WORDS = /^(?:sudo|doas|env|nohup|time|timeout|nice|ionice|stdbuf|xargs|exec|command|setsid|chronic|unbuffer|winpty|then|do|else|builtin|watch|parallel|flock|script|-exec|-execdir|-ok|-okdir)$/i;
+const TEXT_WRITERS = /^(?:echo|printf|cat|tee|write-output)$/i;
+const PATH_TOKEN = /[^\s"'`$()<>|;&=,{}]+/g;
+// the text with the separators and redirect marks inside a closed '...' or "..." blanked, in one pass (a quote never closed
+// leaves the rest as it is)
+function quotedBlank(t) {
+  let out = '', at = 0;
+  for (let i = 0; i < t.length; i++) {
+    const q = t[i];
+    if (q === '\\') { i++; continue; }
+    if (q !== "'" && q !== '"') continue;
+    let j = i + 1;
+    while (j < t.length && t[j] !== q) j += q === '"' && t[j] === '\\' ? 2 : 1;
+    if (j >= t.length) break;
+    out += t.slice(at, i) + t.slice(i, j + 1).replace(/[;&|\n<>]/g, ' ');
+    at = j + 1;
+    i = j;
+  }
+  return out + t.slice(at);
+}
+// the redirect targets of a segment, with the redirect words taken out of what is left
+function redirectsOf(seg) {
+  const targets = [];
+  const rest = seg.replace(/(?<![\d<>])(?:\d+|&)?(?:>{1,2}\|?|<>)[ \t]*([^\s;&|<>]+)/g, (all, t) => { targets.push(t); return ' '; });
+  return { targets, rest };
+}
+// one statement: the files it writes by a literal name, and the names it runs
+function statementOf(seg) {
+  const { targets, rest } = redirectsOf(seg);
+  const words = rest.trim().split(/[ \t]+/).filter(Boolean);
+  const out = { writes: [], runs: [] };
+  // command position, past assignments and wrappers with their option values
+  let i = 0, wrapped = false;
+  for (; i < words.length; i++) {
+    const w = words[i].replace(/^["']|["']$/g, '');
+    if (/^[A-Za-z_]\w*=/.test(w)) continue;
+    if (WRAP_WORDS.test(w.replace(/^.*[\\/]/, ''))) { wrapped = true; continue; }
+    if (wrapped) {
+      // an option, or the value of one (a path, a number, a size like 10s or oL), is no command
+      if (w.startsWith('-') || /^[\d.]+[a-z]*$/i.test(w) || /[\\/.]/.test(w) && !SHELL_WORDS.test(w.replace(/^.*[\\/]/, '')) && !INTERP_WORDS.test(w.replace(/^.*[\\/]/, ''))) continue;
+    }
+    break;
+  }
+  const first = (words[i] ?? '').replace(/^["']|["']$/g, '');
+  const name = first.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
+  const lower = name.toLowerCase();
+  const isShell = SHELL_WORDS.test(name), isRun = RUN_WORDS.test(first) || RUN_WORDS.test(lower);
+  const scriptPath = /\.(?:sh|bash|zsh|ksh|ps1|cmd|bat)$/i.test(first) || /^\.{1,2}[\\/]/.test(first);
+  // find ... -exec bash {} runs what it finds: the names in the statement are what it may run
+  const findExec = lower === 'find' && /(?:^|[ \t])-(?:exec|execdir|ok|okdir)[ \t]+["']?(?:[\w./\\-]*[\\/])?(?:(?:ba|z|da|k)?sh|pwsh|powershell|source)(?:\.exe)?\b/i.test(seg);
+  // A shell or PowerShell runs its script. An interpreter's file is not read by the guard even when it is there (#4669), so
+  // writing and running one is not held either
+  if (isShell || PS_HOSTS.test(name) || isRun || findExec) {
+    if (isShell && words.slice(i + 1).some((a) => /^-[A-Za-z]*n[A-Za-z]*$/.test(a))) return out; // bash -n reads, runs nothing
+    // the script is the first operand that looks like a path (an earlier word may be an option's value: -o pipefail), and
+    // what follows it is its arguments. find -exec runs what it finds, so each name there counts
+    for (const m of words.slice(i + 1).join(' ').matchAll(PATH_TOKEN)) {
+      const word = m[0];
+      if (word.startsWith('-') || word.length > 400 || word === '/dev/stdin') continue;
+      out.runs.push(word);
+      if (!findExec && /[.\\/]/.test(word)) break;
+    }
+    return out; // a redirect on the run's own statement is never the writer
+  }
+  if (scriptPath) {
+    out.runs.push(first);
+    return out;
+  }
+  const add = (t) => { if (t && !NOT_A_FILE.test(t) && !UNREADABLE.test(t)) out.writes.push(t); };
+  if (TEXT_WRITERS.test(lower)) targets.forEach(add);
+  if (lower === 'tee') words.slice(i + 1).filter((a) => !a.startsWith('-')).forEach(add);
+  return out;
+}
+function writtenAndRun(command) {
+  const none = { bodies: [], refuse: null };
+  const text = String(command ?? '');
+  if (!/>|<<|\btee\b/.test(text)) return none;
+  const lines = text.split('\n'), bodies = [], outside = [];
+  const scripts = new Set(scriptRuns(text.replace(SH_CHECK_ONLY, ' ')).map(BASE_OF)); // a cd is not followed: names only
+  for (let i = 0; i < lines.length; i++) {
+    const head = HEREDOC_HEAD.exec(lines[i]);
+    if (!head || lines[i].includes('<<<')) { outside.push(lines[i]); continue; }
+    let end = i + 1;
+    while (end < lines.length && lines[end].replace(/\r$/, '').replace(/^\t+/, '') !== head[2]) end++;
+    const body = lines.slice(i + 1, end).join('\n');
+    const after = lines[i].slice(head.index + head[0].length), before = lines[i].slice(0, head.index);
+    // (from the first pipe on, once: a pattern that starts at each pipe reads a long line again from every one)
+    const pipe = after.indexOf('|');
+    const piped = pipe >= 0 && /\b(?:ba|z|da|k|mk|a)?sh\b/.test(after.slice(pipe));
+    const targets = redirectsOf(`${before} ${after}`).targets.concat([...`${before} ${after}`.matchAll(/\btee(?:[ \t]+-\w+){0,8}[ \t]+([^\s;&|<>]+)/g)].map((m) => m[1]));
+    const own = targets.filter((t) => !NOT_A_FILE.test(t) && !UNREADABLE.test(t));
+    if (piped || own.some((t) => scripts.has(BASE_OF(t)))) {
+      bodies.push(body);
+      // the header's own target is the judged body's: only the words around it stay
+      outside.push(`${before} ${after}`.replace(/(?<![\d<>])(?:\d+|&)?>{1,2}\|?[ \t]*[^\s;&|<>]+/g, ' ').replace(/\btee(?:[ \t]+-\w+){0,8}[ \t]+[^\s;&|<>]+/g, ' '));
+    } else outside.push(lines[i]);
+    i = end;
+  }
+  // in order: only a statement after the write runs what was written (a file the heredoc wrote and >> adds to is no longer
+  // the body judged, and counts as written)
+  const written = new Set();
+  for (const seg of quotedBlank(outside.join('\n')).replace(/>\|/g, '> ').replace(/&>/g, '> ').split(/&&|\|\||\|&|[;&|\n]/)) {
+    const st = statementOf(seg);
+    const ran = st.runs.find((r) => written.has(BASE_OF(r)));
+    if (ran !== undefined) {
+      return { bodies, refuse: `${ran.slice(0, 120)} is written and run by the same command: the guard reads a script before the command runs, so it cannot see this one's text. Write the file in one command and run it in the next, or use your file editing tool` };
+    }
+    for (const w of st.writes) written.add(BASE_OF(w));
+  }
+  return { bodies, refuse: null };
 }
 
 // The lines of a text read out one by one (a reading that cannot pair a quote across lines) and joined back into ONE text, judged
@@ -11551,7 +11719,7 @@ function evaluateOne(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd });
+          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript });
           if (byRole) return block('role', byRole);
         }
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
@@ -11568,6 +11736,14 @@ function evaluateOne(req) {
         }
       }
       if (readings(command, shell).some(unplacedRedirect)) return block('input', UNPLACED); // #7046: same as a script, bash does not also drop \"
+      // #4852: a body the command writes to a file it runs, or pipes to a shell, is judged as the commands it is
+      const wrote = writtenAndRun(command);
+      // the role rules bind a seat only: a hand-started session (no role) keeps the dangerous-command rules alone
+      if (wrote.refuse && role) return block('role', wrote.refuse);
+      for (const body of wrote.bodies) {
+        const why = scriptTextWhy(body, role, Array.isArray(hosts) ? hosts : [], deployHost, Array.isArray(protectedBranches) ? protectedBranches : []);
+        if (why) return block(role ? 'role' : 'dangerous', `a heredoc body the command then runs is ${why}`);
+      }
       const fed = fedPayloads(command);
       if (fed === null) return block('input', FED_UNREADABLE);
       const filters = filterPayloads(command);
