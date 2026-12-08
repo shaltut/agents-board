@@ -8127,7 +8127,15 @@ const forms = (t) => {
   return out;
 };
 const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
-const matchesFence = (t, relativeUnknown, cwd) => forms(dropGitSshCommand(t)).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+// #7388: a jq filter in single quotes is data, never a path the shell globs: jq's own filter (jq '.a[].b' f), and gh's --jq or -q
+// filter, each run at a command position. It is blanked before the fence reads the text, so '.comments[].body' is no .c...[ glob that
+// may reach .claude. Only single quotes, only as that program's filter: unquoted, double-quoted or any other argument is read as before,
+// and a nested shell program (bash -c '...', eval) is read again on its own, where a filter is that program's. Each part before the
+// filter is bounded, so a try from each command position costs a constant and the whole text is read in linear time
+const JQ_AT = String.raw`(?:^|[;&|({\n\x60])[ \t]{0,16}(?:[A-Za-z_]\w{0,63}=[^\s;&|]{0,256}[ \t]{1,16}){0,4}`;
+const JQ_FILTER = new RegExp(String.raw`(${JQ_AT}(?:jq(?:[ \t]{1,16}-{1,2}[A-Za-z][\w-]{0,31}){0,8}|gh[ \t](?:[^;&|\n'"\x60]|"[^"\n]{0,256}"){0,512}?[ \t](?:--jq|-q))[ \t]{1,16})'[^'\n]*'`, 'g');
+const jqBlanked = (t) => (t.includes("'") && /jq|-q/.test(t) ? t.replace(JQ_FILTER, "$1'.'") : t);
+const matchesFence = (t, relativeUnknown, cwd) => forms(dropGitSshCommand(jqBlanked(t))).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
 const fencePath = (t) => matchesFence(t, false);
 // also: a relative name that is in the fence from where the shell is
 function redirects(seg, anyTarget, guardedPath, also = null) {

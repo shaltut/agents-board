@@ -7,6 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { machineBudget, sized, withinBudgetOrGrowth } from './guard-timing.ts';
 
 const ask = (role: string, command: string, readScript?: () => string) => evaluate({ tool: 'shell', command, role, shell: 'bash', freshShell: true,
   protectedBranches: ['main'], cwd: '/w/p', ...(readScript ? { readScript } : {}) } as never) as { allow: boolean; reason?: string };
@@ -37,4 +38,14 @@ test('#7388: a glob that may reach .claude is still refused unquoted, double-quo
     if (v.allow || !/fence/.test(String(v.reason))) open.push(`${role}: ${JSON.stringify(text)}: ${v.allow ? 'allowed' : String(v.reason).slice(0, 60)}`);
   }
   assert.deepEqual(open, []);
+});
+
+test('#7388: a long command of many jq and gh calls, assignments and quoted words is read in linear time', () => {
+  // each command position tries the filter's pattern once: many gh calls whose -q comes late or never, assignment runs and long
+  // single-quoted filters on one line (200 KB against 50 KB), beside a .c...[ word so the fence reads the text
+  const unit = "a=b c=d gh x \"y z\" w ; gh p q r s ; jq -r -c '.cx[].v' f ; e=f=g=h ; ";
+  const line = (kb: number) => `cp x r/$p ; ${unit.repeat(Math.ceil((kb * 1000) / unit.length))}`;
+  const run = (text: string) => sized((again: number) => evaluate({ tool: 'shell', command: text + ' '.repeat(again), role: 'builder', shell: 'bash',
+    protectedBranches: ['main'] } as never), text);
+  withinBudgetOrGrowth('#7388 many jq and gh calls', run(line(200)), run(line(50)), machineBudget());
 });
