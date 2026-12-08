@@ -25,6 +25,11 @@ test('#5297: a whole-quoted git command-variable value is judged whole', () => {
     // the value alone in quotes, ending in an escaped quote (R2's note on the card, from the PR 691 review)
     `export GIT_SSH_COMMAND="sh -c \\"${M}\\""; git fetch`, `export GIT_PAGER="sh -c \\"${M}\\""; git log`,
     `export GIT_EDITOR="sh -c \\"${M}\\""; git commit`, `declare -x GIT_SSH_COMMAND="sh -c \\"${M}\\""; git fetch`,
+    // the same setter as a real one beside a quoted line echoed to a file, inside a nested bash -c script, and before a quote
+    // left open (the lead, with R2's follow-up on 56f5f4c6)
+    `echo 'export GIT_EDITOR="vim -n"' >> notes.txt; export GIT_EDITOR="sh -c \\"${M}\\""; git commit`,
+    `bash -c 'export GIT_EDITOR="sh -c \\"${M}\\""; git commit'`, `bash -c 'export GIT_SSH_COMMAND="sh -c \\"${M}\\""; git fetch'`,
+    `export GIT_EDITOR="${M}"'; git commit`,
     `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor 'GIT_CONFIG_VALUE_0=${M}'; git commit`,
     `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor GIT_CONFIG_VALUE_0='${M}'; git commit`,
     `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.sshCommand "GIT_CONFIG_VALUE_0=ssh \\"\\"; ${M}"; git fetch`,
@@ -43,6 +48,9 @@ test('#5297: ordinary quoted values stay allowed', () => {
     `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name 'GIT_CONFIG_VALUE_0=A B'; git commit`,
     // a whole-quoted word only written to a file (refused at a2e2425c: the NAME= reading took its closing quote as an opener)
     `echo 'GIT_EDITOR=vim' >> notes.md`, `echo "GIT_PAGER=less" > notes.md`, `export "GIT_EDITOR"="code --wait"; git commit`,
+    // a quoted export line echoed to a file (R2 on 56f5f4c6: the NAME= reading ran to the end of the text with the outer quote open)
+    `echo 'export GIT_EDITOR="vim -n"' >> notes.txt`, `printf '%s\\n' 'export GIT_EDITOR="vim -n"' >> notes.txt`,
+    `echo "export GIT_EDITOR='vim -n'" >> notes.txt`,
   ]) if (!ask(c, 'builder')) shut.push(c);
   assert.deepEqual(shut, []);
 });
