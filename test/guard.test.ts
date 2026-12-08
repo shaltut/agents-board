@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import { GCProfiler } from 'node:v8';
+import { Session } from 'node:inspector/promises';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -16,6 +17,36 @@ import { installGuard, checkWiring, hookPath } from '../kit/guard/install.mjs';
 import { PAIRS, cpuNow, machineBudget, loadReference, loadBudget, bestRun, withinBudget, GROWTH_BOUND, textLength, sized, MIN_STEPS, steps, clockStep, MAX_REPEATS, bestWindow, grownLike, excused, withinBudgetOrGrowth } from './guard-timing.ts';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+
+async function profilePrintf(label: string, full: (n: number) => unknown, quarter: (n: number) => unknown) {
+  const session = new Session();
+  session.connect();
+  try {
+    await session.post('Profiler.enable');
+    for (const [size, work] of [['full', full], ['quarter', quarter]] as const) {
+      await session.post('Profiler.start');
+      const start = cpuNow();
+      for (let i = 0; i < 3; i++) {
+        evaluate({ tool: 'shell', command: 'ls', role: 'builder' });
+        work(i);
+      }
+      const cpu = cpuNow() - start;
+      const { profile } = await session.post('Profiler.stop');
+      const top = profile.nodes.filter(n => n.hitCount).sort((a,b) => b.hitCount! - a.hitCount!).slice(0,12)
+        .map(n => [n.callFrame.functionName, n.callFrame.lineNumber, n.hitCount]);
+      console.log('PROFILE', JSON.stringify({ label, size, cpu, top }));
+    }
+  } finally { session.disconnect(); }
+}
+
+test('measure the same printf entry before other guard tests', async () => {
+  const run = (kb: number) => {
+    const make = (s: string) => s.repeat(Math.ceil(kb * 1000 / s.length));
+    const command = make("$(printf '%s ") + make('$(echo -n -n ');
+    return (again: number) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] });
+  };
+  await profilePrintf('early', run(200), run(50));
+});
 test('#7182: a seat with no named shell checks PowerShell reflection too', () => {
   const command = "[string].GetMethod('ToString').Invoke($null, @())";
   assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, false);
@@ -2309,7 +2340,7 @@ test('#4813: the one-pass seg/../ fold gives what the regex gave', () => {
   }
 });
 
-test('long commands stay fast', () => {
+test('long commands stay fast', async () => {
   const budget = machineBudget();
   const build = (kb: number): [string, (again: number) => unknown][] => {
   const n = (count: number) => Math.round(count * kb / 200); // #5227: a case's text shrinks with it, so growth can judge it
@@ -2583,6 +2614,7 @@ test('long commands stay fast', () => {
       continue;
     }
     const short = smaller.get(name)!;
+    await profilePrintf('in-file', run, short);
     const measure = (work: typeof run, k: number) => {
       evaluate({ tool: 'shell', command: 'ls', role: 'builder' });
       const start = cpuNow(), p = process.cpuUsage(), wall = performance.now();
