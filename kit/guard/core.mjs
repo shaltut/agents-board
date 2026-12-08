@@ -7698,7 +7698,9 @@ const DEFINES_FN = /(?:^|[;&|\n({])[^\S\n]*(?:[\w.:-]+\s*\(\s*\)\s*[{(\n]|functi
 // reading blocks on its own; the joined one runs only when joining changed something, so the cost is at most two passes.
 const joinLines = (t) => t.replace(/(?<!\\)((?:\\\\)*)\\\r?\n/g, '$1').replace(/`\r?\n/g, ' ');
 const rawAndJoined = (check) => (raw, ...rest) => {
-  const joined = joinLines(raw);
+  // #7195: where the hook names bash the joined reading starts from what stripMessages leaves. A ` ending a line of a quoted heredoc's
+  // body (inline code in prose) joined the end line to the body, so the body was no longer dropped and its words were judged as commands
+  const joined = joinLines(bashOnly ? stripMessages(raw) : raw);
   return check(raw, ...rest) ?? (joined === raw ? null : check(joined, ...rest));
 };
 // #4594: >| (n>| too) is bash's noclobber override, a redirect: read as > before the split, or its | cut the target off
@@ -8700,6 +8702,9 @@ function bodyEnd(text, at, ps) {
 // script file's text (typed false) stays whole (#4758), and a command over MESSAGE_DOC_MAX is read as before, so the extra
 // reading is bounded and the linear-time pins stay as they are.
 const MESSAGE_DOC = /"\$\([ \t]*cat[ \t]*<<-?[ \t]*['"]/;
+// #7195: the same for a quoted-delimiter heredoc a text writer reads (cat > note.md <<'EOF'): the first reading drops its body, and the walk
+// below read the backtick pairs of that body (inline code in a review) as substitutions. Only what stripMessages drops is left out, so a
+// heredoc an interpreter reads, an unquoted delimiter and a body that names a seat variable are judged as before
 const MESSAGE_DOC_MAX = 32768;
 // #6927: and the same for a quoted heredoc outside any substitution that stripMessages drops as text (cat > r.mjs <<'EOF' with
 // `read '$1'` in a JS line): bash expands nothing in it. A body it keeps (bash <<'EOF', cat <<'EOF' | sh) is read as before
