@@ -280,6 +280,19 @@ test('#7198: a program that runs a computed name and writes a file in the same s
     'f=x.sh; base64 -d e > x.sh | bash $f',
     'f=x.sh; cp evil.sh x.sh | bash $f > x.sh',
     'f=x.sh; cat y > "$f.out" | bash "$f"',
+    // R2's NO-GO at a8cb98fe: a write between two computed runners, and a write or a run inside a group, a body or a condition
+    'f=x.sh; g=y.sh; bash $g | cp evil.sh x.sh | bash $f',
+    'f=x.sh; ( cp evil.sh x.sh | bash $f )',
+    'f=x.sh; { cp evil.sh x.sh | bash $f; }',
+    'f=x.sh; for i in 1 2; do cp evil.sh x.sh | bash $f; done',
+    'f=x.sh; if true; then cp evil.sh x.sh | bash $f; fi',
+    'f=x.sh; ! cp evil.sh x.sh | bash $f',
+    '( cp evil.sh x.sh; bash x.sh )',
+    '(cp evil.sh x.sh; bash x.sh)',
+    '{ cp evil.sh x.sh; bash x.sh; }',
+    'for i in 1 2; do cp evil.sh x.sh; bash x.sh; done',
+    'if true; then cp evil.sh x.sh; bash x.sh; fi',
+    '! cp evil.sh x.sh | bash x.sh',
   ]) assert.equal(run(c, role).allow, false, `${role}: ${c}`);
 });
 

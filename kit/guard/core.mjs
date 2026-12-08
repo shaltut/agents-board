@@ -12090,8 +12090,9 @@ const WRITE_REDIRECT = /^(?:\d*|&)(?:>\||>>?|<>)(.*)$/;
 function stageWrites(words) {
   const files = [];
   let k = 0;
-  while (k < words.length && IS_ASSIGN.test(words[k])) k++;
-  const cmd = unquote(words[k] ?? '').replace(/^.*\//, '');
+  // a group's ( or {, and the word that opens a condition or a body, come before the command: ( cp a b | bash $f ), { cp a b; }, do cp a b
+  while (k < words.length && (IS_ASSIGN.test(words[k]) || /^(?:[({]|!|if|then|else|elif|while|until|do|time)$/.test(words[k]))) k++;
+  const cmd = unquote(words[k] ?? '').replace(/^[({]+/, '').replace(/^.*\//, '');
   const args = [];
   let inTest = cmd === '[[' && words.includes(']]'); // inside [[ ]] a > or >= compares strings
   for (let i = 0; i < words.length; i++) {
@@ -12135,6 +12136,7 @@ function blankMessages(s) {
 // the language a runner reads a written file in: a shell's text is judged as shell, the rest as the heredoc an interpreter reads (its strings that start a process)
 const langOf = (name) => (/^python[\d.]*$|^py$/.test(name) ? 'python3' : /^(?:ruby|rake)$/.test(name) ? 'ruby' : /^(?:node|nodejs|deno|bun)$/.test(name) ? 'node' : /^(?:npm|yarn|pnpm|npx)$/.test(name) ? 'package' : /^(?:perl|php|lua)$/.test(name) ? name : /^(?:awk|gawk|mawk)$/.test(name) ? 'awk' : name === 'sed' ? 'sed' : 'shell');
 const runName = (w) => unquote(w).replace(/^.*\//, '').replace(/\.exe$/i, '').toLowerCase();
+const CLOSE_TAIL = /[)}]+$/; // ( cp a x.sh; bash x.sh ): the close of the group glued to the file name
 function runnerOperands(words) {
   const out = [];
   let k0 = 0;
@@ -12255,12 +12257,12 @@ function writtenBodies(command) {
   // operand an earlier statement that can change a file mentions is a file written a way the guard cannot read
   const stageOps = statements.map((s) => cutAt(s, '|').map((st) => runnerOperands(wordsOf(st))));
   const operandsOf = stageOps.map((stages) => stages.flat());
-  const computedAt = new Map(), runnerAt = new Map(); // statement -> the first pipeline stage with a computed runner operand, with any runner operand
+  const computedAt = new Map(), runnerAt = new Map(); // statement -> the last pipeline stage with a computed runner operand, with any runner operand
   const named = new Set();
   const mentionedAt = new Map(); // base name -> the first statement that mentions it and could write it
   statements.forEach((s, j) => {
     // the files a runner reads are not mentioned by it (running one twice is no write); anything else it holds is
-    const own = new Set(operandsOf[j].filter((ops) => ops.length).map((ops) => baseName(unquote(ops[0])))); // the script; its arguments may be written
+    const own = new Set(operandsOf[j].filter((ops) => ops.length).map((ops) => baseName(unquote(ops[0].replace(CLOSE_TAIL, ''))))); // the script; its arguments may be written
     // a stage of a known program writes only what stageWrites names (R2: cp package.json x.bak; npm install is no write of package.json)
     for (const st of cutAt(s, '|')) {
       if (knownStage(stageWrites(wordsOf(st)))) continue;
@@ -12274,16 +12276,16 @@ function writtenBodies(command) {
     for (const ops of lists) {
       allLangs.add(ops.lang);
       for (const operand of ops) {
-        if (!runnerAt.has(j)) runnerAt.set(j, stage);
-        if (/[$\x60*?[{~]/.test(operand)) { if (!computedAt.has(j)) computedAt.set(j, stage); continue; }
-        const key = baseName(unquote(operand));
+        runnerAt.set(j, stage);
+        if (/[$\x60*?[{~]/.test(operand)) { computedAt.set(j, stage); continue; }
+        const key = baseName(unquote(operand.replace(CLOSE_TAIL, '')));
         if (!written.has(key) && mentionedAt.has(key) && mentionedAt.get(key) < j) written.set(key, { bodies: new Set(), unread: true, stmts: new Set() });
         if (written.has(key)) { named.add(key); langsOf(key).add(ops.lang); } // a file a runner names, or reads by default (make reads Makefile)
       }
     }
   }));
-  // what a statement writes from the pipeline stage of its runner or after it (bash $f > out.log, bash $f | tee out.log) is that runner's own output;
-  // what an earlier stage writes (cp evil.sh x.sh | bash $f) is not: the later stage runs it (R2's NO-GO on 5103d417)
+  // what a statement writes from the pipeline stage of its last runner or after it (bash $f > out.log, bash $f | tee out.log) is that runner's own output;
+  // what an earlier stage writes (cp evil.sh x.sh | bash $f, bash $g | cp evil.sh x.sh | bash $f) is not: a later runner runs it (R2's NO-GO on 5103d417, a8cb98fe)
   const splits = new Map();
   const outputOf = (j, stage) => {
     const k = j + ':' + stage;
