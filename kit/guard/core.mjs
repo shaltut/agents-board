@@ -11131,8 +11131,43 @@ function stageWrites(words) {
   else if (cmd === 'dd') { for (const a of args) if (a.startsWith('of=')) files.push(a.slice(3)); }
   else if (cmd === 'curl' || cmd === 'wget') { for (let i = 0; i + 1 < args.length; i++) if (/^(?:-o|-O|--output|--output-document)$/.test(args[i])) files.push(args[i + 1]); }
   else if (cmd === 'sed' && args.some((a) => /^-\w*i/.test(a))) files.push(...operands.slice(1));
+  // an option that names an output file, on any command (sort f -o g, --output=g)
+  for (let i = 0; i < args.length; i++) {
+    if (/^(?:-o|--output|--out|--outfile)$/.test(args[i]) && i + 1 < args.length) files.push(args[i + 1]);
+    const m = /^--(?:output|out|outfile)=(.+)$/.exec(args[i]);
+    if (m) files.push(m[1]);
+  }
   return { files, cmd, args };
 }
+const RUN_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'csh', 'tcsh', 'fish', 'source', '.', 'eval', 'exec', 'node', 'nodejs', 'deno', 'bun', 'ruby', 'perl', 'php', 'lua', 'pwsh', 'powershell', 'awk', 'gawk', 'sed', 'env', 'xargs', 'sudo', 'nohup', 'setsid', 'timeout', 'busybox', 'command', 'builtin', 'py']);
+const isRunName = (w) => { const n = unquote(w).replace(/^.*\//, '').replace(/\.exe$/i, '').toLowerCase(); return RUN_NAMES.has(n) || /^python[\d.]*$/.test(n); };
+const COMPUTED = /[$\x60*?[{]/;
+// for each shell, interpreter or wrapper in the words: the operands it names (the file it reads, its input redirect), the -c and -e strings
+// left to the other rules; a command word the shell fills in is an operand of its own
+function runnerOperands(words) {
+  const out = [];
+  for (let i = 0; i < words.length; i++) {
+    if (!isRunName(words[i])) continue;
+    const ops = [];
+    for (let k = i + 1; k < words.length; k++) {
+      const w = words[k];
+      if (w === '<') { if (k + 1 < words.length) ops.push(words[++k]); continue; }
+      if (/^<[^<(]/.test(w)) { ops.push(w.slice(1)); continue; }
+      if (/^[\d&]*[<>]/.test(w)) { if (/^[\d&]*>>?$/.test(w)) k++; continue; }
+      if (/^-(?:[a-z]*c|e|command|encodedcommand|ec)$/i.test(w)) { k++; continue; }
+      if (w.startsWith('-') || IS_ASSIGN.test(w) || isRunName(w)) continue;
+      ops.push(w);
+    }
+    out.push(ops);
+  }
+  let k0 = 0;
+  while (k0 < words.length && IS_ASSIGN.test(words[k0])) k0++;
+  if (k0 < words.length && COMPUTED.test(words[k0])) out.push([words[k0]]);
+  return out;
+}
+// commands that change no file but through a redirect or tee: a statement of only these does not make a name one the guard cannot read
+const NO_WRITE = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'cut', 'ls', 'stat', 'file', 'chmod', 'chown', 'test', '[', '[[', 'diff', 'cmp', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'realpath', 'readlink', 'dirname', 'basename', 'less', 'more', 'nl', 'od', 'xxd', 'cd', 'pwd', 'echo', 'printf', 'true', 'false']);
+const cannotWrite = (s) => cutAt(s, '|').every((st) => { const w = stageWrites(wordsOf(st)); return !w.files.length && NO_WRITE.has(w.cmd); });
 // what a statement writes and whether the guard reads the text it writes whole: a first stage that is cat (no operands) or tee, for a heredoc,
 // or echo or printf of words with no expansion, and then only tee stages; its texts are the printed words
 function statementWrites(statement, heredoc) {
@@ -11150,7 +11185,8 @@ function statementWrites(statement, heredoc) {
 // the bodies of the files the command writes and later runs, and the names of those it runs whose text it cannot read
 function writtenBodies(command) {
   const none = { bodies: [], unread: [] };
-  if (!/>|\btee\b|\b(?:cp|mv|ln|install|ginstall|rsync|dd|curl|wget|sed)\b/.test(command)) return none;
+  // a command with no writer and no runner in it writes and runs nothing
+  if (!/>|\btee\b|\b(?:cp|mv|ln|install|ginstall|rsync|dd|curl|wget|sed)\b|(?:^|\s)(?:-o|--out\w*)(?=[\s=])/.test(command) && !RUN_WORD.test(command)) return none;
   const docs = [];
   const outside = replaceHeredocs(command, (all, line, id) => {
     const nl = all.indexOf('\n'), last = all.lastIndexOf('\n');
@@ -11158,7 +11194,9 @@ function writtenBodies(command) {
     return `${line}\n${id}`;
   });
   const written = new Map(); // base name of the file -> { bodies, unread }
+  let wild = false; // a file written under a name the shell fills in
   const note = (file) => {
+    if (COMPUTED.test(file)) wild = true;
     const key = baseName(file);
     if (!written.has(key)) written.set(key, { bodies: new Set(), unread: false });
     return written.get(key);
@@ -11178,7 +11216,27 @@ function writtenBodies(command) {
     const w = statementWrites(s, false);
     for (const f of w.files) { const e = note(f); if (w.texts) for (const t of w.texts) e.bodies.add(t); else e.unread = true; }
   }
-  if (!written.size) return none;
+  // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
+  // statement mentions). A computed operand (a $, a backtick, a glob, a brace) may name any file written, so each one is run; a literal
+  // operand an earlier statement that can change a file mentions is a file written a way the guard cannot read
+  const operandsOf = statements.map((s) => runnerOperands(wordsOf(s)));
+  let computedRun = false, anyRunnerOperand = false;
+  const mentionedAt = new Map(); // base name -> the first statement that mentions it and could write it
+  statements.forEach((s, j) => {
+    if (cannotWrite(s)) return;
+    // the files a runner reads are not mentioned by it (running one twice is no write); anything else it holds is
+    const own = new Set(operandsOf[j].filter((ops) => ops.length).map((ops) => baseName(unquote(ops[0])))); // the script; its arguments may be written
+    for (const m of s.matchAll(NAME_TOKEN)) { const key = baseName(m[0]); if (!own.has(key) && !mentionedAt.has(key)) mentionedAt.set(key, j); }
+  });
+  operandsOf.forEach((ops, j) => {
+    for (const operand of ops.flat()) {
+      anyRunnerOperand = true;
+      if (/[$\x60*?[{~]/.test(operand)) { computedRun = true; continue; }
+      const key = baseName(unquote(operand));
+      if (!written.has(key) && mentionedAt.has(key) && mentionedAt.get(key) < j) written.set(key, { bodies: new Set(), unread: true });
+    }
+  });
+  if (!written.size && !wild) return none;
   const runs = new Set();
   for (const s of statements) {
     let runner = null;
@@ -11191,12 +11249,14 @@ function writtenBodies(command) {
       if (runner === true || runner === key) runs.add(key);
     }
   }
+  if (computedRun) for (const key of written.keys()) runs.add(key);
   const bodies = new Set(), unread = [];
   for (const key of runs) {
     const e = written.get(key);
     if (e.unread) unread.push(key);
     for (const b of e.bodies) if (b.trim()) bodies.add(b);
   }
+  if (wild && anyRunnerOperand) unread.push('a computed file name');
   return bodies.size > WRITTEN_MAX ? null : { bodies: [...bodies], unread };
 }
 function judgeWritten(req, depth) {
