@@ -292,16 +292,17 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
 const COMMENT_QUOTE = /["'`\u2018-\u201f]/;
 const ANSI_QUOTED = /\$'(?:\\[\s\S]|[^'\\])*'/y;
 const ANY_HEADER = /<<-?[ \t]*(["']?)\\?([A-Za-z_]\w*)\1/y;
-// #7357: every: every comment blanked, not only those that hold a quote (the script reading of the lead-only rules: a comment that says
-// source turned off the reading of an echo argument as its substitutions, REDEFINES_PRINT)
+// #7357: every: a whole-line comment blanked too, quote or not (the script reading of the lead-only rules: a comment line that says source
+// turned off the reading of an echo argument as its substitutions, REDEFINES_PRINT). Whole line: its first non-blank character is the #,
+// and no quote, $( ), ( ) or ${ } is open there (R1 on 792: ${x/ #/y} holds no comment); ${ } is tracked in this mode only
 export function uncommented(text, every = false) {
   if (!text.includes('#')) return text;
   let ends;
   const open = [], pending = [];
   let out = '', done = 0, i = 0, ansi = true, block = true;
-  const comment = (to) => {
+  const comment = (to, whole = false) => {
     const said = text.slice(i, to);
-    if (every || COMMENT_QUOTE.test(said)) { out += text.slice(done, i) + said.replace(/[^\r\n]/g, ' '); done = to; }
+    if (whole || COMMENT_QUOTE.test(said)) { out += text.slice(done, i) + said.replace(/[^\r\n]/g, ' '); done = to; }
     i = to;
   };
   while (i < text.length) {
@@ -316,6 +317,14 @@ export function uncommented(text, every = false) {
     }
     if (c === '\\') { i += 2; continue; }
     if (c === '$' && text[i + 1] === '(') { open.push('('); i += 2; continue; }
+    if (every && c === '$' && text[i + 1] === '{') { open.push('{'); i += 2; continue; }
+    if (open.at(-1) === '{') { // inside ${ }: no comment; a quoted } does not close it
+      if (c === '}') open.pop();
+      else if (c === '"') open.push('"');
+      else if (c === "'") { const end = text.indexOf("'", i + 1); i = end < 0 ? text.length : end; }
+      i++;
+      continue;
+    }
     if (open.at(-1) === '"') { if (c === '"') open.pop(); i++; continue; }
     if (c === '$' && text[i + 1] === "'" && ansi) {
       ANSI_QUOTED.lastIndex = i;
@@ -336,7 +345,7 @@ export function uncommented(text, every = false) {
     }
     if (c === '#' && (i === 0 || WORD_START.test(text[i - 1]))) {
       const nl = text.indexOf('\n', i);
-      comment(nl < 0 ? text.length : nl);
+      comment(nl < 0 ? text.length : nl, every && open.length === 0 && /^[ \t]*$/.test(text.slice(text.lastIndexOf('\n', i - 1) + 1, i)));
       continue;
     }
     if (c === '"' || c === '(') open.push(c);
