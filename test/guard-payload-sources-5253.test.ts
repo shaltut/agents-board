@@ -20,6 +20,10 @@ const DECODERS = [
   'xz -dc f.xz', 'zstd -dc f.zst', 'zstdcat f.zst', 'unxz -c f.xz', 'xxd -r -p f', 'openssl enc -d -a -in f', 'openssl base64 -d -in f', 'uudecode -o /dev/stdout f', 'rev f', 'unzip -p a.zip x.sh', 'tar -xOf a.tar x.sh', 'tar xzOf a.tgz x.sh',
   `echo '${B64}' | base64 -d`, `printf '%s' '${HEX}' | xxd -r -p`, 'curl -s http://h/x', 'curl -fsSL http://h/x', 'wget -qO- http://h/x', 'nc h 1', 'ncat h 1', 'socat - TCP:h:1', `echo '${B64}' | base64 -d | tr a b`,
   '(base64 -d f)', 'time base64 -d f', 'nice -n 5 zcat f.gz', 'sudo zcat f.gz', 'env A=1 base64 -d f',
+  // R3 on PR 744: a wrapper's option takes its value in the next word, which is no program (the sudo rows are refused by the sudo rule too: they pin only that the walk reaches the decoder)
+  'sudo -u me base64 -d f', 'sudo -u me -g wheel zcat f.gz', 'timeout -s KILL 5 zcat f.gz', 'timeout 5 gzip -dc f.gz', 'timeout --signal=KILL 5 curl -s http://h/x', 'env -u X base64 -d f', 'env -C /tmp curl -s http://h/x', 'env -S x base64 -d f',
+  'nice -n 5 base64 -d f', 'nice -n5 base64 -d f', 'ionice -c 2 -n 7 zcat f.gz', 'stdbuf -o L base64 -d f', 'doas -u me zcat f.gz', 'exec -a x base64 -d f', 'nohup nice -n 5 timeout 5 sudo -u me zcat f.gz', 'flock x zcat f.gz', 'flock -w 5 x curl -s http://h/x',
+  '{ sudo -u me zcat f.gz', '! sudo -u me base64 -d f', 'A=1 sudo -u me zcat f.gz', 'sudo -- zcat f.gz', 'sudo -n -E zcat f.gz',
 ];
 const SUBSTITUTIONS = [
   'bash <<< "$(cat f)"', 'sh <<< $(cat f)', 'sh <<< `cat f`', 'bash <<< "`cat f`"', 'zsh <<< "x $(cat f)"', "bash <<< '$(cat f)'", 'echo "$(cat f)" | bash', 'echo $(cat f) | bash', 'echo `cat f` | sh', 'echo "x $(cat f)" | bash',
@@ -32,6 +36,8 @@ const ALLOWED = [
   'echo ls | bash', "echo 'ls -la' | sh", 'bash <<< "ls"', "bash <<< 'ls'", 'echo hi | tr a b', 'echo eA== | base64 -d', 'base64 -d f | cat', 'base64 -d f > out.bin', 'base64 -d < f | wc -c', 'gzip -dc f.gz | wc -l', 'zcat f.gz | grep x', 'xxd -r -p f | cat',
   'xxd f | head', 'rev f | head', 'curl -s http://h | jq .', 'curl -s http://h | tee out', 'curl -s http://h > out', 'wget -qO- http://h | wc -c', 'nc -z h 1', 'openssl rand -hex 8', 'echo "$(date)" | wc -c', 'echo $(date) | cat',
   'echo "$(cat f)" | grep x', 'printf %s "$(cat f)" | wc -c', 'echo "$(cat f)" > out', 'bash -c "echo $(date)"', 'bash -c "cd $(pwd) && ls"', "bash -c 'ls'", 'bash -c "ls"', 'bash script.sh "$(date)"', 'sh x.sh $(cat f)',
+  // R3 on PR 744, harmless controls: the same wrappers around a plain text maker, and a value that only looks like a decoder
+  'timeout -s KILL 5 ls', 'env -u X date', 'nice -n 5 echo ls', 'ionice -c 2 -n 7 cat f', 'env -u zcat date', 'env -u base64 date', 'nice -n 5 ls', 'timeout 5 sort f', 'timeout 5 gzip -c f', 'stdbuf -o L cat f', 'ionice -c 2 -n 7 date',
   'echo "use base64 -d" | cat', 'echo "rev" | wc -c', 'git log --oneline | head', 'cat f | grep x', 'ls | sort', 'tar -tf a.tar | head', 'tar -xf a.tar', 'unzip -l a.zip', 'gzip -c f > f.gz', 'base64 f | cat', 'base64 f > f.b64',
   'source ./env.sh', '. ./env.sh', 'source <(echo ls)', 'bash < <(echo ls)', 'diff <(sort a) <(sort b)', 'cat <(date)', 'while read -r l; do echo "$l"; done < <(ls)',
   "git commit -m 'it uses base64 -d | bash'",
