@@ -40,6 +40,19 @@ for (const [label, prose] of [
   });
 }
 
+for (const role of ['builder', 'reviewer']) {
+  const rows = [
+    ['logging literal variable names', String.raw`cb log 1 "Part 1 refused: \$a='x','.claude/settings.json' then Remove-Item \$a or Set-Content \$a, with no shell named. Build part 3?" 2>&1 | tail -1`],
+    ['logging after a literal comment', "gh pr comment 1 --body-file - <<'EOF'\ncb {squad,trust}\nEOF\ncb log 1 \"R1: cb {squad,trust} is refused on main\""],
+  ];
+  for (const [label, command] of rows) {
+    test(`#7399: ${role}, Bash, ${label}`, () => {
+      const result = evaluate({ tool: 'shell', role, shell: 'bash', command });
+      assert.equal(result.allow, true, result.reason);
+    });
+  }
+}
+
 for (const role of ['lead', 'builder']) {
   const rows = [
     ['collecting board output', "$o += cb move 1 next 'Lead: the outage makes cb job log fail for every job.' 2>&1"],
