@@ -11080,7 +11080,7 @@ function funsubRead(text) {
 // guard reads whole is judged that way: a heredoc to cat or tee, an echo or printf of plain words to a redirect or tee. A file made any
 // other way (cp, mv, ln, install, dd, cat f > g, a decoder in a pipe, an echo with an expansion, a write through a file descriptor) and then
 // run is refused: its text is not in the command. A file nothing runs stays text. One pass over the statements; bodies capped
-const RUN_WORD = new RegExp(String.raw`(?:^|[\s;&|(\x60"'=])(?:sh|bash|zsh|dash|ksh|ash|csh|tcsh|fish|source|eval|exec|node|nodejs|deno|bun|python[\d.]*|py|ruby|perl|php|lua|pwsh|powershell|awk|gawk|sed|env|xargs|sudo|nohup|setsid|timeout|busybox|command|builtin)(?:\.exe)?(?=[\s;&|)\x60"'<]|$)|(?:^|[\s;&|(])\.(?=\s)`, 'i');
+const RUN_WORD = new RegExp(String.raw`(?:^|[\s;&|(\x60"'=])(?:sh|bash|zsh|dash|ksh|ash|csh|tcsh|fish|source|eval|exec|node|nodejs|deno|bun|python[\d.]*|py|ruby|perl|php|lua|pwsh|powershell|awk|gawk|sed|env|xargs|sudo|nohup|setsid|timeout|busybox|command|builtin|make|gmake|just|rake|ninja|npm|yarn|pnpm|npx)(?:\.exe)?(?=[\s;&|)\x60"'<]|$)|(?:^|[|(])[ \t]*\.(?=\s)`, 'i');
 const WRITTEN_MAX = 32;
 // the text cut at unquoted separators (a backslash and a quote pair as bash reads them; a quote left open runs to the end).
 // >| and &> are redirects, not a pipe or a background; 2>&1 is not a separator either
@@ -11133,29 +11133,40 @@ function stageWrites(words) {
   }
   return { files, cmd, args };
 }
-const RUN_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'csh', 'tcsh', 'fish', 'source', '.', 'eval', 'exec', 'node', 'nodejs', 'deno', 'bun', 'ruby', 'perl', 'php', 'lua', 'pwsh', 'powershell', 'awk', 'gawk', 'sed', 'env', 'xargs', 'sudo', 'nohup', 'setsid', 'timeout', 'busybox', 'command', 'builtin', 'py']);
+const RUN_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'csh', 'tcsh', 'fish', 'source', '.', 'eval', 'exec', 'node', 'nodejs', 'deno', 'bun', 'ruby', 'perl', 'php', 'lua', 'pwsh', 'powershell', 'awk', 'gawk', 'sed', 'env', 'xargs', 'sudo', 'nohup', 'setsid', 'timeout', 'busybox', 'command', 'builtin', 'py', 'make', 'gmake', 'just', 'rake', 'ninja', 'npm', 'yarn', 'pnpm', 'npx']);
 const isRunName = (w) => { const n = unquote(w).replace(/^.*\//, '').replace(/\.exe$/i, '').toLowerCase(); return RUN_NAMES.has(n) || /^python[\d.]*$/.test(n); };
 const COMPUTED = /[$\x60*?[{]/;
 // for each shell, interpreter or wrapper in the words: the operands it names (the file it reads, its input redirect), the -c and -e strings
 // left to the other rules; a command word the shell fills in is an operand of its own
+// a build tool reads a file it names by default when no -f names another (make reads Makefile)
+const IMPLICIT_FILES = { make: ['Makefile', 'makefile', 'GNUmakefile'], gmake: ['Makefile', 'makefile', 'GNUmakefile'], just: ['Justfile', 'justfile'], rake: ['Rakefile'], ninja: ['build.ninja'], npm: ['package.json'], yarn: ['package.json'], pnpm: ['package.json'], npx: ['package.json'] };
+const runName = (w) => unquote(w).replace(/^.*\//, '').replace(/\.exe$/i, '').toLowerCase();
 function runnerOperands(words) {
   const out = [];
-  for (let i = 0; i < words.length; i++) {
-    if (!isRunName(words[i])) continue;
+  let k0 = 0;
+  while (k0 < words.length && IS_ASSIGN.test(words[k0])) k0++;
+  // a lone . is source only where a command starts (jq . f, find . are not); each runner reads up to the next one, so the pass is linear
+  const at = [];
+  for (let i = 0; i < words.length; i++) if (isRunName(words[i]) && (i === k0 || unquote(words[i]) !== '.')) at.push(i);
+  for (let n = 0; n < at.length; n++) {
+    const i = at[n], end = n + 1 < at.length ? at[n + 1] : words.length;
+    const name = runName(words[i]);
     const ops = [];
-    for (let k = i + 1; k < words.length; k++) {
+    let explicit = false;
+    for (let k = i + 1; k < end; k++) {
       const w = words[k];
       if (w === '<') { if (k + 1 < words.length) ops.push(words[++k]); continue; }
       if (/^<[^<(]/.test(w)) { ops.push(w.slice(1)); continue; }
       if (/^[\d&]*[<>]/.test(w)) { if (/^[\d&]*>>?$/.test(w)) k++; continue; }
+      if (name in IMPLICIT_FILES && /^(?:-f|--file|--makefile)$/.test(w)) { explicit = true; if (k + 1 < words.length) ops.push(words[++k]); continue; }
+      if (name in IMPLICIT_FILES && /^(?:-f|--file=|--makefile=)./.test(w)) { explicit = true; ops.push(w.replace(/^(?:-f|--file=|--makefile=)/, '')); continue; }
       if (/^-(?:[a-z]*c|e|command|encodedcommand|ec)$/i.test(w)) { k++; continue; }
       if (w.startsWith('-') || IS_ASSIGN.test(w) || isRunName(w)) continue;
       ops.push(w);
     }
+    if (name in IMPLICIT_FILES && !explicit) ops.push(...IMPLICIT_FILES[name]);
     out.push(ops);
   }
-  let k0 = 0;
-  while (k0 < words.length && IS_ASSIGN.test(words[k0])) k0++;
   if (k0 < words.length && COMPUTED.test(words[k0])) out.push([words[k0]]);
   return out;
 }
@@ -11170,8 +11181,9 @@ function statementWrites(statement, heredoc) {
   const first = stages[0], restTee = stages.slice(1).every((st) => st.cmd === 'tee');
   let texts = null;
   if (restTee && heredoc && (first.cmd === 'tee' || (first.cmd === 'cat' && !first.args.length))) texts = [];
-  else if (restTee && !heredoc && (first.cmd === 'echo' || first.cmd === 'printf') && first.args.every((a) => !/[$\x60]/.test(a))) {
-    const args = first.args.map((a) => a.replaceAll('\\n', '\n'));
+  // plain words: no expansion, and no backslash but \n and \t (printf and echo -e spell other characters with the rest: not read)
+  else if (restTee && !heredoc && (first.cmd === 'echo' || first.cmd === 'printf') && first.args.every((a) => !/[$\x60]/.test(a) && !/\\(?![nt])/.test(a))) {
+    const args = first.args.map((a) => a.replaceAll('\\n', '\n').replaceAll('\\t', '\t'));
     texts = [...args, args.join(' '), args.join('\n')];
   }
   return { files, texts };
@@ -11213,8 +11225,9 @@ function writtenBodies(command) {
   // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
   // statement mentions). A computed operand (a $, a backtick, a glob, a brace) may name any file written, so each one is run; a literal
   // operand an earlier statement that can change a file mentions is a file written a way the guard cannot read
-  const operandsOf = statements.map((s) => runnerOperands(wordsOf(s)));
+  const operandsOf = statements.map((s) => cutAt(s, '|').flatMap((st) => runnerOperands(wordsOf(st))));
   let computedRun = false, anyRunnerOperand = false;
+  const named = new Set();
   const mentionedAt = new Map(); // base name -> the first statement that mentions it and could write it
   statements.forEach((s, j) => {
     if (cannotWrite(s)) return;
@@ -11228,10 +11241,11 @@ function writtenBodies(command) {
       if (/[$\x60*?[{~]/.test(operand)) { computedRun = true; continue; }
       const key = baseName(unquote(operand));
       if (!written.has(key) && mentionedAt.has(key) && mentionedAt.get(key) < j) written.set(key, { bodies: new Set(), unread: true });
+      if (written.has(key)) named.add(key); // a file a runner names, or reads by default (make reads Makefile)
     }
   });
   if (!written.size && !wild) return none;
-  const runs = new Set();
+  const runs = new Set(named);
   for (const s of statements) {
     let runner = null;
     for (const m of s.matchAll(NAME_TOKEN)) {
