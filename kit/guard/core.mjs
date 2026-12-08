@@ -8136,7 +8136,8 @@ const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
 const JQ_AT = String.raw`(?:^|[;&|({\n\x60])[ \t]{0,16}(?:[A-Za-z_]\w{0,63}=[^\s;&|]{0,256}[ \t]{1,16}){0,4}`;
 const JQ_FILTER = new RegExp(String.raw`(${JQ_AT}(?:jq(?:[ \t]{1,16}-{1,2}[A-Za-z][\w-]{0,31}){0,8}|gh[ \t](?:[^;&|\n'"\x60]|"[^"\n]{0,256}"){0,512}?[ \t](?:--jq|-q))[ \t]{1,16})'[^'\n]*'(?=[\s;&|)\x60]|$)`, 'g');
 const JQ_REDEFINED = /\b(?:jq|gh)[ \t]*\(|\bfunction[ \t]+(?:jq|gh)\b|\b(?:alias|hash|enable)\b/;
-const jqBlanked = (t) => (t.includes("'") && /jq|-q/.test(t) && !JQ_REDEFINED.test(t) ? t.replace(JQ_FILTER, "$1'.'") : t);
+const blankJqFilters = (t) => (t.includes("'") && /jq|-q/.test(t) ? t.replace(JQ_FILTER, "$1'.'") : t); // (no line end inside a match)
+const jqBlanked = (t) => (JQ_REDEFINED.test(t) ? t : blankJqFilters(t));
 const matchesFence = (t, relativeUnknown, cwd) => forms(dropGitSshCommand(jqBlanked(t))).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
 const fencePath = (t) => matchesFence(t, false);
 // also: a relative name that is in the fence from where the shell is
