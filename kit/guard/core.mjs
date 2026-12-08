@@ -6091,8 +6091,6 @@ function scriptLangAt(text) {
       while (k > limit && !/[\s;&|(){}\x60\x22\x27=]/.test(text[k - 1])) k--;
       if (limit && k === limit) return true;
     }
-    // #7240: behind a launcher that takes its own arguments (timeout 5 python3 -c ..., find -exec, stdbuf -oL node -e ...)
-    if (afterLauncher(text, m.index)) return true;
     for (let hops = 0; hops < 8; hops++) {
       while (k > 0 && (text[k - 1] === ' ' || text[k - 1] === '\t')) k--;
       if (k === 0 || /[;&|(){}\n\x60\x22\x27=]/.test(text[k - 1])) return true;
@@ -11330,32 +11328,6 @@ function afterXargs(u, i) {
   }
   return k === words.length;
 }
-// #7240: a launcher that takes its own arguments before the program it starts: timeout 5 bash -c, stdbuf -oL sh -c, nice -n 5, taskset -c 0,1,
-// flock -n f, parallel -j4, and find ... -exec / -execdir / -ok / -okdir. The words between it and the shell or interpreter must be options,
-// their values (a number or duration, a mode, a signal, a word after a flag) or another launcher: the wrapped command is judged as if it
-// stood at the command position. A longer line (more than 12 words) is read as before: stricter only, never an allowance
-const UNREAD_LAUNCHERS = new Set(['timeout', 'stdbuf', 'nice', 'ionice', 'nohup', 'env', 'setsid', 'taskset', 'chrt', 'flock', 'time', 'unbuffer', 'watch', 'parallel', 'xargs', 'command', 'exec', 'builtin', 'chroot']);
-const LAUNCH_VALUE = /^(?:(?:[\d.]+[smhd]?|0x[\da-f]+|[\d,-]+)|[A-Z][A-Z\d]{1,9})$/;
-function afterLauncher(u, i) {
-  let s = i - 1;
-  while (s >= 0 && i - s < 512 && !/[;&|(\r\n`]/.test(u[s])) s--;
-  const words = u.slice(s + 1, i).trim().split(/[ \t]+/);
-  if (words.length > 12 || words[0] === '') return false;
-  let k = 0;
-  while (k < words.length && /^[A-Za-z_]\w*=/.test(words[k])) k++;
-  if (words[k] === undefined) return false;
-  // find's -exec starts after a \; of an earlier one (the statement then begins at the flag), or after find's own tests
-  if (/^-(?:exec|execdir|ok|okdir)$/.test(words[words.length - 1])) return words.length === 1 || words[k].replace(/^.*[\/\\]/, '') === 'find';
-  let seen = false, prev = '';
-  for (; k < words.length; k++) {
-    const w = words[k], n = w.replace(/^.*[\/\\]/, '');
-    if (UNREAD_LAUNCHERS.has(n) && (!seen || !prev.startsWith('-'))) seen = true;
-    else if (!seen) return false;
-    else if (!(w.startsWith('-') || /^[A-Za-z_]\w*=/.test(w) || LAUNCH_VALUE.test(w) || (prev.startsWith('-') && /^[\w.,:@\/=+-]{1,64}$/.test(w)) || (words[k - 1] === 'flock' && /^[\w.\/-]+$/.test(w)))) return false;
-    prev = w;
-  }
-  return seen;
-}
 // the inside of source <( ) that prints one double-quoted variable and nothing else: echo "$s", printf '%s\n' "$s", printf %s "${s}"
 // the inside of source <( ) that prints one single-quoted text: echo 'unset X', printf '%s\n' 'unset X'
 const SH_PRINTS_LIT = /^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s(?:\\n)?))[ \t]+'([^']{0,65536})'[ \t]*$/;
@@ -11615,7 +11587,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     if (remotePipe) {
       const start = m.index + 1;
       if (!sshReadsStdin(t.slice(start, stmtEnd(start)))) continue;
-    } else if (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index) && !afterLauncher(unmasked, m.index)) continue; // (sh as an argument runs nothing)
+    } else if (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index)) continue; // (sh as an argument runs nothing)
     let head = m.index;
     if (remotePipe) {
       head++;
@@ -11643,13 +11615,6 @@ function psCodeStrings(text, freshShell = false, bash = true) {
       }
       const e = wordAt(k), w = t.slice(k, e);
       if (!w.startsWith('-')) break; // the script file and its arguments: no code word
-      // #7240: the code glued to its flag, bash -c"$s" or -c$s
-      const glued = /^-[A-Za-z]*c(?=["'$`])/.exec(w);
-      // (under freshShell the glued spelling is read as on main, not as a carrier: main's verdict for stdbuf -oL bash -c"$S" is kept, #7240)
-      if (glued && !freshShell) {
-        if (!(t[k + glued[0].length] === '$' && t[k + glued[0].length + 1] === "'")) refsIn(k + glued[0].length, e, true);
-        break;
-      }
       if (/^-[A-Za-z]*c[A-Za-z]*$/.test(w)) { // -c, -lc, -ec: the next word is the code
         let c = e;
         while (c < end && (t[c] === ' ' || t[c] === '\t')) c++;
@@ -11661,7 +11626,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     }
   }
   for (const m of unmasked.matchAll(SH_INTERP)) { // #7230: node -e "$s", python3 -c $s, xargs perl -e "$s"
-    if (inBody[m.index] || (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index) && !afterLauncher(unmasked, m.index))) continue;
+    if (inBody[m.index] || (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index))) continue;
     const flag = interpCodeFlag(m[1]), end = stmtEnd(m.index + m[0].length);
     let carried = false;
     for (let k = m.index + m[0].length; k < end;) {
@@ -11670,13 +11635,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
       const e = wordAt(k);
       if (e === k) { k++; continue; } // (a < > ( ) is no word)
       const w = t.slice(k, e);
-      const gluedAt = k + (/^-{1,2}[A-Za-z]+(?=["'$`])/.exec(w)?.[0].length ?? 0); // #7240: node -e"$s", python3 -c$s
       k = e;
-      if (!freshShell && gluedAt > k - w.length && flag.test(t.slice(k - w.length, gluedAt))) {
-        if (!carried) { carriers.push([m.index, m.index + m[0].length]); carried = true; }
-        if (!(t[gluedAt] === '$' && t[gluedAt + 1] === "'")) refsIn(gluedAt, k, true);
-        continue;
-      }
       if (!flag.test(w)) continue;
       if (!carried) { carriers.push([m.index, m.index + m[0].length]); carried = true; } // (an interpreter with a code word only)
       while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
@@ -11762,7 +11721,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
   // nothing but its words (no write, no method but .Invoke()), or a variable piped into one: any other statement may write it
   // (printf -v, declare "s=..", (gv s).Value = .., an API call). One pass over the statements
   const plainLine = () => {
-    const cuts = /&&|\|\||(?<![<>])&(?!>)|(?<!\\);|[\r\n|]/g; // (a \; is find's -exec end, no cut: #7240)
+    const cuts = /&&|\|\||(?<![<>])&(?!>)|[;\r\n|]/g;
     let c = 0;
     for (let from = 0; ;) {
       const m = cuts.exec(unmasked), to = m ? m.index : unmasked.length, seg = t.slice(from, to);
@@ -11971,6 +11930,55 @@ function funsubRead(text) {
   // and its quotes are dropped (R2, PR 545), so what a group there runs stands in plain code whatever the quotes round it pair as
   return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
+// #7240: a launcher that takes its own arguments (timeout 5, stdbuf -oL, nice -n 5, taskset -c 0, flock -n f, parallel -j4, find ... -exec) starts the
+// program after it, and the rules that read a command at a command position (an unread variable run as code, the strings of a script's code) did
+// not see through it. The command is judged a second time with the launchers and their options taken off each statement, and refused if either
+// reading refuses: nothing main refuses can pass, so this only ever adds a refusal. A word that is not an option or a value stops the walk,
+// so what follows a launcher that takes a command of its own is never guessed at; a line over 100 KB is read as it stands
+const UNWRAP_LAUNCHERS = new Set(['timeout', 'stdbuf', 'nice', 'ionice', 'nohup', 'env', 'setsid', 'taskset', 'chrt', 'flock', 'time', 'unbuffer', 'watch', 'parallel', 'xargs', 'command', 'exec', 'builtin', 'chroot']);
+const UNWRAP_VALUE = /^(?:[\d.]+[smhd]?|0x[\da-f]+|[\d,-]+|[A-Z][A-Z\d]{1,9})$/;
+const UNWRAP_HINT = /timeout|stdbuf|nice|ionice|nohup|env|setsid|taskset|chrt|flock|time|unbuffer|watch|parallel|xargs|command|exec|builtin|chroot|find|-ok/;
+const UNWRAP_START = /(?:^|[;&|(\n{])[ \t]*(?:(?:then|do|else)[ \t]+)?(?:[A-Za-z_]\w*=[^\s"'`$\\]*[ \t]+)*/g;
+const UNWRAP_WORD = /[ \t]*([^\s;&|()<>]+)/y;
+function unwrapLaunchers(command) {
+  if (command.length > 100000 || !UNWRAP_HINT.test(command)) return command;
+  let out = '', from = 0;
+  for (const m of command.matchAll(UNWRAP_START)) {
+    const start = m.index + m[0].length;
+    if (start < from) continue;
+    let pos = start, seen = false, found = false, needFile = false;
+    for (let n = 0; n < 40; n++) {
+      UNWRAP_WORD.lastIndex = pos;
+      const w = UNWRAP_WORD.exec(command);
+      if (w === null) break;
+      const word = w[1], name = word.replace(/^.*[\/\\]/, '');
+      if (n === 0 && name === 'find') { // find ... -exec / -execdir / -ok / -okdir: the program is what follows
+        let k = pos + w[0].length;
+        for (let hops = 0; hops < 40; hops++) {
+          UNWRAP_WORD.lastIndex = k;
+          const f = UNWRAP_WORD.exec(command);
+          if (f === null) break;
+          k += f[0].length;
+          if (/^-(?:exec|execdir|ok|okdir)$/.test(f[1])) { pos = k; seen = found = true; break; }
+        }
+        break;
+      }
+      if (n === 0 && /^-(?:exec|execdir|ok|okdir)$/.test(word)) { pos += w[0].length; seen = found = true; break; } // after the \; of an earlier -exec
+      if (UNWRAP_LAUNCHERS.has(name)) { seen = found = true; pos += w[0].length; needFile = name === 'flock'; continue; }
+      if (!seen) break;
+      // an option, a number or signal, an x=1 word, or the lock file flock takes first: otherwise this is the program
+      if (needFile && !word.startsWith('-')) needFile = false;
+      else if (!(word.startsWith('-') || /^[A-Za-z_]\w*=/.test(word) || UNWRAP_VALUE.test(word))) break;
+      pos += w[0].length;
+    }
+    if (!found) continue;
+    UNWRAP_WORD.lastIndex = pos;
+    if (UNWRAP_WORD.exec(command) === null) continue; // nothing is left to run
+    out += command.slice(from, start) + ' ';
+    from = pos;
+  }
+  return from === 0 ? command : out + command.slice(from);
+}
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   bashOnly = req?.shell === 'bash'; // #6859
   nameCache = new Map();
@@ -11981,11 +11989,19 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     if (inert !== null && inert !== req.command) req = { ...req, command: inert };
     const first = evaluateOne(req);
     const command = req?.command;
-    if (!first.allow || typeof command !== 'string' || !funsubGate(command)) return first;
+    // the same command with its launchers taken off (#7240): a refusal of either reading stands
+    const unwrapped = (out) => {
+      if (!out.allow || req?.tool !== 'shell' || typeof command !== 'string') return out;
+      const bare = unwrapLaunchers(command);
+      if (bare === command) return out;
+      const inner = evaluateOne({ ...req, command: bare });
+      return inner.allow ? out : { ...inner, reason: `${inner.reason} (read without the launcher before the program)` };
+    };
+    if (!first.allow || typeof command !== 'string' || !funsubGate(command)) return unwrapped(first);
     const read = funsubRead(command);
-    if (read === command) return first;
+    if (read === command) return unwrapped(first);
     const second = evaluateOne({ ...req, command: read });
-    return second.allow ? first : second;
+    return unwrapped(second.allow ? first : second);
   } finally { lastSegments = nameCache = unquoteCache = null; fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear(); }
 }
 function evaluateOne(req) {

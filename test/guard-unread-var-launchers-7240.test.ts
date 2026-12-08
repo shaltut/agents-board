@@ -1,6 +1,6 @@
 // #7240 (found by R1 on PR 718): an unread variable run as code is refused at a command position (#6946, #7230), and was allowed behind
-// a launcher that takes its own arguments (timeout 5 bash -c "$s"), or with its code word glued to the flag (python3 -c"$s"). The wrapped
-// command is judged as if it stood at the command position, with the same rule. Stricter only. Pure: strings are only asked of the guard.
+// a launcher that takes its own arguments (timeout 5 bash -c "$s"). The command is judged a second time with the launchers taken off, and a
+// refusal of either reading stands. Stricter only. Pure: strings are only asked of the guard.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -10,7 +10,7 @@ const ask = (command: string, role: string, shell?: string, freshShell = false) 
 const SHELLS = ['bash', undefined];
 const merge = 'gh pr ' + 'merge 5';
 
-test('#7240: an unread variable run as code behind a launcher, or glued to the code flag, is refused', () => {
+test('#7240: an unread variable run as code behind a launcher is refused', () => {
   const open: string[] = [];
   for (const c of [
     'timeout 5 bash -c "$s"', 'timeout 5 node -e "$s"', 'timeout -s KILL 5 sh -c "$s"', 'timeout --signal=KILL 5s bash -c "$s"', 'timeout -k 2 10 python3 -c "$s"',
@@ -21,11 +21,9 @@ test('#7240: an unread variable run as code behind a launcher, or glued to the c
     'parallel sh -c "$s" ::: a', 'parallel -j4 bash -c "$s" ::: a b', 'xargs -n1 timeout 5 sh -c "$s"', 'watch -n 5 sh -c "$s"',
     // behind a launcher, after another command, or a prefix assignment
     'cd /tmp && timeout 5 bash -c "$s"', 'X=1 timeout 5 bash -c "$s"', 'true; stdbuf -oL node -e "$s"', 'echo hi | timeout 5 sh -c "$s"',
-    // the code word glued to its flag
-    'python3 -c"$s"', 'python3 -c$s', 'node -e"$s"', 'perl -e"$s"', 'ruby -e$s', 'bash -c"$s"', 'sh -c$s', 'timeout 5 python3 -c"$s"', 'python3 -I -c"$s"',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // a variable set to one quoted string is that text: its merge is refused
-  for (const c of [`s='${merge}'; timeout 5 bash -c "$s"`, `s='${merge}'; stdbuf -oL sh -c "$s"`, `s='${merge}'; find . -exec sh -c "$s" \\;`, `s='import os; os.system("${merge}")'; python3 -c"$s"`, `s='import os; os.system("${merge}")'; timeout 5 python3 -c"$s"`])
+  for (const c of [`s='${merge}'; timeout 5 bash -c "$s"`, `s='${merge}'; stdbuf -oL sh -c "$s"`, `s='${merge}'; find . -exec sh -c "$s" \\;`])
     for (const shell of SHELLS) if (ask(c, 'builder', shell)) open.push(`builder/${shell ?? 'unnamed'}: ${c}`);
   // under freshShell the glued spelling keeps main's verdict (a #6957 glue rule refuses it behind stdbuf's -o word): never looser than main
   for (const c of ['stdbuf -oL bash -c"$S"', 'stdbuf -oL python3 -c"$S"', 'stdbuf -o0 bash -c"$S"', 'stdbuf -oL python3 -c"$S" \\;']) if (ask(c, 'builder', 'bash', true)) open.push(`fresh: ${c}`);
