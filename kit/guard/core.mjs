@@ -1057,8 +1057,6 @@ const TEMP_TARGET = new RegExp(String.raw`["'\\]*${TEMP_ROOT}(?=["'\s;&|)]|$)`, 
 const DELETE_VERB = /^(?:rm|remove-item|ri|rd|rmdir|del|erase)$/i;
 const CD_VERB = /^(?:cd|chdir|pushd|set-location|sl|push-location)$/i;
 const RELATIVE_GLOB = /^(?:\.\/)?\.?[*?[{]/; // a glob that starts with a glob character (or a dot and one): every entry of a folder, hidden ones too; ihop_* names an entry
-const ANCHORED = /^(?:\$\{?(?:home|tmpdir|temp|tmp|pwd)\}?|\$env:(?:temp|tmp|userprofile)|%(?:temp|tmp|userprofile)%)[\\/][\w.-][^$`]*$/i;
-const VAR_CHILD = /^(?:\$\{?\w+\}?|%\w+%|\$env:\w+)[\\/]+\.?[A-Za-z0-9_][^$`]*$/;
 const DOTNET_DELETE =/\[(?:System\.)?IO\.Directory\]::Delete\(\s*([^,)]*)/gi;
 function normalPath(p) {
   const abs = p.startsWith('/'), out = [];
@@ -1072,40 +1070,82 @@ function normalPath(p) {
 // a place a delete must not start from: a root, the home folder, a drive, or the temp root
 const rootLike = (p) => p === '/' || p === '~' || /^~\/?$/.test(p) || /^[a-z]:\/?$/i.test(p.replace(/\\/g, '/')) || TEMP_WORD.test(p) || /^\$\{?home\}?\/?$/i.test(p) || /^\$env:userprofile[\\/]?$/i.test(p);
 // why a target cannot be read: a text, or null when it is fine
+// The lead's scope ruling (on #7206, after R2's review): refuse only the forms that can reach the root or the temp root when a variable is empty or
+// root-like. The target with each variable and substitution taken out ($x/* is /*, "$x"/ is /, /tmp/$x is /tmp/, $dir/build is /build) is read as a path:
+// a root, the home folder, a drive, the temp root or a glob of every entry refuses. A bare variable or substitution is fine ("$x": empty is a no-op,
+// $(mktemp -d)), except after a cd to a root or the temp root, or when the substitution names a root (echo /tmp). A xargs or pipe-fed delete refuses
+// unless a find with literal start paths that are no root feeds it.
+const VAR_PART = String.raw`\$\{[^}]*\}|\$env:\w+|\$\w+|%\w+%|\$\([^)]*\)|\x60[^\x60]*\x60`;
+const VAR_ANY = new RegExp(VAR_PART, 'g');
+const VAR_BARE = new RegExp(`^(?:${VAR_PART})$`);
+const hasVar = (t) => /[$%\x60]/.test(t);
+const dotdot = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+function pathOf(t) { // a literal or emptied text as a normalised path
+  const p = t.replace(/\\/g, '/');
+  return /^[a-z]:/i.test(p) || p === '~' || p.startsWith('~/') ? p : normalPath(p);
+}
+const rootStart = (p) => p !== '' && (isRootPath(p) || isRootPath(p.replace(/\/+$/, '') || '/'));
+const isRootPath = (p) => p === '/' || p === '~' || /^~\/+$/.test(p) || /^[a-z]:\/?$/i.test(p) || TEMP_WORD.test(p) || /^\$env:userprofile[\\/]?$/i.test(p);
+const GLOB_ALL = /^\/+(?:private\/)?(?:var\/)?tmp\/+\.?[*?[{]|^\/+\.?[*?[{]/i; // every entry of the temp root or of /
+// why a target can reach a root: a text, or null when it cannot
 function unreadableTarget(raw, cd) {
   const t = raw.replace(/["']/g, '');
   if (t === '') return null;
-  if (/\$\(|\x60/.test(t)) return 'a substitution';
-  if (/[$%]/.test(t)) {
-    // a variable is fine after a literal start (build/$x), as the variable's literal child ($dir/build, $dir/ihop_*: a named entry is never a root,
-    // the temp root or everything in it), or as an anchor ($TMPDIR/x); a bare variable, $x/*, $x/.. and the like are not read
-    if (ANCHORED.test(t) || (VAR_CHILD.test(t) && !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(t)) || /^[^$%\\/]+[\\/][^$%]*(?:\$\{?\w+\}?[^$%]*)*$/.test(t)) return null;
-    return 'a variable the command does not set';
+  if (TEMP_WORD.test(t)) return 'the temp root';
+  if (VAR_BARE.test(t)) {
+    if (cd === 'root') return 'a variable or substitution in a root or the temp root';
+    const inner = /^\$\(([^)]*)\)$/.exec(t)?.[1] ?? /^\x60([^\x60]*)\x60$/.exec(t)?.[1];
+    if (inner !== undefined && inner.split(/\s+/).some((w) => /^(?:\/|~)/.test(w) && isRootPath(pathOf(w.replace(/\/+$/, '') || '/')))) return 'a substitution that names a root';
+    return null;
   }
-  const p = /^[a-z]:/i.test(t) || t === '~' || t.startsWith('~/') ? t.replace(/\\/g, '/') : normalPath(t);
+  if (hasVar(t)) {
+    if (dotdot.test(t)) return 'a .. after a variable';
+    const emptied = pathOf(t.replace(VAR_ANY, ''));
+    const raw2 = t.replace(VAR_ANY, '').replace(/\\/g, '/');
+    if (emptied === '' ? /(?:^|\/)$/.test(raw2) && /^[\\/]/.test(t.replace(VAR_ANY, '')) : isRootPath(emptied.replace(/\/+$/, '') || '/') || isRootPath(emptied) || GLOB_ALL.test(raw2)) return 'a variable that can be empty or root-like';
+    if (/^[\\/]*$/.test(t.replace(VAR_ANY, '')) && /[\\/]$/.test(t)) return 'a variable with a trailing slash';
+    return null;
+  }
+  const p = pathOf(t);
   const abs = p.startsWith('/') || /^[a-z]:/i.test(p) || p.startsWith('~');
-  if (abs && (rootLike(p.replace(/\/+$/, '') || '/') || rootLike(p))) return 'a root or the temp root';
-  if (/^\/+(?:private\/)?(?:var\/)?tmp\/+\.?[*?[{]/i.test(p)) return 'every entry of the temp root';
+  if (abs && (isRootPath(p.replace(/\/+$/, '') || '/') || isRootPath(p))) return 'a root or the temp root';
+  if (GLOB_ALL.test(p)) return 'every entry of the temp root';
   if (cd === 'root' && RELATIVE_GLOB.test(t)) return 'a glob in a root or the temp root';
   return null;
+}
+// the place a cd leads: 'root' (a root, the temp root, or one the guard cannot read) or 'safe'
+function cdKind(target, cwd) {
+  if (target === undefined || target === '-') return ['root', null];
+  const t = target.replace(/["']/g, '');
+  if (VAR_BARE.test(t)) return /^\$\((?:\s*)mktemp\b/.test(t) ? ['safe', null] : ['root', null];
+  if (hasVar(t)) { const bad = dotdot.test(t) || unreadableTarget(t, null) !== null; return [bad ? 'root' : 'safe', null]; }
+  const next = t.startsWith('/') || /^[a-z]:/i.test(t) || t.startsWith('~') ? pathOf(t) : cwd === null ? null : normalPath(`${cwd}/${t}`);
+  if (next === null) return [/^\.\.(?:[\\/]|$)/.test(t) ? 'root' : 'safe', null];
+  return [rootStart(next) ? 'root' : 'safe', next];
+}
+// does a find with literal start paths that are no root feed this pipeline: find . -name x -print0 | xargs -0 rm -rf
+function findFeeds(words) {
+  const at = words.findIndex((w) => /^g?find(?:\.exe)?$/i.test(w.split(/[\\/]/).pop()));
+  if (at < 0) return false;
+  const starts = [];
+  for (const w of words.slice(at + 1)) {
+    if (/^(?:-|\\?[(!]|!)/.test(w)) break;
+    starts.push(w);
+  }
+  return starts.length > 0 && starts.every((w) => !hasVar(w) && !rootStart(pathOf(w)));
 }
 const UNREADABLE_DELETE = { test: (text) => {
   const filled = fillVars(text); // t=build; rm -rf $t reads as rm -rf build
   const parts = filled.split(/([;&|\n]+)/);
   let cd = null, cwd = null;
+  const wordsOf = (seg) => (seg.match(/(?:\$\([^)]*\)|\x60[^\x60]*\x60|"[^"]*"|'[^']*'|\S)+/g) ?? []).map((w) => w.replace(/["']/g, ''));
   for (let s = 0; s < parts.length; s += 2) {
-    const words = parts[s].trim().split(/\s+/).map((w) => w.replace(/["']/g, '')).filter(Boolean);
+    const words = wordsOf(parts[s]);
     const piped = s > 0 && /\|/.test(parts[s - 1]) && !/\|\|/.test(parts[s - 1]);
     for (let i = 0; i < words.length; i++) {
       const name = words[i].replace(/^[({]+/, '').replace(/\.(?:exe|com|bat|cmd)$/i, '').split(/[\\/]/).pop(); // (cd /tmp && rm -rf *): the word is "(cd"
       if (CD_VERB.test(name)) {
-        const target = words.slice(i + 1).find((w) => !/^-/.test(w));
-        if (target === undefined || target === '-') { cd = 'root'; cwd = null; continue; } // a bare cd goes home, cd - to where it was: not read
-        if (/[$`]/.test(target)) { cd = 'root'; cwd = null; } else {
-          const next = target.startsWith('/') || /^[a-z]:/i.test(target) || target.startsWith('~') ? (target.startsWith('~') || /^[a-z]:/i.test(target) ? target.replace(/\\/g, '/') : normalPath(target)) : cwd === null ? null : normalPath(`${cwd}/${target}`);
-          cwd = next;
-          cd = next === null ? (/^\.\.(?:[\\/]|$)/.test(target) ? 'root' : 'safe') : rootLike(next.replace(/\/+$/, '') || '/') ? 'root' : 'safe';
-        }
+        [cd, cwd] = cdKind(words.slice(i + 1).find((w) => !/^-/.test(w)), cwd);
         continue;
       }
       if (!DELETE_VERB.test(name)) continue;
@@ -1114,16 +1154,18 @@ const UNREADABLE_DELETE = { test: (text) => {
       const bsd = /^(?:rd|rmdir|del|erase)$/i.test(name);
       const recursive = bsd ? flags.some((f) => /^\/[a-z]*s[a-z]*$/i.test(f)) : /^rm$/i.test(name) ? flags.some((f) => /^-[a-z]*r[a-z]*$/i.test(f) || f === '--recursive') : flags.some((f) => /^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?$/i.test(f));
       if (!recursive) continue;
-      if (words.slice(0, i).some((w) => /^xargs$/i.test(w.split(/[\\/]/).pop()))) return true;
       const operands = rest.filter((w) => !/^-/.test(w) && !(bsd && /^\/[a-z]{1,3}$/i.test(w)));
-      if (piped && operands.length === 0) return true;
+      const xargs = words.slice(0, i).some((w) => /^xargs$/i.test(w.split(/[\\/]/).pop()));
+      if (xargs || (piped && operands.length === 0)) {
+        // fed by stdin: only a find with literal start paths that are no root is read
+        const producer = xargs && !piped ? null : wordsOf(parts[s - 2] ?? '');
+        if (!(producer && findFeeds(producer))) return true;
+        continue;
+      }
       if (operands.some((w) => unreadableTarget(w, cd) !== null)) return true;
     }
   }
-  for (const m of filled.matchAll(DOTNET_DELETE)) {
-    const arg = (m[1] ?? '').trim();
-    if (unreadableTarget(arg, null) !== null || /^\$(?!\{?(?:home|tmpdir|temp|tmp|pwd)\b)/i.test(arg.replace(/["']/g, ''))) return true;
-  }
+  for (const m of filled.matchAll(DOTNET_DELETE)) if (unreadableTarget((m[1] ?? '').trim(), null) !== null) return true;
   return false;
 } };
 const RM_TEMP = { test: (text) => {
