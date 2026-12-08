@@ -273,6 +273,7 @@ test('keys: issued and revoked from the dashboard only, stored hashed, two live 
 test('a body over 1 MB is refused, except where pictures travel', async () => {
   const { sql } = await board();
   const key = await issue(sql);
+  await sql`select cb.iam('boxa', 'worker', 'W1@boxa', 'demo', 'builder')`;
   const big = 'x'.repeat(1_100_000);
   assert.equal((await call(key, 'task_add', { ...task, body: big })).status, 413);
   assert.equal((await call(key, 'ask_post', { project: 'demo', body: 'synthetic question', context: big, actor: 'W1@boxa' })).status, 200);
@@ -569,6 +570,8 @@ test('one key has 8 calls in flight at most, and all keys 64', async () => {
 test('bodies over 1 MB are held two at a time for a key and four in all; small ones are not counted', async () => {
   const { sql } = await board();
   const [a, b, c] = [await proven(sql, 'boxa'), await proven(sql, 'boxb'), await proven(sql, 'boxc')];
+  for (const machine of ['boxa', 'boxb', 'boxc'])
+    await sql`select cb.iam(${machine}, 'worker', ${'W1@' + machine}, 'demo', 'builder')`;
   const ask = (n: string) => ({ project: 'demo', body: `synthetic question ${n}?`, actor: `W1@${n}` });
   const over = ' '.repeat(1_100_000);
   const held = [[a, 'boxa'], [a, 'boxa'], [b, 'boxb'], [b, 'boxb']].map(([key, m]) => slowCall(key!, 'ask_post', ask(m!), over));

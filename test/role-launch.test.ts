@@ -35,7 +35,7 @@ test('a launch carries CB_CAPS from the library (none for a role with none) and 
   const by = Object.fromEntries(wantList('demo', squad).map((w) => [w.role, launchFor('demo', squad, w)]));
   assert.deepEqual(by.tester.env, { CB_ROLE: 'tester', CB_CAPS: 'qa', CB_AGENT: 'claude' });
   assert.equal(by.watcher.env.CB_CAPS, 'none');
-  assert.equal(by.lead.env.CB_CAPS, 'lead,merge,write');
+  assert.equal(by.lead.env.CB_CAPS, 'lead,merge,write,move,ask');
   assert.equal(by.tester.settings, '/w/board/kit/permissions/reviewer.json');
   assert.equal(by.maker.settings, '/w/board/kit/permissions/builder.json');
   assert.equal(by.lead.settings, '/w/board/kit/permissions/lead.json');
@@ -46,7 +46,7 @@ test('a launch carries CB_CAPS from the library (none for a role with none) and 
 test('settings by capabilities: merge is lead.json, write is builder.json, neither is reviewer.json; built-ins as before', () => {
   for (const [r, f] of [['lead', 'lead'], ['architect', 'builder'], ['owner', 'builder'], ['builder', 'builder'], ['reviewer', 'reviewer'], ['qa', 'reviewer'], ['investigator', 'reviewer']])
     assert.equal(settingsRole(r), f, r);
-  assert.equal(capsEnv('reviewer'), 'review');
+  assert.equal(capsEnv('reviewer'), 'review,move,ask');
 });
 
 test('a role not in the library is refused by name at launch', () => {

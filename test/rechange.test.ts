@@ -8,7 +8,7 @@ import { freshDb, runCb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; } // connects as the dashboard (cb-web)
+async function db() { const s = await freshDb('W1'); clients.push(s); return s; } // connects as the dashboard (cb-web)
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
 
 const ask = async (sql: any, o: { body: string; options?: string[]; parent?: string; if?: string; task?: string; blocking?: boolean; to?: string }) =>

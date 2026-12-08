@@ -7,7 +7,7 @@ const { sql: serverSql } = await import('../server/db.ts');
 
 const clients: any[] = [];
 after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end()]));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
 
 // The dashboard's fetch: a browser POST always carries Origin.
 const DASHBOARD = { host: 'localhost:4747', origin: 'http://localhost:4747' };
@@ -42,7 +42,7 @@ test('rpc error is 400 with message', async () => {
 });
 
 test("Answered today (#1346): every undelivered answer, and delivered ones from the last 24 h", async () => {
-  const sql = await db();
+  const sql = await db('W1');
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
   for (const b of ['old pending', 'old delivered', 'fresh delivered', 'open']) await sql`select cb.ask(project => 'demo', body => ${b}, actor => 'W1')`;
   await sql`select cb.answer('1', 'a'), cb.answer('2', 'b'), cb.answer('3', 'c')`;
@@ -117,14 +117,14 @@ test('rpc labels array and rich options', async () => {
   await rpc('task_add', { project: 'demo', title: 'T1', labels: ['x', 'y'] });
   const t = await (await app.request('/api/tasks/1')).json();
   assert.deepEqual(t.task.labels, ['x', 'y']);
-  const res = await rpc('ask', { project: 'demo', body: 'Q?', options: [{ label: 'A', description: 'why A' }], multi: true });
+  const res = await rpc('ask', { project: 'demo', body: 'Q?', options: [{ label: 'A', description: 'why A' }], multi: true, actor: 'ahmed' });
   assert.equal(res.status, 200);
 });
 
 test('rpc booleans survive (blocking ask blocks task)', async () => {
   const sql = await db();
   await rpc('task_add', { project: 'demo', title: 'T1', status: 'in_progress' });
-  await rpc('ask', { project: 'demo', body: 'Q?', blocking: true, task_id: 1, multi: true });
+  await rpc('ask', { project: 'demo', body: 'Q?', blocking: true, task_id: 1, multi: true, actor: 'ahmed' });
   const [t] = await sql`select status from cb.tasks where id = 1`;
   const [q] = await sql`select multi from cb.questions where id = 1`;
   assert.equal(t.status, 'blocked');
@@ -229,7 +229,7 @@ test('through a tunnel, nothing is readable or writable without a user link', as
 });
 
 test('a guest link sets a cookie; the guest sees and answers only what is assigned to them', async () => {
-  const sql = await db();
+  const sql = await db('orch@pc1');
   const [{ token }] = await sql`select cb.user_add('cai', 'Cai') as token`;
   await sql`select cb.user_add('ana', 'Ana')`;
   await onProject(sql, 'cai', 'iris');
@@ -287,7 +287,7 @@ test('a guest link sets a cookie; the guest sees and answers only what is assign
 });
 
 test('a guest answers a follow-up once it opens, and sees what comes next on the parent', async () => {
-  const sql = await db();
+  const sql = await db('orch@pc1');
   const [{ token }] = await sql`select cb.user_add('cai', 'Cai') as token`;
   await onProject(sql, 'cai', 'iris');
   await sql`select cb.ask(project => 'iris', body => 'Ship today?', options => ${sql.json(['Yes', 'No'])}, to_user => 'cai', actor => 'orch@pc1')`;
@@ -381,7 +381,7 @@ test('the Memory page sees flagged proposals; a session reading /api/memories do
 });
 
 test('"Already ruled": the dashboard answers with a live memory entry; the session gets the rule, the link is kept', async () => {
-  const sql = await db();
+  const sql = await db('W1@pc');
   await sql`select cb.ensure_project('demo')`;
   const rule = (await (await rpc('mem_add', { project: 'demo', title: 'Fixes reach STG with the next promotion', kind: 'ruling', body: 'No direct ports.' })).json()).result;
   const prop = (await (await rpc('mem_add', { project: 'demo', title: 'Maybe later', kind: 'rule', actor: 'W1@pc' }, { host: 'localhost:4747' })).json()).result;
@@ -422,7 +422,7 @@ test('"Already ruled": the dashboard answers with a live memory entry; the sessi
 });
 
 test('a guest changes a delivered answer only on their own question (#1346)', async () => {
-  const sql = await db();
+  const sql = await db('orch@pc1');
   const [{ token }] = await sql`select cb.user_add('cai', 'Cai') as token`;
   await sql`select cb.user_add('ana', 'Ana')`;
   await onProject(sql, 'cai', 'iris');
@@ -447,7 +447,7 @@ test('a guest changes a delivered answer only on their own question (#1346)', as
 });
 
 test('a guest answer ignores ruled_by in its body', async () => {
-  const sql = await db();
+  const sql = await db('orch@pc');
   const [{ token }] = await sql`select cb.user_add('cai', 'Cai') as token`;
   await onProject(sql, 'cai', 'demo');
   const rule = (await sql`select cb.mem_add(project => 'demo', title => 'A ruling', kind => 'ruling', actor => 'ahmed') as m`)[0].m;
@@ -460,7 +460,7 @@ test('a guest answer ignores ruled_by in its body', async () => {
 });
 
 test('memory stats: the weekly metric and the Today counts; owner only', async () => {
-  const sql = await db();
+  const sql = await db('W1@pc');
   await sql`select cb.ensure_project('demo'), cb.ensure_project('other')`;
   const add = async (title: string, kind: string, actor = 'ahmed', project = 'demo') =>
     (await sql`select cb.mem_add(project => ${project}, title => ${title}, kind => ${kind}, actor => ${actor}) as m`)[0].m;

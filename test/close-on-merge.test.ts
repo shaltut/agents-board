@@ -8,7 +8,7 @@ import { freshDb, postgres, TEST_URL } from './helpers.ts'; // sets CB_DATABASE_
 const gh = await import('../server/github.ts');
 const { sql: serverSql } = await import('../server/db.ts');
 const clients: any[] = [];
-after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end()]));
+after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end(), gh.endGithubPool()]));
 const conn = (name: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: name } }); clients.push(c); return c; };
 
 const R = 'acme/widgets', WEB = `https://github.com/${R}`;
@@ -144,7 +144,7 @@ test('only the GitHub watch closes a card on a merge, and it must say so: no def
   assert.equal(await status(sql, c), 'next');
   // the link is built from the repo and the number, never GitHub's own url field
   // (merged now: with no polled_at the age is measured from the database's now)
-  assert.deepEqual((await sql`select cb.github_pr_merged(${R}, 5, ${`fix/${c}-x`}, '', 'abc1234', now(), '[]', 'github') as r`)[0].r, [{ card: c, outcome: 'done' }]);
+  assert.deepEqual((await conn('cb-github/test')`select cb.github_pr_merged(${R}, 5, ${`fix/${c}-x`}, '', 'abc1234', now(), '[]', 'github') as r`)[0].r, [{ card: c, outcome: 'done' }]);
   assert.deepEqual((await sql`select links from cb.tasks where id = ${c}`)[0].links, { pr: `${WEB}/pull/5`, commit: 'abc1234' });
 });
 

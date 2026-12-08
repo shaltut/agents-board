@@ -193,7 +193,13 @@ function start(slot: number, j: any, lane: number | undefined) {
       if (await board('job_set_merge', { id: Number(j.id), runner: NAME, base, head }) !== true) say(`job #${j.id}: the board did not record its merge (the job is no longer running here)`);
     } catch (e: any) { say(`job #${j.id}: could not record its merge on the board (${e?.message ?? e}); running it`); }
   };
-  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, recordMerge, memHeld: MIN_FREE_MB > 0 ? memHeld : undefined });
+  // #6676: a ref job's commit, recorded for the page and the result. Best effort: a board from before job_resolved, or a refusal,
+  // only leaves the zeros showing; the job runs either way
+  const resolved = async (sha: string) => {
+    try { await board('job_resolved', { id: Number(j.id), runner: NAME, sha }); }
+    catch (e: any) { if (e?.code !== '42883') say(`job #${j.id}: could not record the commit it runs (${e?.message ?? e})`); }
+  };
+  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, resolved, recordMerge, memHeld: MIN_FREE_MB > 0 ? memHeld : undefined });
   work
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);

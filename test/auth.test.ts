@@ -10,7 +10,7 @@ const { sql: serverSql } = await import('../server/db.ts');
 const clients: any[] = [];
 after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end()]));
 afterEach(() => { delete process.env.CB_TRUST_LOCAL; delete process.env.HOST; delete process.env.CB_BEHIND_CLOUDFLARE; loginFails.clear(); });
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
 
 const SITE = 'board.example.com';
 /** A browser on the public URL, behind the proxy: X-Forwarded-* set, the public Host passed through. */
@@ -56,7 +56,7 @@ test('roles: members by default; only the dashboard makes admins; ahmed is the o
 });
 
 test('the owner is not one of "the people": not in pickers, not assignable, cb assign ahmed hands back', async () => {
-  const sql = await db();
+  const sql = await db('orch@pc1');
   await owner(sql);
   await sql`select cb.user_add('cai', 'Cai')`;
   await onProject(sql, 'cai', 'iris');
@@ -74,7 +74,7 @@ test('the owner is not one of "the people": not in pickers, not assignable, cb a
 async function adminCookie(name = 'ahmed', pw = 'owner-pass-1') { return (await login(name, pw)).cookie!; }
 
 test('through the proxy, nothing without signing in; the owner signs in with his password and gets the whole board', async () => {
-  const sql = await db();
+  const sql = await db('W1@pc');
   await owner(sql);
   for (const p of ['/api/tasks', '/api/people', '/api/users', '/api/today']) assert.equal((await web(p)).status, 401, p);
   assert.deepEqual(await (await web('/api/whoami')).json(), { role: 'anonymous' });
@@ -96,7 +96,7 @@ test('through the proxy, nothing without signing in; the owner signs in with his
 });
 
 test('a second admin gets the whole board but acts under their own name, never as Ahmed', async () => {
-  const sql = await db();
+  const sql = await db('W1@pc');
   await owner(sql);
   await sql`select cb.user_add('cai', 'Cai', role => 'admin')`;
   await sql`select cb.user_password('cai', 'cai-pass-1')`;
@@ -286,7 +286,7 @@ async function twoAdmins(sql: any) {
 const whoami = async (cookie: string) => (await web('/api/whoami', { cookie })).json();
 
 test('an admin who leaves out the actor still acts under their own name, never as the default ahmed', async () => {
-  const sql = await db();
+  const sql = await db('W1@pc');
   const { cai } = await twoAdmins(sql);
   const [{ id }] = await sql`select cb.ask(project => 'demo', body => 'Go?', options => '["Yes","No"]', actor => 'W1@pc') as id`;
   const r = await web('/api/rpc/answer', { cookie: cai, body: { id: String(id), answer: 'Yes' } }); // no actor at all

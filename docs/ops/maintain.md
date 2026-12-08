@@ -1651,6 +1651,10 @@ in [CLAUDE.md](../../CLAUDE.md).
 
 Before queueing a guard PR and before every install, run `node scripts/guard-diff.mjs --base <baseline> --head <candidate> --scripts <folder-or-list>` on the real team scripts. It reports verdict changes and CPU regressions for all five roles.
 
+Before every install, also run `node scripts/guard-diff.mjs --base <baseline> --head <candidate> --transcripts 8` on the machine holding the seat transcripts. This compares the last eight hours of Claude Code and Codex shell calls under the builder role. Use `--roles` for other seats. Each distinct command, recorded working directory and agent tool is judged once per role. Claude uses the shell named by the tool. Codex uses the platform shell with open stdin, as its hook does. Hook settings, including capability overrides and protected branches, come from the comparison process. Both guards evaluate the command without running it. Relative file reads use the recorded directory and the files currently on disk. A call whose directory cannot be established is skipped and counted in `missingCwd`, without affecting exit status.
+
+The default report contains counts grouped by refusal category. Slow means the candidate used over five CPU seconds. Exit 1 means new refusals (or new allowances with `--fail-looser`), and exit 3 means missing coverage or errors. Investigate these before installing. Use `--show-commands` only for local inspection of newly refused commands. Its output includes private commands and paths and must stay out of public logs and PRs.
+
 A reviewer may give a GO to a guard change that only refuses more (Q4265) when it newly allows nothing. `scripts/guard-diff.mjs`
 is the one harness for that count: it judges a corpus of command strings with two copies of `kit/` (a base, usually
 `origin/main`, and a head) and prints how many rows the head newly allows (looser), newly refuses (stricter) and leaves

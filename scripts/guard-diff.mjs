@@ -18,10 +18,13 @@
 // --show N         the first N looser rows per role (default 10); --json prints one JSON object; --fail-looser exits 1 when looser > 0
 // --scripts PATH   separate mode: judge .sh files in a directory tree or a newline-separated list (relative to the list).
 //                  Exit 1 for a new refusal or a head over 3 CPU seconds or twice the base, 3 for an incomplete run.
+// --transcripts HOURS  compare recent Claude Code and Codex shell calls (builder by default, or --roles).
+//                  Only counts and refusal categories are printed unless --show-commands is supplied.
+import { transcriptCommands } from './guard-transcripts.mjs';
 import { execFileSync } from 'node:child_process';
 import { closeSync, openSync, readSync } from 'node:fs';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -137,16 +140,14 @@ function scriptFiles(source) {
   return [...new Set(files)];
 }
 
-function judgeScript(core, file, role) {
-  const cwd = dirname(file);
-  const command = "bash '" + file.replaceAll("'", "'\\''") + "'";
+function judgeCommand(core, request, requireReader = false) {
   const start = process.cpuUsage();
   let answer = 'error', reason = 'evaluation failed';
   try {
-    const readScript = core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync });
-    const result = core.evaluate({ tool: 'shell', command, shell: 'bash', freshShell: true, role, cwd, readScript,
-      protectedBranches: ['main', 'master'], hosts: [] });
-    if (typeof result.allow === 'boolean') {
+    const readScript = core.scriptReader?.(request.cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync }) ?? null;
+    if (requireReader && typeof readScript !== 'function') throw new Error('whole-script comparison requires a script reader');
+    const result = core.evaluate({ tool: 'shell', freshShell: true, ...request, readScript });
+    if (typeof result.allow === 'boolean' && !(result.kind === 'input' && /^guard error \(/.test(result.reason))) {
       answer = result.allow ? 'allow' : 'refuse';
       // Free-form guard reasons can quote source. Only print the guard's fixed refusal categories.
       reason = result.allow ? 'allowed' : ['role', 'dangerous', 'input', 'ask'].includes(result.kind) ? result.kind : 'guard refusal';
@@ -164,7 +165,9 @@ async function compareScripts() {
   const report = { baseSha: a.label, headSha: b.label, scripts: files.length, asks: 0, errors: 0, findings: [] };
   let regression = false;
   for (const file of files) for (const role of ['builder', 'reviewer', 'architect', 'qa', 'lead']) {
-    const before = judgeScript(a.mod, file, role), after = judgeScript(b.mod, file, role);
+    const request = { command: "bash '" + file.replaceAll("'", "'\\''") + "'", cwd: dirname(file), role, shell: 'bash',
+      protectedBranches: ['main', 'master'], hosts: [] };
+    const before = judgeCommand(a.mod, request, true), after = judgeCommand(b.mod, request, true);
     report.asks++;
     const error = before.answer === 'error' || after.answer === 'error';
     if (error) report.errors++;
@@ -184,7 +187,52 @@ async function compareScripts() {
   process.exitCode = incomplete ? 3 : regression ? 1 : 0;
 }
 
-if (flag('scripts')) await compareScripts();
+async function compareTranscripts() {
+  const hours = Number(opt('transcripts')[0]);
+  if (opt('transcripts').length !== 1 || !Number.isFinite(hours) || hours <= 0 ||
+      ['scripts', 'tests', 'tests-dir', 'corpus', 'shells'].some(flag)) fail('--transcripts needs one positive number of hours and uses the recorded shell');
+  const [a, b] = await Promise.all([load(base), load(head)]);
+  const corpus = await transcriptCommands(hours);
+  const report = { baseSha: a.label, headSha: b.label, commands: 0, same: 0, looser: 0, stricter: 0,
+    missingCwd: corpus.missingCwd, errors: corpus.errors, slow: 0, byReason: {} };
+  if (flag('show-commands')) report.findings = [];
+  const env = process.env;
+  const shared = { protectedBranches: (env.CB_PROTECTED_BRANCHES ?? '').split(',').map(s => s.trim()).filter(Boolean),
+    caps: env.CB_CAPS, allowAsk: env.CB_ALLOW_ASK === '1', deployHost: env.VPS };
+  const host = hostname(), interfaces = networkInterfaces();
+  const oldHosts = a.mod.localHosts(host, interfaces), newHosts = b.mod.localHosts(host, interfaces);
+  for (const { command, cwd, tool } of corpus.rows) {
+    report.commands++;
+    const hook = tool === 'Codex'
+      ? { shell: process.platform === 'win32' ? 'powershell' : 'bash', stdin: true, agent: env.CB_AGENT?.trim() || null }
+      : { shell: tool === 'PowerShell' ? 'powershell' : 'bash', psTool: tool === 'PowerShell' };
+    for (const role of flag('roles') ? roles : ['builder']) {
+      const request = { ...shared, ...hook, command, cwd, role };
+      const old = judgeCommand(a.mod, { ...request, hosts: oldHosts });
+      const next = judgeCommand(b.mod, { ...request, hosts: newHosts });
+      if (next.cpuMs > 5000) report.slow++;
+      if (old.answer === 'error' || next.answer === 'error') { report.errors++; continue; }
+      if (old.answer === next.answer) report.same++;
+      else if (next.answer === 'allow') report.looser++;
+      else {
+        report.stricter++;
+        report.byReason[next.reason] = (report.byReason[next.reason] ?? 0) + 1;
+        report.findings?.push({ command, cwd, tool, shell: hook.shell, role, reason: next.reason });
+      }
+    }
+  }
+  if (flag('json')) console.log(JSON.stringify(report));
+  else {
+    for (const [k, v] of Object.entries(report)) {
+      if (k !== 'findings') console.log(k, JSON.stringify(v));
+    }
+    for (const row of report.findings ?? []) console.log(JSON.stringify(row));
+  }
+  process.exitCode = (!report.commands && !report.missingCwd) || report.errors ? 3 : report.stricter || (flag('fail-looser') && report.looser) ? 1 : 0;
+}
+
+if (flag('transcripts')) await compareTranscripts();
+else if (flag('scripts')) await compareScripts();
 else await compareLiterals();
 
 async function compareLiterals() {

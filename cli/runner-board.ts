@@ -33,7 +33,7 @@ export async function boardStackGap(board: Board, name: string, say: (m: string)
  *  nothing to fail. #6647: 'train' merges several PR heads onto main and runs the recipe once (cb run --train; a runner whose git is
  *  below 2.38 ends such a job saying so). #6654: 'review' runs the built-in review job
  *  (a reviewer agent on a PR). */
-const RUNNER_CAPS = ['pr', 'localmerge', 'fresh', 'train', 'review'];
+const RUNNER_CAPS = ['pr', 'localmerge', 'fresh', 'train', 'review', 'ref'];
 
 export async function boardHello(board: Board, name: string, logUrl: string, text: string, file: RunnerConfig,
   say: (m: string) => void): Promise<{ cfg: RunnerConfig; ended: number; fromBoard: boolean }> {

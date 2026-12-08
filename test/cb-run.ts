@@ -88,8 +88,8 @@ export function inRun(script: string, env: Record<string, string> = {}, args: st
 export const trapLine = () => api?.install.trapLine ?? '';
 
 /** A wiped test database (helpers.ts); in API mode with a new key for each machine, installed in the copy. */
-export async function freshDb() {
-  const sql = await wipe();
+export async function freshDb(...seats: string[]) {
+  const sql = await wipe(...seats);
   if (api) await installKeys(sql);
   return sql;
 }

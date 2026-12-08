@@ -9,7 +9,7 @@ import { BASH } from './bash.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
 
 const dir = mkdtempSync(join(tmpdir(), 'cb-tick-'));
 let n = 0;
@@ -43,7 +43,7 @@ test('tick: nothing due prints nothing', async () => {
 });
 
 test('tick: answers not acted on name who acts, with one command', async () => {
-  const sql = await db();
+  const sql = await db('orch@test');
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.iam('mac1', 'w3:p1', 'W3@mac1', 'demo')`;
   await sql`select cb.ask(project => 'demo', body => 'Which DB?', reply_to => ${sql.json({ machine: 'mac1', pane: 'w3:p1' })}, actor => 'orch@test')`;
@@ -61,7 +61,7 @@ test('tick: answers not acted on name who acts, with one command', async () => {
 });
 
 test('tick: my open questions with ages, flagging ones sent without options', async () => {
-  const sql = await db();
+  const sql = await db('orch@test', 'W1@test');
   await sql`select cb.ask(project => 'demo', body => 'Free one', actor => 'orch@test')`;
   await sql`select cb.ask(project => 'demo', body => 'With options', options => '["A","B"]', actor => 'orch@test')`;
   await sql`select cb.ask(project => 'demo', body => 'Not mine', actor => 'W1@test')`;
@@ -99,7 +99,7 @@ test('tick: stuck work (silent holder, long block, review with no reviewer, some
 });
 
 test('tick: a task held on a sent-back question waits for the rewrite, not "what unblocks it?"; its asker is told to rewrite (#616)', async () => {
-  const sql = await db();
+  const sql = await db('orch@test');
   await sql`select cb.task_add(project => 'demo', title => 'held', status => 'in_progress', assignee => 'orch@test', actor => 'orch@test')`;
   await sql`select cb.ask(project => 'demo', body => 'Port it?', options => '["Yes","No"]', blocking => true, task_id => '1', actor => 'orch@test')`;
   await sql`select cb.send_back('1', 'simplify', 'one decision', 'ahmed')`;
@@ -545,7 +545,7 @@ test('prRef: an Azure DevOps link is never looked up on GitHub, even with GITHUB
 });
 
 test('tick: hostile titles, actors and PR links print as inert commands in bash and PowerShell', async () => {
-  const sql = await db();
+  const sql = await db('W$(touch PWN8)@m');
   const evil = "x’; touch PWN1; ’ $(touch PWN2) `touch PWN3` it's";
   await sql`select cb.task_add(project => 'demo', title => ${evil}, status => 'review', assignee => 'W$(touch PWN4)@m',
     links => ${sql.json({ pr: 'https://github.com/ac;me/a$(touch PWN5)/pull/17' })}, actor => 'W$(touch PWN4)@m')`;

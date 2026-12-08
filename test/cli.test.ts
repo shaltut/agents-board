@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
 
 test('cb add: a second quoted argument is the body; bare words stay one title; a body given twice is refused (#4447)', async () => {
   const sql = await db();
@@ -74,7 +74,7 @@ test('next claims and prints', async () => {
 });
 
 test('ask captures pane', async () => {
-  const sql = await db();
+  const sql = await db('W1@test');
   const r = cb(['ask', 'demo', 'Rotate creds?', '-o', 'Now=before cutover', '-o', 'Friday', '--multi'], { HERDR_PANE_ID: 'p7' });
   assert.equal(r.code, 0, r.err);
   const [q] = await sql`select reply_to, options, multi from cb.questions where id = 1`;
@@ -84,7 +84,7 @@ test('ask captures pane', async () => {
 });
 
 test('cb ask again while the same question is open returns it; any field that differs is a new question (#3331)', async () => {
-  const sql = await db();
+  const sql = await db('W1@test', 'W2@test');
   await sql`select cb.task_add(project => 'demo', title => 'a')`;
   await sql`select cb.task_add(project => 'demo', title => 'b')`;
   const ask = (args: string[], input?: string, env: Record<string, string> = {}) => {
@@ -191,7 +191,7 @@ test('unknown command exits 1', async () => {
 });
 
 test('--reply-to sets where the answer goes; --as alone does not use my pane', async () => {
-  const sql = await db();
+  const sql = await db('W2@mac');
   cb(['ask', 'demo', 'for a worker?', '--free', '--as', 'W2@mac', '--reply-to', 'mac1:w1:p3'], { HERDR_PANE_ID: 'orchpane' });
   cb(['ask', 'demo', 'no target', '--free', '--as', 'W2@mac'], { HERDR_PANE_ID: 'orchpane' });
   const rows = await sql`select reply_to from cb.questions order by id`;
@@ -212,11 +212,12 @@ test('cb tag adds and removes; brief --tag filters and shows tags', async () => 
 });
 
 test('cb sessions lists who is working on what; cb session shows one', async () => {
-  const sql = await db();
+  const sql = await db('W6@mac1');
   await sql`select cb.task_add(project => 'iris', title => 'B64 run', status => 'in_progress', actor => 'W6@mac1')`;
   await sql`select cb.task_add(project => 'iris', title => 'stale port', status => 'in_progress', actor => 'worker-7@mac1')`;
   await sql`update cb.events set at = now() - interval '2 hours' where actor = 'worker-7@mac1'`;
   await sql`select cb.ask(project => 'iris', body => 'fire?', actor => 'W6@mac1')`;
+  await sql`delete from cb.sessions where actor = 'W6@mac1'`; // the question outlives its seat
   await sql`select cb.task_add(project => 'iris', title => 'next one', status => 'next', assignee => 'W6@mac1', actor => 'W6@mac1')`;
   const r = cb(['sessions', 'iris']);
   assert.equal(r.code, 0, r.err);
@@ -359,7 +360,7 @@ test('cb huddle: open, say, add, show, close; cb huddles lists it', async () => 
 });
 
 test('cb ask needs options (Ahmed answers by clicking); --free allows an open question', async () => {
-  const sql = await db();
+  const sql = await db('W1@test');
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
   const r = cb(['ask', 'demo', 'Shall W4 draft the rows or will you?']);
   assert.equal(r.code, 1);
@@ -371,7 +372,7 @@ test('cb ask needs options (Ahmed answers by clicking); --free allows an open qu
 });
 
 test('cb ask - and -c - read Markdown from stdin: a table keeps its lines; cb reask - rewrites it the same way', async () => {
-  const sql = await db();
+  const sql = await db('W1@test');
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
   const md = '## Export format\n\n| Format | Size |\n|---|---|\n| CSV | 1 MB |\n';
   const ask = (args: string[], input: string) => cb(args, {}, input);
@@ -410,7 +411,7 @@ test('#5466: -b -, --why - and --title - read their text from stdin (as cb log <
 });
 
 test('cb user add adds a person (Ahmed copies the link); cb ask --to and cb assign hand questions and tasks to a user', async () => {
-  const sql = await db();
+  const sql = await db('W1@test');
   await sql`select cb.task_add(project => 'demo', title => 'PO sign-off')`;
   const add = () => cb(['user', 'add', 'cai', 'Cai'], { CB_PUBLIC_URL: 'https://board.example.app' });
   if (API) { // cb user is the owner's: no worker key opens it. The rest of the test is about what a key may do.
@@ -468,7 +469,8 @@ test('a task number is never a project: cb log 130 logs on task #130; numeric pr
 });
 
 test('cb ask warns when no relay listens on the asking name (#550)', async () => {
-  const sql = await db();
+  const other = API ? 'claude-board@pc' : 'claude-board';
+  const sql = await db(other, 'W9@test');
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
   await sql`select cb.iam('pc', 'w1:p2', 'board-dev@pc', 'demo')`; // this pane's relay: live (last_seen = now)
   const env = { HERDR_PANE_ID: 'w1:p2', CB_MACHINE: 'pc', CB_ACTOR: '' };
@@ -476,7 +478,6 @@ test('cb ask warns when no relay listens on the asking name (#550)', async () =>
 
   // a worker key writes only as a name of its own machine (page 3222 3.3); the database takes any name
   if (API) assert.match(ask('--as', 'claude-board').err, /a write with this key names an actor of its machine, like name@pc/);
-  const other = API ? 'claude-board@pc' : 'claude-board';
   const w = ask('--as', other);
   assert.equal(w.code, 0, w.err); // never refuses: asking on someone's behalf is legitimate
   assert.match(w.out, /^Q\d+ posted/);
