@@ -8876,29 +8876,24 @@ function heredocBodiesBlanked(text) {
 // a redirect may stand before the program (2>/dev/null $(x) -c ..., > out $(x)): it and its separate target are skipped too
 const SUB_REDIRECT = /^(?:\d*|&)[<>]/;
 const beforeBuilt = (x, k, w) => beforeProgram(x, k, w) || SUB_REDIRECT.test(x) || (k > 0 && /^(?:\d*|&)[<>]+[&|]?$/.test(w[k - 1]));
-// #7201, the lead's ruling: eval's arguments that are not literal text (a command substitution, a backtick, $var or ${...})
-// are code the guard cannot read, refused for a role without merge rights, as iex's are; nothing is resolved. Read on the text
-// as the eval carrier rule (#6935) reads it: an eval where a statement starts (also inside a quote or a $( ), as bash -c 'eval ..'
-// and "$(eval ..)" run it) whose statement, to the next ; & | newline or ), holds a $ (not $'..') or a backtick. Messages are
-// left out. Two passes over the text: linear however many evals stand in one statement
-const EVAL_UNREAD = 'eval runs its arguments as code, and here they are not literal text (a command substitution, a backtick, $var or ${...}): the guard cannot read what it runs. Write the command itself, or give eval literal text';
-const EVAL_AT = /(?<=(?:^|[;&|\n({\x60"']|\$\(|(?<![\w-])(?:then|do|else|elif|command|builtin|exec|time|nohup|!))[ \t]*)eval(?=[ \t])/g;
+// #7201, the lead's ruling: a command substitution or a backtick among eval's arguments is code the guard cannot read, refused
+// for a role without merge rights, as iex's is; nothing is resolved. Variables stay with #6935's carrier rule. The scanner finds
+// the eval word as a command (unquoted, after assignments, launchers and keywords, in a -c string and a $( ) it reads), and a
+// later word of its statement that holds $( or a backtick (each read as " $ ") refuses
+const EVAL_UNREAD = 'eval runs its arguments as code, and here they hold a command substitution or a backtick: the guard cannot read what it runs. Write the command itself, or give eval literal text';
 // the lead keeps two idioms, written exactly (a word glued after the closing quote is another word: not kept)
 const EVAL_KEPT = /(?<![\w-])(eval[ \t]+(?:--[ \t]+)?)"\$\((?:ssh-agent -s|direnv hook (?:bash|zsh))\)"(?=$|[ \t;&|\n)])/g;
-function evalRunsUnread(source) {
-  const text = stripMessages(source).replace(EVAL_KEPT, (m, head) => head + 'x'.repeat(m.length - head.length));
-  if (!text.includes('eval')) return false;
-  const expansion = new Int32Array(text.length + 1).fill(-1);
-  let next = -1;
-  for (let i = text.length - 1; i >= 0; i--) {
-    const c = text[i];
-    if (c === ';' || c === '&' || c === '|' || c === '\n' || c === ')') next = -1;
-    else if (c === '\x60' || (c === '$' && text[i + 1] === '(')) next = i;
-    expansion[i] = next;
-  }
-  for (const m of text.matchAll(EVAL_AT)) if (expansion[m.index + 4] >= 0) return true;
-  return false;
-}
+const EVAL_NAME = new Set(['eval']);
+const evalScan = (text) => !!scanCommands(text.replace(EVAL_KEPT, (m, head) => head + 'x'.repeat(m.length - head.length)),
+  EVAL_NAME, () => true, runnerArg, (w, name, i) => (name[i] === 'eval' || cmdName(w[i]) === 'eval')
+    && (isProgram(w, i) || w.slice(0, i).includes('case')) // (the scanner splits a case arm's ) off: its pattern stands before)
+    && w.slice(i + 1).some((x) => /\$(?:$|[ \t(])/.test(x)));
+// and with each command word read bare (e\val, ev""al: bash takes the quotes and backslash off)
+const evalRunsUnread = (text) => {
+  const bare = bareCommands(text);
+  if (!bare.includes('eval') && !text.includes('eval')) return false;
+  return evalScan(text) || (bare !== text && evalScan(bare));
+};
 function substitutionBuildsCommand(source, depth = 0) {
   const text = heredocBodiesBlanked(source.replace(SUB_WHICH, (_, a, b) => a ?? b));
   if (!text.includes('$(') && !text.includes('\x60')) return false;
@@ -11011,12 +11006,11 @@ function evaluateOne(req) {
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
-      const parameterCommands = new Set(), substitutionCommands = new Set(), shellPayloads = new Set(), evalCommands = new Set();
+      const parameterCommands = new Set(), substitutionCommands = new Set(), shellPayloads = new Set();
       const judge = (command, depth, fromScript = false) => {
       if (shell !== 'powershell' && PARAM_HINT.test(command)) parameterCommands.add(command);
       // #7192: the typed line and what a shell is handed (not PowerShell's code strings: "$(x)" there is no program word)
       if (shell !== 'powershell' && (depth === 0 || shellPayloads.has(command)) && /\$\(|\x60/.test(command)) substitutionCommands.add(command);
-      if (shell !== 'powershell' && (depth === 0 || shellPayloads.has(command)) && /eval/.test(command) && /[$\x60]/.test(command)) evalCommands.add(command); // #7201
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
       const spellings = readings(command, shell, shell !== 'bash').flatMap((r) => unredirected(r)); // #4776, #4803
@@ -11106,7 +11100,7 @@ function evaluateOne(req) {
         const joined = text.replace(/\\\r?\n/g, '');
         if (substitutionBuildsCommand(text) || (joined !== text && substitutionBuildsCommand(joined))) return block('role', SUB_BUILT);
       }
-      if (role && !can(role, 'merge')) for (const text of evalCommands) if (evalRunsUnread(text)) return block('role', EVAL_UNREAD);
+      if (role && !can(role, 'merge')) for (const text of substitutionCommands) if (evalRunsUnread(text)) return block('role', EVAL_UNREAD); // #7201
       return { allow: true };
     }
     // a plan update (Codex update_plan) changes nothing outside the session, like Claude's own plan tool
