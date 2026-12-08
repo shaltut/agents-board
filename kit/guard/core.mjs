@@ -11594,10 +11594,10 @@ function statementWrites(statement, heredoc) {
   }
   // each file with the text the guard knows it holds: the first stage's own files, and the files of a tee that only tees follow (a later stage that is
   // no tee, a pipe into pytest, writes nothing of the first stage's text but does not change what the first stage wrote)
-  const entries = [];
+  const entries = [], seen = new Set();
   stages.forEach((st, i) => {
     const known = i === 0 || (st.cmd === 'tee' && (first.cmd === 'tee' || !first.files.length) && stages.slice(1, i).every((x) => x.cmd === 'tee'));
-    for (const file of st.files) entries.push({ file, texts: known ? texts : null });
+    for (const file of st.files) { const key = (known ? 'k' : 'u') + file; if (!seen.has(key)) { seen.add(key); entries.push({ file, texts: known ? texts : null }); } } // once per file: 40000 redirects to one name are one entry
   });
   return { entries };
 }
