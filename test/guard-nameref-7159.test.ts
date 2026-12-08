@@ -25,6 +25,8 @@ test('#7159: a write through a nameref reaches the fenced file the variable it n
       `declare -n -- r=p; p=${f}; echo x > $r`, `declare -n "r=p"; p=${f}; echo x > $r`, `declare -n 'r=p'; p=${f}; echo x > $r`, `declare -n r=p p=${f}; echo x > $r`,
       `declare -n a=b b=c c=d d=e e=f f=p; p=${f}; echo x > $a`, `declare -n a=b b=c c=d d=e e=f f=g g=h h=i i=j j=p; p=${f}; echo x > $a`,
       `declare -n "r" ; r=p; p=${f}; echo x > $r`, `declare -n r='p'; p=${f}; echo x > $r`,
+      // R2 at cdcc9ca5: quotes around the name alone, or around both name and value, are removed before the shell splits at the =
+      `declare -n "r"=p; p=${f}; echo x > $r`, `declare -n 'r'=p; p=${f}; echo x > $r`, `declare -n "r"="p"; p=${f}; echo x > $r`, `declare -n r="p"; p=${f}; echo x > $r`,
       // assigning through the nameref sets what it names
       `declare -n r=p; r=${f}; echo x > $p`, `declare -n r=p; r=${f}; echo x > $r`,
     ]);
@@ -41,5 +43,8 @@ test('#7159: a nameref to an ordinary file, and reads through one, stay allowed'
     'declare -n r=p; p=notes.txt; echo x > $r', 'declare -n r=p; p=/tmp/out; tee $r < k', 'declare -n r=p; p=.claude/settings.json; cat $r', 'declare -n r=p; p=~/.bashrc; grep a $r',
     'declare -n r=p; p=notes.txt; echo x > $r; cat .claude/settings.json', 'declare -A m; m[a]=1; echo x > out.txt', 'declare -a arr=(1 2); echo x > out.txt',
     'declare -n r=p; p=src/a.ts; cp k $r', 'local n=1; echo x > out.txt', 'declare -r p=notes.txt; echo x > $p',
+    // R2 at cdcc9ca5: a quoted value is read as the plain one is, so these stay allowed (main allows them)
+    'declare -n r="p"; p=build/out.log; echo x > $r', "declare -n r='p'; p=notes.txt; echo x >> $r", 'declare -n r="p"; p=notes.txt; echo x > "$r"', 'declare -n "r"="p"; p=build/out.log; echo x >> $r',
+    'declare -n "r"=p; p=notes.txt; tee $r < k',
   ]);
 });

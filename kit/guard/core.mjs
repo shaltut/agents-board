@@ -7749,7 +7749,7 @@ const FILL_VAR = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
 // that is no name), and a chain that is still a nameref after 8 links, leave the name unsafe: a write through it is refused where a fenced path
 // is named (PR 690 review, R2).
 const NAMEREF_DECL = /(?:^|[\s;&|({])(?:declare|typeset|local)[ \t]+((?:--?[A-Za-z]*[ \t]+)+)([^;&|()\n]*)/g;
-const NAMEREF_ITEM = /"[^"]*"|'[^']*'|\S+/g;
+const NAMEREF_ITEM = /(?:"[^"]*"|'[^']*'|[^\s"'])+/g;
 function namerefDecls(text) {
   const decls = [];
   if (!/(?:declare|typeset|local)[ \t]+-/.test(text)) return decls;
@@ -7757,7 +7757,7 @@ function namerefDecls(text) {
     if (!/(?:^|\s)-[A-Za-z]*n/.test(m[1])) continue;
     const items = [];
     for (const raw of m[2].match(NAMEREF_ITEM) ?? []) {
-      const item = raw.replace(/^(["'])(.*)\1$/s, '$2');
+      const item = raw.replace(/["']/g, ''); // quote removal, wherever the quotes stand ("r"=p, r="p")
       const eq = item.indexOf('=');
       items.push({ name: eq < 0 ? item : item.slice(0, eq), value: eq < 0 ? null : item.slice(eq + 1) });
     }
