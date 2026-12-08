@@ -8934,7 +8934,9 @@ function psLauncherBuildsFile(raw, i) {
   }
   return builtPsFile(positional) || (unknown && raw.slice(i + 1).some(builtPsFile));
 }
-function parameterBuildsCommand(text, ps = false) {
+function parameterBuildsCommand(source, ps = false) {
+  // Recognize a quoted redirect filename while its variable still has its original spelling.
+  const text = dotTargets(source);
   const read = maskLiteral(ps ? text : dataBodyBlanked(text), ps);
   const closeBrace = read.includes('${') ? substitutionEnds(read).closeBrace : null;
   let marked = '', from = 0;
