@@ -5,7 +5,7 @@
 // then it restarts the PC runner if it stopped beating. One supervisor anywhere: a lease on the board (lease.ts).
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, existsSync } from 'node:fs';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { machine } from '../server/db.ts';
@@ -159,7 +159,7 @@ export async function tick(d: Deps): Promise<string[]> {
     try {
       // before act: a start can take minutes. The switches it returns are carried out by act; tails carries the screens
       // read so safeToCloseOf passes them to adapter.readStatus (#5008: a refused seat is not safe to close)
-      const tails = new Map<string, string>();
+      const tails = new Map<string, SeatScreen>();
       const switches = await quotaStops(d, state, { status: herdrStatus, pane: herdrPane, down: herdrDown, agents: herdrAgents }, sightedBefore, startsLeft, out, tails);
       if (!state.supervised && !state.winding_down) continue; // nothing below is for a squad the supervisor does not run
       const asRun = onBackups(state); // #4787: a seat on a backup is started, restored and restarted on it
@@ -172,7 +172,7 @@ export async function tick(d: Deps): Promise<string[]> {
         if (b.phase) moving.add(w.name); // recovery owns this seat even if the tick has no start slots
         if (returns.length + switches.length >= Math.min(SWITCHES, startsLeft) || herdrDown.has(seatMachine(s))) continue;
         const livePane = herdrPane[herdrName(w.name)], pane = b.return_pane ?? livePane;
-        if (!pane || (!b.phase && (s.quota_told || s.refusal_menu_told || !safeToClose[w.name] || !emptyInputPrompt(tails.get(w.name) ?? '')))) continue;
+        if (!pane || (!b.phase && (s.quota_told || s.refusal_menu_told || !safeToClose[w.name] || !tails.get(w.name)?.emptyPrompt))) continue;
         const launch = launchFor(state.project, state.squad, w, 'resume');
         if (startProblem(launch) || now - (memory.failedAt.get(w.name) ?? -Infinity) < RETRY_AFTER) continue;
         if (!livePane && (launch.herdr === MAC || launch.machine === MAC)) {
@@ -245,14 +245,14 @@ const seatOf = (state: State, actor: string, agent: AgentAdapter['kind'], pane: 
   herdr: state.squad.machines[actor.split('@')[1] ?? '']?.herdr ?? null });
 
 // Whether each session may be closed now, by its own agent's adapter (#4002). An agent with no adapter yet: never.
-async function safeToCloseOf(state: State, herdrStatus: Record<string, string>, tails?: Map<string, string>): Promise<Record<string, boolean>> {
+async function safeToCloseOf(state: State, herdrStatus: Record<string, string>, tails?: Map<string, SeatScreen>): Promise<Record<string, boolean>> {
   const safe: Record<string, boolean> = {};
   for (const s of state.sessions) {
     if (s.refused_told) { safe[s.actor] = false; continue; } // #5008: standing refusal stays unsafe even when a pane read fails
     const hn = herdrName(s.actor);
     try {
       const a = getAdapter(s.agent ?? 'claude');
-      safe[s.actor] = (await a.readStatus(seatOf(state, s.actor, a.kind, s.pane, s.machine), Object.hasOwn(herdrStatus, hn) ? { agent_status: herdrStatus[hn] } : null, tails?.get(s.actor))).safeToClose;
+      safe[s.actor] = (await a.readStatus(seatOf(state, s.actor, a.kind, s.pane, s.machine), Object.hasOwn(herdrStatus, hn) ? { agent_status: herdrStatus[hn] } : null, tails?.get(s.actor)?.tail)).safeToClose;
     } catch { safe[s.actor] = false; }
   }
   return safe;
@@ -262,12 +262,14 @@ async function safeToCloseOf(state: State, herdrStatus: Record<string, string>, 
 const READ_LINES = 40, TAIL_LINES = 15;
 export const paneTail = (text: string) => text.split(/\r?\n/).filter((l) => l.trim()).slice(-TAIL_LINES).join('\n');
 
-function readSeatTail(run: Runner, machine: string | null, pane: string, returning?: AgentAdapter) {
-  const format = returning?.returnScreenText ? 'ansi' : 'text';
+type SeatScreen = { tail: string; emptyPrompt: boolean };
+function readSeatTail(run: Runner, machine: string | null, pane: string, returning?: AgentAdapter): SeatScreen {
+  const format = returning?.emptyStyledPrompt ? 'ansi' : 'text';
   const r = run(machine, ['pane', 'read', pane, '--source', 'recent-unwrapped', '--lines', String(READ_LINES), '--format', format], 15_000);
   if (r.status !== 0) throw new Error((r.error?.message || r.stderr || 'herdr failed').trim().slice(0, 200));
   const screen = r.stdout ?? '';
-  return paneTail(returning?.returnScreenText?.(screen) ?? screen);
+  const tail = paneTail(format === 'ansi' ? stripVTControlCharacters(screen) : screen);
+  return { tail, emptyPrompt: returning?.emptyStyledPrompt?.(screen) ?? emptyInputPrompt(tail) };
 }
 
 /** #4787, #5008: reads the screen of each seat that is not working and asks its agent's adapter whether it is stuck on
@@ -279,7 +281,7 @@ function readSeatTail(run: Runner, machine: string | null, pane: string, returni
  *  same pane, with the stop standing on the board (nothing done there in between), make a switch, at most SWITCHES and
  *  no more than the tick has starts for; with no backup left that is said once instead. No pane text reaches the board. */
 async function quotaStops(d: Deps, state: State, herdr: { status: Record<string, string>; pane: Record<string, string>; down: Set<string>; agents?: Map<string | null, any[]> },
-  sightedBefore: Memory['sighted'], room: number, out: string[], tails?: Map<string, string>) {
+  sightedBefore: Memory['sighted'], room: number, out: string[], tails?: Map<string, SeatScreen>) {
   const switches: Switch[] = [];
   const seen = seenIn(state, herdr);
   for (const s of quotaChecks(state, herdr.status, herdr.down, (x) => seen(x)?.status)) {
@@ -288,8 +290,9 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
     try {
       const a = getAdapter(s.agent ?? 'claude');
       if (!pane) throw new Error('herdr lists it with no pane');
-      const tail = readSeatTail(d.run, m, pane, s.backup?.due ? a : undefined);
-      tails?.set(s.actor, tail);
+      const screen = readSeatTail(d.run, m, pane, s.backup?.due ? a : undefined);
+      tails?.set(s.actor, screen);
+      const { tail } = screen;
       const seatHandle = { ...seatOf(state, s.actor, a.kind, pane, s.machine), herdr: m, herdrName: hn };
       const herdrAgent = { agent_status: got.status };
       const status = await a.readStatus(seatHandle, herdrAgent, tail);
@@ -591,8 +594,8 @@ async function closeOne(d: Deps, state: State, name: string, log: Log, switching
     try { adapter = getAdapter(s.agent ?? 'claude'); } catch (e) { await unmark(); return { line: `skip closing ${name}: ${msg(e)}` }; }
     const seat = seatOf(state, name, adapter.kind, pane, s.machine);
     if (returning) {
-      const tail = readSeatTail(run, m, pane, adapter);
-      const ready = !!status && emptyInputPrompt(tail)
+      const { tail, emptyPrompt } = readSeatTail(run, m, pane, adapter);
+      const ready = !!status && emptyPrompt
         && (await adapter.readStatus(seat, { agent_status: status }, tail)).safeToClose && !adapter.detectQuotaStop(seat, { agent_status: status }, tail);
       if (!await returnStep(d, state.project, returning, 'close', ready)) return { line: `skip returning ${name}: the prompt or owner settings changed` };
       marked = true;

@@ -23,7 +23,7 @@ export function emptyInputPrompt(tail: string): boolean {
   const lines = tail.trimEnd().split(/\r?\n/).filter((line) => line.trim());
   const prompt = lines.findLastIndex((line) => /^(?:[│┃]\s*)?[>❯›]\s*(?:[│┃])?$/.test(line));
   return prompt >= 0 && lines.slice(prompt + 1).every((line) =>
-    /^[─━╰╯│┃\s]+$/.test(line) || /^\s*\? for shortcuts\s*$/i.test(line) || /^\s*gpt-[\w.-]+\b/i.test(line));
+    /^[─━╰╯│┃\s]+$/.test(line) || /^\s*\? for shortcuts\s*$/i.test(line));
 }
 
 /** Index where the current input area (prompt + framing rules + footer) begins, or lines.length when none is present. */

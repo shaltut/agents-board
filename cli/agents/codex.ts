@@ -162,13 +162,14 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
         lines.slice(at + 1).every((line) => /^\s*(?:[─━]+$|gpt-[\w.-]+\b)/i.test(line));
     },
 
-    returnScreenText(ansi) {
-      return ansi.split('\n').map((line) => {
-        const plain = stripVTControlCharacters(line);
-        // Codex renders the placeholder dim. The same words in the user's input keep their ordinary style.
-        if (plain.trimEnd() === '› Ask Codex to do anything' && /\x1b\[(?:0;)?2m *Ask Codex to do anything/.test(line)) return '›';
-        return plain;
-      }).join('\n');
+    emptyStyledPrompt(ansi) {
+      const lines = ansi.split('\n').filter((line) => stripVTControlCharacters(line).trim());
+      const footer = /^\s*gpt-[\w.-]+(?: (?:low|medium|high|xhigh))? · (?:100|\d{1,2})% left(?: · [^\r\n]+)?\s*$/;
+      if (footer.test(stripVTControlCharacters(lines.at(-1) ?? ''))) lines.pop();
+      const prompt = lines.at(-1) ?? '';
+      // Only an empty composer paints the placeholder dim. A bare first line can still have draft text below it.
+      return stripVTControlCharacters(prompt).trimEnd() === '› Ask Codex to do anything'
+        && /\x1b\[(?:0;)?2m *Ask Codex to do anything/.test(prompt);
     },
 
     // `/exit` is a Codex slash command ("Exit Codex" in the binary). A busy turn queues it, so the supervisor checks
