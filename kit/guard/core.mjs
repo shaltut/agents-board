@@ -4950,7 +4950,8 @@ const builtName = (raw, bare = false) => {
     // #7205: a lone { or } is a brace group's own word ('export {' in a quoted search is a signature), no name: the shell builds a name from
     // a brace with other characters glued to it ({CB_ROLE,X})
     if (word === '{' || word === '}') return false;
-    const head = raw.split(/[();|&<>]/)[0];
+    // (a brace the word escapes, \{, is a literal brace in bash: it builds no name, so it is dropped here: 'export \{(a|b)' is a regex)
+    const head = raw.split(/[();|&<>]/)[0].replace(/\\\{/g, '');
     if (head.split('\x60').length % 2 === 0 || !/[$\x60{]/.test(head)) return false;
     return /[\w{]/.test(unquote(head.replace(/\$\{[^{}]*\}|\x60[^\x60]*\x60|\$\w+/g, '')));
   }
