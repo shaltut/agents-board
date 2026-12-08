@@ -2290,8 +2290,7 @@ const GIT = new Set(['git']);
 //     assignment's value included. A search pattern (grep, egrep, fgrep, rg, git grep) and a quoted cb message are data (#7014):
 //     the name there is not a program. A file operand, an echo, an assignment or ls of the folder still is.
 // (3) a path whose last part starts with git- and holds a variable, a backtick or a glob refuses (git-r*te-https, git-$n-pack).
-// The accepted cost, named in the PR body: echo, cb log or man text with a word that starts --exec, git grep -- --exec-path, and ls or
-// reading of git-core. Each test is over one word, or over the text once: linear
+// #7111 exempts a literal flag mention only in a complete message or search command. Other ambiguous uses stay refused.
 // the text with what a word's spelling can hide taken out, so --exec-pa${e}th, --exec-{path,}, --exec-pa$('th') and --exec-pat`h` read
 // as the words they can be
 function plainWords(command) {
@@ -2466,8 +2465,27 @@ function blankSearchPatterns(text) {
   for (const s of spans) { out += text.slice(at, s.at) + "''"; at = s.end; }
   return out + text.slice(at);
 }
-function execPathProgram(command) {
-  {
+const NOTE_LITERAL = /(?:"[^"\\$`\r\n\u2018-\u201f]*"|'[^'\\$`\r\n\u2018-\u201f]*')/.source;
+const GH_COMMENT = String.raw`gh[ \t]+(?:pr[ \t]+(?:comment|review)|issue[ \t]+comment)[ \t]+[0-9]+(?:[ \t]+--comment)?[ \t]+`;
+const FLAG_NOTE = new RegExp(String.raw`^[ \t]*(?:${GH_COMMENT}--body|cb[ \t]+(?:log[ \t]+[0-9]+|tell[ \t]+[\w][\w.@-]*)|echo)[ \t]+${NOTE_LITERAL}[ \t]*$`);
+const FLAG_NOTE_VAR = new RegExp(String.raw`^[ \t]*(M|MSG|BODY)=${NOTE_LITERAL}[ \t]*;[ \t]*${GH_COMMENT}--body[ \t]+"\$\1"[ \t]*$`);
+const FLAG_NOTE_DOC = new RegExp(String.raw`^[ \t]*${GH_COMMENT}--body-file[ \t]+-[ \t]+<<'([\w]+)'[ \t]*$`);
+function literalExecPathMention(command, shell) {
+  if (!command.includes('--exec-path')) return false;
+  if (/^[ \t]*grep[ \t]+--[ \t]+--exec-path[ \t]+[\w./][\w./-]*[ \t]*$/.test(command)) return true;
+  if (FLAG_NOTE.test(command)) return true;
+  if (shell !== 'bash') return false;
+  if (FLAG_NOTE_VAR.test(command)) return true;
+  const first = command.indexOf('\n');
+  if (first < 0) return false;
+  const doc = FLAG_NOTE_DOC.exec(command.slice(0, first));
+  if (!doc) return false;
+  const lines = command.slice(first + 1).split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  return lines.pop() === doc[1] && !lines.includes(doc[1]);
+}
+function execPathProgram(command, literalMention) {
+  if (!literalMention) {
     // (the print is the plain spelling only: git -""-exec-path is the same print, but a quote or a backslash in the flag is how the helper is spelled)
     const plain = command.replace(EOL_JOIN, '$1');
     if ((plainWords(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsKept(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsGone(command).some((w) => w.toLowerCase().startsWith('--exec'))) && !isExecPathPrint(plain)) return '--exec-path';
@@ -11034,7 +11052,7 @@ export function checkRole(command, role, options = {}) {
   if (why || !role || options.fromScript || options.shell === 'powershell' || can(role, 'merge')) return why;
   return unreadScriptFile(String(command ?? ''), options.deployHost, options.freshShell === true);
 }
-function checkRoleRules(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false, psForeachValue = false } = {}) {
+function checkRoleRules(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false, psForeachValue = false, literalExecMention = false } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -11136,7 +11154,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   // #5251: the same programs run by their own name or path (git-remote-https, /usr/lib/git-core/git-receive-pack, git-http-push.exe),
   // where a command starts
   // git's exec path asked for or named in a way the program scan cannot follow (execPathProgram)
-  const built = execPathProgram(command);
+  const built = execPathProgram(command, literalExecMention);
   if (built) return `a program whose path is built from git's exec path (${built}) can be any helper or plumbing there and pushes past the role rules: run the program by its own name, ${PUSH_WHY}`;
   const programs = scanCommands(unbrace(command), GIT_PROGRAMS, (w, i) => {
     if (!isCommandWord(w, i)) return null;
@@ -14462,6 +14480,7 @@ function evaluateOne(req) {
       let inScript = 0; // #7101: judging a string a script hands to a shell (every reading below it too)
       const parameterCommands = new Set();
       const judge = (command, depth, fromScript = false) => {
+      const literalExecMention = depth === 0 && command === req.command && literalExecPathMention(command, shell);
       const psForeachValue = depth === 0 && shell === 'powershell' && PS_FOREACH_VALUE.test(command);
       if (PARAM_HINT.test(command)) parameterCommands.add(command);
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
@@ -14493,7 +14512,7 @@ function evaluateOne(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript, freshShell: freshShell === true, psForeachValue });
+          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript, freshShell: freshShell === true, psForeachValue, literalExecMention });
           if (byRole) return block('role', byRole);
         }
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
