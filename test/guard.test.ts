@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { GCProfiler } from 'node:v8';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -2576,7 +2577,33 @@ test('long commands stay fast', () => {
   };
   // a case that sits over its budget is judged by its growth against the same case at a quarter of the size (#5227)
   const smaller = new Map(build(50));
-  for (const [name, run] of build(200)) withinBudgetOrGrowth(name, run, smaller.get(name), budget);
+  for (const [name, run] of build(200)) {
+    if (!name.includes('open printf formats')) {
+      withinBudgetOrGrowth(name, run, smaller.get(name), budget);
+      continue;
+    }
+    const short = smaller.get(name)!;
+    const measure = (work: typeof run, k: number) => {
+      evaluate({ tool: 'shell', command: 'ls', role: 'builder' });
+      const start = cpuNow(), p = process.cpuUsage(), wall = performance.now();
+      work(k);
+      const cpu = cpuNow() - start, proc = process.cpuUsage(p);
+      return { cpu, proc: (proc.user + proc.system) / 1000, wall: performance.now() - wall };
+    };
+    const profiler = new GCProfiler();
+    profiler.start();
+    const heap = process.memoryUsage();
+    for (let i = 0; i < 5; i++) {
+      const a = i % 2 ? measure(short, i) : measure(run, i);
+      const b = i % 2 ? measure(run, i) : measure(short, i);
+      console.log('IN_FILE_PAIR', JSON.stringify(i % 2 ? [b, a] : [a, b]));
+    }
+    const data = profiler.stop();
+    console.log('IN_FILE_GC', JSON.stringify({ heap, gcEvents: data.statistics.length,
+      pauseMicros: data.statistics.reduce((s, e) => s + e.cost, 0), threadClock: typeof process.threadCpuUsage }));
+    try { withinBudgetOrGrowth(name, run, short, budget); console.log('IN_FILE_VERDICT pass'); }
+    catch (e) { console.log('IN_FILE_VERDICT fail', String(e)); throw e; }
+  }
   // reading every git/gh/az word's arguments to the segment's end is (count x length): past 16 in one segment, block
   passes('builder', ['echo ' + 'git '.repeat(16)]);
   const many = evaluate({ tool: 'shell', command: 'echo ' + 'git '.repeat(17), role: 'builder' });
