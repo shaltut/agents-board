@@ -10317,6 +10317,23 @@ function psDotnetStarted(text) {
   }
   return from ? out + text.slice(from) : text;
 }
+// R2 on PR 683: the same start spelled another way, ([Diagnostics.Process])::Start, $t::Start, ::Start.Invoke, or a Process object
+// started after its StartInfo is set, is not read. So where the line names the Process type (in quotes too: [type]'...Process'), a
+// Start word outside quotes that is not a call psDotnetStart read is refused, and so is ::Start on a variable or on parentheses
+const PS_PROCESS_TYPE = /diagnostics\.process|\[[ \t]*process[ \t]*\]/i;
+const PS_START_WORD = /(?<![\w-])start(?![\w-])/gi;
+const PS_START_ON_VALUE = /(?:\$[\w:]+|\))[ \t]*::[ \t]*start(?![\w-])/i;
+const PS_PROCESS_UNREAD = 'a .NET process start the guard cannot read (the Process type reached another way, ::Start on a variable, Start.Invoke, or a Process object started after its StartInfo is set): write the command out';
+function psProcessUnread(text) {
+  if (!/start/i.test(text)) return false;
+  return [blankKeep(text), psBlankKeep(text)].some((bare) => {
+    if (PS_START_ON_VALUE.test(bare)) return true;
+    if (!PS_PROCESS_TYPE.test(text)) return false;
+    const read = new Set([...bare.matchAll(PS_DOTNET_AT)].map((m) => m.index + m[0].toLowerCase().lastIndexOf('start')));
+    for (const m of bare.matchAll(PS_START_WORD)) if (!read.has(m.index)) return true;
+    return false;
+  });
+}
 function dotnetUnreadIn(text, bare) {
   for (const m of bare.matchAll(PS_DOTNET_AT)) {
     const call = psDotnetStart(text, m.index + m[0].length);
@@ -11259,6 +11276,7 @@ function evaluateOne(req) {
         }
       }
       if (shell !== 'bash' && psLaunchUnread(command)) return block('input', PS_LAUNCH_UNREAD); // #7170
+      if (shell !== 'bash' && psProcessUnread(command)) return block('input', PS_PROCESS_UNREAD); // #7173
       if (readings(command, shell).some(unplacedRedirect)) return block('input', UNPLACED); // #7046: same as a script, bash does not also drop \"
       const fed = fedPayloads(command);
       if (fed === null) return block('input', FED_UNREADABLE);

@@ -25,6 +25,13 @@ test('#7173: a .NET process start of a shell or gh that merges or pushes is refu
     // a readable call inside a subexpression, a parenthesised assignment, a block
     'Write-Output "$([Diagnostics.Process]::Start(\'cmd\', \'/c gh pr merge 5\'))"', "($x = [Diagnostics.Process]::Start('cmd', '/c gh pr merge 5'))",
     "if ($true) { [Diagnostics.Process]::Start('cmd', '/c gh pr merge 5') }",
+    // R2 on a59c3241: the same start spelled another way. Where the line names the Process type, a Start the reading did not take is
+    // refused; so is ::Start on a variable or a parenthesised type
+    "([Diagnostics.Process])::Start('cmd', '/c gh pr merge 5')", "$t = [Diagnostics.Process]; $t::Start('cmd', '/c gh pr merge 5')",
+    "[Diagnostics.Process]::Start.Invoke('cmd', '/c gh pr merge 5')",
+    "[Diagnostics.Process]::new() | % { $_.StartInfo.FileName = 'cmd'; $_.StartInfo.Arguments = '/c gh pr merge 5'; $_.Start() }",
+    "$t = [type]'System.Diagnostics.Process'; $t::Start('cmd', '/c gh pr merge 5')", "$t::Start('cmd', '/c gh pr merge 5')",
+    "$p = New-Object System.Diagnostics.Process; $p.StartInfo.FileName = 'cmd'; $p.StartInfo.Arguments = '/c gh pr merge 5'; $p.Start()",
   ]) for (const role of ['reviewer', 'builder']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   for (const shell of SHELLS) if (ask('[Diagnostics.Process]::Start($psi)', 'lead', shell)) open.push(`lead/${shell ?? 'unnamed'}: unread start`);
   assert.deepEqual(open, []);
@@ -36,6 +43,8 @@ test('#7173: everyday .NET process calls stay allowed', () => {
     "[Diagnostics.Process]::Start('notepad', 'a.txt')", "[Diagnostics.Process]::Start('cmd', '/c dir')", "[Diagnostics.Process]::Start('node', $a)",
     "[Diagnostics.Process]::Start('explorer')", '[Diagnostics.Process]::GetCurrentProcess().Id', '[System.Diagnostics.Process]::GetProcessById(1234).ProcessName',
     "Write-Output '[Diagnostics.Process]::Start(cmd, $a)'", 'Write-Output "[Diagnostics.Process]::Start($c)"',
+    "[Diagnostics.Process]::Start('code', $path)", '[Diagnostics.Process]::GetProcesses() | Select-Object -First 3', '$sw = [Diagnostics.Stopwatch]::StartNew(); $sw.Stop()',
+    '$timer.Start()', "Write-Output '$t::Start(cmd)'",
   ]) for (const role of ['reviewer', 'builder']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   for (const shell of SHELLS) if (!ask("[Diagnostics.Process]::Start('cmd', '/c gh pr merge 5')", 'lead', shell)) shut.push(`lead/${shell ?? 'unnamed'}: merge`);
   assert.deepEqual(shut, []);
