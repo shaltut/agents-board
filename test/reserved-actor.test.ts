@@ -92,3 +92,28 @@ test('#7314: no function lets a caller choose the borrowed name; the seat still 
   await assert.rejects(seat`select cb.log('demo', 'forged', null, '{}'::jsonb, 'runner')`, OWN);
   assert.equal((await sql`select count(*)::int as n from cb.events where summary = 'forged'`)[0].n, 0);
 });
+
+// R4 on #7314: the borrowed name is put back on the happy path (above); here the notice itself RAISES inside the block that catches it (the
+// requester is unknown, so cb.tell refuses): the caller's own name must be back afterwards and the next write must carry it, not 'runner'
+test('#7314: a runner notice that fails inside its catching block leaves the caller\'s own name in place for the next write', async () => {
+  const { sql, seat } = await setup();
+  const runner = conn('cb-runner/test');
+  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([{ project: 'demo', recipe: 'test', params: {}, db: false }] as any)})`;
+  const [{ r }] = await seat`select cb.job_add('demo', 'test', 'abcdef3333', '{}'::jsonb, null, 'B1@mac') as r`;
+  // B1 is gone from the board, so telling it fails: cb.tell raises 'unknown session'
+  await sql`delete from cb.sessions where actor = 'B1@mac'`;
+  await sql`delete from cb.events where actor = 'B1@mac'`;
+  await sql`delete from cb.tasks where assignee = 'B1@mac'`;
+  await assert.rejects(seat`select cb.tell('B1@mac', 'probe', 'orch@pc')`, /unknown session B1@mac/, 'the notice really would fail');
+  await seat.begin(async (tx: any) => {
+    await tx`select cb.set_actor('orch@pc')`;
+    const [{ out }] = await tx`select cb.job_cancel_many('abcdef3', null, false, 'orch@pc') as out`;
+    assert.equal(out.cancelled.length, 1, 'the job is cancelled although its notice failed');
+    const [{ who }] = await tx`select current_setting('cb.actor') as who`;
+    assert.equal(who, 'orch@pc', 'the failed notice left the caller\'s name, not runner');
+    await tx`select cb.log('demo', 'written after the failed notice', null, '{}'::jsonb)`; // no actor argument: it takes cb.actor
+  });
+  const [e] = await sql`select actor from cb.events where summary = 'written after the failed notice'`;
+  assert.equal(e.actor, 'orch@pc');
+  assert.equal((await sql`select count(*)::int as n from cb.events where kind = 'message' and actor = 'runner' and summary like '%cancelled your queued job%'`)[0].n, 0, 'no notice was written');
+});
