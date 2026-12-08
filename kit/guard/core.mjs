@@ -4768,14 +4768,23 @@ const hiddenInstaller = (s) => [...s.matchAll(INSTALLER_DIR)].some((m) => !m[1] 
 // naming the file, the file itself, a launcher or a command word the guard cannot read ($N, "$(which node)") as the
 // command word
 const JS_RUNNER = /(?<![\w.\\/-])(?:node|nodejs|bun|deno|tsx|ts-node)(?:\.exe)?(?![\w.\\/-])/i;
+// #7109: one assignment before the command word (M="Read install.mjs"), its value quoted or plain; a $ or backtick outside quotes
+// ends it, so what follows is read as the command word. One sticky match per assignment: linear
+const LEAD_ASSIGN = /[ \t]*[A-Za-z_]\w*\+?=(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s"'\\;&|()<>\x60$])*(?=[ \t]|$)/y;
 function installerRuns(s) {
   if (JS_RUNNER.test(s)) return true;
   // Semicolons between quoted sed print addresses separate ranges, not shell commands.
   if (bashOnly) s = s.replace(/^([ \t]*sed[ \t]+-n[ \t]+)'\d+(?:,\d+)?p(?:;\d+(?:,\d+)?p)+'(?=[ \t])/, '$1P');
   for (const seg of s.match(SEGMENTS) ?? []) {
     if (!INSTALLER.test(seg)) continue;
-    const first = seg.trim().split(/[ \t]+/)[0] ?? '';
-    if (!/^[A-Za-z][\w.-]*$/.test(first) || LAUNCHERS.has(first.toLowerCase()) || INSTALLER.test(` ${first}`)) return true;
+    let at = 0;
+    for (LEAD_ASSIGN.lastIndex = 0; LEAD_ASSIGN.exec(seg); ) at = LEAD_ASSIGN.lastIndex;
+    // only assignments: they run nothing, unless a value substitutes
+    if (!seg.slice(at).trim()) { if (at && /\$\(|\x60/.test(seg)) return true; continue; }
+    const first = seg.slice(at).trim().split(/[ \t]+/)[0] ?? '';
+    // (#7109: a shell as the command word runs its text: sh -c "./install.mjs" was allowed)
+    if (!/^[A-Za-z][\w.-]*$/.test(first) || LAUNCHERS.has(first.toLowerCase()) || INSTALLER.test(` ${first}`)
+      || POSIX_SHELLS.has(cmdName(first)) || /^(?:pwsh|powershell|cmd)$/.test(cmdName(first))) return true;
   }
   return false;
 }
