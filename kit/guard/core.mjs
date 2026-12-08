@@ -220,6 +220,7 @@ function lineIndex(text, re) {
   };
 }
 function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredocs bash reads, as offsets in the answer
+  if (!text.includes('<<')) return text;
   const ends = lineIndex(text, END_LINE), closings = lineIndex(text, CLOSING_LINE);
   const bash = bashReader(text);
   // whether bash reads the heredoc found at `at` on the line ending at nl, with its body ending where the guard's does
@@ -293,7 +294,8 @@ const ANSI_QUOTED = /\$'(?:\\[\s\S]|[^'\\])*'/y;
 const ANY_HEADER = /<<-?[ \t]*(["']?)\\?([A-Za-z_]\w*)\1/y;
 export function uncommented(text) {
   if (!text.includes('#')) return text;
-  const ends = lineIndex(text, END_LINE), open = [], pending = [];
+  let ends;
+  const open = [], pending = [];
   let out = '', done = 0, i = 0, ansi = true, block = true;
   const comment = (to) => {
     const said = text.slice(i, to);
@@ -304,6 +306,7 @@ export function uncommented(text) {
     const c = text[i];
     if (c === '\n' && pending.length) { // the heredoc bodies start here: their quotes are not the command's
       let at = i;
+      ends ??= lineIndex(text, END_LINE);
       for (const id of pending) at = ends(id, at)?.[1] ?? at;
       pending.length = 0;
       i = at > i ? at : i + 1;
@@ -435,9 +438,13 @@ const STRIP_LONG_MIN = 2048, STRIP_LONG_MAX = 12;
 export function stripMessages(cmd, inner = false) {
   if (stripLast && stripLast.in === cmd && stripLast.inner === inner && stripLast.shell === stripShell && stripLast.script === scriptText) return stripLast.out;
   const long = stripLong !== null && cmd.length >= STRIP_LONG_MIN;
-  const key = long ? `${inner ? 1 : 0}${scriptText ? 1 : 0}${fedWhole === true ? 1 : fedWhole ? 2 : 0}${bashOnly ? 1 : 0}${stripShell}\0${cmd}` : '';
-  const out = long && stripLong.has(key) ? stripLong.get(key) : stripMessagesOnce(cmd, inner);
-  if (long && !stripLong.has(key) && stripLong.size < STRIP_LONG_MAX) stripLong.set(key, out);
+  const key = long ? `${inner ? 1 : 0}${scriptText ? 1 : 0}${fedWhole === true ? 1 : fedWhole ? 2 : 0}${bashOnly ? 1 : 0}${stripShell}` : '';
+  const entry = long && stripLong.get(cmd);
+  const out = entry && entry.key === key ? entry.out : stripMessagesOnce(cmd, inner);
+  if (long && (!entry || entry.key !== key)) {
+    if (!entry && stripLong.size >= STRIP_LONG_MAX) stripLong.delete(stripLong.keys().next().value);
+    stripLong.set(cmd, { key, out });
+  }
   stripLast = { in: cmd, inner, shell: stripShell, script: scriptText, out };
   return out;
 }
@@ -470,6 +477,7 @@ function stripMessagesOnce(cmd, inner) {
   }, docs);
   const shifts = [];
   const out = stripMessageArgs(text, docs, inner, shifts);
+  if (out === cmd) return cmd;
   // #6276: a message command's output is not always text: git commit prints its subject line, which a shell it is piped to
   // (or eval, sh -c, source, xargs) runs. Then none of the text is dropped: it is read as the code it may be.
   return messageFed(out, strippedDocs(docs, shifts)) ? cmd : out;
@@ -1156,6 +1164,7 @@ function findRemovesRoot(segment) {
 // \; or a quoted ; ends an -exec, not the command. The text is read a second time with the separators inside quotes
 // blanked, so a shell string with a ; in it stays with its find
 const FIND_ROOT_DELETE = { test: (text) => {
+  if (!/find/i.test(text)) return false; // FIND_CALL requires this literal substring in a word.
   const marked = text.replace(/\\;|';'|";"/g, ` ${FIND_END} `);
   const joined = marked.replace(/"[^"]*"|'[^']*'/g, (quoted) => quoted.replace(/[;&|\n]/g, ' '));
   return (joined === marked ? [marked] : [marked, joined]).some((t) => SHELL_ESCAPES(t).split(/[;&|\n]/).some(findRemovesRoot));
@@ -1314,15 +1323,28 @@ function namesImage(n, rest) {
 // seen.lookup / seen.stop: a by-name lookup, or a stop, came earlier in the command; seen.splat: a Terminate named in a
 // hashtable (@{ MethodName = 'Terminate'; Query = ... }), whose query can come after it; inArgs: this text is inside a
 // stop's arguments
+function killWords(seg) {
+  const raw = seg.match(WORD) ?? [];
+  const w = raw.map(unquote), name = raw.map(cmdName), actions = [];
+  let fed = false;
+  for (let i = 0; i < w.length; i++) {
+    fed ||= i > 0 && (((w[i - 1] === '<' || w[i - 1] === '<<<') && (w[i - 2] === '<' || name[i - 2] === 'done'))
+      || (name[i - 1] === 'done' && w[i].startsWith('<<<')));
+    const n = name[i], shell = SHELLS.has(n), defines = DEFINES.has(n);
+    const nested = /["']/.test(raw[i]) && /[\s;&|]/.test(w[i]);
+    const term = /^(?:-(?:method)?name:|methodname=)terminate$/.test(n);
+    const kill = KILL_WORDS.has(n) || /\.(?:kill|terminate|foreach)$/.test(n) || n.includes('getprocessesbyname');
+    if (shell || defines || nested || term || kill) actions.push({ i, shell, defines, nested, term, kill, fed });
+  }
+  return { raw, w, name, actions };
+}
 function scanKills(text, seen, inArgs) {
   // the } that closes a ${...}, and whether the text before that ${ was a block's arguments or a stop's, and which stop
   // (they carry past the ${...})
   let dollarClose = -1, dollarAfter = false, lastAfter = false, dollarArgs = false, lastArgs = false;
   let dollarStop = null, lastStop = null;
   for (const m of text.matchAll(KILL_SEGMENT)) {
-    const raw = m[0].match(WORD) ?? [];
-    const w = raw.map(unquote);
-    const name = raw.map(cmdName);
+    const { raw, w, name, actions } = scriptPart(killWords, m[0]);
     let argsEnd = -1; // the last word of a stop's arguments in this segment
     let openStop = null; // the stop those arguments are for
     // once per segment, not once per word (#4002: per word, both re-read the whole segment: 200 KB took 7 to 16 s)
@@ -1358,18 +1380,16 @@ function scanKills(text, seen, inArgs) {
       const rest = stopArgs(['$', ...w.slice(0, ARGS)]);
       if (!dryRun(rest) && namesImage(segStop, rest)) return true;
     }
-    let fed = false; // an earlier word feeds stdin: < <(...), done < ..., done <<< ... (a here-string, glued or not)
     let shell = false; // an earlier word of the segment is a shell: powershell -NoProfile -ExecutionPolicy Bypass -Command
-    for (let i = 0; i < w.length; i++) {
-      if (i > 0 && (((w[i - 1] === '<' || w[i - 1] === '<<<') && (w[i - 2] === '<' || name[i - 2] === 'done'))
-        || (name[i - 1] === 'done' && w[i].startsWith('<<<')))) fed = true;
+    for (const action of actions) {
+      const { i, fed } = action;
       const args = segArgs || i <= argsEnd;
       // a quoted here-string of a lookup is fed to the loop's earlier stop: done <<< "$(pgrep node)"
-      if (/["']/.test(raw[i]) && /[\s;&|]/.test(w[i]) && scanKills(stripMessages(w[i], true), seen, args || (fed && seen.stop))) return true;
+      if (action.nested && scanKills(stripMessages(w[i], true), seen, args || (fed && seen.stop))) return true;
       const n = name[i], prev = name[i - 1];
       // CIM/WMI Terminate, quoted or not: Invoke-CimMethod -MethodName "Terminate", -Name Terminate, @{ MethodName = 'Terminate' }
       // (-MethodName:Terminate too); its arguments, like any stop's, hold its source: -MethodName Terminate -Query "..."
-      if ((n === 'terminate' && TERMINATE_AFTER.has(prev)) || /^(?:-(?:method)?name:|methodname=)terminate$/.test(n)) {
+      if ((n === 'terminate' && TERMINATE_AFTER.has(prev)) || action.term) {
         if (seen.lookup) return true;
         seen.stop = true;
         if ((prev === '=' && name[i - 2] === 'methodname') || n === 'methodname=terminate') seen.splat = true;
@@ -1378,10 +1398,10 @@ function scanKills(text, seen, inArgs) {
       }
       // a quoted word is an argument (Select-String "kill"), unless it is the command: & 'taskkill' /IM node.exe, or
       // the word after a shell's -c / -Command / /c, with the shell's options between (cmd /d /c "taskkill" /IM node.exe)
-      if (/^["']/.test(raw[i]) && i > 0 && !PS_BEFORE.has(prev) && !(RUNS_NEXT.has(prev) && shell)) { shell ||= SHELLS.has(n); continue; }
-      shell ||= SHELLS.has(n);
-      if (DEFINES.has(n)) seen.defines = true; // function Format-Table { ... }, Set-Alias ft Stop-Process
-      if (!KILL_WORDS.has(n) && !/\.(?:kill|terminate|foreach)$/.test(n) && !n.includes('getprocessesbyname')) continue;
+      if (/^["']/.test(raw[i]) && i > 0 && !PS_BEFORE.has(prev) && !(RUNS_NEXT.has(prev) && shell)) { shell ||= action.shell; continue; }
+      shell ||= action.shell;
+      if (action.defines) seen.defines = true; // function Format-Table { ... }, Set-Alias ft Stop-Process
+      if (!action.kill) continue;
       if (NOT_RUN.has(prev) || (prev === '-v' && name[i - 2] === 'command')) continue; // which pkill, command -v pkill
       const rest = stopArgs(w.slice(i + 1, i + 1 + ARGS));
       if (/^--(?:help|version)$/.test(rest[0] ?? '') || dryRun(rest)) continue;
@@ -1733,8 +1753,19 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 // fed (#6353): the string is the inside of a word whose command's output goes to a shell (eval '..' | sh, { bash -c '..'; } | sh), so
 // what it prints runs: its quoted words are read as code, as they are where a message command stands bare before the pipe
 const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|script|source|(?:^|[\s;&|(){}])\.(?=\s|$)/i;
-let lastSegments;
-function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
+let lastSegments, scriptGitSegments;
+let scriptParts;
+function scriptPart(read, text) {
+  if (!scriptText || !scriptParts || text.length > 2048) return read(text);
+  let cache = scriptParts.get(read);
+  if (!cache) { cache = new Map(); scriptParts.set(read, cache); }
+  const cached = cache.get(text);
+  if (cached !== undefined) return cached;
+  const result = read(text);
+  if (cache.size < 1024) cache.set(text, result);
+  return result;
+}
+function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false, checkedSegments, hitCache) {
   const typed = dropEmptyTicks(dotTargets(stripMessages(String(cmd ?? ''), nested)));
   // Only runnerArg's double-quoted operand check uses quiet. Read before backticks become $.
   const quiet = quoted === runnerArg && typed.includes('"') && substitutionsQuoted(typed);
@@ -1743,8 +1774,11 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   // ; & | and newline, quotes or not, as the flat reading of the fresh-environment rules does
   const matches = lastSegments?.text === text ? lastSegments.matches : [...text.matchAll(STOP_WORD.test(text) ? STOP_SEGMENTS : SEGMENT)];
   if (nameCache && text.length >= 4096) lastSegments = { text, matches };
-  const parsed = new Map();
-  const segs = matches.map((m) => {
+  const shared = scriptText && names === GIT && scriptGitSegments;
+  const parsed = shared || new Map();
+  // The direct push scan always follows every quoted argument, independent of its neighbours.
+  const active = checkedSegments ? matches.filter((m) => !checkedSegments.has(m[0])) : matches;
+  const segs = active.map((m) => {
     const cached = parsed.get(m[0]);
     if (cached) return cached;
     const raw = m[0].match(WORD) ?? [], grouped = new Set();
@@ -1759,8 +1793,11 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         n++;
       }
     }
-    const segment = { raw, grouped, name: raw.map((x) => scannedName(x, names)) };
-    if (parsed.size < 128) parsed.set(m[0], segment);
+    const plain = raw.map(unquote);
+    const quotes = [];
+    for (let i = 0; i < raw.length; i++) if (/["'\\]/.test(raw[i]) && /[\s;&|]/.test(plain[i])) quotes.push(i);
+    const segment = { raw, plain, quotes, grouped, name: raw.map((x) => scannedName(x, names)) };
+    if (shared ? m[0].length <= 2048 && parsed.size < 1024 : parsed.size < 128) parsed.set(m[0], segment);
     return segment;
   });
   // #6353 round 2: every statement before a stage that a shell runs on a pipe is fed to it, whatever group, loop or branch holds it
@@ -1768,7 +1805,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   // (only when some word could be a shell, script or source: stdinFed reads every segment again, and scanCommands runs once per rule, so
   // a long command with no shell in it must not pay for it, #6353 round 3. The test is on the text with quotes and backslashes off, a
   // superset of every spelling cmdName and handedOn read: it can only say yes too often)
-  const feeds = (text.includes('|') || text.includes('<<<')) && COULD_RUN_STDIN.test(text.replace(/["'\\`]/g, '')) ? stdinFed(text, matches) : () => false;
+  const feeds = quoted !== EVERY_QUOTED && (text.includes('|') || text.includes('<<<')) && COULD_RUN_STDIN.test(text.replace(/["'\\`]/g, '')) ? stdinFed(text, matches) : () => false;
   // piped[k]: segment k's output goes on, through | or |& (not ||), to a stage a shell or iex runs.
   // into[k]: what is piped into segment k reaches one: ANY word of k names one (so env bash, command bash, sudo -u x bash,
   // exec, nohup and xargs bash -c all count, with no wrapper list; one pass over the words), or k is blank and a newline carries the pipeline on
@@ -1776,7 +1813,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   // (2>&1), not a new command, so the segment before it shares the next one's flag.
   const piped = segs.map(() => false);
   const into = segs.map(() => false);
-  for (let k = segs.length - 1; k >= 0; k--) {
+  for (let k = quoted === EVERY_QUOTED ? -1 : segs.length - 1; k >= 0; k--) {
     const m = matches[k];
     const gap = k + 1 < segs.length ? text.slice(m.index + m[0].length, matches[k + 1].index) : null;
     into[k] = segs[k].name.some((n) => PIPE_RUNNERS.has(n)) || (segs[k].raw.length === 0 && /^\n+$/.test(gap ?? '') && into[k + 1]) ||
@@ -1788,18 +1825,24 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   }
   let printLine, redefines; // #6927: asked of the whole text once a call, not once a word (linear)
   const misses = [new Set(), new Set()];
-  for (const [k, { raw, name, grouped }] of segs.entries()) {
-    const w = raw.map(unquote);
+  for (const [k, segment] of segs.entries()) {
+    if (checkedSegments?.has(active[k][0])) continue;
+    const { raw, plain, quotes, name, grouped } = segment;
+    let found = hitCache?.get(segment);
+    if (found?.length === 0 && !quotes.length) continue;
+    const w = plain.slice();
     if (grouped.size) w.grouped = grouped; // #6928 (only then: most segments have none)
     w.raw = raw; // #6972: the words as written, where a backslash is a path separator and unquote has dropped it
-    const found = w.map((_x, i) => isHit(w, name, i));
-    const hits = found.filter(Boolean).length;
-    if (hits > MAX_COMMANDS_PER_SEGMENT) {
-      throw new Error(`${hits} ${[...names].join('/')} commands in one command segment are more than the guard reads (${MAX_COMMANDS_PER_SEGMENT}): split the command`);
+    if (!found) {
+      found = [];
+      for (let i = 0; i < w.length; i++) if (isHit(w, name, i)) found.push(i);
+      if (found.length > MAX_COMMANDS_PER_SEGMENT) {
+        throw new Error(`${found.length} ${[...names].join('/')} commands in one command segment are more than the guard reads (${MAX_COMMANDS_PER_SEGMENT}): split the command`);
+      }
+      hitCache?.set(segment, found);
     }
     let isCommand;
-    for (let i = 0; i < w.length; i++) {
-      if (!/["'\\]/.test(raw[i]) || !/[\s;&|]/.test(w[i])) continue;
+    for (const i of quotes) {
       isCommand ??= quoted(raw, w, name, piped[k] || fed || feeds(k), quiet);
       const kind = isCommand(i);
       if (kind) {
@@ -1832,18 +1875,18 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         const inner = scanCommands(runs, names, (words, index) => {
           matched = true;
           return fn(words, index);
-        }, quoted, isHit, true, innerFed);
+        }, quoted, isHit, true, innerFed, undefined, hitCache);
         if (inner) return inner;
         if (!matched && missed.size < 64) missed.add(runs);
       }
     }
     // the segment as written, for a rule that must see what the words drop (#6635: a ( before a word)
-    w.seg = matches[k][0];
-    for (let i = 0; i < w.length; i++) {
-      if (!found[i]) continue;
+    w.seg = active[k][0];
+    for (const i of found) {
       const hit = fn(w, i, raw);
       if (hit) return hit;
     }
+    if (checkedSegments && active[k][0].length <= 2048 && checkedSegments.size < 1024) checkedSegments.add(active[k][0]);
   }
   return null;
 }
@@ -2148,6 +2191,9 @@ const PUSH_FREE_STATEMENT = /^[ \t]*(?:\$\([ \t]*)?[\w./-]+[ \t]*$/;
 // backticks) cannot be checked: that word is returned, so it blocks too. So is a wildcard destination (refs/heads/*,
 // develop*): it can write a protected branch.
 export function protectedPush(cmd, list) {
+  return checkProtectedPush(cmd, list);
+}
+function checkProtectedPush(cmd, list, checkedSegments) {
   if (!list.length) return null;
   const hit = (b) => list.some((e) => (e.includes('*') ? globRe(e).test(b) : e === b));
   const text = unbrace(cmd); // #4661: once, for both scans
@@ -2157,7 +2203,7 @@ export function protectedPush(cmd, list) {
   const budget = { left: 8 * text.length + 4000 };
   const walk = (t, depth) => {
     const simple = depth > 0 && t.split(';').every((s) => !s || PUSH_FREE_STATEMENT.test(s));
-    const found = simple ? null : pushIn(t, hit, list);
+    const found = simple ? null : pushIn(t, hit, list, checkedSegments);
     if (found) return found;
     const bodies = /\$\(|\x60/.test(t) ? substitutionBodies(simple ? t : stripMessages(runsBody(t))) : [];
     if (depth >= SUBSTITUTION_DEPTH) return bodies.length ? '$' : null; // left unread: the branch is unknown, refused
@@ -2165,16 +2211,17 @@ export function protectedPush(cmd, list) {
     for (const body of bodies) {
       budget.left -= body.length;
       if (budget.left < 0) return '$';
-      if (body === lastLeaf) continue; // An identical checked leaf consumed only the budget charged above.
+      if (body === lastLeaf || checkedSegments?.leaves.has(body)) continue; // A checked leaf consumes only the budget charged above.
       const inner = walk(body, depth + 1);
       if (inner) return inner;
       lastLeaf = /\$\(|\x60/.test(body) ? null : body;
+      if (lastLeaf !== null && checkedSegments && body.length <= 2048 && checkedSegments.leaves.size < 1024) checkedSegments.leaves.add(body);
     }
     return null;
   };
   return walk(text, 0);
 }
-function pushIn(text, hit, list) {
+function pushIn(text, hit, list, checkedSegments) {
   const pushed = (w, j) => {
     const { words, del, grouped } = pushArgs(w, j);
     // the shell fills in a $ word: the branch is unknown here. The remote too: an unquoted $R can split into two words
@@ -2203,7 +2250,7 @@ function pushIn(text, hit, list) {
       branch = named && `${ALIAS_MARK}${w[j]}${ALIAS_MARK}${named}`;
     } else branch = aliasPush(w, i, j, hit); // an alias set for the call
     return branch ? `${FILLED_MARK}${w[i]}${FILLED_MARK}${branch}` : null;
-  }, EVERY_QUOTED, gitOrFilled) ?? hiddenPushes(runsBody(text), hit, list); // #4661 S1: git $S / an alias naming the branch; B1: a setting's command
+  }, EVERY_QUOTED, gitOrFilled, false, false, checkedSegments?.direct) ?? hiddenPushes(runsBody(text), hit, list, checkedSegments?.hidden); // #4661 S1: git $S / an alias naming the branch; B1: a setting's command
 }
 // #6375: the command without the body of its quoted script heredoc when that script can start no process (scriptRunsNothing),
 // else the command: a git word in such a body (markdown's `git lg` ... main) is text no shell or git ever runs
@@ -2749,7 +2796,7 @@ function aliasPush(w, i, j, hit) {
 // 600 KB command took about six unbrace-and-scan passes, past the guard's time budget)
 // (r3-1: cmdName reads a command word without its quotes, so g""it and 'gi''t' are git too)
 const GIT_WORD = /g\W*i\W*t/i;
-function hiddenPushes(text, hit, list) {
+function hiddenPushes(text, hit, list, hitCache) {
   if (!GIT_WORD.test(text) && !/[$%]/.test(text)) return null;
   // #4826: a filled program, then a word that is no git command but could name one (an alias set by an earlier statement
   // or in the environment, xargs' {}), then a protected branch: as the literal git rule (aliasPush). A script or a path
@@ -2771,7 +2818,7 @@ function hiddenPushes(text, hit, list) {
     }
     const j = gitSub(w, i);
     return aliasPush(w, i, j, hit) ?? valuesPush(w, i, j, list, text);
-  }, runnerArg, (w, name, i) => GIT.has(name[i]) || unknownFilled(w, i) >= 0);
+  }, runnerArg, (w, name, i) => GIT.has(name[i]) || unknownFilled(w, i) >= 0, false, false, undefined, hitCache);
 }
 const RUNS_ENV = /^(GIT_EXTERNAL_DIFF|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_ASKPASS|SSH_ASKPASS|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PROXY_COMMAND|EDITOR|VISUAL|GIT_PAGER|PAGER)=(.*)$/is;
 const SWITCH = /^(?:true|false|yes|no|on|off|[01])?$/i;
@@ -4848,25 +4895,19 @@ function hiddenNameref(raw) {
 // #7046: an assigner word inside quotes was matched from the middle of the string, so the closing quote opened another
 // and a later parameter was read as a name the guard cannot read. The string's own text is read instead, as the program
 // it may be (sh -c '...', ssh host '...'): each quoted string once per level, a few levels deep, so it stays linear. A
-// quote this walk does not close runs to the end, as the shell's string does. quoted[i]: 1 + the start of the string
-// holding i, 0 outside quotes
+// quote this walk does not close runs to the end, as the shell's string does.
 const QUOTED_PROGRAM_DEPTH = 4;
-function quotedSpans(raw) {
-  const quoted = new Int32Array(raw.length);
-  let i = 0;
-  while (i < raw.length) {
-    const c = raw[i];
-    if (c === '\\') { i += 2; continue; }
-    if (c === "'" || c === '"') {
-      const from = i;
-      i++;
-      while (i < raw.length && raw[i] !== c) { quoted[i] = from + 1; if (c === '"' && raw[i] === '\\') { if (i + 1 < raw.length) quoted[i + 1] = from + 1; i += 2; } else i++; }
-      if (i < raw.length) i++;
-      continue;
+function quoteAt(raw) {
+  const spans = raw.matchAll(/\\[\s\S]|'[^']*(?:'|$)|"(?:[^"\\]|\\[\s\S])*["\\]?/g);
+  let span;
+  return (at) => {
+    while (!span || span.index + span[0].length <= at) {
+      span = spans.next().value;
+      if (!span) return -1;
     }
-    i++;
-  }
-  return quoted;
+    // The caller asks only at assigner words, never at the delimiter itself.
+    return span.index < at && span[0][0] !== '\\' ? span.index : -1;
+  };
 }
 // the text a quoted string hands its program: in double quotes \" \$ \` \\ lose their backslash
 function quotedText(raw, from) {
@@ -4876,12 +4917,12 @@ function quotedText(raw, from) {
   return raw.slice(from + 1, Math.min(to, raw.length)).replace(/\\([$`"\\])/g, '$1');
 }
 function assignsThrough(raw, depth = 0) {
-  const quoted = quotedSpans(raw);
+  const quoted = quoteAt(raw);
   let end = 0, read = -1;
   for (const m of raw.matchAll(NAME_ASSIGNERS)) {
     if (m.index < end) continue;
-    if (quoted[m.index]) {
-      const from = quoted[m.index] - 1;
+    const from = quoted(m.index);
+    if (from >= 0) {
       if (from === read) continue;
       read = from;
       if (depth >= QUOTED_PROGRAM_DEPTH || assignsThrough(quotedText(raw, from), depth + 1)) return true;
@@ -4979,7 +5020,7 @@ function envChangesSeat(seg) {
   return false;
 }
 // env clearing or changing a seat variable in any segment of a command line
-const envCleared = (text) => (text.match(SEGMENTS) ?? []).some((seg) => ENV_WORD.test(seg) && envChangesSeat(seg));
+const envCleared = (text) => ENV_WORD.test(text) && (text.match(SEGMENTS) ?? []).some((seg) => ENV_WORD.test(seg) && envChangesSeat(seg));
 // #4669 [2][3][4]: builtins that write a variable named in their arguments: read's, mapfile's and readarray's names (and
 // -a's), printf -v's, getopts's. A seat variable there, or a name the guard cannot read, counts
 const ENV_WORD = /env/i;
@@ -5337,7 +5378,7 @@ function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   if (quotedSeatSet(raw, ps)) return SEAT_VARS_CHANGE;
   if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t) || seatVarArray(t) || seatVarExpansion(raw)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;
-  for (const seg of t.match(SEGMENTS) ?? []) {
+  for (const seg of /cb_|unset/i.test(t) ? t.match(SEGMENTS) ?? [] : []) {
     const r = SEAT_VAR_REMOVER.exec(seg);
     if (r && SEAT_VAR_NAMED.test(seg.slice(r.index))) return SEAT_VARS_CHANGE;
     const u = UNSET.exec(seg);
@@ -5348,10 +5389,10 @@ function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   const takers = takerText === command ? raw : stripMessages(takerText);
   // #4952: and cut quote-aware too, as a quoted ; | & in an earlier value (x="a;b" read "$n") cuts the plain split inside its string
   for (const seg of [...(takers.match(SEGMENTS) ?? []), ...(TAKER_WORD.test(takers) ? quotedSegments(takers) : [])]) {
-    if (TAKER_WORD.test(seg) && nameTakers(seg)) return SEAT_VARS_CHANGE;
+    if (TAKER_WORD.test(seg) && scriptPart(nameTakers, seg)) return SEAT_VARS_CHANGE;
   }
   // the Env: drive and .NET take the name as text: judged unblanked (Remove-Item ("Env:" + $n), Env:CB_*)
-  for (const seg of raw.match(SEGMENTS) ?? []) {
+  for (const seg of /env:|setenvironmentvariable/i.test(raw) ? raw.match(SEGMENTS) ?? [] : []) {
     if (ENV_DRIVE_WRITER.test(seg)) {
       for (const m of seg.matchAll(ENV_DRIVE)) {
         const name = m[1].replace(/["')]+$/, '');
@@ -5603,44 +5644,53 @@ function varWrites(text) {
     let next = end;
     while (next < text.length && ';&|\n'.includes(text[next])) next++;
     const after = text.slice(end, next);
-    const words = text.slice(at, end).match(ASSIGN_WORD) ?? [];
+    const statement = scriptPart(statementWrites, text.slice(at, end));
     // run only on a condition (&& || before it, or inside a block), or in a subshell (a pipe on either side, or sent to
     // the background)
-    compound ||= words.some((word) => OPENS_BLOCK.test(word));
+    compound ||= statement.compound;
+    nameref ||= statement.nameref;
     const unsure = compound || /&&|\|/.test(before) || /^(?:\|(?!\|)|&(?!&))/.test(after);
-    const set = (key, value) => out.push({ at: end, key, value: nameref ? undefined : value });
-    let k = 0;
-    if (DECLARES.has(words[0])) {
-      for (k = 1; /^[-+]/.test(words[k] ?? ''); k++) {
-        if (words[0] !== 'export' && words[0] !== 'readonly' && /n/.test(words[k])) { nameref = true; set('*'); }
-      }
-    }
-    let first = k;
-    while (PLAIN_SET.test(words[first] ?? '')) first++;
-    if (first === words.length) {
-      for (let i = k; i < words.length; i++) {
-        const [, key, plus, value] = PLAIN_SET.exec(words[i]);
-        set(key, unsure || plus ? undefined : unquote(value));
-      }
-    } else {
-      const printsInto = words.includes('-v');
-      let writes = false;
-      for (let i = first; i < words.length; i++) {
-        const word = unquote(words[i]).replace(/^[({]+/, '');
-        if (word === 'eval' || word === 'source' || (word === '.' && i === first)) set('*');
-        if (writes || (WRITES_NAMES.has(word) && (word !== 'printf' || printsInto))) {
-          writes = true;
-          const name = /^[A-Za-z_]\w*/.exec(word);
-          if (name) set(name[0]);
-        }
-        const assigned = /^[({]*([A-Za-z_]\w*)\+?=/.exec(words[i]);
-        if (assigned) set(assigned[1]);
-      }
-    }
+    for (const { key, value } of statement.writes) out.push({ at: end, key, value: nameref || unsure ? undefined : value });
     before = after;
     at = Math.max(next, at + 1);
   }
   return out;
+}
+function statementWrites(text) {
+  const words = text.match(ASSIGN_WORD) ?? [];
+  const compound = words.some((word) => OPENS_BLOCK.test(word));
+  let nameref = false;
+  const writes = [];
+  const set = (key, value) => writes.push({ key, value });
+  let k = 0;
+  if (DECLARES.has(words[0])) {
+    for (k = 1; /^[-+]/.test(words[k] ?? ''); k++) {
+      if (words[0] !== 'export' && words[0] !== 'readonly' && /n/.test(words[k])) { nameref = true; set('*'); }
+    }
+  }
+  let first = k;
+  while (PLAIN_SET.test(words[first] ?? '')) first++;
+  if (first === words.length) {
+    for (let i = k; i < words.length; i++) {
+      const [, key, plus, value] = PLAIN_SET.exec(words[i]);
+      set(key, plus ? undefined : unquote(value));
+    }
+  } else {
+    const printsInto = words.includes('-v');
+    let writes = false;
+    for (let i = first; i < words.length; i++) {
+      const word = unquote(words[i]).replace(/^[({]+/, '');
+      if (word === 'eval' || word === 'source' || (word === '.' && i === first)) set('*');
+      if (writes || (WRITES_NAMES.has(word) && (word !== 'printf' || printsInto))) {
+        writes = true;
+        const name = /^[A-Za-z_]\w*/.exec(word);
+        if (name) set(name[0]);
+      }
+      const assigned = /^[({]*([A-Za-z_]\w*)\+?=/.exec(words[i]);
+      if (assigned) set(assigned[1]);
+    }
+  }
+  return { writes, compound, nameref };
 }
 function applyWrite(vars, { key, value }) {
   if (key === '*') { // every name is unknown now: any but VPS is simply forgotten, and a forgotten name is no host
@@ -5927,6 +5977,11 @@ function sshReadsStdin(segment) {
   }
   return host && !drop;
 }
+function runsStdin(segment) {
+  const names = (segment.replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
+  const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(segment) || sshReadsStdin(segment);
+  return shell && !SEARCHES.has(names[0]) && !runsOwnCode(segment.match(GIT_TOKEN) ?? []);
+}
 function stdinFed(raw, segments) {
   const runs = new Set();
   let lastPiped = 0, pending = false, end = 0;
@@ -5936,11 +5991,9 @@ function stdinFed(raw, segments) {
     if (!m[0].trim()) continue;
     const here = m[0].includes('<<<');
     if (!pending && !here) continue;
-    const names = (m[0].replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
     // script runs a shell on its input; further on in a stage the word is only a name (tee script)
     // (and source or . of the stdin device, which runs what it is given)
-    const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(m[0]) || sshReadsStdin(m[0]);
-    if (shell && !SEARCHES.has(names[0]) && !runsOwnCode(m[0].match(GIT_TOKEN) ?? [])) {
+    if (scriptPart(runsStdin, m[0])) {
       if (pending) lastPiped = k;
       if (here) runs.add(k);
     }
@@ -6542,6 +6595,14 @@ function onlyWritesText(command) {
   const bare = command.replace(BLANK_QUOTED, '""');
   return !/[;&|\n\r<\x60\\]/.test(bare) && !bare.replace(DATA_TARGET, ' ').includes('>') && !REDEFINES_PRINT.test(command) && onlyPrints(command);
 }
+function freshWords(seg, flat) {
+  const candidate = (s) => FRESH_NAME.test(s) || CODE_CARRIER.test(s) || FRESH_FIND_WORD.test(s);
+  if (!candidate(seg) && !candidate(unhide(seg.replace(/["']/g, ''))) && !FRESH_NAME.test(unhide(seg))) return null;
+  const tokens = [...seg.matchAll(flat ? WORD : GIT_TOKEN)], w = tokens.map((m) => m[0]);
+  const u = w.map(unquote), names = w.map(cmdName);
+  return { tokens, w, u, names, runsQuote: runnerArg(w, u, names, false), cut: flat && leftOpen(seg) };
+}
+const flatFreshWords = (seg) => freshWords(seg, true);
 function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   if (depth > 8) return FRESH_ENV('commands nested deeper than the guard reads');
   const stripped = stripMessages(String(command ?? ''), depth > 0); // past 0 it is the inside of a followed string
@@ -6560,15 +6621,22 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     return followText(text, kind) ?? (ticked === null ? null : followText(ticked, kind));
   };
   const followText = (text, kind) => {
+    if (walked.leaves) walked.follows++;
     // #4844: the seat-variable walk of env reads the words as typed, where a command string is one word
     if (kind === 'code' && envCleared(stripMessages(text, true))) return SEAT_VARS_CHANGE;
     const key = `${flat}\0${kind === 'shell'}\0${vars.get('VPS')}\0${text}`; // the reading and the deploy host change the verdict
     if (walked.has(key)) return null;
     walked.add(key);
+    // A leaf that consumed no walk budget depends only on its entry state. Keep visits and budget checks for every non-leaf.
+    const leaf = walked.leaves && text.length <= 2048 && JSON.stringify([depth, flat, kind, vars.get('VPS'), text]);
+    if (leaf && walked.leaves.has(leaf)) return null;
+    const follows = walked.follows, unsure = walked.unsure;
     // #5116: nothing else reads what script, flock or watch hand a shell, so it gets the whole seat-variable rule
     const changes = kind === 'shell' ? seatVarChangeOne(text, text, false) : null;
     if (changes) return changes;
-    return flat ? freshEnvOne(text, hosts, role, vars.get('VPS'), depth + 1, true, walked) : freshRead(text, hosts, role, vars.get('VPS'), depth + 1, walked);
+    const why = flat ? freshEnvOne(text, hosts, role, vars.get('VPS'), depth + 1, true, walked) : freshRead(text, hosts, role, vars.get('VPS'), depth + 1, walked);
+    if (!why && leaf && follows === walked.follows && unsure === walked.unsure && walked.leaves.size < 1024) walked.leaves.add(leaf);
+    return why;
   };
   for (const [k, segment] of segments.entries()) {
     let seg = segment[0];
@@ -6584,22 +6652,15 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     if (fed(k)) {
       writes ??= varWrites(flat ? blankComments(stripped) : raw);
       while (written < writes.length && writes[written].at <= segment.index) applyWrite(vars, writes[written++]);
-      const text = fedLines(seg);
+      const text = scriptPart(fedLines, seg);
       if (text === null) return FRESH_ENV('a printf into a shell whose output is longer than the guard reads');
       const why = text && text !== seg ? followWith(text) : null;
       if (why) return why;
     }
-    if (!FRESH_NAME.test(seg) && !CODE_CARRIER.test(seg) && !FRESH_FIND_WORD.test(seg)) {
-      // a carrier's own name may be split by quotes or a backslash, with what it runs split so that no launcher shows
-      const plain = unhide(seg.replace(/["']/g, ''));
-      if (!FRESH_NAME.test(plain) && !CODE_CARRIER.test(plain) && !FRESH_FIND_WORD.test(plain) && !FRESH_NAME.test(unhide(seg))) continue;
-    }
-    // flat: a quote the cut left alone is dropped, never read as opening a word that swallows the rest
+    const parsed = scriptPart(flat ? flatFreshWords : freshWords, seg);
+    if (!parsed) continue;
     writes ??= varWrites(flat ? blankComments(stripped) : raw);
-    const tokens = [...seg.matchAll(flat ? WORD : GIT_TOKEN)], w = tokens.map((m) => m[0]);
-    const u = w.map(unquote), names = w.map(cmdName);
-    const runsQuote = runnerArg(w, u, names, false);
-    const cut = flat && leftOpen(seg);
+    const { tokens, w, u, names, runsQuote, cut } = parsed;
     const follow = followWith;
     // find's ; ends an action's words, so each word is read once; open: actions since the last one
     const ends = (k) => finds && shellValue(w[k]) === ';';
@@ -6871,11 +6932,11 @@ function ticksRead(written, shell) {
   return named ? read : null;
 }
 // shell: the hook's word for the shell ('bash' lets the miscount test take bash's own quoting at the top level, #6927)
-const freshEnv = (raw, hosts, role = null, deployHost, shell, checked) => {
+const freshEnv = (raw, hosts, role = null, deployHost, shell, checked, leaves) => {
   const joined = joinLines(raw);
   const read = (text) => {
     if (checked?.has(text)) return null;
-    const why = freshRead(text, hosts, role, deployHost, 0, Object.assign(new Set(), { bash: shell === 'bash' }));
+    const why = freshRead(text, hosts, role, deployHost, 0, Object.assign(new Set(), { bash: shell === 'bash', leaves, follows: 0 }));
     if (!why && checked && checked.size < 256) checked.add(text);
     return why;
   };
@@ -9410,6 +9471,9 @@ function scriptTextWhy(text, role, hostList, vps, protectedBranches, shell) {
 function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) {
   const checked = new Set();
   const freshChecked = new Set();
+  const freshLeaves = new Set();
+  // The branch list is fixed here. Hidden pushes reuse word positions, then judge them against each whole reading.
+  const pushSegments = { direct: new Set(), hidden: new WeakMap(), leaves: new Set() };
   const seatChecked = new Set();
   const judgeOne = (text) => {
     if (seatChecked.has(text)) return null;
@@ -9426,8 +9490,8 @@ function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) 
       // Joining lines and stripping redirects or comments can produce the same script reading.
       if (checked.has(t)) continue;
       if (checked.size < 64) checked.add(t);
-      const why = (role ? judgeSeatVars(t, WHOLE, false, 0, undefined, false, judgeOne) ?? freshEnv(t, hostList, role, vps, undefined, freshChecked) : null) ?? check(t)
-        ?? ((b) => (b ? pushReason(b) : null))(protectedPush(t, protectedBranches));
+      const why = (role ? judgeSeatVars(t, WHOLE, false, 0, undefined, false, judgeOne) ?? freshEnv(t, hostList, role, vps, undefined, freshChecked, freshLeaves) : null) ?? check(t)
+        ?? ((b) => (b ? pushReason(b) : null))(checkProtectedPush(t, protectedBranches, pushSegments));
       if (why) return why;
     }
   }
@@ -10407,7 +10471,8 @@ export function innerCommands(text) {
     // each string once: one taken both as the rest of a line and as the word after -c must not double the work per level
     if (depth > 8 || found.size > MAX_SPLIT_STRINGS || !SPLITTERS.test(command) || done.has(key)) return;
     done.add(key);
-    const decode = ps ? psValue : bashValue;
+    const readWord = ps ? psValue : bashValue;
+    const decode = scriptText ? (word) => scriptPart(readWord, word) : readWord;
     const printerWords = command.includes('"') && /\$\([ \t]*(?:echo|printf)[ \t]/.test(command) ? new Map() : null;
     const value = printerWords ? (word) => printerWords.get(word) ?? decode(word) : decode;
     const aliases = command.includes('alias') ? new Map() : null;
@@ -12615,10 +12680,12 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     unquoteCache = new Map();
     stripLong = new Map();
     scriptWhyMemo = new Map();
+    scriptGitSegments = new Map();
+    scriptParts = new Map();
     try {
       return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
     } finally {
-      lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = null;
+      lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = scriptGitSegments = scriptParts = null;
       fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear();
     }
   };
