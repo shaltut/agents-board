@@ -1161,8 +1161,8 @@ begin
 end $$;
 
 create function cb._command_cap(a text, cap text) returns boolean language sql stable as $$
-  select (cb._can(a, cap) and exists (select 1 from cb.sessions s where s.actor = a)) or (current_setting('application_name') = 'cb-web' and
-    (a = 'ahmed' or exists (select 1 from cb.users u where u.name = a and u.role = 'admin')))
+  select a = 'board' or (cb._can(a, cap) and exists (select 1 from cb.sessions s where s.actor = a)) or (current_setting('application_name') = 'cb-web' and
+    (a = 'ahmed' or exists (select 1 from cb.users u where u.name = a)))
 $$;
 
 create function cb._require_move(a text, tid bigint) returns void language plpgsql as $$
@@ -1513,7 +1513,7 @@ declare a text := cb.set_actor(actor); p text := cb.ensure_project(project);
         tid bigint := case when task_id is null or trim(task_id) = '' then null else cb.norm_id(task_id) end;
         qid bigint; par cb.questions; label text;
 begin
-  if a <> 'board' and not cb._command_cap(a, 'ask') then
+  if not cb._command_cap(a, 'ask') then
     raise exception '% lacks ask. Use cb ask to send your question to your project lead (cb sessions).', a;
   end if;
   if coalesce(trim(body), '') = '' then raise exception 'question body is required'; end if;

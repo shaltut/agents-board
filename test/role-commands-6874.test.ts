@@ -29,6 +29,16 @@ test('#6874: move is required at every card transition', async () => {
   await sql`select cb.task_move(${String(id)}, 'next', actor => 'L@pc')`;
 });
 
+test('#6874: signed-in dashboard members retain writes and unbound seats are refused', async () => {
+  const sql = await setup();
+  await sql`insert into cb.users(name, display) values ('member', 'Member')`;
+  const [{ id }] = await sql`select cb.task_add('demo', 'A card', actor => 'member') as id`;
+  await sql`select cb.task_move(${String(id)}, 'next', actor => 'member')`;
+  await sql`select cb.ask_post('demo', 'Question?', actor => 'member')`;
+  await assert.rejects(() => sql`select cb.task_move(${String(id)}, 'done', actor => 'unbound')`, /lacks move/);
+  await assert.rejects(() => sql`select cb.task_move(${String(id)}, 'done', actor => 'board')`, /own name/);
+});
+
 test('#6874: a restricted ask delivers one lead message and no owner question', async () => {
   const sql = await setup();
   const [{ receipt }] = await sql`select cb.ask_post('demo', 'Which one?', '["first","second"]',
