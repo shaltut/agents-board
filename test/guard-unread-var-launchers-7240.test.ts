@@ -41,6 +41,8 @@ test('#7240: literal code, a script, a set variable and a launcher that starts n
     'stdbuf -oL echo "$s"', 'nice -n 5 make test', 'env X=1 node server.js', 'find . -name "$s" -print', 'find . -exec echo "$s" \\;',
     'find . -name sh -exec grep -l "$s" {} +', 'parallel echo "$s" ::: a', "s='console.log(1)'; timeout 5 node -e \"$s\"", "s='echo hi'; stdbuf -oL sh -c \"$s\"",
     'python3 -c"print(1)"', "python3 -c'print(1)'", 'node -e"console.log(1)"', 'bash -c"echo hi"',
+    // command -v only prints where a name is: a lookup, never a launcher (the lead and R1 on PR 720: guard-pi's command -v pi)
+    'command -v pi', 'command -v pi >/dev/null && echo ok', 'nohup command -v pi', 'timeout 5 command -v pi',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // find's own . (its start folder) is no source command: a variable set to one string behind find -exec reads as that text (R1 on PR 720)
   for (const c of [`s='ls'; find . -exec bash -c "$s" \\;`, `s='ls'; find . -type f -exec sh -c "$s" {} +`]) for (const shell of SHELLS) if (!ask(c, 'builder', shell)) shut.push(`builder/${shell ?? 'unnamed'}: ${c}`);

@@ -11426,6 +11426,7 @@ const PS_VAR_AT = /^\$(?:\{([^{}\r\n]{1,200})\}|([\w:]{1,200}))/;
 // #6935: bash's s='...' (export, local and the like before it are words of their own), and every bare word, by name: a name that
 // stands anywhere else as a word (for s in .., read s, printf -v s, declare s) may be written there
 const SH_ASSIGNED = /(?<![\w$.:{\\/-])([A-Za-z_]\w{0,199})(\+?=)(?!=)/g;
+const SPELLING = /^[^$]{0,256}\$\{?(\w{1,200})/; // (#7247) the name a reference reads, as typed
 const SH_BARE_NAME = /(?<![\w$.:{\\/-])[A-Za-z_]\w{0,199}(?![\w.:\\/-])/g;
 // #6946: bash runs a variable's text in command position ($s, after x=1, then, exec ...), through a shell's -c word, a here-string
 // or a pipe into a shell, and through a source of a <( ). SH_VAR_HINT is a cheap first look
@@ -11605,7 +11606,7 @@ function psReflectionIn(text) {
 // a text psCodeStrings returned -> where its Creates stood, so its own reading of that text still knows them (one evaluate)
 const createdIn = new Map();
 // the text the carriers run, with what the command sets put in (null: no carrier, or nothing to put in), or PS_UNREAD
-function psCodeStrings(text, freshShell = false, bash = true) {
+export function psCodeStrings(text, freshShell = false, bash = true) {
   if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*[$("]/i.test(text) && !SH_VAR_HINT.test(text)) return null;
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
   const base = text.includes('<<') ? stripMessages(text) : text;
@@ -11649,16 +11650,17 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     blocks.set(key, (blocks.get(key) ?? true) && m[3] === '=' && (t[k] === '{' || created.has(k)));
   }
   for (const m of unmasked.matchAll(PS_VAR)) bump(seen, psKey(m[1] ?? m[2]));
-  const shAssigns = new Map(), bare = new Map(), rawSet = new Set(); // rawSet: bash's names as spelt (bash is case-sensitive; vars is not)
+  // #7247: bash names are case-sensitive (foo=ls binds no $FOO): the spellings bash assignments give each (folded) name
+  const shAssigns = new Map(), bare = new Map(), shSpelled = new Map();
   for (const m of unmasked.matchAll(SH_ASSIGNED)) {
     const key = psKey(m[1]), k = m.index + m[0].length, end = spans.get(k);
-    rawSet.add(m[1]);
     // a quoted string, or a plain unquoted word (x=1, d=feat/x)
     const word = end === undefined ? /^[\w./:@%+,-]+/.exec(t.slice(k, k + 4096))?.[0] : undefined;
     const value = m[2] !== '=' ? null : end !== undefined ? (SH_TAIL.test(t.slice(end, end + 64)) ? psLiteral(t, k, end) : null)
       : word !== undefined && SH_TAIL.test(t.slice(k + word.length, k + word.length + 64)) ? word : null;
     vars.set(key, vars.has(key) && vars.get(key) !== value ? null : value);
     bump(shAssigns, key);
+    (shSpelled.get(key) ?? shSpelled.set(key, new Set()).get(key)).add(m[1]);
   }
   for (const m of unmasked.matchAll(SH_BARE_NAME)) bump(bare, m[0].toLowerCase());
   const refs = []; // [start, end, key, kind]: 'bare', 'whole' (a string that is only the variable) or 'inner' (one in a longer string)
@@ -11915,6 +11917,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
   let lineRead = false;
   const edits = [...printed], setsNames = subexpr || PS_SETS_NAME.test(unmasked), byApi = progs.length > 0 && PS_SETS_BY_API.test(t); // (once: not per variable)
   const setsAny = SH_SETS_ANY.test(unmasked) || SH_DEFAULT_SET.test(t); // ("${s:=..}" sets s from inside a double-quoted string)
+  const mentionsIFS = /(?<![\w$])IFS(?!\w)/.test(t);
   for (const [a, b, key, kind] of refs) {
     if (PS_CONSTS.has(key)) continue;
     // the text may set the variable itself before it reads it (eval 's=..; eval $s'): never put in, unread
@@ -11930,24 +11933,16 @@ function psCodeStrings(text, freshShell = false, bash = true) {
       if (alone && (!assigns.get(key) || blocks.get(key))) continue;
       if (kind === 'progq') return PS_UNREAD;
     }
-    // #7240 (R1 on PR 724): behind a launcher a name set in another letter case is no binding (s=ls; timeout 5 bash -c "$S": bash is case-sensitive)
-    if (bash && vars.has(key) && (shAssigns.get(key) ?? 0) > 0) {
-      const raw = /\$\{?([A-Za-z_]\w*)/.exec(t.slice(a, b))?.[1];
-      let h = null;
-      for (const x of heads) if (x[0] <= a) h = x; else break;
-      if (raw !== undefined && !rawSet.has(raw) && h !== null && afterLauncher(unmasked, h[0])) {
-        if (freshShell && (kind === 'cmd' || kind === 'src' || shellRefs.has(a)) && /^[a-z_]/.test(key) && !setsNames && !setsAny && !bare.get(key)) continue;
-        return PS_UNREAD;
-      }
-    }
-    const value = vars.get(key);
+    // #7247: a name only bash assignments set, read in bash under another spelling, is not theirs but what the kept shell holds
+    const spelled = bash && !assigns.get(key) && shSpelled.get(key);
+    const value = spelled && !spelled.has(SPELLING.exec(t.slice(a, a + 512))?.[1]) ? undefined : vars.get(key);
     // #6946: a command-position variable the line never binds ($EDITOR, $GIT) is the seat's own environment, where every tool
     // call starts a fresh shell (freshShell, from the shim); anything in the line that can bind a name makes it unread
     // (a positional parameter is not the environment's: set -- can fill it in the line, so "$1" stays unread)
     if ((kind === 'cmd' || kind === 'src' || shellRefs.has(a)) && /^[a-z_]/.test(key) && !vars.has(key) && freshShell && !setsNames && !setsAny && !bare.get(key)) continue;
     // (an argument's statement runs no text: what may write the variable is any other binding of its name, read below)
     // a command that names IFS anywhere may change how the value splits where it runs (IFS=x; s=gitxpush..; eval $s): R2 round 2
-    if (/(?<![\w$])IFS(?!\w)/.test(t)) return PS_UNREAD;
+    if (mentionsIFS) return PS_UNREAD;
     if (kind !== 'arg' && !lineRead) { lineRead = true; if (!plainLine()) return PS_UNREAD; }
     // known only if every $name outside a string is an assignment of it or a carrier's use: one used any other way (foreach ($s in ..),
     // $s, $t = .., a call's argument) may be written there
@@ -12142,6 +12137,7 @@ function unwrapLaunchers(command) {
         break;
       }
       if (n === 0 && /^-(?:exec|execdir|ok|okdir)$/.test(word)) { pos += w[0].length; seen = found = true; break; } // after the \; of an earlier -exec
+      if (name === 'command' && /^[ \t]+-[pvV]*[vV]/.test(command.slice(pos + w[0].length, pos + w[0].length + 8))) break; // command -v pi prints where a name is: a lookup, no launcher
       if (UNWRAP_LAUNCHERS.has(name)) { seen = found = true; pos += w[0].length; needFile = name === 'flock'; continue; }
       if (!seen) break;
       if (/^[\x22\x27\x60\x24]/.test(word)) { // a plain quoted word right after an option is its value (env -S 'cmd'); any other is not read

@@ -12,7 +12,7 @@ import { runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { runOpencodeShim } from '../kit/guard/shim-opencode.mjs';
 import { runAgyShim } from '../kit/guard/shim-agy.mjs';
 import { installGuard, checkWiring, hookPath } from '../kit/guard/install.mjs';
-import { PAIRS, cpuNow, machineBudget, loadReference, loadBudget, bestRun, withinBudget, GROWTH_BOUND, textLength, sized, MIN_STEPS, steps, clockStep, MAX_REPEATS, bestWindow, grownLike, excused, withinBudgetOrGrowth } from './guard-timing.ts';
+import { PAIRS, cpuNow, machineBudget, loadReference, loadBudget, bestRun, withinBudget, GROWTH_BOUND, textLength, sized, MIN_STEPS, steps, clockStep, MAX_REPEATS, bestWindow, grownLike, excused, withinBudgetOrGrowth, timeFreshGuard } from './guard-timing.ts';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
 test('#7182: a seat with no named shell checks PowerShell reflection too', () => {
@@ -2310,6 +2310,8 @@ test('#4813: the one-pass seg/../ fold gives what the regex gave', () => {
 
 test('long commands stay fast', () => {
   const budget = machineBudget();
+  const printf = (kb: number) => ["$(printf '%s ", '$(echo -n -n '].map(s => s.repeat(Math.ceil(kb * 1000 / s.length))).join('');
+  timeFreshGuard('#4737, 200 KB of open printf formats', printf(200), printf(50), 'development', budget);
   const build = (kb: number): [string, (again: number) => unknown][] => {
   const n = (count: number) => Math.round(count * kb / 200); // #5227: a case's text shrinks with it, so growth can judge it
   const big = 'git add ' + 'src/feature/file-0000.ts '.repeat(Math.round(8500 * kb / 200)); // about 200 KB
@@ -2395,7 +2397,6 @@ test('long commands stay fast', () => {
     ['#4737, echo of an open echo and 200 KB of blanks', asBuilder('echo $(echo ' + ' '.repeat(n(200000)) + 'x')],
     ['#4737, an open backtick echo and 200 KB of blanks', asBuilder('g`echo ' + ' '.repeat(n(200000)) + 'x')],
     ['#4737, one word of 200 KB of quoted and empty-output pieces', asBuilder('g' + kb200('"$@"$(echo "")`true`${x:-}$""') + 'x')],
-    ['#4737, 200 KB of open printf formats', asBuilder(kb200("$(printf '%s ") + kb200('$(echo -n -n '))],
     ['#4737, 200 KB of unclosed $(echo and $\' starts', asBuilder(kb200('$(echo    ') + kb200("$'\\x41 "))],
     ['#4737, 200 KB of same-line assignments and uses', asBuilder(kb200('x=git; $x status; '))],
     ['#4737, 200 KB of g^it log commands', asBuilder(kb200('g^it log -1; '))],
@@ -3209,8 +3210,7 @@ test('#4803: long runs of redirect marks are read in linear time', () => {
     ['shell names before unplaced strings', 'echo ' + kb200("bash '>$(case' ")], ['unplaced strings with no shell', 'echo ' + kb200("'>$(case' ")], ['split shell names', 'echo ' + kb200('ba""sh \'>$(case\' ')], ['heredoc lines', kb200('<<a b\na\n')], ['digit runs', 'echo ' + kb200('1'.repeat(3000) + ' ')]];
   };
   const smaller = new Map(build(50000));
-  const runOf = (command: string) => sized((again: number) => judged4803(command + ' '.repeat(again)), command);
-  for (const [name, command] of build(200000)) withinBudgetOrGrowth(name, runOf(command), runOf(smaller.get(name)!), budget);
+  for (const [name, command] of build(200000)) timeFreshGuard(name, command, smaller.get(name)!, 'main', budget);
 });
 
 
