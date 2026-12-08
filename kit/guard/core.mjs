@@ -1183,7 +1183,7 @@ const WORK_MAX = 20000; // words a command may hold and still be read; past it a
 const UNREADABLE_DELETE = { test: (text) => {
   if (!DELETE_HINT.test(text) && !DOTNET_DELETE_HINT.test(text)) return false;
   if (text.length > 400000) return true;
-  const filled = text.includes('$') ? fillVars(text) : text; // t=build; rm -rf $t reads as rm -rf build
+  const filled = SHELL_ESCAPES(text.includes('$') ? fillVars(text) : text); // t=build; rm -rf $t reads as rm -rf build. ; ends a find's -exec, no segment
   let work = 0;
   const parts = filled.split(/([;&|\n]+)/);
   let cd = null, cwd = null;
@@ -1194,13 +1194,15 @@ const UNREADABLE_DELETE = { test: (text) => {
     const words = wordsOf(parts[s]);
     if (work > WORK_MAX || words.some((w) => w.length > WORD_MAX)) return true;
     const piped = s > 0 && /\|/.test(parts[s - 1]) && !/\|\|/.test(parts[s - 1]);
+    // a find's own -exec rm -rf {} ; and -delete are the find rule's (it reads the start path and what narrows it): not read here
+    const inFind = words.some((w) => /^g?find(?:\.exe)?$/i.test(w.replace(/^[({]+/, '').split(/[\\/]/).pop()));
     for (let i = 0; i < words.length; i++) {
       const name = words[i].replace(/^[({]+/, '').replace(/\.(?:exe|com|bat|cmd)$/i, '').split(/[\\/]/).pop(); // (cd /tmp && rm -rf *): the word is "(cd"
       if (CD_VERB.test(name)) {
         [cd, cwd] = cdKind(words.slice(i + 1).find((w) => !/^-/.test(w)), cwd);
         continue;
       }
-      if (!DELETE_VERB.test(name)) continue;
+      if (!DELETE_VERB.test(name) || inFind) continue;
       const rest = words.slice(i + 1);
       const flags = rest.filter((w) => /^-/.test(w) || /^\/[a-z]{1,3}$/i.test(w));
       const bsd = /^(?:rd|rmdir|del|erase)$/i.test(name);

@@ -44,7 +44,7 @@ const ALLOWED = [
   'rm -rf "$x"', 'rm -rf $x', 'rm -rf ${x}', 'rm -rf "$WORKTREE"', 'rm -rf $(mktemp -d)', 'rm -rf "$(mktemp -d)"', 'Remove-Item -Recurse -Force $x', 'for t in a b; do rm -rf "$t"; done', 'for t in /tmp/ihop_*; do rm -rf "$t"; done', 'for d in *; do rm -rf "$d"; done', 'for d in $(ls); do rm -rf $d; done', 'for d in a b; do rm -rf ${d}; done', 'Get-ChildItem | ForEach-Object { Remove-Item -Recurse -Force $_ }',
   't=build; rm -rf $t', 't=/tmp/ihop_a; rm -rf $t/*', 'd=/tmp/ihop_a; cd $d && rm -rf *', 't=build; rm -rf "$t"/*', 't=$(echo /tmp/ihop_a); rm -rf $t', 'read t; rm -rf $t',
   // not recursive, not a delete, a find with its own rule, or a find with a literal start that is no root feeding xargs
-  'rm -f $t', 'rm $(ls /tmp/x)', 'xargs rm -f', 'echo x | xargs echo', 'ls | xargs ls', 'find . -name x -exec rm -rf {} +', "find /tmp -maxdepth 1 -name 'ihop_*' -exec rm -rf {} +", 'ls $(echo /tmp)', 'cat $t', 'cd /tmp && ls *',
+  'rm -f $t', 'rm $(ls /tmp/x)', 'xargs rm -f', 'echo x | xargs echo', 'ls | xargs ls', 'find . -name x -exec rm -rf {} +', 'find . -name tmp -exec rm -rf {} \;', "find . -name tmp -exec rm -rf '{}' \;", 'find . -name tmp -exec rm -r {} \;', 'find . -type d -name node_modules -prune -exec rm -rf {} +', 'find build -name x -execdir rm -rf {} \;', "find /tmp -maxdepth 1 -name 'ihop_*' -exec rm -rf {} +", 'ls $(echo /tmp)', 'cat $t', 'cd /tmp && ls *',
   'cd /tmp && rm *.log', 'Get-ChildItem $env:TEMP | Select-Object -First 3', 'Get-ChildItem | Remove-Item', 'cb log 7206 "rm -rf $t in a message"', 'find . -name x -print0 | xargs -0 rm -rf', 'find build -type d -name tmp | xargs rm -rf',
   'find ~/w/app -name node_modules -prune -print0 | xargs -0 rm -rf', 'find ./out -mindepth 1 | xargs rm -rf',
 ];
