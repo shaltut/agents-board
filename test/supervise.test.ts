@@ -1508,7 +1508,9 @@ test('#4969: a key revoked mid-tick ends cb supervise; a proxy 401 without x-cb-
 });
 
 // ---- #5008: Codex provider refusal detection and lead notification (never resent, rephrased, switched or closed) ----
-test('#7186: a done seat on the refusal menu is reported once to the lead and in sessions', async () => {
+test('#7186: a done seat on the refusal menu is reported once to the lead and in sessions', async (t) => {
+  process.env.CB_MCP_GATE_OK = 'codex';
+  t.after(() => { delete process.env.CB_MCP_GATE_OK; });
   const { sql, sup } = await setup();
   await session(sql, 'orch@macbook', 'lead');
   await session(sql, 'sv-B1@macbook', 'builder', { agent: 'codex', model: 'gpt-6.1-sol' });
