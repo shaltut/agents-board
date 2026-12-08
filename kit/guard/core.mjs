@@ -7132,14 +7132,41 @@ const codeEscapes = (s) => decodeEscapes(s.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g,
 const INTERPOLATION = /\$\{[^}\n]{0,200}\}|#\{[^}\n]{0,200}\}/g;
 const F_FIELD = /\{[^{}\n]{0,200}\}/g;
 // a format's fields ("git push {} origin x".format("-f"), "%s push" % g) read as filled words too
-// (#7404: {{ and }} are literal braces, and a { } is a field only where the command calls a format: an awk program, a Go template or
-// JS text is not one)
+// (#7404: {{ and }} are literal braces in a format, so a Go template's {{.Repository}} holds no field)
 const FORMAT_FIELD = /(?<!\{)\{[^{}\n]{0,200}\}(?!\})|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
-const FORMAT_CALL = /format|\b[rR]?[fF][rR]?["']/; // (or an f-string, whose same-quote fields the fence rules read: #5123)
-// #7404 (R2 on 815): a script that sets its own environment may run a name it set, which no fresh shell's allowance covers
-// (and, at the lead's ruling on 815, a script with any way to start a process: os.system("$P"), system(q{$G a}), execSync('$G a'), a backtick, qx, %x, a pipe open,
-// subprocess in any spelling: the text shapes of the card are freed only where the script has none; a name handed to a shell is no text)
-const SETS_ENV = new RegExp(String.raw`process\.env|os\.environ|\$ENV\s*\{|\benv\s*[\[:,}]|putenv|setenv|SetEnvironmentVariable|\x60|\bqx\s*[^\s\w]|%x\s*[^\s\w]|\bopen\w*\s*\(?[^\n;]*\||\b(?:system|exec\w*|popen\w*|spawn\w*|shell_exec|passthru|proc_open)\s*(?:\(|["']|q[{(\/])|subprocess|\bPopen|check_output|check_call|child_process|Open3`, 'i');
+// #7404 (lead's ruling on 815: a list of process starters never closes, so the text shapes of the card are named instead): a $ is no name a script hands
+// to a shell in (1) the program of a perl or sed that is only s///, y/// or tr/// statements (no e or w flag) and the files it is given, (2) an awk program with no system, getline, pipe,
+// ENVIRON or backtick (its { } and $3 are no fields either), (3) the script file an interpreter is given as a quoted word ("$T": no -c, -e, -r or -p, so
+// it is no code), and (4) the quoted pattern of grep, egrep, fgrep or rg. The $ is a plain character only in the copy the script strings are read from; the typed line itself is read as before, and a string given
+// to any other call, or the code of a python, ruby, node or perl program, keeps the reading of main. Each regex is anchored on its program word: linear
+const NO_NAME = '¤';
+const EDIT_STATEMENT = String.raw`\s*(?:s|y|tr)([\/#|,!:@%])(?:\\.|(?!\1)[^\\])*\1(?:\\.|(?!\1)[^\\])*\1[a-df-vx-zA-DF-VX-Z]*\s*;?`;
+const EDIT_PROGRAM = new RegExp(String.raw`^(?:${EDIT_STATEMENT})+\s*$`);
+const PERL_PROGRAM = /\bperl(?:\.exe)?\b(?:\s+-[\w.=:\/-]+)*?\s+-\w*e\s+(?:'([^']*)'|"((?:[^"\\]|\\.)*)")((?:[ \t]+(?:"?\$\{?\w+\}?"?|[\w.\/~-]+))*)/g;
+const SED_PROGRAM = /\bsed\b(?:\s+-[\w.=:\/-]+)*\s+(?:-e\s+)?(?:'([^']*)'|"((?:[^"\\]|\\.)*)")((?:[ \t]+(?:"?\$\{?\w+\}?"?|[\w.\/~-]+))*)/g;
+const AWK_PROGRAM = /\b[gm]?awk\b(?:\s+-F\S*|\s+-v\s+\S+)*\s+'([^']*)'/g;
+const SEARCH_PATTERN = /\b(?:grep|egrep|fgrep|rg)\b(?:\s+-[\w.=:-]+)*(?:\s+-e)?\s+(?:'([^']*)'|"((?:[^"\\]|\\.)*)")/g;
+const SCRIPT_OPERAND = /\b(?:node(?:js)?|deno|bun|python[\d.]*|ruby|perl|php|lua)\b((?:\s+-[^\s"'$]+)*)\s+"(\$\{?[A-Za-z_]\w*\}?)"/g;
+function shapeText(text) {
+  if (!text.includes('$')) return text;
+  const inPlace = (whole, body, change) => whole.replace(body, () => change(body));
+  let out = text;
+  if (/\b(?:perl|sed)\b/.test(out)) {
+    for (const re of [PERL_PROGRAM, SED_PROGRAM]) {
+      out = out.replace(re, (m, single, double, files) => { // (the file operands that follow, a bare $NAME too, are no code)
+        const body = single ?? double;
+        if (body === undefined || !EDIT_PROGRAM.test(body)) return m;
+        return inPlace(m.slice(0, m.length - files.length), body, (b) => b.replace(/[${}%]/g, NO_NAME)) + files.replaceAll('$', NO_NAME); // (a { } or % of the text is no format field either)
+      });
+    }
+  }
+  if (/\bawk\b/.test(out)) {
+    out = out.replace(AWK_PROGRAM, (m, body) => (/system|getline|\||ENVIRON|\x60/.test(body) ? m : inPlace(m, body, (b) => b.replace(/[${}]/g, NO_NAME))));
+  }
+  out = out.replace(SEARCH_PATTERN, (m, single, double) => { const body = single ?? double; return body !== undefined && body.includes('$') ? inPlace(m, body, (b) => b.replaceAll('$', NO_NAME)) : m; });
+  out = out.replace(SCRIPT_OPERAND, (m, opts, word) => (/(?:^|\s)-(?:\w*[ceErp]\w*|-eval|-print)(?=\s|$)/.test(opts) ? m : m.replace(word, () => word.replace('$', NO_NAME))));
+  return out;
+}
 const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
 function emitArgList(list, executables, out) {
   if (list.some((r) => r.words)) list = list.flatMap((r) => r.words ? r.words.map((decoded) => ({ decoded })) : [r]);
@@ -7395,7 +7422,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
   for (const args of argLists) emitArgList(args, executables, out);
   if (line && groups.filter((g) => !g.code).length > 1) out.add(groups.filter((g) => !g.code).map((g) => g.decoded).join(' '));
   for (const g of groups) {
-    if (!g.code) for (const s of new Set([g.raw, g.decoded, g.decoded.replace(FORMAT_FIELD, (f) => f[0] === '{' && !FORMAT_CALL.test(text) ? f : '$X')])) if (/\S/.test(s)) out.add(s);
+    if (!g.code) for (const s of new Set([g.raw, g.decoded, g.decoded.replace(FORMAT_FIELD, '$X')])) if (/\S/.test(s)) out.add(s);
     // the strings inside it, once: from the decoded text, which holds what the raw one does
     // (a code argument always: its quote operators and here-documents hold strings with no quote character)
     if (depth > 0 && (g.code || /[\x22\x27\x60]|<</.test(g.decoded)) && !scriptStringsOf(g.decoded, depth - 1, out, room)) return false;
@@ -13807,7 +13834,7 @@ const createdIn = new Map();
 // #5253 (R3): a -c word that is one substitution of a plain echo or printf whose every word is a literal (quoted, or plain letters, digits and . / : = , @ % + -: no
 // expansion, glob, tilde or escape), matched where the word stands (sticky: no slice, so a long literal is no different from a short one). Its output is fixed text, read as on main
 const ECHO_LITERAL_C = /"?\$\([ \t]*(?:echo|printf)(?:[ \t]+(?:"[^"$\x60\\]*"|'[^']*'|[\w.\/:=,@%+-]+))+[ \t]*\)"?(?![\w$\x60])/y;
-export function psCodeStrings(text, freshShell = false, bash = true, scriptFields = false) {
+export function psCodeStrings(text, freshShell = false, bash = true) {
   if (!/iex|invoke-expression|eval|trap|::create|newscriptblock|[&.][ \t]*[$("]|[ \t]-[A-Za-z]*c[ \t]+"?(?:\$\(|\x60)/i.test(text) && !SH_VAR_HINT.test(text)) return null; // (#5253: a shell -c word that begins with a substitution too)
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
   const base = text.includes('<<') ? stripMessages(text) : text;
@@ -14158,7 +14185,7 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     // #6946: a command-position variable the line never binds ($EDITOR, $GIT) is the seat's own environment, where every tool
     // call starts a fresh shell (freshShell, from the shim); anything in the line that can bind a name makes it unread
     // (a positional parameter is not the environment's: set -- can fill it in the line, so "$1" stays unread)
-    if ((kind === 'cmd' || kind === 'src' || shellRefs.has(a)) && /^[a-z_]/.test(key) && !vars.has(key) && freshShell && !(scriptFields && (scriptFields === 'env' || (key === 'x' && kind !== 'inner'))) && !setsNames && !setsAny && !bare.get(key)) continue; // #7404: only the field a script fills ($X) is not the seat's
+    if ((kind === 'cmd' || kind === 'src' || shellRefs.has(a)) && /^[a-z_]/.test(key) && !vars.has(key) && freshShell && !setsNames && !setsAny && !bare.get(key)) continue;
     // (an argument's statement runs no text: what may write the variable is any other binding of its name, read below)
     // a command that names IFS anywhere may change how the value splits where it runs (IFS=x; s=gitxpush..; eval $s): R2 round 2
     if (mentionsIFS) return PS_UNREAD;
@@ -14589,7 +14616,6 @@ function evaluateOne(req) {
       const budget = { left: 32 };
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
       let inScript = 0; // #7101: judging a string a script hands to a shell (every reading below it too)
-      let scriptEnv = false; // #7404: ... of a script that sets its own environment
       const parameterCommands = new Set();
       const judge = (command, depth, fromScript = false) => {
       const literalExecMention = depth === 0 && command === req.command && literalExecPathMention(command, shell);
@@ -14630,7 +14656,7 @@ function evaluateOne(req) {
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
         // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
         if (role) {
-          const ps = psCodeStrings(written, freshShell === true, shell !== 'powershell', inScript > 0 && (scriptEnv ? 'env' : 'fields'));
+          const ps = psCodeStrings(written, freshShell === true && !inScript, shell !== 'powershell');
           if (ps === PS_UNREAD || ps === PS_CALLED) unreadVar = ps;
           else if (ps !== null && !psJudged.has(ps)) {
             psJudged.add(ps);
@@ -14665,7 +14691,7 @@ function evaluateOne(req) {
       // string is judged without reading its own strings again
       if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(stripMessages(command))) return block('role', REFLECTION_REASON);
       if (fromScript) return null;
-      const scripted = scriptPayloads(command, shell);
+      const scripted = scriptPayloads(shapeText(command), shell); // #7404: the text shapes of the card are read with their $ as a plain character
       if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
       // #7077: a JS template's field that is the program word of the string (it starts it) is the script's own program, as
@@ -14677,8 +14703,6 @@ function evaluateOne(req) {
       // #7101: the script fills its fields and may set its own environment, so what it hands a shell is never read as a fresh
       // shell's (where a variable the line does not set is the seat's own)
       inScript++;
-      const envWas = scriptEnv;
-      scriptEnv ||= SETS_ENV.test(command);
       try {
       for (const [list, unread] of [[scripted.map((s) => lead(s, 'x')), true], [led.map((s) => lead(s, '$X')), false]]) {
         if (!list.length) continue;
@@ -14695,7 +14719,7 @@ function evaluateOne(req) {
           return { ...why, reason: `${why.reason} (a string the script here may hand to a shell: ${JSON.stringify(named.slice(0, 80))})` };
         }
       }
-      } finally { inScript--; scriptEnv = envWas; }
+      } finally { inScript--; }
       return null;
       };
       const verdict = judge(command, 0);

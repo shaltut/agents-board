@@ -1,7 +1,7 @@
-// #7404: an edit whose text holds a $ (perl, sed, node, python) was refused once the strings of a command were read as a
-// script's strings with a fresh shell's allowance off (#7101). Only the field a JS template leaves ($X) is the script's own;
-// a name the typed line itself writes or reads stays as it was: an unbound one is the seat's environment in a fresh shell.
-// Pure: each string is only asked of the guard, never run.
+// #7404: an edit whose text holds a $ (perl, sed, awk, a script file named by a variable) was refused once the strings of a command were read as a
+// script's strings with a fresh shell's allowance off (#7101). Only the named text shapes are freed (the lead's ruling on 815): a perl or sed program that
+// is only s///, y/// or tr///, an awk program that starts nothing, a quoted script file operand ("$T", no -c or -e), and a grep pattern. The code of a
+// python, ruby, node or perl program, and a string given to any other call, keeps the reading of main. Pure: each string is only asked of the guard.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -44,19 +44,42 @@ test('#7404: a field a script fills in, handed to a shell, stays refused in a fr
   assert.deepEqual(open, []);
 });
 
-// the rest of #7404's neutral rows: a { } of an awk program, a Go template, or JS text in a Python string is no format field
-// of the script (a field is read as a filled word only where the command calls a format), and \{{ }} is a literal brace
-test('#7404: braces that are no format field are text, not a filled program word', () => {
+// an awk program that starts nothing, a Go template's {{.X}}, and a quoted script file with its options
+test('#7404: an awk program, a Go template and a script file operand are text, not a filled program word', () => {
   const rows = [
-    // (JS text in a Python string: its ${...} and {length:40} were read as fields; no name is handed to a shell, so the rule on a way to start a process is not asked)
-    `python - <<'EOF'\np='a.mjs'\ns=open(p).read()\ns=s.replace(a,'''const own=Array.from({length:40},(_,i)=>E?\`Line ${D}{String.fromCharCode(97+i%26)} of it.\`:\`b ${D}{i}\`);''')\nopen(p,'w').write(s)\nEOF\nnode a.mjs`,
-    `python - <<'EOF'\ns = s.replace(a, '''const own = \`line ${D}{String.fromCharCode(97 + i % 26)} of x\`;''')\nEOF`,
     `x=${D}(ps | awk '{print ${D}3}'); node f.mjs | tail -2`,
     `python add.py && echo added\ndocker images --format '{{.Repository}}:{{.Tag}}' | head`,
     `X=true node "${D}T" --conditions=development scripts/count.ts /w/a.pdf 2>&1 | tail -3`,
+    `awk -F: '{print ${D}1, ${D}NF}' f.txt; node g.mjs`,
   ];
   const open: string[] = [];
   for (const role of ['builder', 'lead']) for (const c of rows) if (!ask(c, role, 'bash', true).allow) open.push(`${role}: ${c.slice(0, 70)}`);
+  assert.deepEqual(open, []);
+});
+
+// the lead's ruling: the code of a python program stays as main reads it, JS text in a Python string too
+test('#7404: a python edit whose text holds a JS template literal keeps the refusal of main', () => {
+  const c = `python - <<'EOF'\np='a.mjs'\ns=open(p).read()\ns=s.replace(a,'''const own=Array.from({length:40},(_,i)=>E?\`Line ${D}{String.fromCharCode(97+i%26)} of it.\`:\`b ${D}{i}\`);''')\nopen(p,'w').write(s)\nEOF\nnode a.mjs`;
+  for (const role of ['builder', 'lead']) assert.equal(ask(c, role, 'bash', true).allow, false, role);
+});
+
+// R2: an e flag runs the replacement as code; anything besides s///, y/// and tr/// in the program, sed's e command and s///e, and awk's system, getline and
+// pipe keep the refusal of main (where the shell is kept: in a fresh shell main reads an unbound name in a plain sed or awk line as the seat's own)
+test('#7404: a program that is more than a plain edit keeps the refusal of main', () => {
+  const rows = [
+    `perl -pi -e 's/a/system("${D}P x")/e' f`,
+    `perl -pi -e 's/a/system("${D}P x")/ee' f`,
+    `perl -pi -e 'BEGIN { system("${D}P x") } s/a/b/' f`,
+    `perl -pi -e 's/a/b/; system("${D}P x")' f`,
+    `perl -ne 'print if /a/; END { system("${D}P x") }' f`,
+    `sed -i 's/a/${D}P x/e' f`,
+    `sed -i '1e ${D}P x' f`,
+    `awk 'BEGIN { system("${D}P x") }' f`,
+    `awk '{ "${D}P x" | getline y; print y }' f`,
+    `awk '{ print ${D}1 | "${D}P x" }' f`,
+  ];
+  const open: string[] = [];
+  for (const role of ['builder', 'reviewer']) for (const c of rows) if (ask(c, role, 'bash', false).allow) open.push(`${role}: ${c}`);
   assert.deepEqual(open, []);
 });
 
