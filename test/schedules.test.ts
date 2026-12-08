@@ -319,6 +319,26 @@ test('run again on a ref job needs a live runner that resolves a ref (rv444)', a
   for (const call of schema.match(/perform cb\._need_runner\([^;]*\);/g) ?? []) assert.match(call, /ref => /, call);
 });
 
+// R4 on PR 791: cb.job_pin (#6712) is a third caller of cb._need_runner; moving a scheduled branch job to a runner that cannot resolve a branch
+// would leave it queued for good (job_claim skips it, and the pin keeps the capable runner off it)
+test('moving a queued branch job to another runner needs that runner to run branch jobs (R4, PR 791)', async () => {
+  const { sql, pc, made, due } = await setup();
+  const old = conn('cb-runner/old');
+  await old`select cb.runner_hello('old', 'http://127.0.0.1:1', ${old.json([{ project: 'demo', recipe: 'test', params: { files: { max: 3 } }, db: false }] as any)}, caps => ${old.json(['pr'] as any)})`;
+  await made();
+  await due('2026-12-05T02:00Z');
+  const [j] = await sql`select id, ref from cb.jobs where state = 'queued'`;
+  assert.equal(j.ref, 'main', 'a scheduled job is a branch job');
+  await assert.rejects(sql`select cb.job_pin(${j.id}::bigint, 'old', 'L1@mac')`, refusal(/old does not run branch jobs yet \(it is on an older runner version\)/));
+  await assert.rejects(sql`select cb.job_pin(${j.id}::bigint, 'nowhere', 'L1@mac')`, refusal(/no runner named nowhere/));
+  assert.equal((await sql`select pin from cb.jobs where id = ${j.id}`)[0].pin, null, 'refused: the job is unchanged');
+  const [{ r }] = await sql`select cb.job_pin(${j.id}::bigint, 'pc', 'L1@mac') as r`;
+  assert.equal(r.changed, true);
+  assert.equal((await sql`select pin from cb.jobs where id = ${j.id}`)[0].pin, 'pc');
+  const [{ c }] = await pc`select cb.job_claim('pc', true) as c`;
+  assert.equal(Number(c.id), Number(j.id), 'the capable runner takes it');
+});
+
 test('--mine-stale leaves a job of another branch: a ref job is superseded only by a job of the same ref (rv444)', async () => {
   const { sql } = await setup();
   const ins = (sha: string, ref: string | null) => sql`insert into cb.jobs (project, recipe, params, sha, requester, ref)
