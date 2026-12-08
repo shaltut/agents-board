@@ -4897,7 +4897,7 @@ const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) ? withou
 
 const READBACK_MESSAGE = new RegExp(MESSAGE_HEAD + String.raw`|\bgh[ \t]+(?:issue|pr)\b`);
 const COMMAND_SOURCE = /\$\{?_\}?(?![\w.\[])|\$\{!|\$\^|\$\{?(?:BASH_COMMAND|BASH_EXECUTION_STRING|MyInvocation|PSCommandPath)\b|\b(?:InvocationInfo|GetCommandLineArgs|CommandLine|Get-History|history|fc)\b|\/proc\b|\b(?:declare|typeset|local)[ \t]+-\w*n\w*\b/i;
-const READBACK_RUNNER = /\b(?:eval|iex|invoke-expression|trap|source|InvokeScript|NewScriptBlock|AddScript|CreateScriptBlock|GetScriptBlock|CreatePipeline|CreateNestedPipeline|AddCommand|Invoke-Command|Invoke-History|Add-Type|New-Module)\b|scriptblock\]::create|\benv[ \t]+(?:-S|--split-string)|\b(?:git[ \t]+bisect[ \t]+run|rebase\b[^;&|\n]{0,200}[ \t](?:--exec|-x))|(?:^|[;&|(\n])[ \t]*(?:[.$`][^\w]|\$[\w{]|&[ \t]*\S)/i;
+const READBACK_RUNNER = /\b(?:eval|iex|invoke-expression|trap|source|InvokeScript|NewScriptBlock|AddScript|CreateScriptBlock|GetScriptBlock|CreatePipeline|CreateNestedPipeline|AddCommand|Invoke-Command|Invoke-History|Add-Type|New-Module)\b|scriptblock\]::create|\benv[ \t]+(?:-S|--split-string)|\b(?:git[ \t]+bisect[ \t]+run|rebase\b[^;&|\n]{0,200}[ \t](?:--exec|-x))|(?:^|[;&|(\n])[ \t]*(?:r(?![\w.-])|[.$`][^\w]|\$[\w{])|(?<![&>\d])&(?![&>\d])[ \t]*[^\s&>]/i;
 const READBACK_TOOLS = new Set(['cmd', 'fish', 'source', 'eval', 'iex', 'fc', 'trap', 'xargs', 'make', 'gmake', 'sed', 'gsed', 'flock', 'watch', 'script', 'm4', 'dc', 'php', 'rscript', 'lua', 'tclsh', 'expect', 'osascript', 'ps', 'pgrep', 'pstree', 'top', 'nice', 'timeout']);
 const READBACK_REASON = 'a command can read a message back as code: send the message in a separate command';
 
