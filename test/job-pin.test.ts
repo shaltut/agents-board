@@ -13,7 +13,7 @@ const refusal = (re: RegExp) => (e: any) => { assert.match(String(e.message), re
 
 // two runners offering demo's test; the Mac one also offers a recipe the PC one does not
 // prRunners: the runners that say in their hello that they run PR jobs (#6388 part 2); the others are old-style
-async function setup(prRunners: string[] = ['pc', 'mac']) {
+async function setup(prRunners: string[] = ['pc', 'mac'], t?: { after: (fn: () => Promise<unknown>) => void }) {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
   await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
@@ -29,6 +29,8 @@ async function setup(prRunners: string[] = ['pc', 'mac']) {
   let n = 0;
   const add = (pin: string | null, recipe = 'test') =>
     session`select cb.job_add('demo', ${recipe}, ${'abcdef' + (++n).toString(16).padStart(2, '0')}, '{}'::jsonb, null, 'B1@mac', null, ${pin}) as r`.then((r: any) => r[0].r);
+  // R4 (PR 746): a test that is done lets its four connections go, as the private Postgres of a Windows run allows few at once
+  t?.after(() => Promise.all([sql, pc, mac, session].map((c) => c.end())));
   return { sql, pc, mac, session, add };
 }
 
@@ -283,8 +285,8 @@ test('a pinned job stuck past 90 s on a gone runner, or one without the recipe, 
 
 // #6712: a queued job's pin is cleared or changed in place (cb job move <id> --unpin | --runner <machine>): it keeps its place, and the
 // new pin passes the queue-time rule (a live runner that offers the recipe with these parameters)
-test('#6712: job_pin clears a pin or moves it to a live runner that offers the recipe; the job keeps its place', async () => {
-  const { sql, pc, mac, add, session } = await setup();
+test('#6712: job_pin clears a pin or moves it to a live runner that offers the recipe; the job keeps its place', async (t) => {
+  const { sql, pc, mac, add, session } = await setup(undefined, t);
   const first = await add('mac'), second = await add('mac');
   const [{ r }] = await session`select cb.job_pin(${second.id}, null, 'B1@mac') as r`;
   assert.deepEqual({ ...r }, { id: second.id, pin: null, was: 'mac', changed: true });
@@ -298,8 +300,8 @@ test('#6712: job_pin clears a pin or moves it to a live runner that offers the r
   assert.equal((await pc`select cb.job_claim('pc', true) as j`)[0].j.id, first.id);
 });
 
-test('#6712: job_pin to what the queue-time rule refuses is refused with the same words; the pin stays', async () => {
-  const { sql, add, session } = await setup();
+test('#6712: job_pin to what the queue-time rule refuses is refused with the same words; the pin stays', async (t) => {
+  const { sql, add, session } = await setup(undefined, t);
   const j = await add('mac'), x = await add('mac', 'itest');
   const pin = (id: number, to: string | null) => session`select cb.job_pin(${id}, ${to}, 'B1@mac') as r`;
   await assert.rejects(pin(j.id, 'nowhere'), refusal(/no runner named nowhere: cb jobs lists the runners/));
@@ -313,8 +315,8 @@ test('#6712: job_pin to what the queue-time rule refuses is refused with the sam
   await assert.rejects(pin(j.id, null), refusal(/no runner is live for demo/), 'unpinned, it would wait for no one either');
 });
 
-test('#6712: job_pin is for the requester, the lead, an architect and Ahmed; a stuck-pin notice fires again for the new pin', async () => {
-  const { sql, add, session } = await setup();
+test('#6712: job_pin is for the requester, the lead, an architect and Ahmed; a stuck-pin notice fires again for the new pin', async (t) => {
+  const { sql, add, session } = await setup(undefined, t);
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p4','L1@pc','demo','lead'), ('mac','p9','B2@mac','demo','builder')`;
   const j = await add('mac');
   await assert.rejects(session`select cb.job_pin(${j.id}, null, 'B2@mac')`, refusal(/only the requester, the project's lead or Ahmed/));
@@ -328,8 +330,8 @@ test('#6712: job_pin is for the requester, the lead, an architect and Ahmed; a s
   await assert.rejects(session`select cb.job_pin(99999, null, 'B1@mac')`, refusal(/no job #99999: cb jobs lists queued and running jobs/));
 });
 
-test('#6712: cb job move <id> --unpin | --runner <machine>, in help, and the stuck-pin words name it', async () => {
-  const { add, session } = await setup();
+test('#6712: cb job move <id> --unpin | --runner <machine>, in help, and the stuck-pin words name it', async (t) => {
+  const { add, session } = await setup(undefined, t);
   const { jobCmd } = await import('../cli/jobs.ts');
   const j = await add('mac');
   let r = await jobCmd(session, 'move', String(j.id), 'B1@mac', undefined, undefined, '', {}, { runner: 'pc' });
@@ -349,8 +351,8 @@ test('#6712: cb job move <id> --unpin | --runner <machine>, in help, and the stu
   assert.match(JSON.stringify(help('run')), /cb job move <id> --unpin/);
 });
 
-test('#6712: the words for a job stuck on its pin name cb job move', async () => {
-  const { sql, add } = await setup();
+test('#6712: the words for a job stuck on its pin name cb job move', async (t) => {
+  const { sql, add } = await setup(undefined, t);
   const j = await add('mac');
   await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'mac'`;
   await sql`update cb.jobs set created_at = now() - interval '2 minutes' where id = ${j.id}`;
@@ -361,8 +363,8 @@ test('#6712: the words for a job stuck on its pin name cb job move', async () =>
 
 // R4's NO-GO on PR 746: a seat that followed the job (asked for the same check on the same runner, #6802) is told its end on the
 // runner it asked for: changing the pin would change that for it. The follow and the change take the same queue lock
-test('#6712: a job another seat follows keeps its pin: job_pin refuses, naming the follower', async () => {
-  const { sql, add, session } = await setup();
+test('#6712: a job another seat follows keeps its pin: job_pin refuses, naming the follower', async (t) => {
+  const { sql, add, session } = await setup(undefined, t);
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p9','B2@mac','demo','builder')`;
   const j = await add('mac');
   const [{ r: same }] = await session`select cb.job_add('demo', 'test', ${(await sql`select sha from cb.jobs where id = ${j.id}`)[0].sha}, '{}'::jsonb, null, 'B2@mac', null, 'mac') as r`;
@@ -376,8 +378,8 @@ test('#6712: a job another seat follows keeps its pin: job_pin refuses, naming t
 
 // R4's NO-GO on PR 746 at df3ab92b: --fresh on a commit only forces a new run (#6802), so a runner without the fresh capability takes it when
 // queueing; job_pin applies the same rule, not one for a PR job
-test('#6712: a --fresh commit job moves to a runner that lacks the fresh capability, as queueing it there was allowed', async () => {
-  const { sql, add, session } = await setup();
+test('#6712: a --fresh commit job moves to a runner that lacks the fresh capability, as queueing it there was allowed', async (t) => {
+  const { sql, add, session } = await setup(undefined, t);
   const [{ r: job }] = await session`select cb.job_add('demo', 'test', 'abcdef9988', '{}'::jsonb, null, 'B1@mac', null, 'mac', null, true) as r`;
   assert.equal((await sql`select fresh from cb.jobs where id = ${job.id}`)[0].fresh, false, 'stored fresh only for a PR job');
   const [{ r }] = await session`select cb.job_pin(${job.id}, 'pc', 'B1@mac') as r`;
