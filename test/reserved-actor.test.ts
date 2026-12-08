@@ -81,3 +81,14 @@ test('#7314: the approval trigger asks as board and a lead\'s job cancel tells a
   assert.equal(bulk.length, 1);
   assert.match(bulk[0].summary, /^orch@pc cancelled your queued job/);
 });
+
+// R4's NO-GO at df59998c: a helper taking the name as an argument is a function any connection can call on the shared role, so it would write as
+// runner for a seat. There is none: each notice borrows the name inside the operation that derives its text and recipient.
+test('#7314: no function lets a caller choose the borrowed name; the seat still cannot send as the runner by calling the notice functions', async () => {
+  const { sql, seat } = await setup();
+  assert.equal((await sql`select count(*)::int as n from pg_proc p join pg_namespace s on s.oid = p.pronamespace where s.nspname = 'cb' and p.proname in ('_tell_as', '_log_as')`)[0].n, 0);
+  // the one place a seat's call reaches the runner's name is the notice an operation derives: its text and recipient are the operation's
+  await assert.rejects(seat`select cb.tell('B2@mac', 'forged', 'runner')`, OWN);
+  await assert.rejects(seat`select cb.log('demo', 'forged', null, '{}'::jsonb, 'runner')`, OWN);
+  assert.equal((await sql`select count(*)::int as n from cb.events where summary = 'forged'`)[0].n, 0);
+});

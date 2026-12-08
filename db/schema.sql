@@ -457,8 +457,6 @@ create index if not exists questions_status on cb.questions (status);
 
 drop function if exists cb.set_actor cascade;
 drop function if exists cb._reserved_actor cascade;
-drop function if exists cb._tell_as cascade;
-drop function if exists cb._log_as cascade;
 drop function if exists cb.not_ahmed cascade;
 drop function if exists cb.dashboard_only cascade;
 drop function if exists cb.ahmed_like cascade;
@@ -614,28 +612,6 @@ begin
   if a = 'board' or (a = 'runner' and not cb._is_runner()) or (a = 'supervisor' and not cb._is_supervisor()) then
     raise exception '% is the board''s own name: write as yourself (cb iam shows your name)', a;
   end if;
-end $$;
-
--- The board's own writes from SQL that runs on any caller's connection (a seat's cb job cancel tells the requester as 'runner'): set cb.actor
--- for the one call and put it back, so nothing after it writes under the borrowed name. Passing the name as an argument would be refused above.
-create function cb._tell_as(name text, to_actor text, message text) returns bigint language plpgsql as $$
-#variable_conflict use_variable
-declare saved text := current_setting('cb.actor', true); r bigint;
-begin
-  perform set_config('cb.actor', name, true);
-  r := cb.tell(to_actor, message);
-  perform set_config('cb.actor', coalesce(saved, ''), true);
-  return r;
-end $$;
-
-create function cb._log_as(name text, project text, summary text, task_id text default null, data jsonb default '{}') returns bigint language plpgsql as $$
-#variable_conflict use_variable
-declare saved text := current_setting('cb.actor', true); r bigint;
-begin
-  perform set_config('cb.actor', name, true);
-  r := cb.log(project, summary, task_id, data);
-  perform set_config('cb.actor', coalesce(saved, ''), true);
-  return r;
 end $$;
 
 -- Effective actor for this transaction; triggers read it back from cb.actor.
@@ -8018,14 +7994,18 @@ begin
 end $$;
 
 create function cb._job_tell_one(j cb.jobs, who text, untrusted boolean) returns void language plpgsql as $$
-declare new_id bigint;
+declare new_id bigint; saved text := current_setting('cb.actor', true);
 begin
-  new_id := cb._tell_as('runner', who,
+  -- #7314: the result notice is the runner's, whoever's connection reaches it (a seat's cancel): the name is borrowed here, for this one write, not
+  -- passed as an argument (set_actor refuses a named runner from any but the runner's connection)
+  perform set_config('cb.actor', 'runner', true);
+  new_id := cb.tell(who,
     format('job #%s %s%s at %s: %s%s. %s%s', j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
            case when j.train is not null then 'train ' || array_to_string(j.train, ',') when j.pr is not null then format('PR #%s', j.pr) else left(j.sha, 7) end, j.state,
            case when j.exit_code is not null then format(' (exit %s)', j.exit_code) else '' end,
            case when untrusted and coalesce(j.summary, '') <> '' then '[job output · untrusted] ' else '' end, coalesce(j.summary, ''))
     || case when j.started_at is not null then E'\nLog: cb job log ' || j.id else '' end);
+  perform set_config('cb.actor', coalesce(saved, ''), true);
   begin  -- its own block: a failure here must not take the result back
     if j.task_id is not null then
       update cb.events e set data = e.data || jsonb_build_object('task', j.task_id) where e.id = new_id;
@@ -8501,7 +8481,9 @@ begin
   for who, ids in select g ->> 'requester', string_agg('#' || (g ->> 'id'), ', ' order by (g ->> 'id')::bigint)
                     from jsonb_array_elements(gone) g where g ->> 'requester' is distinct from a group by 1 loop
     begin
-      perform cb._tell_as('runner', who, format('%s cancelled your queued job(s) %s', a, ids));
+      perform set_config('cb.actor', 'runner', true); -- #7314: borrowed for this notice, not passed (see cb._job_tell_one)
+      perform cb.tell(who, format('%s cancelled your queued job(s) %s', a, ids));
+      perform set_config('cb.actor', a, true);
     exception when others then null;
     end;
   end loop;
@@ -8509,7 +8491,9 @@ begin
   for who, ids in select f ->> 'who', string_agg('#' || (f ->> 'id'), ', ' order by (f ->> 'id')::bigint)
                     from jsonb_array_elements(fol) f where f ->> 'who' is distinct from a group by 1 loop
     begin
-      perform cb._tell_as('runner', who, format('%s cancelled queued job(s) %s that you followed: queue the check again if you still need it', a, ids));
+      perform set_config('cb.actor', 'runner', true);
+      perform cb.tell(who, format('%s cancelled queued job(s) %s that you followed: queue the check again if you still need it', a, ids));
+      perform set_config('cb.actor', a, true);
     exception when others then null;
     end;
   end loop;
@@ -8611,9 +8595,9 @@ begin
                                 and cb._runner_live(o) and o.db_held_free_mb is null)
            returning x.* loop
     begin
-      perform cb._tell_as('runner', j.requester, format('job #%s %s%s is still waiting: %s has had too little free memory to start a DB job for over 30 min (%s GB free, it keeps %s GB free), and no other live runner offers it. It starts when memory frees; or cb job cancel %s and run it yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)',
+      perform cb.tell(j.requester, format('job #%s %s%s is still waiting: %s has had too little free memory to start a DB job for over 30 min (%s GB free, it keeps %s GB free), and no other live runner offers it. It starts when memory frees; or cb job cancel %s and run it yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)',
         j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end, rn.name,
-        regexp_replace(to_char(rn.db_held_free_mb / 1024.0, 'FM9999990.0'), '\.0$', ''), regexp_replace(to_char(rn.db_held_min_mb / 1024.0, 'FM9999990.0'), '\.0$', ''), j.id));
+        regexp_replace(to_char(rn.db_held_free_mb / 1024.0, 'FM9999990.0'), '\.0$', ''), regexp_replace(to_char(rn.db_held_min_mb / 1024.0, 'FM9999990.0'), '\.0$', ''), j.id), 'runner');
     exception when others then null; -- a tell that fails never takes the beat with it
     end;
   end loop;
@@ -8638,7 +8622,7 @@ end $$;
 -- the way out, so a seat that queued without --wait and never looks hears it. The board's minute tick calls it (server/main.ts,
 -- like cb.pings_due): a gone runner beats no more, so its own beat cannot. Returns how many were told.
 create function cb.job_pins_due() returns int language plpgsql as $$
-declare j cb.jobs; rn cb.runners; why text; n int := 0; new_id bigint;
+declare j cb.jobs; rn cb.runners; why text; n int := 0; new_id bigint; saved text := current_setting('cb.actor', true);
 begin
   for j in select * from cb.jobs x where x.state = 'queued' and x.pin is not null and x.pin_told_at is null
                                      and x.created_at < now() - interval '90 seconds' order by x.id for update skip locked loop
@@ -8650,10 +8634,12 @@ begin
     update cb.jobs x set pin_told_at = now() where x.id = j.id;
     n := n + 1;
     begin  -- best effort, as cb._job_tell_one: an unknown requester must not stop the others
-      new_id := cb._tell_as('runner', j.requester, format('job #%s %s%s at %s pinned to %s, still queued: %s, so no runner takes it. Cancel it and queue it again without --runner or on a live runner (cb jobs lists them): cb job cancel %s',
+      perform set_config('cb.actor', 'runner', true); -- #7314: the board's tick runs on the dashboard's connection: borrowed, not passed
+      new_id := cb.tell(j.requester, format('job #%s %s%s at %s pinned to %s, still queued: %s, so no runner takes it. Cancel it and queue it again without --runner or on a live runner (cb jobs lists them): cb job cancel %s',
         j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
         case when j.train is not null then 'train ' || array_to_string(j.train, ',') when j.pr is not null then format('PR #%s', j.pr) else left(j.sha, 7) end,
         j.pin, why, j.id));
+      perform set_config('cb.actor', coalesce(saved, ''), true);
       if j.task_id is not null then update cb.events e set data = e.data || jsonb_build_object('task', j.task_id) where e.id = new_id; end if;
     exception when others then null;
     end;
@@ -8765,8 +8751,8 @@ begin
            and (s.value ->> 'project' = j.project or coalesce(s.value -> 'card_projects', '[]') ? j.project)
            and lower(split_part(substr(s.key, 8), '/', 2)) = j.repo;
       end if;
-      perform cb._log_as('runner', j.project, format('train job #%s (train %s) %s: cb job show %s', j.id, array_to_string(j.train, ','), j.state, j.id),
-                     t.id::text, jsonb_build_object('job', j.id))
+      perform cb.log(j.project, format('train job #%s (train %s) %s: cb job show %s', j.id, array_to_string(j.train, ','), j.state, j.id),
+                     t.id::text, jsonb_build_object('job', j.id), 'runner')
          from cb.tasks t
         where t.project = j.project
           and (cb._train_link(t.links ->> 'pr', null, j.repo, j.train, gh)
