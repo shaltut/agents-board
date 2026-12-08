@@ -60,3 +60,13 @@ test('#7311: many names, many assignments and long programs are judged in linear
   const base = Math.min(time(1000), time(1000)), double = Math.min(time(2000), time(2000));
   assert.ok(double < Math.max(base * 4, 500), `1000 -> ${base.toFixed(0)} ms, 2000 -> ${double.toFixed(0)} ms`);
 });
+
+test('#7311: a program filled in from names is judged as the grammar only: its e command, written out, is refused (typed, it would be judged as that command)', () => {
+  const open: string[] = [];
+  for (const role of ROLES) for (const shell of SHELLS) for (const c of ['n=5; sed -n "${n}e date" f', 'n=5; sed "${n}e date" f', 'n=5; sed -n -e "${n}e date" f', 'n=5; sed -n "${n}!e date" f', 'a=1; sed -n "${a}e ls" f']) {
+    if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
+  }
+  assert.deepEqual(open, []);
+  // typed out, as it always was: the command after e is judged as a typed command, and date is harmless
+  for (const role of ROLES) assert.equal(ask("sed -n '5e date' f", role), true, role);
+});

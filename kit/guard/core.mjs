@@ -6121,11 +6121,12 @@ function fillSedProgram(token, before) {
   return bad || SED_EXPANDS.test(filled) ? null : filled;
 }
 // GNU sed executes the pattern space for a bare e or an e substitution flag. Input may supply any part of it.
-function sedPayload(script, out, literal = false) { // literal: the program is one single-quoted word, so a $ or backtick in it is text
+function sedPayload(script, out, literal = false, filled = false) { // literal: the program is one single-quoted word, so a $ or backtick in it is text
   if (!script.includes('e')) return true;
-  const command = /^(?:\d+(?:,\d+)?|\$)?[ \t]*!?[ \t]*e[ \t]+([^\r\n]+)$/.exec(script.trim());
+  // (a program the shell filled in is judged as the grammar only: its e command, written out, was never typed by the seat, #7311)
+  const command = filled ? null : /^(?:\d+(?:,\d+)?|\$)?[ \t]*!?[ \t]*e[ \t]+([^\r\n]+)$/.exec(script.trim());
   if (command) { out.push(command[1]); return true; }
-  const whole = /^s([^\\\s\w])\^\.\*\$\1((?:(?!\1)[^&\\\r\n])+)\1e$/.exec(script);
+  const whole = filled ? null : /^s([^\\\s\w])\^\.\*\$\1((?:(?!\1)[^&\\\r\n])+)\1e$/.exec(script);
   if (whole) { out.push(whole[2]); return true; }
   // Only skip a whole ordinary substitution or addressed print. An unplaced e stays unread.
   return /^(?:\d+(?:,\d+)?|\$)?s([^\\\s\w])(?:(?!\1)[^\\\n]|\\[^\n])*\1(?:(?!\1)[^\\\n]|\\[^\n])*\1[0-9gpIiMm]*$/.test(script)
@@ -6154,16 +6155,17 @@ function filterPayloads(command) {
         // #7311: the word as typed says whether the shell fills the program in: single-quoted whole, it is text; with an expansion in it, it is read as filled in
         // from names this line set to plain words, or not at all; with none (an escaped $), it is text too. No word (a nested command): as before
         const token = raw?.[i + 1 + at];
-        let script = program, literal = token !== undefined && /^(?:-[a-zA-Z]*e|--expression=)?'[^']*'$/.test(token);
+        let script = program, literal = token !== undefined && /^(?:-[a-zA-Z]*e|--expression=)?'[^']*'$/.test(token), filled = false;
         if (token !== undefined && !literal) {
           if (SED_EXPANDS.test(token)) {
-            const filled = fillSedProgram(token, command.slice(0, Math.max(0, command.indexOf(raw[i]))));
-            if (filled === null) return FILTER_UNREAD;
-            script = unquote(filled.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
+            const filledToken = fillSedProgram(token, command.slice(0, Math.max(0, command.indexOf(raw[i]))));
+            if (filledToken === null) return FILTER_UNREAD;
+            script = unquote(filledToken.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
+            filled = true;
           }
           literal = true; // (no expansion is left in it)
         }
-        if (!sedPayload(script, out, literal)) return FILTER_UNREAD;
+        if (!sedPayload(script, out, literal, filled)) return FILTER_UNREAD;
         continue;
       }
       if (!awkPipePayload(program, out)) return FILTER_UNREAD;
