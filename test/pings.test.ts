@@ -1,10 +1,28 @@
 import { test, after } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
+
+test('reapplying the schema repairs silent ticks from the current opt-in period', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  for (const title of ['Previously reminded', 'Never reminded', 'Opted back in']) {
+    await sql`select cb.task_add(project => 'demo', title => ${title}, actor => 'orch@pc')`;
+  }
+  await sql`select cb.task_ping_bulk(null, 'demo', true, 'ahmed')`;
+  await sql`update cb.task_pings set since = now() - interval '3 days', last_ping_at = now() - interval '1 hour' where task_id in (1, 2, 3)`;
+  await sql`insert into cb.events (at, actor, project, task_id, kind, data)
+            values (now() - interval '2 days', 'board', 'demo', 1, 'message', '{"nudge":true}'),
+                   (now() - interval '4 days', 'board', 'demo', 3, 'message', '{"nudge":true}')`;
+  await sql.unsafe(readFileSync('db/schema.sql', 'utf8'));
+  const stamps = await sql`select p.task_id, p.last_ping_at is null as cleared, p.last_ping_at = e.at as restored
+    from cb.task_pings p left join cb.events e on e.task_id = p.task_id and e.data ? 'nudge' order by p.task_id`;
+  assert.deepEqual(stamps.map(r => [r.cleared, r.restored]), [[false, true], [true, null], [true, null]]);
+});
 
 // "Why is this card not moving?": opt-in per card; an hour of silence, then every 30 minutes, to the worker and its orchestrator.
 test('pings_due: stale pinged cards ask their worker and orchestrator every 30 minutes until something happens', async () => {
