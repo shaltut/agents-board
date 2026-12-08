@@ -1165,7 +1165,7 @@ create function cb._command_cap(a text, cap text) returns boolean language sql s
       or (current_setting('application_name') = 'cb-web' and
           (a = 'ahmed' or exists (select 1 from cb.users u where u.name = a)))
       or coalesce((select s.role is null or cb._role_can(s.role, cap) from cb.sessions s
-                   where s.actor = a order by s.last_seen desc limit 1), true)
+                   where s.actor = a order by s.last_seen desc limit 1), cap = 'move')
 $$;
 
 create function cb._require_move(a text, tid bigint) returns void language plpgsql as $$
