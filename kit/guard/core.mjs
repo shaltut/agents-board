@@ -10567,7 +10567,7 @@ function psLiteral(t, start, end) {
   return here ? body : body.split(q + q).join(q);
 }
 const REFLECTION_HINT = /invoke|add-type|new-object|createinstance|gettype|\btype\s*\]/i;
-const REFLECTION_REASON = 'PowerShell reflection invocation, external source or a computed source or type name needs merge rights: use a direct call and a literal type or source';
+const REFLECTION_REASON = 'PowerShell reflection invocation, source compilation or a computed type name needs merge rights: use a direct call, a literal type name or Add-Type -AssemblyName';
 // Keep literal operands distinct from computed ones. Quoted member and command names are names only after their operator.
 function psReflection(text) {
   const plain = text.includes('\x60') ? text.replace(PS_ESCAPE, psPlain) : text;
@@ -10583,7 +10583,7 @@ function psReflectionIn(text) {
     if (literal === null && text.slice(at, next).includes('$(') && REFLECTION_HINT.test(text.slice(at, next).replace(PS_ESCAPE, psPlain))) return true;
     let before = at - 1;
     while (before >= 0 && /\s/.test(text[before])) before--;
-    const named = literal !== null && /^[\w.-]+$/.test(literal) && /[.&:]/.test(text[before] ?? '');
+    const named = literal !== null && /^[\w.\\-]+$/.test(literal) && /[.&:]/.test(text[before] ?? '');
     parts.push(named ? literal : literal === null ? '\x02' : '\x01');
     end = next;
   }
@@ -10595,12 +10595,14 @@ function psReflectionIn(text) {
   if (/(?:\.|::)\s*gettype\s*\((?!\s*(?:\)|\x01\s*[,)]))/i.test(code)) return true;
   if (/::\s*createinstance\s*\((?!\s*(?:\[[\w.]+\]\s*[,)]|\x01\s*,\s*\x01\s*[,)]))/i.test(code)) return true;
   if (/\[\s*(?:system\.)?type\s*\]\s*(?:[$\x02]|\((?!\s*\x01\s*\)))/i.test(code)) return true;
-  // Only accept complete literal source declarations. Unknown option binding or a path leaves the source unreadable.
+  // Remove only casts whose entire left operand is a quoted literal before looking for a computed cast.
+  if (/-as\s*\[\s*(?:system\.)?type\s*\]/i.test(code.replace(/(^|[;=({|\n])[ \t]*\x01\s*-as\s*\[\s*(?:system\.)?type\s*\]/gi, '$1'))) return true;
+  // Even a literal source compiles arbitrary code. Only an explicit assembly-name load avoids compiling source.
   const cmdlet = /(?:^|[;&|=({\r\n]|\.\s|\breturn\s)[ \t]*(?:[\w.]+\\)?(add-type|new-object)\b/gi;
-  const source = /[ \t]+(?:-(?:(?:type|member)definition|assemblyname)(?:[ \t]+|:))?(?:\x01|[\w.]+)(?:[ \t]+-(?:name|namespace|language)[ \t]+(?:\x01|[\w.]+))*[ \t]*(?=$|[\r\n;|)}])/iy;
+  const assembly = /[ \t]+-assemblyname(?:[ \t]+|:)(?:\x01|[\w.-]+)[ \t]*(?=$|[\r\n;|)}])/iy;
   const typeName = /[ \t]+(?:-typename(?:[ \t]+|:))?(?:\x01|[\w.]+)(?=$|[\s;|)}])/iy;
   for (const match of code.matchAll(cmdlet)) {
-    const operand = match[1].toLowerCase() === 'add-type' ? source : typeName;
+    const operand = match[1].toLowerCase() === 'add-type' ? assembly : typeName;
     operand.lastIndex = match.index + match[0].length;
     if (!operand.test(code)) return true;
   }
