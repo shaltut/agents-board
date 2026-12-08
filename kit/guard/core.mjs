@@ -5965,7 +5965,7 @@ function stdinFed(raw, segments) {
     if (runs[k] && readsCodeFromStdin(m[0])) {
       if (pending) { for (let q = Math.max(pipeStart, added); q < k; q++) codeFeeds.add(q); added = Math.max(added, k); }
       else if (m[0].includes('<<<')) codeFeeds.add(k);
-      if (pending || m[0].includes('<<<') || /(?:^|[\s;&|(])\d*<(?![<(&])/.test(m[0])) { stdinCode = true; stdinShells.add(k); }
+      if (pending || m[0].includes('<<<')) { stdinCode = true; stdinShells.add(k); }
     }
     if (pending && runs[k]) lastPiped = k;
     // the & of 2>&1 and the braces of xargs -I{} cut a stage in two: its tail is the same stage
@@ -6291,43 +6291,29 @@ function fedPayloads(command, strict = true) {
   }
   return out;
 }
-// #5253: whether a decoder or fetcher's output reaches a shell that takes its code from stdin: in the shell's own pipeline, or through a file an earlier
-// part of the line wrote from one (base64 -d f > x; cat x | bash, bash < x) -- a file named in the same line is as much the decoder's as the pipe. Another
-// pipeline of the line (base64 -d f | wc -c; date | bash) is no feed. A named script (base64 -d f > x; bash x) is the script reader's, as before. One pass
-const OUT_TARGET = /(?:^|[\s;&|(])\d*>>?\|?[ \t]*([^\s;&|<>()]+)/g;
+// #5253: whether a decoder or fetcher feeds a shell that takes its code from stdin: one of the stages before it in its own pipeline is one. Another
+// pipeline of the line (base64 -d f | wc -c; date | bash) is no feed. What reaches the shell through a file the line wrote, or a variable, is
+// not followed here (a variable main already refuses; the file case is its own card: following names along a line made false refusals). One pass
 function decoderReachesShell(segments, fed) {
-  const decoded = new Set();
   let carrying = false;
   for (const [k, m] of segments.entries()) {
-    const text = m[0];
-    if (!text.trim()) continue;
+    if (!m[0].trim()) continue;
     if (fed.start[k] === k) carrying = false;
-    const all = text.replace(OUT_TARGET, ' ').match(GIT_TOKEN) ?? [];
-    const words = all.map(unquote);
-    // (an echo or printf names the file as text: it reads nothing)
-    const reads = !FEED_PRINTERS.has(cmdName(all[commandStart(all)] ?? '')) && words.some((x) => decoded.has(x));
-    if (fed.stdinShells.has(k) && (carrying || reads)) return true;
-    if (feedsUnread(text) || reads) carrying = true;
-    if (carrying) {
-      for (const t of text.matchAll(OUT_TARGET)) if (!t[1].startsWith('&') && t[1] !== '/dev/null') decoded.add(unquote(t[1]));
-      const tee = (text.match(GIT_TOKEN) ?? []).map(unquote);
-      const at = tee.indexOf('tee');
-      if (at >= 0) for (const f of tee.slice(at + 1)) if (!f.startsWith('-') && f !== '/dev/null') decoded.add(f);
-    }
+    if (fed.stdinShells.has(k) && carrying) return true;
+    if (feedsUnread(m[0])) carrying = true;
   }
   return false;
 }
 function fedPayloadsOf(typed, strict = true) { // strict: a seat (a role); #5253's reads of text the guard cannot work out bind a seat only
   // (stripping only removes text, so a command with none of these marks has none after it: the strip is the costly step)
-  // (#5253: a shell given a file by < is a consumer too: base64 -d f > x; bash < x)
-  if (!typed.includes('|') && !typed.includes('<')) return [];
+  if (!typed.includes('|') && !typed.includes('<<<')) return [];
   const raw = blankComments(stripMessages(typed));
-  if (!raw.includes('|') && !raw.includes('<')) return [];
+  if (!raw.includes('|') && !raw.includes('<<<')) return [];
   const segments = [...raw.matchAll(SEGMENT)];
   const fed = stdinFed(raw, segments);
   const out = [];
-  // #5253: only where a shell takes its code from the pipe, the here-string or a file read by < (bash x.sh and bash -c "ls" ignore them), and only for
-  // what is in that shell's own pipeline or reaches it through a file this line wrote (R3: another pipeline of the line is no feed)
+  // #5253: only where a shell takes its code from the pipe or the here-string (bash x.sh and bash -c "ls" ignore them), and only for what is in
+  // that shell's own pipeline (R3: another pipeline of the line is no feed)
   if (strict && fed.stdinCode && decoderReachesShell(segments, fed)) return null;
   for (const [k, m] of segments.entries()) {
     if (!fed(k)) continue;
@@ -12193,7 +12179,7 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
         if (!(t[c] === '$' && t[c + 1] === "'")) refsIn(c, wordAt(c), true);
         // #5253: a -c word that begins with a command substitution (bash -c "$(curl ...)") runs its output: text the guard cannot read. A
         // substitution later in the string (bash -c "echo $(date)") is an argument of a command it can read
-        if (/^"?(?:\$\(|\x60)/.test(t.slice(c, c + 3))) unread = true;
+        if (/^"?(?:\$\(|\x60)/.test(t.slice(c, c + 3)) && !/^"?\$\([ \t]*(?:echo|printf)[ \t]+(?:"[^"$\x60\\]*"|'[^']*')[ \t]*\)"?(?![\w$\x60])/.test(t.slice(c, c + 240))) unread = true;
         break;
       }
       k = e;
