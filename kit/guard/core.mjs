@@ -3347,6 +3347,53 @@ function aliasedProgram(w, names, i) {
   }
   return null;
 }
+// #7260: PowerShell's Set-Alias and New-Alias (sal, nal) bind -Name and -Value, else the first and second positional words (a
+// parameter by any prefix, a value glued with :). An alias named after a message command (cb tell lead '...' then runs the text
+// through the alias), or one whose value runs a string as code or starts a shell, is refused for every role, as bash's alias
+// cb= is (#7002). One pass over the maker's words
+const PS_ALIAS_MAKERS = new Set(['set-alias', 'new-alias', 'sal', 'nal']);
+const MESSAGE_WORD = new RegExp(`^${MESSAGE_NAME}$`, 'i');
+const ALIAS_RUNS_CODE = new Set(['iex', 'invoke-expression', 'cmd', 'powershell', 'pwsh', 'bash', 'sh', 'wsl']);
+const ALIAS_RUNS_WHY = 'an alias of the string-running cmdlet or of a shell runs its arguments as code, which the guard reads as plain words: call the program by its own name';
+// The cmdlets' parameters and the common ones, full names (a prefix names one only when it fits no other) and the common ones'
+// short names: true takes a value. R3 on PR 732: a common parameter's value (-ErrorAction SilentlyContinue) is no positional word
+const ALIAS_PARAMS = new Map([['name', true], ['value', true], ['description', true], ['option', true], ['scope', true], ['passthru', false],
+  ['force', false], ['whatif', false], ['confirm', false], ['verbose', false], ['debug', false], ['erroraction', true], ['warningaction', true],
+  ['informationaction', true], ['progressaction', true], ['errorvariable', true], ['warningvariable', true], ['informationvariable', true],
+  ['outvariable', true], ['outbuffer', true], ['pipelinevariable', true]]);
+const ALIAS_PARAM_SHORT = new Map([['ea', 'erroraction'], ['wa', 'warningaction'], ['infa', 'informationaction'], ['proga', 'progressaction'],
+  ['ev', 'errorvariable'], ['wv', 'warningvariable'], ['iv', 'informationvariable'], ['ov', 'outvariable'], ['ob', 'outbuffer'],
+  ['pv', 'pipelinevariable'], ['vb', 'verbose'], ['db', 'debug'], ['wi', 'whatif'], ['cf', 'confirm']]);
+const aliasParam = (flag) => {
+  if (ALIAS_PARAMS.has(flag)) return flag;
+  if (ALIAS_PARAM_SHORT.has(flag)) return ALIAS_PARAM_SHORT.get(flag);
+  const fits = [...ALIAS_PARAMS.keys()].filter((p) => p.startsWith(flag));
+  return fits.length === 1 ? fits[0] : null; // (none, or more than one: PowerShell's binding is not known here)
+};
+function psAliasWhy(w, names, i) {
+  if (!PS_ALIAS_MAKERS.has(names[i])) return null;
+  let name = null, value = null, unsure = false;
+  const words = [], positional = [], end = Math.min(w.length, i + 1 + ARGS);
+  for (let k = i + 1; k < end; k++) {
+    const x = w[k].replace(/['"`]/g, '');
+    const p = /^-([A-Za-z]+)(?::(.*))?$/.exec(x);
+    if (!p) { positional.push(x); words.push(x); continue; }
+    if (p[2] !== undefined) words.push(p[2]); // (an operand glued with : is read as itself: R3 on 5f857969)
+    const param = aliasParam(p[1].toLowerCase());
+    if (!param) { unsure = true; continue; }
+    if (!ALIAS_PARAMS.get(param)) continue;
+    const given = p[2] ?? w[++k]?.replace(/['"`]/g, '') ?? '';
+    if (p[2] === undefined) words.push(given);
+    if (param === 'name') name = given;
+    else if (param === 'value') value = given;
+  }
+  // a binding the guard cannot follow: every word is read as the name and as the value (the stricter reading)
+  const asName = unsure ? words : [name ?? positional[0] ?? ''];
+  const asValue = unsure ? words : [value ?? positional[name === null ? 1 : 0] ?? ''];
+  const program = (v) => v.split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|com|bat|cmd)$/, '');
+  if (asName.some((n) => MESSAGE_WORD.test(n))) return MESSAGE_SHADOW;
+  return asValue.some((v) => ALIAS_RUNS_CODE.has(program(v))) ? ALIAS_RUNS_WHY : null;
+}
 // the scan's hit test for the makers, keeping the segment's names on its words for aliasedProgram
 // (a drive variable only when assigned: $x = $alias:g reads it)
 const aliasMaker = (w, names, i) => {
@@ -10611,6 +10658,8 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   // #6635: an alias for git (every role: the branch rules hold the lead too), gh or az (every role but the lead)
   const aliased = scanCommands(unbrace(command), ALIAS_MAKERS, (w, i) => {
     if (w.names[i] === 'alias' && w.slice(i + 1).some((arg) => MESSAGE_ALIAS.test(arg))) return MESSAGE_SHADOW;
+    const psAlias = psAliasWhy(w, w.names, i); // #7260
+    if (psAlias) return psAlias;
     const target = aliasedProgram(w, w.names, i);
     if (!target || (target !== 'git' && target !== ALIAS_FILLED && target !== DRIVE_WRITE && can(role, 'merge'))) return null;
     if (target === DRIVE_WRITE) return `${w[i].slice(0, 30)} writes ${target}, which makes a name run git or gh past the role rules: run the program by its own name`;
