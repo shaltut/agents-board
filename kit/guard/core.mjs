@@ -1057,6 +1057,7 @@ const TEMP_TARGET = new RegExp(String.raw`["'\\]*${TEMP_ROOT}(?=["'\s;&|)]|$)`, 
 const DELETE_VERB = /^(?:rm|remove-item|ri|rd|rmdir|del|erase)$/i;
 const CD_VERB = /^(?:cd|chdir|pushd|set-location|sl|push-location)$/i;
 const RELATIVE_GLOB = /^(?:\.\/)?\.?[*?[{]/; // a glob that starts with a glob character (or a dot and one): every entry of a folder, hidden ones too; ihop_* names an entry
+const DOTNET_DELETE_HINT = /IO\.Directory\]::Delete/i;
 const DOTNET_DELETE =/\[(?:System\.)?IO\.Directory\]::Delete\(\s*([^,)]*)/gi;
 function normalPath(p) {
   const abs = p.startsWith('/'), out = [];
@@ -1120,6 +1121,7 @@ function cdKind(target, cwd) {
   const t = target.replace(/["']/g, '');
   if (VAR_BARE.test(t)) return /^\$\((?:\s*)mktemp\b/.test(t) ? ['safe', null] : ['root', null];
   if (hasVar(t)) { const bad = dotdot.test(t) || unreadableTarget(t, null) !== null; return [bad ? 'root' : 'safe', null]; }
+  if (cwd !== null && cwd.length > 2048) return ['root', null]; // a path that long is not read
   const next = t.startsWith('/') || /^[a-z]:/i.test(t) || t.startsWith('~') ? pathOf(t) : cwd === null ? null : normalPath(`${cwd}/${t}`);
   if (next === null) return [/^\.\.(?:[\\/]|$)/.test(t) ? 'root' : 'safe', null];
   return [rootStart(next) ? 'root' : 'safe', next];
@@ -1135,15 +1137,50 @@ function findFeeds(words) {
   }
   return starts.length > 0 && starts.every((w) => !hasVar(w) && !rootStart(pathOf(w)));
 }
+// The words of a segment, linear: a $( ) or a backtick pair or a quoted part is kept inside its word. The $( ) pairs are matched once, with a stack
+// (an unclosed $( stays plain text, and costs nothing more), a quote that never closes takes the rest of the segment. Over WORD_MAX characters a word is cut off
+// (the caller refuses it: no target is that long).
+const WORD_MAX = 2048;
+function shellWords(seg) {
+  const n = seg.length, close = new Map(), stack = [];
+  for (let i = 0; i < n; i++) {
+    if (seg[i] === '$' && seg[i + 1] === '(') { stack.push(i); i++; }
+    else if (seg[i] === ')' && stack.length) close.set(stack.pop(), i);
+  }
+  const words = [];
+  let i = 0;
+  while (i < n) {
+    while (i < n && /\s/.test(seg[i])) i++;
+    if (i >= n) break;
+    let w = '';
+    while (i < n && !/\s/.test(seg[i])) {
+      const c = seg[i];
+      let end = -1;
+      if (c === '"' || c === "'") { end = seg.indexOf(c, i + 1); if (end < 0) end = n - 1; }
+      else if (c === '$' && seg[i + 1] === '(' && close.has(i)) end = close.get(i);
+      else if (c === '\x60') { end = seg.indexOf('\x60', i + 1); if (end < 0) end = i; }
+      if (end >= 0) { w += seg.slice(i, end + 1); i = end + 1; } else { w += c; i++; }
+      if (w.length > WORD_MAX) { while (i < n && !/\s/.test(seg[i])) i++; break; }
+    }
+    words.push(w);
+  }
+  return words;
+}
+const DELETE_HINT = /(?<![\w.-])(?:rm|remove-item|ri|rd|rmdir|del|erase)(?![\w.-])/i;
+const WORK_MAX = 20000; // words a command may hold and still be read; past it a command with a delete verb is refused (no real command is that long)
 const UNREADABLE_DELETE = { test: (text) => {
-  const filled = fillVars(text); // t=build; rm -rf $t reads as rm -rf build
+  if (!DELETE_HINT.test(text) && !DOTNET_DELETE_HINT.test(text)) return false;
+  if (text.length > 400000) return true;
+  const filled = text.includes('$') ? fillVars(text) : text; // t=build; rm -rf $t reads as rm -rf build
+  let work = 0;
   const parts = filled.split(/([;&|\n]+)/);
   let cd = null, cwd = null;
   const loops = new Map(); // for t in a b c; do ...: t -> its items (a list the guard cannot read is left out: allowed, as the ruling says)
-  for (const m of filled.matchAll(/(?:^|[;&|\n(]\s*)for[ \t]+(\w+)[ \t]+in[ \t]+([^;\n]*?)[ \t]*[;\n][ \t]*do\b/g)) loops.set(m[1], m[2].match(/(?:"[^"]*"|'[^']*'|\S)+/g)?.map((w) => w.replace(/["']/g, '')) ?? []);
-  const wordsOf = (seg) => (seg.match(/(?:\$\([^)]*\)|\x60[^\x60]*\x60|"[^"]*"|'[^']*'|\S)+/g) ?? []).map((w) => w.replace(/["']/g, ''));
+  for (const m of filled.matchAll(/(?:^|[;&|\n(]\s*)for[ \t]+(\w+)[ \t]+in[ \t]+([^;\n]{0,2000}?)[ \t]*[;\n][ \t]*do\b/g)) loops.set(m[1], m[2].match(/(?:"[^"]*"|'[^']*'|\S)+/g)?.map((w) => w.replace(/["']/g, '')) ?? []);
+  const wordsOf = (seg) => { const ws = shellWords(seg); work += ws.length; return ws.map((w) => w.replace(/["']/g, '')); };
   for (let s = 0; s < parts.length; s += 2) {
     const words = wordsOf(parts[s]);
+    if (work > WORK_MAX || words.some((w) => w.length > WORD_MAX)) return true;
     const piped = s > 0 && /\|/.test(parts[s - 1]) && !/\|\|/.test(parts[s - 1]);
     for (let i = 0; i < words.length; i++) {
       const name = words[i].replace(/^[({]+/, '').replace(/\.(?:exe|com|bat|cmd)$/i, '').split(/[\\/]/).pop(); // (cd /tmp && rm -rf *): the word is "(cd"
