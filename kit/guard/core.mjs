@@ -10786,9 +10786,13 @@ const dataBodyBlanked = (text) => dataHeredocs(text, undefined, (all, line, id) 
   if (/^[ \t]*(?:cat|tee)(?![\w-])/.test(line) && !heredocNamesFile(line)) return all;
   return line + all.slice(line.length, all.length - id.length).replace(/[^\n]/g, ' ') + id;
 });
+// #7339: the end line of a heredoc is no command: bash never runs it, so PY (py, the Python launcher) or SCRIPT ended python3 - <<'PY' with a session. Taken
+// out of each heredoc the guard reads as bash does (replaceHeredocs: a quoted delimiter); what follows the end line is still read
+const withoutHeredocEnds = (text, shell) => (shell === 'powershell' || !text.includes('<<') ? text
+  : replaceHeredocs(text, (all, line, id) => (all.startsWith(line) && all.endsWith(id) ? all.slice(0, all.length - id.length) : all)));
 export function stdinSession(command, shell) {
   const raw = String(command ?? ''), vars = new Map();
-  const cmd = dataHeredocs(raw, shell, (_all, line, id) => `${line}\n${id}`);
+  const cmd = withoutHeredocEnds(dataHeredocs(raw, shell, (_all, line, id) => `${line}\n${id}`), shell);
   vars.powershell = shell === 'powershell'; // read at depth 0 only: an inner string may be another shell's
   for (const m of cmd.matchAll(VAR_SET)) vars.set(m[1], m[2].replace(/^(['"])([^]*)\1$/, '$2'));
   return sessionIn(cmd, false, 0, vars);
