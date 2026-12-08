@@ -3602,6 +3602,8 @@ begin
         'pr_closed', coalesce(t.links ->> 'pr_closed' = t.links ->> 'pr', false),
         'pr_part', coalesce(t.links ->> 'pr_part' = t.links ->> 'pr', false),
         'stage', case when cb._pipeline(t.project) then t.stage end, 'finish', case when cb._pipeline(t.project) and t.stage is not null then cb._finish_line(t) end,
+        -- #7447: the kind of the card's step, so a merge step under any key gets the "PR merged: cb pass" line
+        'stage_kind', case when cb._pipeline(t.project) then cb._flow_step(t.project, t.stage) ->> 'kind' end,
         'review', cb._is_review(t.labels, t.title),
         'reviewed', case when t.status = 'done' and not cb._is_review(t.labels, t.title) then rd.id is not null end,
         'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO' and v.summary !~* 'withdr[ae]w', 'verdict', case when nw.newest then v.summary end,
