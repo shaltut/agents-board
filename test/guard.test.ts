@@ -18,8 +18,18 @@ const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
 test('#7207: piping a board notification to Out-Null preserves its literal message boundary', () => {
   const message = "cb tell lead 'meeting notes'";
   assert.ok(!stripMessages(message).includes('meeting notes'));
-  assert.ok(!stripMessages(message + ' | Out-Null').includes('meeting notes'));
-  assert.ok(stripMessages(message + ' | unknown-reader').includes('meeting notes'));
+  for (const sink of ['Out-Null', "Select-String -NotMatch 'noise'", 'Where-Object', 'Select-Object', 'grep', 'head', 'tee', 'cat', 'Out-File', 'Out-Host', 'wc', 'sort', 'findstr', 'more']) {
+    assert.ok(!stripMessages(message + ' | ' + sink).includes('meeting notes'), sink);
+  }
+  for (const suffix of [' | unknown-reader', ' | Out-Null | unknown-reader']) {
+    assert.ok(stripMessages(message + suffix).includes('meeting notes'));
+  }
+  for (const cmd of ["echo 'meeting notes'", "git commit -m 'meeting notes'", 'cb log 7207 "$message"']) {
+    assert.equal(stripMessages(cmd + ' | Out-Null'), cmd + ' | Out-Null');
+  }
+  for (const cmd of ['cb tell lead', 'cb log 7207', 'cb ask project']) {
+    assert.equal(check(cmd + " 'Discussion of git reset --hard' | Out-Null"), null);
+  }
 });
 
 test('#6985: leading quote and escape marks before a root target are ignored', () => {
