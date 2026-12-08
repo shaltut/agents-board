@@ -1290,9 +1290,10 @@ const UNREADABLE_DELETE = { test: (text) => {
   // (in what is left of the text when its comments and quoted strings are blanked: "a source path" in an echo is no source command, and a quoted string a shell runs binds
   // names of its own subshell only; ${n:=} binds from inside a string, so it is looked for before)
   const code = blankComments(filled), bare = code.replace(BLANK_QUOTED, '""');
-  const bound = SH_DEFAULT_SET.test(code) || /(?<![\w.-])(?:eval|source)(?![\w.-])|(?<![\w.$\/\\-])\.[ \t](?![ \t]*<\()|(?<![\w.-])(?:declare|typeset|local)[ \t]+-\w*n/.test(bare);
-  const otherBinding = (name) => new RegExp(String.raw`(?<![\w.-])(?:(?:read|mapfile|readarray|getopts|select|for|let)[ \t]+(?:-\w+[ \t]+){0,4}(?:\w+[ \t]+){0,16}${name}(?![\w])|printf[^;\n|&]{0,256}-v[ \t]*${name}(?![\w]))`).test(bare);
-  if (!bound) for (const m of bare.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)\+?=/g)) assigns.set(m[1], (assigns.get(m[1]) ?? 0) + 1);
+  // R2 on PR 799: also a trap (its quoted text runs as code), a function, alias or hash entry named mktemp, a PATH or IFS word anywhere (a mktemp that is not the tool; a split target)
+  const bound = SH_DEFAULT_SET.test(code) || /(?<![\w.-])(?:eval|source|trap|alias|hash|enable)(?![\w.-])|(?<![\w.$-])(?:IFS|PATH)\+?=|(?<![\w.$\/\\-])\.[ \t](?![ \t]*<\()|(?<![\w.-])(?:declare|typeset|local)[ \t]+-\w*n|(?<![\w.-])function[ \t]+mktemp|(?<![\w.-])mktemp[ \t]*\(/.test(bare);
+  const otherBinding = (name) => new RegExp(String.raw`(?<![\w.-])(?:(?:read|mapfile|readarray|getopts|select)(?![\w.-])[^;&|\n]{0,256}?(?<![\w$.\/-])${name}(?![\w])|(?:for|let)[ \t]+(?:\w+[ \t]+){0,16}${name}(?![\w])|printf[^;\n|&]{0,256}-v[ \t]*${name}(?![\w]))`).test(bare);
+  if (!bound) for (const m of bare.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)(?:\[[^\]\n]{0,64}\])?\+?=/g)) assigns.set(m[1], (assigns.get(m[1]) ?? 0) + 1);
   const loops = new Map(); // for t in a b c; do ...: t -> its items (a list the guard cannot read is left out: allowed, as the ruling says)
   for (const m of filled.matchAll(/(?:^|[;&|\n(]\s*)for[ \t]+(\w+)[ \t]+in[ \t]+([^;\n]{0,2000}?)[ \t]*[;\n][ \t]*do\b/g)) loops.set(m[1], m[2].match(/(?:"[^"]*"|'[^']*'|\S)+/g)?.map((w) => w.replace(/["']/g, '')) ?? []);
   const wordsOf = (seg) => { const ws = shellWords(seg); work += ws.length; return ws.map((w) => w.replace(/["']/g, '')); };

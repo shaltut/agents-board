@@ -30,6 +30,10 @@ const REFUSED = [
   'cd /; rm -rf $T', 'T=$(echo /tmp); cd /; rm -rf $T', 'T=$(pwd); cd /; rm -rf $T', 'T=$(mktemp -d); T=/tmp; cd /; rm -rf $T', 'T=$(mktemp -d); T=$(echo /); cd /; rm -rf $T',
   'T=$(mktemp -d); read T; cd /; rm -rf $T', 'T=$(mktemp -d); for T in a b; do cd /; rm -rf $T; done', 'T=$(mktemp -d); printf -v T "%s" /tmp; cd /; rm -rf $T', 'T=$(mktemp -d); T+=/..; cd /; rm -rf $T',
   'T=$(mktemp -d); eval "T=/tmp"; cd /; rm -rf $T', 'T=$(mktemp -d); source ./x.sh; cd /; rm -rf $T',
+  // R2 on 3105a2d9: forms that bind the name or change what mktemp is
+  'T=$(mktemp -d); T[0]=/home; cd /; rm -rf $T', "T=$(mktemp -d); trap 'T=/home' DEBUG; cd /; rm -rf $T", 'mktemp() { echo /home; }; T=$(mktemp -d); cd /; rm -rf $T', 'function mktemp { echo /home; }; T=$(mktemp -d); cd /; rm -rf $T',
+  'IFS=/; T=$(mktemp -d); cd /; rm -rf $T', "T=$(mktemp -d); read -rp 'x: ' T; cd /; rm -rf $T", "T=$(mktemp -d); read -d '' T; cd /; rm -rf $T", "T=$(mktemp -d); read -r -n 5 -p 'x' T; cd /; rm -rf $T", "T=$(mktemp -d); mapfile -t T < f; cd /; rm -rf $T",
+  'alias mktemp=echo; T=$(mktemp -d); cd /; rm -rf $T', 'PATH=./bin:$PATH; T=$(mktemp -d); cd /; rm -rf $T', 'hash -p ./x mktemp; T=$(mktemp -d); cd /; rm -rf $T', "T=$(mktemp -d); trap 'T=/home' EXIT; cd /; rm -rf $T", 'T=$(mktemp -d); set -- /home; T=$1; cd /; rm -rf $T',
   // mktemp behind a pipe, in a longer substitution or a command list, or the assignment behind a pipe or in the background
   'T=$(mktemp -d | cat); cd /; rm -rf $T', 'T=$(mktemp -d; echo /tmp); cd /; rm -rf $T', 'T=$(mktemp -d && echo /); cd /; rm -rf $T', 'T=$(cat x | mktemp -d); cd /; rm -rf $T',
   'echo | T=$(mktemp -d); cd /; rm -rf $T', 'T=$(mktemp -d) & cd /; rm -rf $T', 'T=$(mktemp -d) | cat; cd /; rm -rf $T',
