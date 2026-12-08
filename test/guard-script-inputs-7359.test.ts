@@ -15,9 +15,9 @@ function judge(command: string, files: Record<string, string>, role: string) {
 for (const role of ['builder', 'architect']) {
   test(`#7359: ${role} can select between two literal report commands`, () => {
     const body = [
-      'tool=printenv',
-      '"$tool" TERM',
-      '$( [ -n "$1" ] && echo "$tool" || echo "${tool/printenv/echo}" ) TERM',
+      'tool="node --test --test-concurrency=1"',
+      'nice ${tool/--test-concurrency=1/--test-concurrency=2} report.test.ts',
+      '(cd reports && nice $( [ -n "$unit" ] && echo "$tool" || echo "${tool/--test-concurrency=1/--test-concurrency=2}" ) ${unit:-$files} > "$out/status.log")',
     ].join('\n');
     const result = judge('bash report.sh', { 'report.sh': body }, role);
     assert.equal(result.allow, true, result.reason);
@@ -26,7 +26,7 @@ for (const role of ['builder', 'architect']) {
   test(`#7359: ${role} can pass a fixed report script through a group shell`, () => {
     const body = [
       'if [ -z "$REPORT_CHILD" ]; then',
-      '  exec sg reports -c "REPORT_CHILD=1 $(printf \'%q \' bash "$0" report)"',
+      '  exec sg reports -c "REPORT_CHILD=1 $(printf \'%q \' bash "$0" --format "$format" --$mode ${part:+"$part"} "$report" "${names[@]}")"',
       'fi',
       'echo ready',
     ].join('\n');
@@ -35,7 +35,11 @@ for (const role of ['builder', 'architect']) {
   });
 
   test(`#7359: ${role} can print a status between two substitutions in a multi-command file`, () => {
-    const body = 'item=report\necho "$item: $(wc -l < report.txt) $item $(wc -w < report.txt)"\necho ready';
+    const body = [
+      'item=report',
+      'echo "$item label=${label:0:10} same=$([ "$a" = "$b" ] && echo Y || echo N) rows=$(echo "$lines" | grep -c .) total=$total | $(echo "$lines" | head -3 | tr \'\\n\' \' \')"',
+      'echo ready',
+    ].join('\n');
     const result = judge('bash report.sh', { 'report.sh': body }, role);
     assert.equal(result.allow, true, result.reason);
   });
