@@ -6161,21 +6161,28 @@ create function cb._claimable_role(t cb.tasks, a text) returns boolean language 
     when t.stage is null then
       case when t.type = 'research' then cb._can(a, 'research') or t.assignee = a
            else cb._role(a) is null or cb._can(a, 'lead') or t.assignee = a end
-    else coalesce(case t.stage
-      when 'design' then
-        (cb._can(a, 'design') and cb._area(a) = any(t.labels))
-        or (cb._can(a, 'design') and (t.assignee = a
-              or (cb._area(a) is null and (t.stage_since < now() - make_interval(mins => cb._rule_min(t.project, 'architect_after_min')) -- #6857
-                  or not exists (select 1 from cb.sessions s where cb._role_can(s.role, 'design') and s.area is not null and s.project = t.project and s.area = any(t.labels)
-                                    and s.last_seen > now() - interval '10 minutes')))))
-      when 'build' then cb._can(a, 'build') and cb._repo_fits(t, a)
-      when 'review' then cb._can(a, 'review') and a is distinct from t.crew ->> 'build' and a is distinct from t.crew ->> 'design'
-                         and cb._repo_fits(t, a)
-      when 'merge' then cb._can(a, 'merge')
-      when 'qa' then cb._can(a, 'qa') and a is distinct from t.crew ->> 'build'
-                     -- a parts card keeps its builders on the parts (#3703)
-                     and not exists (select 1 from cb.task_parts p where p.task_id = t.id and p.crew ->> 'build' = a)
-      else false end, false)
+    -- #7447: the card's step in its project's flow, under any key: its capability, its crew rule (not_by), and by kind the repo
+    -- fit. A stage that is no step of the flow, an approval (Ahmed's alone) or a step with no capability: nobody
+    else coalesce((select case
+      when st ->> 'kind' = 'approve' or st ->> 'cap' is null then false
+      else
+        -- the design capability goes to the card's area owner first, an architect after architect_after_min or when no owner is live
+        case when st ->> 'cap' = 'design' then
+          (cb._can(a, 'design') and cb._area(a) = any(t.labels))
+          or (cb._can(a, 'design') and (t.assignee = a
+                or (cb._area(a) is null and (t.stage_since < now() - make_interval(mins => cb._rule_min(t.project, 'architect_after_min')) -- #6857
+                    or not exists (select 1 from cb.sessions s where cb._role_can(s.role, 'design') and s.area is not null and s.project = t.project and s.area = any(t.labels)
+                                      and s.last_seen > now() - interval '10 minutes')))))
+        else cb._can(a, st ->> 'cap') end
+        -- change and verdict steps run per repo (a parts card's part)
+        and (st ->> 'kind' not in ('change', 'verdict') or cb._repo_fits(t, a))
+        -- never whoever did the steps not_by names; past a card's per-part steps, nor whoever did them on a part (#3703)
+        and not exists (select 1 from jsonb_array_elements_text(coalesce(st -> 'not_by', '[]'::jsonb)) k(key)
+                         where a is not distinct from t.crew ->> k.key
+                            or (st ->> 'kind' not in ('change', 'verdict', 'merge')
+                                and exists (select 1 from cb.task_parts p where p.task_id = t.id and p.crew ->> k.key = a)))
+      end
+      from cb._flow_step(t.project, t.stage) st), false)
     end
 $$;
 
