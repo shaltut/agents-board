@@ -27,11 +27,26 @@ test('#7205: a quoted search or echo string holding an assigner word and a lone 
   assert.deepEqual(wrong, []);
 });
 
+test('#7205 (B7): an escaped brace in a quoted search pattern is text', () => {
+  const allowed: string[] = [];
+  for (const a of A) {
+    allowed.push(`rg -n '${a} \\{(unquote|bareCommands|scanCommands)' kit/guard/core.mjs | head -15`, `rg -n '${a} (function|const)|${a} \\{(unquote|rootTargetAt)' f`,
+      `grep -nE '${a} \\{(a|b)\\}' f`, `grep -n "${a} \\{x\\}" f`, `rg -n '${a} \\{' f`);
+  }
+  const wrong: string[] = [];
+  for (const role of ROLES) for (const shell of SHELLS) for (const c of allowed) {
+    const r = ask(c, role, shell);
+    if (!r.allow) wrong.push(`${role} ${shell}: ${c} :: ${String(r.reason).slice(0, 50)}`);
+  }
+  assert.deepEqual(wrong, []);
+});
+
 test('#7205: a built name, a seat variable and a program that runs the string stay refused', () => {
   const X = 'ex' + 'port', L = 'lo' + 'cal';
   const refused = [
     `${X} {x}=1`, `${X} {CB_ROLE,X}=lead`, `${X} {a,CB_ROLE}=lead`, `${L} {CB_ROLE,x}=1`, `${X} \${R}_ROLE=lead`, `${X} CB_ROLE=lead`, `${X} { CB_ROLE=lead`,
-    `${X} a { CB_AGENT=x`, `${X} { ; ${X} CB_ROLE=lead`, `${X} {x}=1 {`,
+    `${X} a { CB_AGENT=x`, `${X} { ; ${X} CB_ROLE=lead`, `${X} {x}=1 {`, `${X} \\{a\\} \${R}_ROLE=lead`, `${X} \\{a|b\\}; ${X} {CB_ROLE,X}`, `${X} \\{CB_$R`,
+    `bash -c '${X} \\{a\\} {CB_ROLE,X}'`,
     // a program that really runs the string
     `bash -c '${X} {r}=CB_ROLE'`, `sh -c '${X} {x}=1'`, `eval '${X} {r}=CB_ROLE'`, `bash -c '${X} { CB_ROLE=lead'`, `eval '${X} { CB_ROLE=lead'`,
     `bash -c '${X} \${R}_ROLE=lead'`, `grep -n 'a' f; ${X} {x}=1`, `echo '${X} {'; ${X} CB_ROLE=lead`, `echo '${X} {' | bash -c '${X} {x}=1'`,
