@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
-import { slowGrowth, timeFreshGuard } from './guard-timing.ts';
+import { cpuNow, slowGrowth, timeFreshGuard } from './guard-timing.ts';
 
 // #5132 (PR 308 final check): words after a bash -c string, a seat variable name split by empty quotes, and an empty
 // substitution inside a command word. Only judged with evaluate(), never run.
@@ -186,9 +186,9 @@ test('#5132: PowerShell backtick escapes and quoted heredoc bodies are not read 
     ['backticks', (k) => BT.repeat(50000 * k)], ['powershell escapes', (k) => `Write-Host "${(BT + 't').repeat(25000 * k)}"`],
   ];
   const timeIt = (c: string) => {
-    const from = performance.now();
+    const from = cpuNow();
     evaluate({ tool: 'shell', command: c, role: 'builder', protectedBranches: ['main'] });
-    return performance.now() - from;
+    return cpuNow() - from;
   };
   const slowRuns: string[] = [];
   for (const [name, make] of longRuns) {
