@@ -622,6 +622,8 @@ The next poll (within 3 minutes) uses it; case does not matter. Failed CI runs a
 
 ## The GitHub watcher seat (#6871)
 
+**Do not start a watcher seat before #7450 is installed: the guard still lets a role with no capabilities comment and review on GitHub. Delete this line then, and the same line in the text.**
+
 A watch can name one session, its watcher, that gets the per-poll summary in place of the lead and links PRs that name no card
 (design page #6855, section 3.4). The watcher is a role of the library with no capabilities: it reads and reports, and with no
 `move` or `ask` it moves no card and its `cb ask` is one message to its project's lead. The board ships no such row (the library
