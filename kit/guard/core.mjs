@@ -1091,6 +1091,230 @@ export function rootTargetAt(text, index) {
 // endpoint file and relay state on the host, so one rm -rf of it takes all seats there down.
 const TEMP_ROOT = String.raw`(?:/+(?:private/)?(?:var/)?tmp(?:/+\*?)?|\$\{?(?:tmpdir|temp|tmp)(?::?[-=][^}\s]*)?\}?["']?(?:/\*?)?|\$env:(?:temp|tmp)(?:[/\\]\*?)?|%(?:temp|tmp)%(?:[/\\]\*?)?)`;
 const TEMP_TARGET = new RegExp(String.raw`["'\\]*${TEMP_ROOT}(?=["'\s;&|)]|$)`, 'iy');
+// #7206: a recursive delete whose target the guard cannot read as text. The rules above read the target as written; a target built by a change of
+// folder (cd /tmp && rm -rf *), fed through xargs or a pipe, made by a substitution or backtick, held in a variable the command never sets, or spelled
+// /./tmp or /tmp/{*,.*} passed. Refused for every role (the guard does not try to resolve a substitution), unless the target is fully literal: a folder
+// change and a glob that are both literal and not a root or the temp root (cd /tmp/ihop_x && rm -rf *), an anchored name (build/$x, $TMPDIR/ihop_*), or a
+// variable the same command sets to a literal (fillVars reads those first). One pass over the segments; linear.
+const DELETE_VERB = /^(?:rm|remove-item|ri|rd|rmdir|del|erase)$/i;
+const CD_VERB = /^(?:cd|chdir|pushd|set-location|sl|push-location)$/i;
+const RELATIVE_GLOB = /^(?:\.\/)?\.?[*?[{]/; // a glob that starts with a glob character (or a dot and one): every entry of a folder, hidden ones too; ihop_* names an entry
+const DOTNET_DELETE_HINT = /IO\.Directory\]::Delete/i;
+const DOTNET_DELETE =/\[(?:System\.)?IO\.Directory\]::Delete\(\s*([^,)]*)/gi;
+function normalPath(p) {
+  const abs = p.startsWith('/'), out = [];
+  for (const part of p.split(/[\\/]+/)) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') { if (out.length && out.at(-1) !== '..') out.pop(); else if (!abs) out.push('..'); continue; }
+    out.push(part);
+  }
+  return (abs ? '/' : '') + out.join('/');
+}
+// a place a delete must not start from: a root, the home folder, a drive, or the temp root
+const rootLike = (p) => p === '/' || p === '~' || /^~\/?$/.test(p) || /^[a-z]:\/?$/i.test(p.replace(/\\/g, '/')) || TEMP_WORD.test(p) || /^\$\{?home\}?\/?$/i.test(p) || /^\$env:userprofile[\\/]?$/i.test(p);
+// why a target cannot be read: a text, or null when it is fine
+// The lead's scope ruling (on #7206, after R2's review): refuse only the forms that can reach the root or the temp root when a variable is empty or
+// root-like. The target with each variable and substitution taken out ($x/* is /*, "$x"/ is /, /tmp/$x is /tmp/, $dir/build is /build) is read as a path:
+// a root, the home folder, a drive, the temp root or a glob of every entry refuses. A bare variable or substitution is fine ("$x": empty is a no-op,
+// $(mktemp -d)), except after a cd to a root or the temp root, or when the substitution names a root (echo /tmp). A xargs or pipe-fed delete refuses
+// unless a find with literal start paths that are no root feeds it.
+const VAR_PART = String.raw`\$\{[^}]*\}|\$env:\w+|\$\w+|%\w+%|\$\([^)]*\)|\x60[^\x60]*\x60`;
+const VAR_ANY = new RegExp(VAR_PART, 'g');
+const VAR_BARE = new RegExp(`^(?:${VAR_PART})$`);
+const hasVar = (t) => /[$%\x60]/.test(t);
+const dotdot = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+function pathOf(t) { // a literal or emptied text as a normalised path
+  const p = t.replace(/\\/g, '/');
+  return /^[a-z]:/i.test(p) || p === '~' || p.startsWith('~/') ? p : normalPath(p);
+}
+const rootStart = (p) => p !== '' && (isRootPath(p) || isRootPath(p.replace(/\/+$/, '') || '/'));
+const isRootPath = (p) => p === '/' || p === '~' || /^~\/+$/.test(p) || /^[a-z]:\/?$/i.test(p) || TEMP_WORD.test(p) || /^\$env:userprofile[\\/]?$/i.test(p);
+const GLOB_ALL = /^\/+(?:private\/)?(?:var\/)?tmp\/+\.?[*?[{]|^\/+\.?[*?[{]/i; // every entry of the temp root or of /
+// does a target that starts with a variable climb above it: the components after the variable, with each .. taking one back, go below zero
+function climbs(t) {
+  if (!dotdot.test(t)) return false;
+  const m = new RegExp(`^(?:${VAR_PART})`).exec(t);
+  if (!m) return dotdot.test(t.replace(VAR_ANY, ''));
+  let depth = 0;
+  for (const c of t.slice(m[0].length).split(/[\\/]+/)) {
+    if (c === '' || c === '.') continue;
+    if (c === '..') { if (--depth < 0) return true; } else depth++;
+  }
+  return false;
+}
+// why a target can reach a root: a text, or null when it cannot
+function unreadableTarget(raw, cd) {
+  const t = raw.replace(/["']/g, '');
+  if (t === '') return null;
+  if (TEMP_WORD.test(t)) return 'the temp root';
+  if (VAR_BARE.test(t)) {
+    if (cd === 'root') return 'a variable or substitution in a root or the temp root';
+    const inner = /^\$\(([^)]*)\)$/.exec(t)?.[1] ?? /^\x60([^\x60]*)\x60$/.exec(t)?.[1];
+    // a substitution that is the whole target is read only when it makes a fresh folder ($(mktemp -d)); any other can print a root (R2 on PR 705)
+    if (inner !== undefined && !/^\s*mktemp\b/.test(inner)) return 'a substitution that can name a root';
+    return null;
+  }
+  if (hasVar(t)) {
+    if (climbs(t)) return 'a .. that climbs out of a variable'; // $x/.. and $d/../x climb above what $x names; $HOME/work/../tmp-build stays below it
+    const emptied = pathOf(t.replace(VAR_ANY, ''));
+    const raw2 = t.replace(VAR_ANY, '').replace(/\\/g, '/');
+    if (emptied === '' ? /(?:^|\/)$/.test(raw2) && /^[\\/]/.test(t.replace(VAR_ANY, '')) : isRootPath(emptied.replace(/\/+$/, '') || '/') || isRootPath(emptied) || GLOB_ALL.test(raw2)) return 'a variable that can be empty or root-like';
+    if (/^[\\/]*$/.test(t.replace(VAR_ANY, '')) && /[\\/]$/.test(t)) return 'a variable with a trailing slash';
+    return null;
+  }
+  const p = pathOf(t);
+  const abs = p.startsWith('/') || /^[a-z]:/i.test(p) || p.startsWith('~');
+  if (abs && (isRootPath(p.replace(/\/+$/, '') || '/') || isRootPath(p))) return 'a root or the temp root';
+  if (GLOB_ALL.test(p)) return 'every entry of the temp root';
+  if (cd === 'root' && RELATIVE_GLOB.test(t)) return 'a glob in a root or the temp root';
+  return null;
+}
+// the place a cd leads: 'root' (a root, the temp root, or one the guard cannot read) or 'safe'
+function cdKind(target, cwd) {
+  if (target === undefined || target === '-') return ['root', null];
+  const t = target.replace(/["']/g, '');
+  if (VAR_BARE.test(t)) return /^\$\((?:\s*)mktemp\b/.test(t) ? ['safe', null] : ['root', null];
+  if (hasVar(t)) { const bad = dotdot.test(t) || unreadableTarget(t, null) !== null; return [bad ? 'root' : 'safe', null]; }
+  if (cwd !== null && cwd.length > 2048) return ['root', null]; // a path that long is not read
+  const next = t.startsWith('/') || /^[a-z]:/i.test(t) || t.startsWith('~') ? pathOf(t) : cwd === null ? null : normalPath(`${cwd}/${t}`);
+  if (next === null) return [/^\.\.(?:[\\/]|$)/.test(t) ? 'root' : 'safe', null];
+  return [rootStart(next) ? 'root' : 'safe', next];
+}
+// #7228: a find whose start path is the folder the shell stands in, or above it, and that deletes: after a cd to a root, the home folder or the temp root it
+// deletes everything there unless a positive literal name or path test narrows it (the prefix cleanup). A start is "here" when it is missing, a variable or a
+// substitution ($PWD, $(pwd): the folder itself or a place the guard cannot read) or a glob after a root cd, or a relative path that resolves from the cd's own
+// path (cd /tmp: . and ..; cd /tmp/x: .. is the temp root). An absolute start is the find rule's.
+function startHere(w, cd, cwd) {
+  if (hasVar(w)) return cd === 'root';
+  if (/^(?:\/|~|[a-z]:)/i.test(w)) return false;
+  if (RELATIVE_GLOB.test(w)) return cd === 'root';
+  if (cwd !== null) return rootStart(normalPath(`${cwd}/${w}`));
+  return cd === 'root' && /^(?:|\.\.(?:\/.*)?)$/.test(pathOf(w));
+}
+const findAt = (words) => words.findIndex((w) => /^g?find(?:\.exe)?$/i.test(w.replace(/^[({]+/, '').split(/[\\/]/).pop()));
+function findStarts(words, at) {
+  const starts = [];
+  for (const w of words.slice(at + 1)) {
+    if (/^(?:-|\\?[(!]|!)/.test(w)) break;
+    starts.push(w);
+  }
+  return starts;
+}
+function findFromHere(words, cd, cwd) {
+  const at = findAt(words);
+  if (at < 0) return false;
+  const starts = findStarts(words, at);
+  const here = starts.length === 0 ? cd === 'root' : starts.some((w) => startHere(w, cd, cwd));
+  const deletes = words.some((w) => /^-delete[)}]*$/.test(w)) || (words.some((w) => /^-(?:exec|execdir|ok|okdir)$/.test(w)) && words.some((w) => REMOVER_WORD.test(w)));
+  const zeroDepth = words.some((x, k) => x === '-maxdepth' && words[k + 1] === '0');
+  return here && deletes && !findNarrowedEverywhere(words, zeroDepth);
+}
+// does a find with literal start paths that are no root, and none that is the folder a root cd left us in, feed this pipeline: find . -name x -print0 | xargs -0 rm -rf
+function findFeeds(words, cd, cwd) {
+  const at = findAt(words);
+  if (at < 0) return false;
+  const starts = findStarts(words, at);
+  if (starts.length === 0 && cd === 'root') return findNarrowedEverywhere([...words, '-delete'], false);
+  if (starts.length === 0) return false;
+  if (starts.some((w) => (!hasVar(w) ? rootStart(pathOf(w)) : false) || (cd !== null && startHere(w, cd, cwd)))) return findNarrowedEverywhere([...words, '-delete'], false) && !starts.some((w) => !hasVar(w) && /^(?:\/|~)/.test(w) && rootStart(pathOf(w)));
+  return starts.every((w) => !hasVar(w));
+}
+// The words of a segment, linear: a $( ) or a backtick pair or a quoted part is kept inside its word. The $( ) pairs are matched once, with a stack
+// (an unclosed $( stays plain text, and costs nothing more), a quote that never closes takes the rest of the segment. Over WORD_MAX characters a word is cut off
+// (the caller refuses it: no target is that long).
+const WORD_MAX = 2048;
+function shellWords(seg) {
+  const n = seg.length, close = new Map(), stack = [];
+  for (let i = 0; i < n; i++) {
+    if (seg[i] === '$' && seg[i + 1] === '(') { stack.push(i); i++; }
+    else if (seg[i] === ')' && stack.length) close.set(stack.pop(), i);
+  }
+  const words = [];
+  let i = 0;
+  while (i < n) {
+    while (i < n && /\s/.test(seg[i])) i++;
+    if (i >= n) break;
+    let w = '';
+    while (i < n && !/\s/.test(seg[i])) {
+      const c = seg[i];
+      let end = -1;
+      if (c === '"' || c === "'") { end = seg.indexOf(c, i + 1); if (end < 0) end = n - 1; }
+      else if (c === '$' && seg[i + 1] === '(' && close.has(i)) end = close.get(i);
+      else if (c === '\x60') { end = seg.indexOf('\x60', i + 1); if (end < 0) end = i; }
+      if (end >= 0) { w += seg.slice(i, end + 1); i = end + 1; } else { w += c; i++; }
+      if (w.length > WORD_MAX) { while (i < n && !/\s/.test(seg[i])) i++; break; }
+    }
+    words.push(w);
+  }
+  return words;
+}
+const SHELL_LEADER = /(?<![\w.-])(?:ssh|(?:ba|z|da|k)?sh|eval|pwsh|powershell|cmd)(?![\w.-])/gi;
+function unquoteShellStrings(text) {
+  const drop = new Set();
+  let leaders = 0;
+  for (const m of text.matchAll(SHELL_LEADER)) {
+    if (++leaders > 200) break;
+    let q = m.index + m[0].length;
+    while (q < text.length && text[q] !== '"' && text[q] !== "'" && text[q] !== '\n') q++; // the first quoted string of that line
+    if (text[q] !== '"' && text[q] !== "'") continue;
+    const end = text.indexOf(text[q], q + 1);
+    if (end > q) { drop.add(q); drop.add(end); }
+  }
+  if (drop.size === 0) return text;
+  let out = '';
+  for (let i = 0; i < text.length; i++) if (!drop.has(i)) out += text[i];
+  return out;
+}
+const DELETE_HINT = /(?<![\w.-])(?:rm|remove-item|ri|rd|rmdir|del|erase)(?![\w.-])|(?<![\w-])-delete(?![\w-])/i; // and a find's -delete (#7228)
+const WORK_MAX = 20000; // words a command may hold and still be read; past it a command with a delete verb is refused (no real command is that long)
+const UNREADABLE_DELETE = { test: (text) => {
+  if (!DELETE_HINT.test(text) && !DOTNET_DELETE_HINT.test(text)) return false;
+  if (text.length > 400000) return true;
+  // the quote marks of a string a shell runs (ssh h '...', bash -c '...', eval '...') are dropped before the segments are cut, so its && are read; echo '...' stays text
+  const filled = unquoteShellStrings(SHELL_ESCAPES(text.includes('$') ? fillVars(text) : text)); // t=build; rm -rf $t reads as rm -rf build. ; ends a find's -exec, no segment
+  let work = 0;
+  const parts = filled.split(/([;&|\n]+)/);
+  let cd = null, cwd = null;
+  const loops = new Map(); // for t in a b c; do ...: t -> its items (a list the guard cannot read is left out: allowed, as the ruling says)
+  for (const m of filled.matchAll(/(?:^|[;&|\n(]\s*)for[ \t]+(\w+)[ \t]+in[ \t]+([^;\n]{0,2000}?)[ \t]*[;\n][ \t]*do\b/g)) loops.set(m[1], m[2].match(/(?:"[^"]*"|'[^']*'|\S)+/g)?.map((w) => w.replace(/["']/g, '')) ?? []);
+  const wordsOf = (seg) => { const ws = shellWords(seg); work += ws.length; return ws.map((w) => w.replace(/["']/g, '')); };
+  for (let s = 0; s < parts.length; s += 2) {
+    const words = wordsOf(parts[s]);
+    if (work > WORK_MAX || words.some((w) => w.length > WORD_MAX)) return true;
+    const piped = s > 0 && /\|/.test(parts[s - 1]) && !/\|\|/.test(parts[s - 1]);
+    // a find's own -exec rm -rf {} ; and -delete are the find rule's (it reads the start path and what narrows it): not read here
+    const inFind = words.some((w) => /^g?find(?:\.exe)?$/i.test(w.replace(/^[({]+/, '').split(/[\\/]/).pop()));
+    if (inFind && cd !== null && findFromHere(words, cd, cwd)) return true; // #7228
+    for (let i = 0; i < words.length; i++) {
+      const name = words[i].replace(/^[({]+/, '').replace(/\.(?:exe|com|bat|cmd)$/i, '').split(/[\\/]/).pop(); // (cd /tmp && rm -rf *): the word is "(cd"
+      if (CD_VERB.test(name)) {
+        [cd, cwd] = cdKind(words.slice(i + 1).find((w) => !/^-/.test(w)), cwd);
+        continue;
+      }
+      if (!DELETE_VERB.test(name) || inFind) continue;
+      const rest = words.slice(i + 1);
+      const flags = rest.filter((w) => /^-/.test(w) || /^\/[a-z]{1,3}$/i.test(w));
+      const bsd = /^(?:rd|rmdir|del|erase)$/i.test(name);
+      const recursive = bsd ? flags.some((f) => /^\/[a-z]*s[a-z]*$/i.test(f)) : /^rm$/i.test(name) ? flags.some((f) => /^-[a-z]*r[a-z]*$/i.test(f) || f === '--recursive') : flags.some((f) => /^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?$/i.test(f));
+      if (!recursive) continue;
+      const operands = rest.filter((w) => !/^-/.test(w) && !(bsd && /^\/[a-z]{1,3}$/i.test(w)));
+      const xargs = words.slice(0, i).some((w) => /^xargs$/i.test(w.split(/[\\/]/).pop()));
+      if (xargs || (piped && operands.length === 0)) {
+        // fed by stdin: only a find with literal start paths that are no root is read
+        const producer = xargs && !piped ? null : wordsOf(parts[s - 2] ?? '');
+        if (!(producer && findFeeds(producer, cd, cwd))) return true;
+        continue;
+      }
+      if (operands.some((w) => unreadableTarget(w, cd) !== null)) return true;
+      for (const w of operands) {
+        const v = /^\$\{?(\w+)\}?$/.exec(w)?.[1];
+        if (v !== undefined && loops.has(v) && loops.get(v).some((item) => !hasVar(item) && unreadableTarget(item, cd) !== null)) return true;
+      }
+    }
+  }
+  for (const m of filled.matchAll(DOTNET_DELETE)) if (unreadableTarget((m[1] ?? '').trim(), null) !== null) return true;
+  return false;
+} };
 const RM_TEMP = { test: (text) => {
   for (const m of text.matchAll(RM_RUN)) {
     if (!m[1] || !m[1].split(/[ \t]+/).some((x) => RECURSIVE_WORD.test(x.replace(/[$"'\\]/g, '')))) continue;
@@ -1201,6 +1425,7 @@ const PATTERNS = [
   // recursive rm (any flag order, -r/-R/--recursive, with or without -f; a non-TTY rm -r never prompts);
   // the target is a bare / /* ~ ~/ ~/* ~/.* (also quoted), not ~/tmp/x
   ['rm -rf /', RM_ROOT],
+  ['recursive delete whose target the guard cannot read as text (a glob after a cd to a root or the temp root, a target from xargs or a pipe, a substitution, a variable the command does not set, /./tmp, /tmp/{*,.*}): write the target out', UNREADABLE_DELETE],
   ['recursive delete of the temp root itself or everything in it (/tmp, /tmp/*, $TMPDIR, $env:TEMP: it holds every seat\'s relay state on this host; name the entries: /tmp/<prefix>*)', RM_TEMP],
   ['find that deletes under a root, drive or home folder (name a folder under it instead: find ~/w ... works)', FIND_ROOT_DELETE],
   ['mkfs.', String.raw`\bmkfs\.`],
@@ -13720,6 +13945,8 @@ const UNWRAP_HINT = /timeout|stdbuf|nice|ionice|nohup|env|setsid|taskset|chrt|fl
 const UNWRAP_START = /(?:^|[;&|(\n{])[ \t]*(?:(?:then|do|else)[ \t]+)?(?:[A-Za-z_]\w*=[^\s"'`$\\]*[ \t]+)*/g;
 const UNWRAP_WORD = /[ \t]*([^\s;&|()<>]+)/y;
 const UNWRAP_QUOTED = /[ \t]*(?:\x22(?:[^\x22\\\x60\x24])*\x22|\x27[^\x27]*\x27)/y;
+// In this literal cleanup, find binds the only operand to an immediate child with the given name prefix.
+const FIND_BOUND_CLEANUP = /find[ \t]+\.[ \t]+-maxdepth[ \t]+1[ \t]+-name[ \t]+'[\w-]+\*?'(?:[ \t]+-mmin[ \t]+\+\d+)?[ \t]+-exec[ \t]+rm[ \t]+-rf[ \t]+\{\}[ \t]+(?:\+|\\;)[ \t]*(?=$|[;&|\n])/y;
 function unwrapLaunchers(command) {
   if (command.length > 100000 || !UNWRAP_HINT.test(command)) return command;
   let out = '', from = 0;
@@ -13733,6 +13960,8 @@ function unwrapLaunchers(command) {
       if (w === null) break;
       const word = w[1], name = word.replace(/^.*[\/\\]/, '');
       if (n === 0 && name === 'find') { // find ... -exec / -execdir / -ok / -okdir: the program is what follows
+        FIND_BOUND_CLEANUP.lastIndex = pos;
+        if (FIND_BOUND_CLEANUP.test(command)) break;
         let k = pos + w[0].length;
         for (let hops = 0; hops < 40; hops++) {
           UNWRAP_WORD.lastIndex = k;
