@@ -67,3 +67,15 @@ test('#7148: a quoted heredoc written to a file stays whole where it names a sea
     for (const role of ROLES) if (ask(`${head} <<'EOF'\n${body}\nEOF`, role).allow) wrong.push(`${role}: ${head}`);
   assert.deepEqual(wrong, []);
 });
+
+// R1 on PR 674, round 2: all or nothing. A message heredoc in front of a script file's heredoc must not make the script's body text
+test('#7148: a message heredoc beside a script file heredoc does not clear the script body', () => {
+  const body = '`unset CB_ROLE`', msg = "gh pr comment 5 --body-file - <<'EOF'\nprose\nEOF\n", sub = 'gh pr comment 5 --body "$(cat <<\'EOF\'\nprose\nEOF\n)"\n';
+  const wrong: string[] = [];
+  for (const first of [msg, sub]) for (const head of ['cat > r.mjs', 'cat>r.mjs', 'tee r.mjs'])
+    for (const role of ROLES) {
+      if (ask(`${first}${head} <<'EOF'\n${body}\nEOF`, role).allow) wrong.push(`${role}: ${first.slice(0, 20)} then ${head}`);
+      if (ask(`${head} <<'EOF'\n${body}\nEOF\n${first}`, role).allow) wrong.push(`${role}: ${head} then ${first.slice(0, 20)}`);
+    }
+  assert.deepEqual(wrong, []);
+});

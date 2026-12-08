@@ -8077,7 +8077,10 @@ const MESSAGE_DOC_MAX = 32768;
 // `read '$1'` in a JS line): bash expands nothing in it. A body it keeps (bash <<'EOF', cat <<'EOF' | sh) is read as before.
 // Only a heredoc that is a message (a "$(cat <<'EOF' ...)" word, or fed to --body-file -) is text where the command names a seat variable
 // (#7148); any other quoted heredoc (a script file's text, cat>r.mjs, cat > "r x.mjs") keeps #6927's gate and stays whole
-const MESSAGE_ONLY_DOC = /"\$\([ \t]*cat[ \t]*<<-?[ \t]*['"]|(?:--body-file|--file|-F)[ \t]+-[ \t]+<<-?[ \t]*['"]/;
+const MESSAGE_ONLY_DOC = /"\$\([ \t]*cat[ \t]*<<-?[ \t]*['"]|(?:--body-file|--file|-F)[ \t]+-[ \t]+<<-?[ \t]*['"]/g;
+const QUOTED_DOCS = /<<-?[ \t]*['"]/g;
+// (all or nothing: one script's heredoc beside a message's keeps the gate for every body)
+const allMessageDocs = (text) => (text.match(MESSAGE_ONLY_DOC)?.length ?? 0) >= (text.match(QUOTED_DOCS)?.length ?? 0);
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
   const outside = cut(command), joined = joinLines(command);
   // #7148: joined from the text stripMessages leaves: a message heredoc's body line that ends in a backtick pair swallows the line
@@ -8092,7 +8095,7 @@ function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0
     }
   }
   if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
-  const scanned = typed && command.length <= MESSAGE_DOC_MAX && MESSAGE_DOC.test(outside) && (MESSAGE_ONLY_DOC.test(outside) || !SEAT_VARS.test(command)) ? seatText(outside) : outside;
+  const scanned = typed && command.length <= MESSAGE_DOC_MAX && MESSAGE_DOC.test(outside) && (allMessageDocs(outside) || !SEAT_VARS.test(command)) ? seatText(outside) : outside;
   // a body left unread at the depth limit is refused, not passed
   if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(scanned, ps).length > 0 ? SEAT_VARS_CHANGE : null;
   for (const body of substitutionBodies(scanned, ps)) {
