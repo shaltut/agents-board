@@ -6450,7 +6450,11 @@ function onlyScriptFiles(text) {
       continue;
     }
     const head = DATA_PROGRAM.exec(segment);
-    if (!head) return false;
+    if (!head) {
+      // Plain words in a non-interpreter step supply no script text. Other guard rules still check the step.
+      if (SCRIPT_LANG.test(segment) || !/^[\w./~:=-]+(?:[ \t]+[\w./~:=-]+)*$/.test(segment)) return false;
+      continue;
+    }
     FILE_OPERAND.lastIndex = head[0].length;
     while (FILE_OPERAND.lastIndex < segment.length) {
       if (!FILE_OPERAND.test(segment)) return false;
