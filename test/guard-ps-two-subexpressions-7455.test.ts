@@ -54,7 +54,7 @@ const askFile = (body: string, role: string, command = '& .\\Run-Check.ps1 -DryR
 } as never) as { allow: boolean; reason?: string };
 const script = [
   'param([switch]$DryRun)',
-  '$f = { param($s) $s.Trim() }',
+  'function Add-Suffix($s) { $s.Trim() }',
   '$r = [pscustomobject]@{ x = 1; y = 2; reason = "" }',
   '$m = "a: $($r.x) $($r.y)"',
   '$r.reason = "b: $($r.x) $($r.y)"',
@@ -63,27 +63,43 @@ const script = [
   'if ($n -gt 1) { throw "a $x b ($($p -join \', \')). C d." }',
   'switch ($k) { default { $w = \'A\'; $m = "b \'$($c.x)\'" } }',
   '$o.Add($part, \'file\', $q.n)',
-  '$x = & $f $c.a',
-  'Write-Host ("{0} {1}" -f $c.a, (& $f $c.b))',
+  '$x = Add-Suffix $c.a',
+  'Write-Host ("{0} {1}" -f $c.a, (Add-Suffix $c.b))',
 ].join('\n');
+const roles3 = ['builder', 'reviewer', 'qa'];
 
 test('#7455: a PowerShell script file with those shapes runs for every seat role', () => {
-  const refusals = ['builder', 'reviewer', 'qa'].flatMap((role) => {
+  const refusals = roles3.flatMap((role) => {
     const r = askFile(script, role);
     return r.allow ? [] : [role + ': ' + r.reason];
   });
   assert.deepEqual(refusals, []);
 });
 
-test('#7455: the same file with a real merge, a call of an unknown name, or a reassigned block stays refused', () => {
-  const held = [
-    script + '\ncb merge-green --go',
-    script + '\n& $cmd $arg',
-    script + '\n$m = "a $(cb merge-green --go) $($r.y)"',
-    script + '\n$f = $other\n& $f $c.a',
-    script.replace('$f = { param($s) $s.Trim() }', 'param($f)'),
-  ];
-  for (const role of ['builder', 'reviewer', 'qa']) {
-    for (const body of held) assert.equal(askFile(body, role).allow, false, role + ' ' + body.split('\n').slice(-2).join(' ; '));
+// A file that runs text (iex, a script block made from a string, a pipe into a shell, & or . on a variable or a string) is read as before: the
+// string it builds may be what it runs. So is a real merge. These are refused whole, typed and in a file, for every seat role.
+const runs = [
+  '$m = "$($a) $($b)"\niex $m',
+  '$m = "$($a) $($b)"\nInvoke-Expression $m',
+  '$m = "$($a) $($b)"\n& $m',
+  '$m = "$($a) $($b)"\n. $m',
+  '$m = "$($a) $($b)"\n$m | iex',
+  '$m = "$($a) $($b)"\n$m | bash',
+  '$m = "$($a) $($b)"\n& "$($a) $($b)"',
+  '[scriptblock]::Create("$($a) $($b)").Invoke()',
+  '$f = { param($s) iex $s }\n& $f $c.a',
+  '$f = { param($s) $s }\nSet-Variable f gh\n& $f $a $b',
+  '$f = { param($s) $s }\n$script:f = \'gh\'\n& $f $a $b',
+  '$f = { param($s) $s }\n$F = \'gh\'\n& $f $a $b',
+  '$f = { param($s) $s }\nNew-Item variable:f -Value gh\n& $f $a $b',
+  '$f = { param($s) $s }\n& $f $c.a',
+  script + '\ncb merge-green --go',
+  script + '\n& $cmd $arg',
+  script + '\n$m = "a $(cb merge-green --go) $($r.y)"',
+];
+
+test('#7455: a file that runs text, or merges, stays refused for every seat role', () => {
+  for (const role of roles3) {
+    for (const body of runs) assert.equal(askFile(body, role).allow, false, role + ' ' + body.split('\n').slice(-2).join(' ; '));
   }
 });

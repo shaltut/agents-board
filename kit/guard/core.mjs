@@ -915,7 +915,10 @@ function substitutionsOf(q) {
 // a payload fed to another shell and check() or stripMessages() called alone read as before
 let stripShell = null;
 let psToolStrings = false;
-let psScript = false; // #7455: the script file being read is PowerShell text (a PowerShell tool ran it, no bash named)
+let psScript = false; // #7455: the script file being read is PowerShell text (a PowerShell tool ran it, no bash named) that runs no text
+// a file that runs text (iex, Invoke-Expression, a script block made from a string, a pipe into a shell, & or . on a variable, a string or a
+// ( ) group) is read as before: a string it builds may be what it runs
+const PS_RUNS_TEXT = /\b(?:iex|invoke-expression|invokescript|expandstring|newscriptblock)\b|::create\b|\|[ \t]*&?[ \t]*(?:bash|sh|zsh|pwsh|powershell|cmd)\b|(?:^|[^&])&[ \t]*[$"'(@]|(?:^|[\n;{(|])[ \t]*\.[ \t]+[$"'(@]/i;
 // A PowerShell here-string (pwsh 7.6, by its parser): @' or @" that starts a word (a blank before the @) and ends its line
 // (blanks allowed), up to the first line starting with ' then @ (" then @), at its very start. Where it ends, the
 // position after its @; -1 to read the text as before. Fail closed: the first line that starts, after any blanks, with
@@ -2243,7 +2246,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (grouped.size) w.grouped = grouped; // #6928 (only then: most segments have none)
     w.raw = raw; // #6972: the words as written, where a backslash is a path separator and unquote has dropped it
     // #7455: a PowerShell statement that opens with a variable is an expression (a method call, a value), not a command, unless & is before it
-    if (psToolStrings && stripShell === 'powershell' && (!scriptText || psScript) && raw[0]?.[0] === '$') w.psCalled = /(?:^|[^&])&[ \t]*$/.test(text.slice(Math.max(0, active[k].index - 16), active[k].index));
+    if (psToolStrings && stripShell === 'powershell' && (!scriptText || psScript) && raw[0]?.[0] === '$') w.psExpression = !/(?:^|[^&])&[ \t]*$/.test(text.slice(Math.max(0, active[k].index - 16), active[k].index));
     if (!found) {
       found = [];
       for (let i = 0; i < w.length; i++) if (isHit(w, name, i)) found.push(i);
@@ -10159,21 +10162,7 @@ function mergeGreenRun(command, psForeachValue) {
   if (aliasMerge(ALIAS_MAKE.test(prose) || ALIAS_FILE.test(prose) ? text : prose)) return MERGE_GREEN;
   return mergeGreenWords(spacedStaticAssign(text), CB_NAMES, psForeachValue);
 }
-// #7455: the names of PowerShell script blocks the text holds: $f = { ... } once, and every other $f in it is a call (& $f ...), so what & $f
-// runs is a block written here, read where it stands
-function psBlocks(text) {
-  const names = new Set();
-  let n = 0;
-  for (const m of text.matchAll(/(?<![\w$])\$([A-Za-z_]\w*)[ \t]*=[ \t]*\{/g)) {
-    if (++n > 16) return new Set(); // (linear: a text with more blocks than this reads none)
-    const all = [...text.matchAll(new RegExp(String.raw`\$\{?${m[1]}(?![\w])`, 'g'))];
-    if (all.length > 1 && all.every((x) => x.index === m.index || /(?:^|[^&])&[ \t]*$/.test(text.slice(Math.max(0, x.index - 16), x.index)))) names.add(m[1]);
-    else names.delete(m[1]);
-  }
-  return names;
-}
 function mergeGreenWords(command, names, psForeachValue) {
-  const blocks = psToolStrings && stripShell === 'powershell' && (!scriptText || psScript) && /=[ \t]*\{/.test(command) ? psBlocks(command) : null;
   // (a PowerShell escape inside a word is the word without it; R2: a ( that starts a word is a PowerShell grouping
   // expression the words split off as its own command: a filled word @G is left in its place, which is no program; round 2:
   // round 3: every brace outside a ${name} may be a placeholder xargs -I, find -exec or parallel fills in ({}, {x}, {1}), a
@@ -10220,8 +10209,7 @@ function mergeGreenWords(command, names, psForeachValue) {
       }
     }
     return appended ? MERGE_GREEN : null;
-  }, runnerArg, (w, name, i) => names.has(name[i]) || (!psForeachValue && !(i === 0 && (w.psCalled === false || (w.psCalled && blocks?.has(w[0].slice(1)))))
-    && filledCb(w, i)));
+  }, runnerArg, (w, name, i) => names.has(name[i]) || (!psForeachValue && !(i === 0 && w.psExpression) && filledCb(w, i)));
 }
 
 // #4964: the board's Pi extension is loaded only by the command line cb squad up starts a seat with, so a Pi a seat starts
@@ -11235,7 +11223,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       // text even when the hook names no shell (or names another): \" stays an escaped quote there
       const bodyShell = pending[i].shell === 'bash' || /^#![^\n]*[/ \t]bash(?=\s|$)/.test(text) ? 'bash' : shell;
       const read = readings(text, bodyShell);
-      psScript = psToolStrings && stripShell === 'powershell' && bodyShell === 'powershell';
+      psScript = psToolStrings && stripShell === 'powershell' && bodyShell === 'powershell' && !PS_RUNS_TEXT.test(text);
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       {
         const why = scriptTextWhy(text, role, hostList, vps, protectedBranches, bodyShell);
