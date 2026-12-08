@@ -47,5 +47,31 @@ test('#7201: eval of literal text, and eval as a word, stay allowed', () => {
   // the lead may run eval of a substitution
   for (const shell of SHELLS) for (const c of ['eval "$(ssh-agent -s)"', 'eval $(echo bash) -c "echo hi"'])
     if (!ask(c, 'lead', shell)) shut.push(`lead/${shell ?? 'unnamed'}: ${c}`);
+  // R1 on 1355e2ed: case as an argument opens no case arm
+  for (const shell of SHELLS) for (const c of ['echo case eval $(date)', 'printf "%s\\n" case eval `date`'])
+    if (!ask(c, 'builder', shell)) shut.push(`builder/${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(shut, []);
+});
+
+// R1 on 1355e2ed: each eval word walked its whole statement, so 16000 eval words took seconds. CPU time, not wall time (a busy
+// runner slows both sizes alike), at four times the size: linear work grows about 4x, the quadratic one 16x
+test('#7201: many eval words in one statement are judged in linear time', () => {
+  const cpu = (c: string) => {
+    let best = Infinity;
+    for (let k = 0; k < 2; k++) {
+      const from = process.cpuUsage();
+      ask(c, 'builder', 'bash');
+      const used = process.cpuUsage(from);
+      best = Math.min(best, (used.user + used.system) / 1000);
+    }
+    return best;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of [
+    ['eval words', (k: number) => 'eval a '.repeat(4000 * k) + '$(a)'], ['case then eval words', (k: number) => 'case x in x) ' + 'eval a '.repeat(4000 * k) + '`a`'],
+  ] as [string, (k: number) => string][]) {
+    const t1 = cpu(make(1)), t4 = cpu(make(4));
+    if (t4 >= 200 && t4 / Math.max(t1, 20) > 8) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t4)} ms at four times the size`);
+  }
+  assert.deepEqual(slow, []);
 });
