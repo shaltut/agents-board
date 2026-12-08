@@ -8883,8 +8883,10 @@ const beforeBuilt = (x, k, w) => beforeProgram(x, k, w) || SUB_REDIRECT.test(x) 
 // left out. Two passes over the text: linear however many evals stand in one statement
 const EVAL_UNREAD = 'eval runs its arguments as code, and here they are not literal text (a command substitution, a backtick, $var or ${...}): the guard cannot read what it runs. Write the command itself, or give eval literal text';
 const EVAL_AT = /(?<=(?:^|[;&|\n({\x60"']|\$\(|(?<![\w-])(?:then|do|else|elif|command|builtin|exec|time|nohup|!))[ \t]*)eval(?=[ \t])/g;
+// the lead keeps two idioms, written exactly (a word glued after the closing quote is another word: not kept)
+const EVAL_KEPT = /(?<![\w-])(eval[ \t]+(?:--[ \t]+)?)"\$\((?:ssh-agent -s|direnv hook (?:bash|zsh))\)"(?=$|[ \t;&|\n)])/g;
 function evalRunsUnread(source) {
-  const text = stripMessages(source);
+  const text = stripMessages(source).replace(EVAL_KEPT, (m, head) => head + 'x'.repeat(m.length - head.length));
   if (!text.includes('eval')) return false;
   const expansion = new Int32Array(text.length + 1).fill(-1);
   let next = -1;
