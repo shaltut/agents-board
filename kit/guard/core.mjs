@@ -9976,12 +9976,14 @@ export function sparePatterns(command, shell, sedOnly = false) {
     // as written, only the patterns are spared. A later stage must still be a search or a feed, so the matches never go on to a
     // shell, and a word that can make grep another program (alias, eval, source, hash, trap, an assignment) leaves all as written
     // (so does a word that names a file grep, rg ... beside it: ln -s /usr/bin/at ~/bin/grep)
-    if (!SEARCHER.test(head)) {
+    // #6718: cb search and cb mem find only read the board: every word that is not a flag is search text, like a grep pattern
+    const board = head === 'cb' && (seg[1]?.text === 'search' || (seg[1]?.text === 'mem' && seg[2]?.text === 'find'));
+    if (!SEARCHER.test(head) && !board) {
       if (fed || SEARCH_RENAMES.test(head) || head.includes('=') || seg.some((x) => namesSearcher(x.text))) return command;
       continue;
     }
     if (sedOnly) continue;
-    const found = searchSpans(seg);
+    const found = board ? seg.slice(seg[1].text === 'mem' ? 3 : 2).filter((w) => !w.text.startsWith('-')).map((w) => [w.start, w.end]) : searchSpans(seg);
     if (!found) return command;
     spans.push(...found);
     searches++;
