@@ -307,6 +307,18 @@ test('#7198: a written awk or sed program that runs a command is refused; a plai
   // main's #6996 now refuses awk -f and sed -f whatever the file holds, so no plain program is allowed through them: the written-program judge is a second line
 });
 
+// found after R2's GO on 38ea0758: files x words was quadratic (20000 redirects after 20000 words: out of memory)
+test('#7198: many words printed to many files are judged in time and memory', () => {
+  for (const n of [5000, 20000]) {
+    const words = Array.from({ length: n }, (_, i) => `w${i}`).join(' ');
+    const files = Array.from({ length: n }, (_, i) => `> f${i}`).join(' ');
+    const from = performance.now();
+    run(`echo ${words} ${files}`, 'builder');
+    run(`echo ${words} ${files}; sh f1`, 'builder');
+    assert.ok(performance.now() - from < 3000, `${n} words and files: ${Math.round(performance.now() - from)} ms`);
+  }
+});
+
 test('#7198: a long command is judged in linear time', () => {
   const at = (k: number) => `${`echo '${MERGE}' > /tmp/r${k}.md\n`.repeat(0)}${'echo hello > /tmp/q.md\n'.repeat(k)}ls`;
   const time = (k: number) => { const t0 = performance.now(); run(at(k), 'builder'); return performance.now() - t0; };

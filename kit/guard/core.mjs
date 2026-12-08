@@ -11542,6 +11542,8 @@ function writtenBodies(command) {
     return `${line}\n${id}`;
   });
   const written = new Map(); // base name of the file -> { bodies, unread }
+  const arrays = new Map(); // the same list of texts, one array
+  const shared = (a) => { const k = a.join('\0'); if (!arrays.has(k)) { a.id = arrays.size; arrays.set(k, a); } return arrays.get(k); };
   let wild = false; // a file written under a name the shell fills in
   const note = (file) => {
     if (COMPUTED.test(file)) wild = true;
@@ -11562,7 +11564,8 @@ function writtenBodies(command) {
   for (const s of statements) {
     if (headers.has(s)) continue;
     const w = statementWrites(s, false);
-    for (const f of w.files) { const e = note(f); if (w.texts) for (const t of w.texts) e.bodies.add(t); else e.unread = true; }
+    const arr = w.texts && shared(w.texts); // the one array of texts of the statement, added once to each file (files x words would be quadratic)
+    for (const f of w.files) { const e = note(f); if (arr) e.bodies.add(arr); else e.unread = true; }
   }
   // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
   // statement mentions). A computed operand (a $, a backtick, a glob, a brace) may name any file written, so each one is run; a literal
@@ -11614,12 +11617,18 @@ function writtenBodies(command) {
     }
   }
   if (computedRun) for (const key of written.keys()) { runs.add(key); for (const l of allLangs) langsOf(key).add(l); }
-  const bodies = new Map(), unread = [];
+  const bodies = new Map(), unread = [], expanded = new Set();
   for (const key of runs) {
     const e = written.get(key);
     if (e.unread) unread.push(key);
     const kinds = langs.get(key)?.size ? langs.get(key) : new Set(['shell']);
-    for (const b of e.bodies) if (b.trim()) for (const lang of kinds) bodies.set(lang + '\0' + b, { text: b, lang });
+    for (const item of e.bodies) {
+      if (typeof item !== 'string') { const mark = item.id + ':' + [...kinds].join(','); if (expanded.has(mark)) continue; expanded.add(mark); }
+      for (const b of typeof item === 'string' ? [item] : item) {
+        if (b.trim()) for (const lang of kinds) bodies.set(lang + '\0' + b, { text: b, lang });
+        if (bodies.size > WRITTEN_MAX) return null; // more texts than the guard reads: stop early
+      }
+    }
   }
   if (wild && anyRunnerOperand) unread.push('a computed file name');
   return bodies.size > WRITTEN_MAX ? null : { bodies: [...bodies.values()], unread };
