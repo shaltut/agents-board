@@ -148,6 +148,32 @@ test('#6789: a hand-back keeps the group open across runner connections', async 
   assert.deepEqual(messages.map(m => m.summary), [`2 passed, 0 failed, #${first.id} to #${second.id}`]);
 });
 
+test('#6789: switching off restores individual notices while earlier jobs drain', async () => {
+  const { sql, runner, add } = await setup();
+  const who = 'B1@mac';
+  const messages = () => sql`select summary from cb.events where actor = 'runner' and data->>'to' = ${who} order by id`;
+  const finish = (id: number) => runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'ok')`;
+  await sql`select cb.project_finish_notices('demo', true, 'ahmed')`;
+  const a = await add(who), b = await add(who);
+  await runner`select cb.job_claim('pc', false)`;
+  await runner`select cb.job_claim('pc', false)`;
+  await finish(a.id);
+  assert.equal((await messages()).length, 0);
+
+  await sql`select cb.project_finish_notices('demo', false, 'ahmed')`;
+  const c = await add(who), d = await add(who);
+  await runner`select cb.job_claim('pc', false)`;
+  await finish(c.id);
+  const individual = (id: number) => `job #${id} test at abcdef1: passed (exit 0). [job output · untrusted] ok\nLog: cb job log ${id}`;
+  assert.deepEqual((await messages()).map(m => m.summary), [individual(c.id)]);
+  await finish(b.id); // D is still queued and belongs to the individual policy.
+  const total = `2 passed, 0 failed, #${a.id} to #${b.id}`;
+  assert.deepEqual((await messages()).map(m => m.summary), [individual(c.id), total]);
+  await runner`select cb.job_claim('pc', false)`;
+  await finish(d.id);
+  assert.deepEqual((await messages()).map(m => m.summary), [individual(c.id), total, individual(d.id)]);
+});
+
 test('#6789: concurrent finishes drain once, and bulk cancellation reports the final total', async () => {
   const { sql, session, add, runner } = await setup();
   await sql`select cb.project_finish_notices('demo', true, 'ahmed')`;

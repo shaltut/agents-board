@@ -8062,6 +8062,16 @@ create table if not exists cb.jobs (
   created_at timestamptz not null default now(), started_at timestamptz, finished_at timestamptz
 );
 create index if not exists jobs_open_idx on cb.jobs (state, id) where state in ('queued','running');
+-- Jobs already submitted before the rollout keep individual notices.
+alter table cb.jobs add column if not exists grouped_finish boolean not null default false;
+drop function if exists cb._job_notice_at_enqueue cascade;
+create function cb._job_notice_at_enqueue() returns trigger language plpgsql as $$
+begin
+  perform pg_advisory_xact_lock_shared(hashtextextended('cb.finish-setting:' || new.project, 0));
+  select p.group_job_finishes into new.grouped_finish from cb.projects p where p.slug = new.project;
+  return new;
+end $$;
+create trigger job_notice_at_enqueue before insert on cb.jobs for each row execute function cb._job_notice_at_enqueue();
 create table if not exists cb.job_finish_pending (
   job_id bigint primary key references cb.jobs(id) on delete cascade,
   processed boolean not null default false
@@ -8244,12 +8254,7 @@ end $$;
 drop function if exists cb._group_job_finish cascade;
 create function cb._group_job_finish(j cb.jobs) returns boolean language plpgsql as $$
 begin
-  -- Turning the switch off lets an existing group finish, including greens it already holds.
-  -- Do not lock the project row here: archive takes that row before it cancels jobs.
-  perform pg_advisory_xact_lock_shared(hashtextextended('cb.finish-setting:' || j.project, 0));
-  if not (select p.group_job_finishes from cb.projects p where p.slug = j.project)
-     and not exists (select from cb.job_finish_pending n join cb.jobs x on x.id = n.job_id
-                     where (x.project, x.requester) = (j.project, j.requester)) then return false; end if;
+  if not j.grouped_finish then return false; end if;
   insert into cb.job_finish_pending(job_id) values (j.id);
   return true;
 end $$;
@@ -8306,7 +8311,8 @@ begin
   -- Multi-recipient cancellations can commit in different orders, so take one short drain lock.
   perform pg_advisory_xact_lock(hashtext('cb-job-finish-notices'));
   update cb.job_finish_pending set processed = true where job_id = j.id;
-  if not exists (select from cb.jobs x where (x.project, x.requester) = (j.project, j.requester) and x.state in ('queued','running'))
+  if not exists (select from cb.jobs x where (x.project, x.requester) = (j.project, j.requester)
+                 and x.grouped_finish and x.state in ('queued','running'))
      and not exists (select from cb.job_finish_pending n join cb.jobs x on x.id = n.job_id
                      where (x.project, x.requester) = (j.project, j.requester) and not n.processed) then
     with drained as (
