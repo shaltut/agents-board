@@ -7,7 +7,7 @@ import { freshDb, runCb as cb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
 /** A session's connection: anything but the dashboard's application_name. */
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
 
@@ -177,7 +177,7 @@ test('blockers: a cancelled blocker unblocks; with no assignee the orchestrator 
 });
 
 test('blockers: a task also blocked on a question stays blocked until both clear, whichever clears first', async () => {
-  const sql = await db();
+  const sql = await db('W2@pc');
   // blocker clears first: still held by the question; the answer then releases it
   const a = await add(sql, 'a'), t = await add(sql, 't', { status: 'in_progress', assignee: 'W2@pc' });
   await sql`select cb.task_block(${String(t)}, ${String(a)}, 'W1@pc')`;
@@ -289,7 +289,7 @@ test('races: two blockers finishing at once still release the task (lost wake-up
 });
 
 test('races: the answer delivered while the last blocker finishes still releases the task (B)', async () => {
-  const sql = await db();
+  const sql = await db('W2@pc');
   const a = await add(sql, 'a'), t = await add(sql, 't', { status: 'in_progress', assignee: 'W2@pc' });
   await sql`select cb.task_block(${String(t)}, ${String(a)}, 'W1@pc')`;
   const q = Number((await sql`select cb.ask(project => 'demo', body => 'which?', blocking => true, task_id => ${String(t)}, actor => 'W2@pc') as q`)[0].q);

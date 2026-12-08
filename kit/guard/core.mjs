@@ -15,10 +15,10 @@ export const READ_ONLY_ROLES = Object.freeze(['reviewer', 'qa', 'investigator'])
 // pane's env as CB_CAPS (a comma list, or none). The guard reads only write (edit, commit, push a feature branch), merge
 // (merge a pull request) and lead (prompt panes, ssh to the deploy target); the others gate the board. A built-in role
 // launched without CB_CAPS (a seat started before this release) keeps this table, today's rules
-export const CAPS = Object.freeze(['lead', 'steer', 'merge', 'design', 'build', 'review', 'qa', 'research', 'write']);
+export const CAPS = Object.freeze(['lead', 'steer', 'merge', 'design', 'build', 'review', 'qa', 'research', 'write', 'move', 'ask']);
 export const BUILTIN_CAPS = Object.freeze({
-  lead: ['lead', 'merge', 'write'], architect: ['design', 'steer', 'write'], owner: ['design', 'write'], builder: ['build', 'write'],
-  reviewer: ['review'], qa: ['qa'], investigator: ['research'],
+  lead: ['lead', 'merge', 'write', 'move', 'ask'], architect: ['design', 'steer', 'write', 'move', 'ask'], owner: ['design', 'write', 'move', 'ask'], builder: ['build', 'write', 'move', 'ask'],
+  reviewer: ['review', 'move', 'ask'], qa: ['qa', 'move', 'ask'], investigator: ['research', 'move', 'ask'],
 });
 // a library role's name, as the board takes it (cb.roles): anchored and bounded
 const ROLE_NAME = /^[a-z][a-z0-9-]{0,23}$/;
@@ -9918,24 +9918,25 @@ export const CB_VALUE_OPTIONS = new Set(['--as', '--status', '-s', '--priority',
   '--commit', '--branch', '--title', '--assignee', '--project', '--task', '-t', '--option', '-o', '--image', '-i', '--to', '--context', '-c',
   '--reply-to', '--tag', '--type', '--epic', '--parent', '--by', '--after', '--if', '--area', '--role', '--model', '--effort', '--file', '-f', '--budget',
   '--max', '--kind', '-k', '--review', '--machine', '--stage', '--why', '--sha', '--card', '--tail', '--repo', '--runner', '--ref', '--agent',
-  '--cards-in', '--notify', '--watcher', '--since', '--root', '--manifest', '--from', '--report', '--train']);
+  '--cards-in', '--notify', '--watcher', '--since', '--root', '--manifest', '--from', '--report', '--train', '--at', '--tz', '--every']);
 const MERGE_GREEN = `cb merge-green --go merges pull requests (cb runs gh pr merge itself): ${LEAD_MERGES}. Without --go it is a dry run that shows what it would merge`;
 // (R2: a PowerShell grouping expression, ('--' + 'go') or ([string]'--go'), is filled in too; round 2: so is a brace word, {}
 // or {1}, that xargs -I, find -exec or parallel fills in)
 const cbFilled = (x) => filledPart(x) || x.startsWith('@') || x.startsWith('(') || x.includes('{');
 const STARTS = new Set(['start-process', 'start', 'saps']);
 const isMergeGreen = (x) => x.toLowerCase() === 'merge-green';
-// per segment, from each word on: some word (split at blanks and commas) is merge-green [0], is --go or filled in [1], is filled in [2]
+// per segment, from each word on: some word (split at blanks and commas) is merge-green [0], is --go or filled in [1], is filled in [2], is --go [3]
 const LATER = new WeakMap();
 function later(w) {
   let r = LATER.get(w);
   if (!r) {
-    r = [new Uint8Array(w.length + 1), new Uint8Array(w.length + 1), new Uint8Array(w.length + 1)];
+    r = [new Uint8Array(w.length + 1), new Uint8Array(w.length + 1), new Uint8Array(w.length + 1), new Uint8Array(w.length + 1)];
     for (let k = w.length - 1; k >= 0; k--) {
       const xs = w[k].split(/[\s,]+/);
       r[0][k] = r[0][k + 1] || xs.some(isMergeGreen) ? 1 : 0;
       r[2][k] = r[2][k + 1] || xs.some(cbFilled) ? 1 : 0;
       r[1][k] = r[2][k] || r[1][k + 1] || xs.some((x) => /^--go(?:=|$)/i.test(x)) ? 1 : 0;
+      r[3][k] = r[3][k + 1] || xs.some((x) => /^--go(?:=|$)/i.test(x)) ? 1 : 0; // #7385: --go written out, from this word on
     }
     LATER.set(w, r);
   }
@@ -10025,8 +10026,8 @@ function mergeGreenWords(command, names, psForeachValue) {
   // brace expansion ({a,b}, {1..2}) or a group: a filled word @B stands beside it, so after merge-green it may be --go)
   // Keep paired backticks intact for scanCommands; only an unpaired tick can escape the next letter.
   return scanCommands(command.replace(/\x60\x60|\x60(?=\w)/g, (ticks) => ticks.length === 2 ? ticks : '').replace(/(?<=[ \t])\(/g, '@G (')
-    .replace(/\$\{[^{}]*\}|[{}]/g, (m) => (m.length > 1 ? m : ` @B ${m} `)), names, (w, i) => {
-    const [green, goes, filled] = later(w);
+    .replace(/\$\{[^{}]*\}|[{}]/g, (m) => (m.length > 1 ? ' @B ' : ` @B ${m} `)), names, (w, i) => {
+    const [green, goes, filled, literalGo] = later(w);
     // after Start-Process the subcommand is not placed (past FILLED_REACH words, fail closed, the same)
     const before = i < FILLED_REACH ? w.slice(0, i).map(cmdName) : null;
     if (!before || before.some((x) => STARTS.has(x))) return (green[i + 1] || filled[i + 1]) && goes[i + 1] ? MERGE_GREEN : null;
@@ -10035,10 +10036,29 @@ function mergeGreenWords(command, names, psForeachValue) {
     // the subcommand, past the options before it and their values; past FILLED_REACH such words, fail closed as filled
     let go = false, value = false, n = 0;
     for (let j = i + 1; j < w.length; j++) {
+      // #7385: cb takes one whole argument as an option's value (parseArgs), so an empty value or one with blanks or a comma is still one
+      // value, and an option written whole (--as=a b, -ta b) carries its own: only the word that is the subcommand is read in pieces (fail
+      // closed). A value the shell fills in may be several words or none: it is read as a filled word, refused when --go follows
+      if (value || w[j].startsWith('-')) {
+        const pieces = w[j].split(/[\s,]+/);
+        if (pieces.some((x) => /^--go(?:=|$)/i.test(x))) go = true;
+        if (value) {
+          value = false;
+          // a value the shell fills in may be several words, the second of them merge-green; one that holds blanks or a comma is one value for
+          // cb, but the guard keeps reading its second piece as the subcommand, as before (stricter only)
+          const ps = pieces.filter(Boolean);
+          if (pieces.some(cbFilled)) return go || literalGo[j + 1] ? MERGE_GREEN : null;
+          if (ps.length > 1 && isMergeGreen(ps[1])) return go || goes[j + 1] ? MERGE_GREEN : null;
+          continue;
+        }
+        if (pieces.some(cbFilled) || ++n > FILLED_REACH) return goes[j] ? MERGE_GREEN : null;
+        value = CB_VALUE_OPTIONS.has(w[j]);
+        continue;
+      }
       for (const x of w[j].split(/[\s,]+/)) {
         if (!x) continue;
         if (/^--go(?:=|$)/i.test(x)) go = true;
-        if (value) { value = false; continue; } // (a filled value of --as cannot be --go: cb takes it as the value)
+        if (value) { value = false; continue; }
         if (cbFilled(x) || ++n > FILLED_REACH) return goes[j] ? MERGE_GREEN : null; // may be merge-green, and --go after it
         if (x.startsWith('-')) { value = CB_VALUE_OPTIONS.has(x); continue; }
         if (appended && x.startsWith(':::')) return MERGE_GREEN; // parallel's argument lists: the subcommand comes from them
@@ -11038,7 +11058,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
       // other languages quote their own way, so only a shell's script is held to this
-      if (shellScript(p, text) && read.some(unplacedRedirect)) return `running ${p.slice(0, 120)}: ${UNPLACED}`;
+      if (shellScript(p, text) && read.some((r) => unplacedRedirect(r, bodyShell))) return `running ${p.slice(0, 120)}: ${UNPLACED}`;
       // the scripts it runs, as read without them, so a CRLF script's calls count once; with a CR alone (PowerShell ends
       // a line there) as written too
       const named = /\r(?!\n)/.test(text) ? read : read.slice(-1);
@@ -13093,7 +13113,8 @@ const CASE_WORD = /(?<![\w.-])case(?![\w.-])/y; // case.txt and my.case are name
 // where the redirect target at i ends, read as one shell word: quotes, $( ), ${ }, <( ), >( ) and backticks nest. -1: it
 // does not close. -2: a substitution holds what this count cannot follow (case, a comment, a heredoc). powershell: the
 // backtick is the escape and a backslash is plain. One pass
-function wordEnd(text, i, powershell) {
+function wordEnd(text, i, powershell, hereString = false) {
+  const quotedInput = hereString && !powershell && text[i] === '"';
   const open = []; // what each open quote or bracket waits for
   if ((text[i] === '<' || text[i] === '>') && text[i + 1] === '(') { open.push(')'); i += 2; }
   for (; i < text.length; i++) {
@@ -13112,6 +13133,8 @@ function wordEnd(text, i, powershell) {
     if (c === "'") { open.push("'"); continue; }
     if (want === ')') {
       CASE_WORD.lastIndex = i;
+      // Only the substitution supplying stdin gets this reading. A computed filename still fails closed.
+      if (c === '<' && quotedInput && open.length === 2 && open[0] === '"' && text.startsWith('<<<', i) && text[i + 3] !== '<') { i += 2; continue; }
       if ((c === '#' && /[\s;&|()]/.test(text[i - 1])) || (c === '<' && text[i + 1] === '<') || CASE_WORD.test(text)) return -2;
       if (c === ')') open.pop(); else if (c === '(') open.push(')');
       continue;
@@ -13167,7 +13190,7 @@ function pipelines(text, lost) {
 // here-string, is read the same way inside, a few deep. At a target that does not end the reading stops and says so
 // (lost.found); lost.quoted: that happened further inside; lost.handed: there, and a shell gets that string. A target that
 // does not close under bash's count is read with PowerShell's, switching at most once, so it stays linear
-function shellUnredirected(text, left, depth = 0, lost = {}) {
+function shellUnredirected(text, left, depth = 0, lost = {}, bashInput = false) {
   const next = new RegExp(SHELL_NEXT, 'g'), pipe = pipelines(text, lost);
   let out = '', done = 0, powershell = false, plain = 0;
   const within = (piece) => {
@@ -13187,7 +13210,7 @@ function shellUnredirected(text, left, depth = 0, lost = {}) {
         if (inner.lost) pipe.hold(m.index, end);
       }
     } else if (!match.startsWith('\\')) {
-      let to = wordEnd(text, end, powershell);
+      let to = wordEnd(text, end, powershell, bashInput && match.includes('<<<'));
       if (to === -1 && !powershell) { powershell = true; to = wordEnd(text, end, true); }
       if (to < 0) {
         lost.found = true;
@@ -13224,11 +13247,11 @@ function headersLast(line) {
 }
 // a redirect whose target does not end: the command behind it cannot be found. A heredoc body counts only where its
 // command line names a shell, and comments never do
-function unplacedRedirect(text) {
+function unplacedRedirect(text, shell) {
   if (!/[<>]/.test(text)) return false;
   const lost = {};
   const own = blankComments(replaceHeredocs(stripMessages(text), (all, line, id) => (namesShell(line) ? all : `${line}\n${id}`)));
-  shellUnredirected(own, () => ' ', 0, lost);
+  shellUnredirected(own, () => ' ', 0, lost, shell === 'bash');
   return lost.found === true || lost.handed === true;
 }
 // a shell's script by its #! line, or with none by its name: .sh and the like, or no extension at all
@@ -14773,7 +14796,7 @@ function evaluateOne(req) {
         }
       }
       if (shell !== 'bash' && psLaunchUnread(command)) return block('input', PS_LAUNCH_UNREAD); // #7170
-      if (readings(command, shell).some(unplacedRedirect)) return block('input', UNPLACED); // #7046: same as a script, bash does not also drop \"
+      if (readings(command, shell).some((r) => unplacedRedirect(r, shell))) return block('input', UNPLACED); // #7046: same as a script, bash does not also drop \"
       // #4852: a body the command writes to a file it runs, or pipes to a shell, is judged as the commands it is
       const wrote = writtenAndRun(command);
       // the role rules bind a seat only: a hand-started session (no role) keeps the dangerous-command rules alone
