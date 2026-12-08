@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { handBack, runJob } from '../cli/runner-job.ts';
 import { fetchOrigin, mergeOnMain } from '../cli/runner-merge.ts';
 import { loadConfig } from '../cli/recipes.ts';
@@ -112,6 +112,31 @@ test('#7420: runJob: origin back after one failed fetch: the job passes', { time
     const r = await p;
     assert.equal(r?.state, 'passed', r?.summary);
   } finally { if (existsSync(away)) renameSync(away, origin); }
+});
+
+// R3's NO-GO #1946: origin lists its refs (ls-remote HEAD answers) while a fetch's transfer fails. That answer must not cut the tries
+// short: the fetch is tried again in place, and a warm slot keeps its clone and its install
+test('#7420: runJob: origin answers but the first fetch fails: tried again in place, the slot and its install kept', { timeout: 120_000 }, async () => {
+  const marker = join(root, 'slots', 'demo-1', 'node_modules', 'kept.txt');
+  mkdirSync(dirname(marker), { recursive: true });
+  writeFileSync(marker, '1');
+  // a new commit on origin whose commit object is held back: ls-remote lists the ref, a fetch cannot transfer it
+  writeFileSync(join(work, 'b.txt'), 'next');
+  git('add', '.'); git('commit', '-qm', 'next'); git('push', '-q', 'origin', 'main');
+  const next = git('rev-parse', 'HEAD');
+  const obj = join(origin, 'objects', next.slice(0, 2), next.slice(2)), held = `${obj}.held`;
+  assert.ok(existsSync(obj), 'the pushed commit is a loose object in origin');
+  renameSync(obj, held);
+  try {
+    const p = runJob({ id: ++seq, project: 'demo', recipe: 'ok', sha: next, params: {} },
+      { cfg, home, slot: 1, stop: new AbortController().signal, fetchWaitsMs: [2_000, 2_000], name: 'r7420' });
+    const id = seq;
+    await until(() => /fetch failed, trying again/.test(logOf(id)), 15_000);
+    renameSync(held, obj);
+    const r = await p;
+    assert.equal(r?.state, 'passed', `${r?.summary}\n${logOf(id)}`);
+    assert.ok(existsSync(marker), 'the slot and its install were kept');
+  } finally { if (existsSync(held)) renameSync(held, obj); }
 });
 
 test('#7420: runJob: an origin that never answers hands the job back, naming the runner', { timeout: 120_000 }, async () => {
