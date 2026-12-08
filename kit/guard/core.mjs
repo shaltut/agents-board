@@ -933,7 +933,7 @@ function hereStringEnd(text, i) {
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
 // its text, must be code to bashReader: not in a comment, not inside a quoted word, and not past something the reader
 // cannot follow (from there the text is judged as commands). docs: the heredocs already read, which it steps over.
-function stripMessageArgs(text, docs, inner, shifts, literalMessages) {
+function stripMessageArgs(text, docs, inner, shifts = [], literalMessages = new Set(), bodies) {
   const bash = bashReader(text);
   const cur = { k: 0 };
   const isCode = (at) => {
@@ -964,6 +964,7 @@ function stripMessageArgs(text, docs, inner, shifts, literalMessages) {
         // #6615: a PowerShell here-string, only where the hook says the line is PowerShell: dropped whole, its @ too
         const hs = inner ? -1 : hereStringEnd(text, i);
         if (hs > 0) {
+          bodies?.add(text.slice(i + 1, hs - 2));
           out += text.slice(done, i - 1) + '""';
           done = hs;
           shifts.push([done, out.length - done]);
@@ -988,6 +989,7 @@ function stripMessageArgs(text, docs, inner, shifts, literalMessages) {
         }
         if (q.startsWith("'")) literalMessages.add(out.length + i - done);
         out += text.slice(done, i) + shown;
+        bodies?.add(q.slice(1, -1));
         done = i + q.length;
         shifts.push([done, out.length - done]); // strippedDocs: from here a text position is this far from its place in out
         bash.skip(done);
@@ -5469,13 +5471,14 @@ const OPEN_PIPE = /[ \t]*(?![^\r\n#])/y; // a | with its next command not on its
 // only a command that may hold such text is read for it
 const MAY_HOLD_TEXT = /\bgh[ \t]+(?:pr|issue)[ \t]|\bcat[ \t]*<</; // cat > file <<W is already read by stripMessages
 // the command with the first call's text taken out; as typed when that call holds none, or is not plain
-function withoutCallText(command) {
+function withoutCallText(command, bodies) {
   const opening = /^\s*([^\n]*)/.exec(command)[1];
   if (isTextDoc(opening)) {
     let later = false;
     return replaceHeredocs(command, (all, line, id) => {
       const first = !later && line.trimStart() === opening;
       later = true;
+      if (first) bodies?.add(all.slice(line.length + 1, all.lastIndexOf('\n')));
       return first ? `${line}\n${id}` : all;
     });
   }
@@ -5510,12 +5513,55 @@ function withoutCallText(command) {
   }
   let out = '', done = 0;
   for (const [from, to] of values) {
+    bodies?.add(command.slice(from + 1, to - 1));
     out += command.slice(done, from) + '""';
     done = to;
   }
   return out + command.slice(done);
 }
 const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) ? withoutCallText(command) : command);
+
+const READBACK_MESSAGE = new RegExp(MESSAGE_HEAD + String.raw`|\bgh[ \t]+(?:issue|pr)\b`);
+const COMMAND_SOURCE = /\$\{?_\}?(?![\w.\[])|\$\{!|\$\^|\$\{?(?:BASH_COMMAND|BASH_EXECUTION_STRING|MyInvocation|PSCommandPath)\b|\b(?:InvocationInfo|GetCommandLineArgs|CommandLine|Get-History|history|fc)\b|\/proc\b|\b(?:declare|typeset|local)[ \t]+-\w*n\w*\b/i;
+const READBACK_RUNNER = /\b(?:eval|iex|invoke-expression|trap|source|InvokeScript|NewScriptBlock|AddScript|CreateScriptBlock|GetScriptBlock|CreatePipeline|CreateNestedPipeline|AddCommand|Invoke-Command|Invoke-History|Add-Type|New-Module)\b|scriptblock\]::create|\benv[ \t]+(?:-S|--split-string)|\b(?:git[ \t]+bisect[ \t]+run|rebase\b[^;&|\n]{0,200}[ \t](?:--exec|-x))|(?:^|[;&|(\n])[ \t]*(?:r(?![\w.-])|[.$`][^\w]|\$[\w{])|(?<![&>\d])&(?![&>\d])[ \t]*[^\s&>]/i;
+const READBACK_TOOLS = new Set(['cmd', 'fish', 'source', 'eval', 'iex', 'fc', 'trap', 'xargs', 'make', 'gmake', 'sed', 'gsed', 'flock', 'watch', 'script', 'm4', 'dc', 'php', 'rscript', 'lua', 'tclsh', 'expect', 'osascript', 'ps', 'pgrep', 'pstree', 'top', 'nice', 'timeout']);
+const READBACK_REASON = 'a command can read a message back as code: send the message in a separate command';
+
+// Inspect the code left outside the messages before judging any removed text. Running this at the
+// verdict boundary keeps scanCommands out of its own stripMessages call chain.
+function messageReadback(command, judge) {
+  if (!/[;\n&|()]/.test(command) || !READBACK_MESSAGE.test(command)) return null;
+  const bodies = new Set(), docs = [];
+  const text = command.includes('<<') ? replaceHeredocs(command, (all, line, id, startsAt) => {
+    if (!writesText(line, startsAt) && !ghBodyDoc(line)) return all;
+    if (!CAT.test(heredocSegment(line, line.indexOf('<<')).text)) {
+      bodies.add(all.slice(line.length + 1, all.lastIndexOf('\n')));
+    }
+    return line + '\n' + id;
+  }, docs) : command;
+  const masked = stripMessageArgs(text, docs, false, [], undefined, bodies);
+  const outside = MAY_HOLD_TEXT.test(masked) ? withoutCallText(masked, bodies) : masked;
+  if (!bodies.size) return null;
+  const blocked = { allow: false, kind: 'role', reason: READBACK_REASON };
+  // These literal shells discard their input or receive none. Other stages are still checked.
+  const stages = STAND_IN.test(outside) ? outside : outside
+    .replace(/^[ \t]*env[ \t]*\|[ \t]*sh[ \t]+-c[ \t]+'cat[ \t]*>[ \t]*\/dev\/null'[ \t]*;/, ';')
+    .replace(/&&[ \t]*true[ \t]*\|[ \t]*sh[ \t]*(?![\s\S])/, '&& true');
+  const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(stages) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
+    // node is the board CLI launcher here; arguments and subsequent commands remain visible.
+    if (i === 0 && raw?.[0] === 'node' && /^(?:\.\/)?cli\/cb\.ts$/.test(raw[1] ?? '') && READBACK_MESSAGE.test(words.seg)) return null;
+    return true;
+  },
+    EVERY_QUOTED, (_w, names, i) => READBACK_TOOLS.has(names[i]) || INTERPRETER_NAME.test(names[i]) || POSIX_SHELLS.has(names[i]));
+  if (!consumer) return null;
+  if (bodies.size > 32) return blocked;
+  for (const body of bodies) {
+    const refusal = judge(body, 1);
+    if (refusal) return refusal;
+    if (protectedPush(body, ['*'])) return blocked;
+  }
+  return null;
+}
 // #4949: python, node, deno, bun, ruby or perl reading its script from a quoted heredoc: options that leave stdin the
 // script, and after a lone - the script's arguments. An argument is plain text, a quoted string on that line or a $name:
 // nothing that could comment out, escape or enclose the << after it
@@ -14775,6 +14821,10 @@ function evaluateOne(req) {
       };
       const verdict = judge(command, 0);
       if (verdict) return verdict;
+      if (role) {
+        const readback = messageReadback(command, judge);
+        if (readback) return readback;
+      }
       stripShell = typedShell;
       // #4626: only where the tool keeps a stdin open (Codex's exec_command) and only in a role seat
       const typed = stdin === true && role ? readings(command).flatMap((r) => unredirected(r, outputOnly)) : [];
