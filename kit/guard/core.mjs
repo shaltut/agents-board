@@ -6586,6 +6586,7 @@ function sourcesInput(seg) {
   return /^\/(?:dev|proc)(?:\/|$)/i.test(parts.join('/'));
 }
 const PIPE_END = /(?<!\|)\|&?[\s{}]*$/;
+const PS_FILE_STAGE = /^[ \t]*(?:pwsh|powershell)(?:\.exe)?[ \t]+(?:-NoProfile[ \t]+)?-File[ \t]+[\w./\\:-]+\.ps1[ \t]*$/i;
 // #7021: ssh with a destination and no remote command runs the remote user's shell on its stdin, so a pipe or a
 // here-string into it is judged as that shell. -n and -f read /dev/null, -N runs nothing, -W forwards the stream to a
 // port; a word after the destination is the remote program (ssh host cat, ssh host bash) and is not this.
@@ -6627,7 +6628,7 @@ function runsStdin(segment) {
   const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(segment) || sshReadsStdin(segment);
   return shell && !SEARCHES.has(names[0]) && !runsOwnCode(segment.match(GIT_TOKEN) ?? []);
 }
-function stdinFed(raw, segments) {
+function stdinFed(raw, segments, psFileStage = false) {
   const runs = new Set();
   // #5253: start[k] is where segment k's pipeline begins (a segment piped into continues the one before it); codeFeeds are the segments whose
   // output reaches a shell that takes its CODE from stdin (the stages before it in its pipeline, or a here-string's own stage); stdinShells are the
@@ -6635,7 +6636,10 @@ function stdinFed(raw, segments) {
   let lastPiped = 0, pending = false, end = 0, stdinCode = false, pipeStart = 0, added = 0;
   const start = [], codeFeeds = new Set(), stdinShells = new Set();
   for (const [k, m] of segments.entries()) {
-    pending ||= PIPE_END.test(raw.slice(end, m.index));
+    const gap = raw.slice(end, m.index);
+    // #7403: a script block's closing brace continues the stage only until the statement ends.
+    if (pending && psFileStage && /^\}[ \t\r]*[;\n][ \t\r\n]*$/.test(gap) && PS_FILE_STAGE.test(m[0])) pending = false;
+    pending ||= PIPE_END.test(gap);
     end = m.index + m[0].length;
     if (!pending) { pipeStart = k; added = k; }
     start[k] = pipeStart;
@@ -7004,7 +7008,7 @@ function fedPayloadsOf(typed, strict = true) { // strict: a seat (a role); #5253
   const raw = blankComments(stripMessages(typed));
   if (!raw.includes('|') && !raw.includes('<<<')) return [];
   const segments = [...raw.matchAll(SEGMENT)];
-  const fed = stdinFed(raw, segments);
+  const fed = stdinFed(raw, segments, psToolStrings && stripShell === 'powershell' && !scriptText);
   const out = [];
   // #5253: only where a shell takes its code from the pipe or the here-string (bash x.sh and bash -c "ls" ignore them), and only for what is in
   // that shell's own pipeline (R3: another pipeline of the line is no feed)
