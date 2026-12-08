@@ -82,7 +82,7 @@ export async function noTestDb(url: string = TEST_URL, platform: string = proces
   return up ? false : `no test database answers at ${hostname}:${port} here (a runner recipe without one): this row runs where there is one`;
 }
 
-export async function freshDb() {
+export async function freshDb(...seats: string[]) {
   if (!ready) {
     setupTestDb();
     ready = true;
@@ -101,6 +101,10 @@ export async function freshDb() {
   await loadRoleTexts(sql, join(import.meta.dirname, '..', 'prompts', 'roles'));
   // #6854: the role library's built-ins, which the wipe took with every other table
   await sql`select cb._seed_roles()`;
+  if (seats.length) await sql`
+    insert into cb.sessions (machine, pane, actor, last_seen)
+    select coalesce(nullif(split_part(a, '@', 2), ''), 'test'), a, a, now() - interval '1 day'
+    from unnest(${seats}::text[]) a`;
   return sql;
 }
 
