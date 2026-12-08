@@ -61,7 +61,7 @@ function inbox(path: string, got: Seat['got']) {
 }
 
 async function start() {
-  sql = await freshDb('orch@otherbox');
+  sql = await freshDb();
   worker = await apiBoardFor();
   const [{ key }] = await sql`select cb.key_issue(${M}, 'machine') as key`;
   const env = worker.env(key, KEYS, 'machine');

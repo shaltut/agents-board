@@ -38,11 +38,11 @@ test('add creates project and history', async () => {
 test('aliases', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'T1', priority => 'p1')`;
-  await sql`select cb.task_move('#1', 'WIP', actor => 'ahmed')`;
+  await sql`select cb.task_move('#1', 'WIP')`;
   let [t] = await sql`select * from cb.tasks where id = 1`;
   assert.equal(t.status, 'in_progress');
   assert.equal(t.priority, 'P1');
-  await sql`select cb.task_move('1', ' Done ', actor => 'ahmed')`;
+  await sql`select cb.task_move('1', ' Done ')`;
   [t] = await sql`select * from cb.tasks where id = 1`;
   assert.equal(t.status, 'done');
   assert.ok(t.done_at);
@@ -51,13 +51,13 @@ test('aliases', async () => {
 test('bad status message', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'T1')`;
-  await assert.rejects(sql`select cb.task_move('1', 'nope', actor => 'ahmed')`, /use one of backlog, next/);
+  await assert.rejects(sql`select cb.task_move('1', 'nope')`, /use one of backlog, next/);
 });
 
 test('moved event carries note', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'T1', status => 'in_progress')`;
-  await sql`select cb.task_move('1', 'review', 'opened PR #9', actor => 'ahmed')`;
+  await sql`select cb.task_move('1', 'review', 'opened PR #9')`;
   const ev = await events(sql);
   const last = ev.at(-1);
   assert.equal(last.kind, 'moved');
@@ -68,7 +68,7 @@ test('moved event carries note', async () => {
 test('done with links', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'T1')`;
-  await sql`select cb.task_done('1', 'merged', ${sql.json({ pr: '#9' })}, actor => 'ahmed')`;
+  await sql`select cb.task_done('1', 'merged', ${sql.json({ pr: '#9' })})`;
   const last = (await events(sql)).at(-1);
   assert.equal(last.kind, 'done');
   assert.equal(last.summary, 'merged');
@@ -185,7 +185,7 @@ test('project aliases resolve to the product and tag new work', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'base')`;
   await sql`select cb.task_add(project => 'ocr-arena', title => 'old', labels => ${sql.json(['ocr'])})`;
-  await sql`select cb.ask(project => 'ocr-arena', body => 'q?', actor => 'ahmed')`;
+  await sql`select cb.ask(project => 'ocr-arena', body => 'q?')`;
   const before = (await sql`select count(*)::int n from cb.events`)[0].n;
   await sql`select cb.project_alias('OCR Arena', 'iris', ${sql.json(['ocr'])})`;
   // existing work moved, tagged once, one summary event instead of one per task

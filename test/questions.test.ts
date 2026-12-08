@@ -5,7 +5,7 @@ import { freshDb, TEST_URL } from './helpers.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb('W1'); clients.push(s); return s; }
+async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 async function blockedTask(sql: any) {
   await sql`select cb.task_add(project => 'demo', title => 'T1', status => 'in_progress')`;
@@ -87,7 +87,7 @@ test('last_seen default and set', async () => {
 test('ask options with descriptions', async () => {
   const sql = await db();
   const opts = [{ label: 'Rotate now (Recommended)', description: 'Before Friday cutover' }, 'Wait'];
-  const [{ q }] = await sql`select cb.ask(project => 'demo', body => 'Rotate?', options => ${sql.json(opts)}, actor => 'W1') as q`;
+  const [{ q }] = await sql`select cb.ask(project => 'demo', body => 'Rotate?', options => ${sql.json(opts)}) as q`;
   const [row] = await sql`select options, multi from cb.questions where id = ${q}`;
   assert.deepEqual(row.options, [
     { label: 'Rotate now (Recommended)', description: 'Before Friday cutover' },
@@ -98,7 +98,7 @@ test('ask options with descriptions', async () => {
 
 test('multi flag stored', async () => {
   const sql = await db();
-  const [{ q }] = await sql`select cb.ask(project => 'demo', body => 'Which?', options => ${sql.json(['a', 'b'])}, multi => true, actor => 'W1') as q`;
+  const [{ q }] = await sql`select cb.ask(project => 'demo', body => 'Which?', options => ${sql.json(['a', 'b'])}, multi => true) as q`;
   const [row] = await sql`select multi from cb.questions where id = ${q}`;
   assert.equal(row.multi, true);
 });

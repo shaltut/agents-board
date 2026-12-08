@@ -11,7 +11,7 @@ import { help, OVERVIEW_TEXT } from '../cli/help.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
+async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
   return runCb(args, { CB_ACTOR: 'W1@test', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W1@test', 'mac'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
@@ -24,7 +24,7 @@ function j(args: string[], env: Record<string, string> = {}) {
 }
 
 test('--json: task writes give an object with the id and what changed; text is unchanged (#4513)', async () => {
-  const sql = await db('W1@test');
+  const sql = await db();
   // add: was a bare id; now what was stored. The text stays "#<id>".
   assert.equal(cb(['add', 'demo', 'Text stays']).out, '#1');
   assert.deepEqual(j(['add', 'demo', 'Blocker', '-s', 'next']), { id: 2, project: 'demo', status: 'next', stage: null, parent: null }); // parent since #6848
@@ -87,7 +87,7 @@ test('--json: broadcast, huddle open, asks add and page set give objects, not a 
 });
 
 test('--json: question writes (withdraw, delivered, reask) give an object (#4513)', async () => {
-  const sql = await db('W1@test');
+  const sql = await db();
   const ask = (q: string) => j(['ask', 'demo', q, '-o', 'A', '-o', 'B']).id as number;
   const a = ask('First?'), b = ask('Second?'), c = ask('Third?');
   assert.deepEqual(j(['withdraw', `Q${a}`]), { id: a, status: 'withdrawn' });
@@ -100,7 +100,7 @@ test('--json: question writes (withdraw, delivered, reask) give an object (#4513
 });
 
 test('--json: cb mine rows say open or closed/moved off you; cb start gives an object (#4513)', async () => {
-  const sql = await db('W1@test');
+  const sql = await db();
   for (const [title, status, who] of [['working', 'in_progress', 'W1@test'], ['moved off', 'in_progress', 'W1@test'], ['finished', 'next', 'W1@test']] as const)
     await sql`select cb.task_add(project => 'demo', title => ${title}, status => ${status}, assignee => ${who}, actor => 'W1@test')`;
   await sql`select cb.task_update('2', '{"assignee": "W9@test"}'::jsonb, 'orch@test')`;

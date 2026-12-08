@@ -347,7 +347,6 @@ test('a close the board refuses is a note on the card; the slice still commits a
 test('a card already closed is left as it is: no second done, no note', async () => {
   const { sql, watch, add } = await board();
   const done = await add('Done');
-  await sql`select cb.iam('pc', 'w1', 'W1@pc', 'iris', 'builder')`;
   await sql`select cb.task_done(${String(done)}, 'by hand', '{}', 'W1@pc')`;
   const f = fakeGh(() => [merged(95, { body: `Fixes #${done}` })]);
   await poll(f, watch);

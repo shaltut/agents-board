@@ -26,7 +26,7 @@ import { claudeEndpointPath, writeClaudeEndpoint } from '../cli/agents/claude.ts
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
+async function db() { const s = await freshDb(); clients.push(s); return s; }
 // relay files are keyed per seat (machine + pane): this process's own pane, so no other run's lock can answer for it
 const P = `p-help-${process.pid}`;
 
@@ -342,7 +342,7 @@ test('#6212: cb relay with the env holding a seat name says the env is the cause
 });
 
 test('errors say what to run instead', async () => {
-  const sql = await db('W1@test');
+  const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'x')`;
   assert.match(cb(['move', '1']).err, /^cb: usage: cb move <id> <status> \["<note>"\]\. Details: cb help move$/);
   assert.match(cb(['done', '77', 'x']).err, /task #77 not found.*cb mine/);
@@ -372,7 +372,7 @@ test('a guessed command gets a did-you-mean hint before the command list', async
 });
 
 test('cb ask --free posts, and reminds that a choice needs options', async () => {
-  const sql = await db('W1@test');
+  const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'x')`;
   const r = cb(['ask', 'iris', 'What is the sandbox URL?', '--free']);
   assert.equal(r.code, 0, r.err);
@@ -401,7 +401,7 @@ test('cb start: a task reassigned away is not "continue"; the footer says a team
 });
 
 test('cb mine and cb start: open cards first, then the ones closed or moved off you, under their own heading (#4452)', async () => {
-  const sql = await db('W1@test', 'orch@test');
+  const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'shipped', status => 'in_progress', actor => 'W1@test')`;
   await sql`select cb.task_add(project => 'iris', title => 'working', status => 'in_progress', actor => 'W1@test')`;
   await sql`select cb.task_add(project => 'iris', title => 'taken', status => 'in_progress', actor => 'W1@test')`;

@@ -19,7 +19,7 @@ async function board() {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
   for (const [m, p, a] of [['boxa', 'p1', 'W1@boxa'], ['boxa', 'p2', 'W2@boxa'], ['boxb', 'p1', 'W1@boxb']]) {
-    await sql`select cb.iam(${m!}, ${p!}, ${a!}, 'demo', 'builder')`;
+    await sql`select cb.iam(${m!}, ${p!}, ${a!}, 'demo')`;
   }
   const issue = async (m: string) => (await sql`select cb.key_issue(${m}, 'machine', null) as key`)[0].key as string;
   return { sql, a: await issue('boxa'), b: await issue('boxb') };

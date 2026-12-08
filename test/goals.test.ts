@@ -7,7 +7,7 @@ import { freshDb, runCb as cb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb('W1@pc', 'W2@pc'); clients.push(s); return s; }
+async function db() { const s = await freshDb(); clients.push(s); return s; }
 /** A session's connection: anything but the dashboard's application_name. */
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
 
@@ -67,7 +67,7 @@ test('matching: a new card joins an active goal in, via match, new; unticked sta
   const ep = Number((await web`select cb.epic_create('demo', 'Gateway', '', 'ahmed') as id`)[0].id);
   const old = await add(web, 'fix the ocr parser');
   const gone = await add(web, 'ocr already done');
-  await web`select cb.task_done(${String(gone)}, 'ok', actor => 'ahmed')`;
+  await web`select cb.task_done(${String(gone)}, 'ok')`;
   const skipped = await add(web, 'ocr thing Ahmed drops');
   const g = await goal(web, 'OCR', { labels: ['scan'], words: ['ocr', 'vision'], epics: [ep] }, { skip: [skipped] });
   // the confirmed first list: current matches (not done), minus the ones Ahmed unticked, which stay out

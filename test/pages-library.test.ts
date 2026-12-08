@@ -6,7 +6,7 @@ import { freshDb, postgres, TEST_URL } from './helpers.ts';
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
 async function seed() {
-  const sql = await freshDb('W1@mac'); clients.push(sql);
+  const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo'), cb.ensure_project('other')`;
   await sql`insert into cb.tasks (project, title) values ('demo', 'first card'), ('demo', 'second card'), ('other', 'third card')`;
   return sql;

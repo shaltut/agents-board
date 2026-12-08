@@ -4,7 +4,7 @@ import { freshDb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb('W5@m', 'W6@m', 'W7@m'); clients.push(s); return s; }
+async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 const URL = 'https://github.com/acme/app/pull/';
 const prs = async (sql: any) => {

@@ -7,7 +7,7 @@ import { freshDb, runCb as cb, dbOnly } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
+async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 const add = async (sql: any, title: string, o: Record<string, string | null> = {}) =>
   Number((await sql`select cb.task_add(project => ${o.project ?? 'demo'}, title => ${title}, status => ${o.status ?? 'next'},
@@ -54,7 +54,7 @@ test('subtasks: one level, one project, an open parent, never itself', dbOnly('r
   const q = await add(sql, 'another');
   await assert.rejects(setParent(sql, p, String(q)), new RegExp(`#${p} has subtasks of its own: subtasks go one level deep`));
   await assert.rejects(setParent(sql, q, String(q)), new RegExp(`#${q} cannot be its own subtask`));
-  await sql`select cb.task_done(${String(q)}, 'shipped', actor => 'ahmed')`;
+  await sql`select cb.task_done(${String(q)}, 'shipped')`;
   await assert.rejects(add(sql, 'late', { parent: String(q) }), new RegExp(`#${q} is done: reopen it, or file the card alone`));
 
   // one statement that makes a chain two levels deep is judged on its end state, not row by row
@@ -88,13 +88,13 @@ test('subtasks: a child finishing or reopening notes the parent with its count',
   const sql = await db();
   const p = await add(sql, 'parent');
   const a = await add(sql, 'a', { parent: String(p) }), b = await add(sql, 'b', { parent: String(p) });
-  await sql`select cb.task_done(${String(a)}, 'ok', actor => 'ahmed')`;
+  await sql`select cb.task_done(${String(a)}, 'ok')`;
   assert.ok((await notes(sql, p)).includes(`subtask #${a} done (1 of 2 finished)`));
-  await sql`select cb.task_move(${String(b)}, 'cancelled', actor => 'ahmed')`;
+  await sql`select cb.task_move(${String(b)}, 'cancelled')`;
   assert.ok((await notes(sql, p)).includes(`subtask #${b} cancelled (2 of 2 finished)`));
-  await sql`select cb.task_done(${String(p)}, 'all in', actor => 'ahmed')`;
+  await sql`select cb.task_done(${String(p)}, 'all in')`;
   assert.equal((await notes(sql, p)).filter((n: string) => n.startsWith('closed with open subtasks')).length, 0, 'no warning: all finished');
-  await sql`select cb.task_move(${String(b)}, 'next', actor => 'ahmed')`;
+  await sql`select cb.task_move(${String(b)}, 'next')`;
   assert.ok((await notes(sql, p)).includes(`subtask #${b} reopened (the parent is done)`), 'Q4103: reopening is allowed and noted');
 });
 
@@ -102,8 +102,8 @@ test('subtasks (Q4103): closing a parent with open subtasks closes it and names 
   const sql = await db();
   const p = await add(sql, 'parent');
   const a = await add(sql, 'a', { parent: String(p) }), b = await add(sql, 'b', { parent: String(p) });
-  await sql`select cb.task_done(${String(a)}, 'ok', actor => 'ahmed')`;
-  await sql`select cb.task_done(${String(p)}, 'closing early', actor => 'ahmed')`;
+  await sql`select cb.task_done(${String(a)}, 'ok')`;
+  await sql`select cb.task_done(${String(p)}, 'closing early')`;
   assert.equal((await task(sql, p)).status, 'done');
   const warn = (await notes(sql, p)).filter((n: string) => n.startsWith('closed with open subtasks'));
   assert.deepEqual(warn, [`closed with open subtasks #${b}: they stay open under it`]);
@@ -139,7 +139,7 @@ test('subtasks (Q4102): the parent a seat would file under', dbOnly('calls cb.au
 });
 
 test('cli: cb add files under the held card, --parent none opts out, cb bug never; show and resume list them', async () => {
-  const sql = await db('W1@test');
+  const sql = await db();
   await sql`select cb.ensure_project('demo')`;
   assert.equal(cb(['add', 'demo', 'mine', '-s', 'in_progress']).out, '#1');
   let r = cb(['add', 'demo', 'follow-up']);

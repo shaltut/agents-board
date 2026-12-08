@@ -1162,10 +1162,10 @@ end $$;
 
 create function cb._command_cap(a text, cap text) returns boolean language sql stable as $$
   select a = 'board'
-      or (a = 'github' and cap = 'move' and current_setting('application_name') = 'cb-github')
-      or (cb._can(a, cap) and exists (select 1 from cb.sessions s where s.actor = a))
       or (current_setting('application_name') = 'cb-web' and
           (a = 'ahmed' or exists (select 1 from cb.users u where u.name = a)))
+      or coalesce((select s.role is null or cb._role_can(s.role, cap) from cb.sessions s
+                   where s.actor = a order by s.last_seen desc limit 1), true)
 $$;
 
 create function cb._require_move(a text, tid bigint) returns void language plpgsql as $$
@@ -6811,7 +6811,7 @@ begin
   select * into s from cb.project_role_settings x where x.project = p;
   who := coalesce(s.ask_first, 'lead');
   line := 'Ask first when stuck or a decision is needed: ' || case
-    when not cb._role_can(role, 'ask') then 'your project lead. Use cb ask to send a message; the lead replies via cb tell.'
+    when role is not null and not cb._role_can(role, 'ask') then 'your project lead. Use cb ask to send a message; the lead replies via cb tell.'
     when (who = 'lead' and role = 'lead') or (who not in ('lead', 'ahmed') and lower(who) = lower(coalesce(actor, '')))
       then 'seats in this project ask you. Decide from Ahmed''s rulings (`cb mem find`); ask him on the board only what you cannot decide.'
     when who = 'lead' then 'the lead (`cb tell <name>`; `cb sessions` names it). The lead decides from Ahmed''s rulings or asks him on the board.'
@@ -10936,15 +10936,9 @@ begin
       perform cb.log(t.project, format('%s; #%s is at %s: its pipeline finishes it', lead, t.id, t.stage), t.id::text, '{}', a);
     else
       begin
-        -- The poller closes only the card validated above, under its own actor and the ordinary task triggers.
-        perform set_config('cb.note', format('%s%s: its %s names this card%s', lead, coalesce(' at ' || (link ->> 'commit'), ''),
+        perform cb.task_done(t.id::text, format('%s%s: its %s names this card%s', lead, coalesce(' at ' || (link ->> 'commit'), ''),
           case when t.id = any(cb._pr_own_cards(head, null)) then 'branch' else 'Fixes line' end,
-          case when pj.lvl = 'p2' and t.priority in ('P0', 'P1') then format('; %s, let through by its tag %s', t.priority, tag) else '' end), true);
-        perform set_config('cb.data', jsonb_build_object('links', link)::text, true);
-        update cb.tasks x set status = 'done', links = x.links || link where x.id = t.id;
-        if not found then raise exception 'task #% not found', t.id; end if;
-        perform set_config('cb.note', '', true);
-        perform set_config('cb.data', '', true);
+          case when pj.lvl = 'p2' and t.priority in ('P0', 'P1') then format('; %s, let through by its tag %s', t.priority, tag) else '' end), link, a);
         outcome := 'done';
       exception when others then
         outcome := 'refused';

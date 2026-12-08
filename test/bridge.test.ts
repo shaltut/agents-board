@@ -50,7 +50,6 @@ test('a call through the bridge: arguments, jsonb, dates, and Postgres errors wi
   const { sql, key, stop } = await served();
   try {
     await sql`select cb.ensure_project('demo')`;
-    await sql`select cb.iam('testbox', 'bridge', 'W1@testbox', 'demo', 'builder')`;
     const db: any = await openBridge(key, BOARD);
     assert.ok(db, 'bridge opened');
     const id = await call('task_add', { project: 'demo', title: 'first', actor: 'W1@testbox' }, db);
@@ -362,8 +361,6 @@ test('cb tick runs through the relay too', { timeout: 30_000 }, async () => {
 test('cb ask: a stored question exits 0 even when the board drops right after, and a resend posts no second copy (#3331)', { timeout: 60_000 }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const pane = `p-ask-${process.pid}`;
-  await sql`select cb.ensure_project('demo')`;
-  await sql`select cb.iam('testbox', ${pane}, 'W5@testbox', 'demo', 'builder')`;
   const relay = relayBoard(); clients.push(relay);
   // a relay whose board connection drops once the question is in: cb.ask_post goes through, and the two reads after it
   // time out, as seen live ("board unreachable (CONNECT_TIMEOUT)", then a duplicate)

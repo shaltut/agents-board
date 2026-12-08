@@ -43,6 +43,7 @@ test('#6874: a hand-started session with no role keeps move and ask', async () =
 test('#6874: signed-in dashboard members retain writes', async () => {
   const sql = await setup();
   await sql`insert into cb.users(name, display) values ('member', 'Member')`;
+  await sql`select cb.iam('pc', 'worker', 'member', 'demo', 'watcher')`;
   const [{ id }] = await sql`select cb.task_add('demo', 'A card', actor => 'member') as id`;
   await sql`select cb.task_move(${String(id)}, 'next', actor => 'member')`;
   await sql`select cb.ask_post('demo', 'Question?', actor => 'member')`;

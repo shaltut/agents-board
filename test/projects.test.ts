@@ -8,7 +8,7 @@ const { sql: serverSql } = await import('../server/db.ts');
 
 const clients: any[] = [];
 after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end()]));
-async function db() { const s = await freshDb('orch@pc'); clients.push(s); return s; }
+async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 const DASHBOARD = { host: 'localhost:4747', origin: 'http://localhost:4747' };
 const SESSION = { host: 'localhost:4747' };

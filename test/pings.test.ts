@@ -33,7 +33,7 @@ test('reapplying the schema repairs silent ticks from the current opt-in period'
 test('pings_due: stale pinged cards ask their worker and orchestrator every 30 minutes until something happens', async () => {
   const sql = await freshDb(); clients.push(sql); // the dashboard connection (cb-web)
   await sql`select cb.ensure_project('demo')`; // cb.iam refuses a project that does not exist
-  await sql`select cb.iam('pc', 'p1', 'W1@pc', 'demo', 'builder')`;
+  await sql`select cb.iam('pc', 'p1', 'W1@pc', 'demo')`;
   await sql`select cb.iam('pc', 'p2', 'orch@pc', 'demo')`;
   await sql`select cb.task_add(project => 'demo', title => 'Fix the thing', status => 'in_progress', assignee => 'W1@pc', actor => 'W1@pc')`;
   const age = (mins: number) => sql`update cb.tasks set updated_at = now() - ${mins + ' minutes'}::interval where id = 1`

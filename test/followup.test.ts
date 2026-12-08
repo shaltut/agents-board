@@ -13,7 +13,7 @@ import { claudeEndpointPath } from '../cli/agents/claude.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb('W1', 'W1@test', 'W9'); clients.push(s); return s; }
+async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
   return runCb(args, { CB_ACTOR: 'W1@test', ...env });
@@ -271,7 +271,7 @@ test('a blocking parent hands its task to a blocking follow-up', async () => {
 
 test('the follow-up\'s answer is its own delivery, quoting the parent question and answer', async () => {
   const sql = await db();
-  await sql`select cb.iam('mac', 'p3', 'W1', null, 'builder')`;
+  await sql`select cb.iam('mac', 'p3', 'W1')`;
   const p = await yesNo(sql, { reply_to: { machine: 'mac', pane: 'p3' } });
   const f = await ask(sql, { body: 'Which env first?', options: ['STG', 'VAL'], parent: String(p), if: 'Yes', reply_to: { machine: 'mac', pane: 'p3' } });
   await answer(sql, p, 'Yes');
