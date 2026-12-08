@@ -32,6 +32,33 @@ test('#7355: a script file that only reads a fenced path, names one in text, wri
   assert.deepEqual(shut, []);
 });
 
+// a long script's text is asked for a fenced path line by line (each line once per pass of the fence): a write on any line of it, or
+// one a variable set lines before carries there, is still refused
+const PAD = 'echo pad\n'.repeat(300);
+test('#7355: a long script or command that writes a fenced path is still refused, on any line', () => {
+  const open: string[] = [];
+  const opencode = "Set-Content (Join-Path $env:ProgramData -ChildPath 'opencode\\opencode.json') x";
+  for (const [command, body, shell] of [
+    ['bash x.sh', `${PAD}cp /tmp/a ${S}\n${PAD}`], ['bash x.sh', `d=~/.claude\n${PAD}cp /tmp/a "$d/settings.json"`],
+    ['pwsh -File x.ps1', `${PAD}${opencode}`], ['pwsh -File x.ps1', `${PAD}${opencode}`, 'powershell'],
+  ]) if (ask(command, body, shell)) open.push(`${command}: ${body.slice(-80)}`);
+  const typed = (command: string, shell: string) => (evaluate({ tool: 'shell', command, role: 'builder', shell, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
+  if (typed(`${PAD}cp /tmp/a ${S}`, 'bash')) open.push('typed: a long command that copies to the hook settings');
+  if (typed(`${PAD.replaceAll('echo', 'Write-Output')}${opencode}`, 'powershell')) open.push('typed: Join-Path to the machine-wide OpenCode folder');
+  assert.deepEqual(open, []);
+});
+
+test('#7355: a long script of the shape that runs every reading of the fence is read in linear time', () => {
+  // a header with a default, a replacement, a filled variable, a cd, a ../ path, a glob, an interpreter's code, a $'..' string, a
+  // continued line and a ) . gap; then many lines that hold a .c... word (40 KB against 10 KB)
+  const head = 'R=/tmp/r0\nn=${N:-0}; p=${R}/out; q=${n/x/y}\ncd "$p"\nfor f in "$p"/*.txt; do grep -c x "$f" || true; done\n' +
+    "node -e 'console.log(1)' \\\n  \"$n\" | tr $'\\t' ' '\nls $(pwd) .\ncp ../a ../b\n";
+  const script = (kb: number) => { let s = head; for (let k = 1; s.length < kb * 1000; k++) s += `gh pr view ${k} --json comments --jq '.comments | length' > out/c.${k}.txt\n`; return s; };
+  const run = (text: string) => sized((again: number) => evaluate({ tool: 'shell', command: 'bash x.sh' + ' '.repeat(again), role: 'lead', shell: 'bash',
+    protectedBranches: ['main'], readScript: () => text } as never), text);
+  withinBudgetOrGrowth('#7355 long script of every reading', run(script(40)), run(script(10)), machineBudget());
+});
+
 test('#7355: a long script that names a fenced path is held to the fence in linear time', () => {
   // the fence's prefilter passes (a fenced name in the text), then every line is a pipeline with a redirect (200 KB against 50 KB)
   const script = (kb: number) => `cat ${S}\n` + 'a | b > c\n'.repeat(kb * 100);
