@@ -6101,7 +6101,9 @@ function plainNamesBefore(before) {
   const pieces = before.split(/;|\n/);
   pieces.pop(); // the sed's own statement so far: a prefix assignment (n=5 sed ...) is in the sed's environment, not set for its words
   for (const piece of pieces) {
-    const t = piece.trim().replace(/^(?:export|declare|typeset|readonly|local)[ \t]+(?:-\w+[ \t]+)*/, '');
+    // (an option after export, declare, typeset, readonly or local changes what the name means: declare -n x=y makes x another name, so any option leaves the program unread)
+    if (/^[ \t]*(?:export|declare|typeset|readonly|local)[ \t]+-/.test(piece)) return null;
+    const t = piece.trim().replace(/^(?:export|declare|typeset|readonly|local)[ \t]+/, '');
     if (!t) continue;
     const words = t.split(/[ \t]+/);
     if (words.every((w) => /^[A-Za-z_]\w*=/.test(w))) {

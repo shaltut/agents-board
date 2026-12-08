@@ -32,6 +32,8 @@ const REFUSED = [
   "x='a/e touch z #'; echo \"a;x=5;echo\"; sed -n \"/$x/p\" f", "x='a/e touch z #'; echo 'a;x=5'; sed -n \"/$x/p\" f",
   // the lead's narrower rule on #7311: a quote, a pipe or an ampersand before the sed leaves its program unread, so these stay refused even when they set only plain words
   'echo "a;b"; n=5; sed -n "${n}p" f', 'x=5 && sed -n "$x,\\$p" f', 'x=5 || sed -n "$x,\\$p" f', 'y=1; x=5 && sed -n "${x}p" f', "n='5'; sed -n \"${n}p\" f", 'n="5"; sed -n "${n}p" f', 'n=5; cat f | sed -n "${n}p"', 'n=5; echo hi & sed -n "${n}p" f',
+  // R2 on 9ee39462: an option after declare, typeset, local, readonly or export changes what the name is (declare -n makes x another name for y)
+  'y=1e; declare -n x=y; sed -n " $x" f', 'y=1e; typeset -n x=y; sed -n " $x" f', 'y=1e; local -n x=y; sed -n " $x" f', 'y=1e; declare -n x=y\nsed -n " $x" f', 'y=1e; export -n x=y; sed -n " $x" f', 'y=1e; readonly -n x=y; sed -n " $x" f', 'y=1e; declare -- x=5; sed -n " $x" f',
   // one name is plain, the other is not
   "a=3; sed -n \"${a},${b}p\" f", "a=3; b='9;e date'; sed -n \"${a},${b}p\" f",
 ];
