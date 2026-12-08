@@ -3001,6 +3001,33 @@ function aliasedProgram(w, names, i) {
   }
   return null;
 }
+// #7260: PowerShell's Set-Alias and New-Alias (sal, nal) bind -Name and -Value, else the first and second positional words (a
+// parameter by any prefix, a value glued with :). An alias named after a message command (cb tell lead '...' then runs the text
+// through the alias), or one whose value runs a string as code or starts a shell, is refused for every role, as bash's alias
+// cb= is (#7002). One pass over the maker's words
+const PS_ALIAS_MAKERS = new Set(['set-alias', 'new-alias', 'sal', 'nal']);
+const MESSAGE_WORD = new RegExp(`^${MESSAGE_NAME}$`, 'i');
+const ALIAS_RUNS_CODE = new Set(['iex', 'invoke-expression', 'cmd', 'powershell', 'pwsh', 'bash', 'sh', 'wsl']);
+const ALIAS_RUNS_WHY = 'an alias of the string-running cmdlet or of a shell runs its arguments as code, which the guard reads as plain words: call the program by its own name';
+function psAliasWhy(w, names, i) {
+  if (!PS_ALIAS_MAKERS.has(names[i])) return null;
+  let name = null, value = null;
+  const positional = [], end = Math.min(w.length, i + 1 + ARGS);
+  for (let k = i + 1; k < end; k++) {
+    const x = w[k].replace(/['"`]/g, '');
+    const p = /^-([A-Za-z]+)(?::(.*))?$/.exec(x);
+    if (!p) { positional.push(x); continue; }
+    const flag = p[1].toLowerCase(), given = () => p[2] ?? w[++k]?.replace(/['"`]/g, '') ?? '';
+    if ('name'.startsWith(flag)) name = given();
+    else if ('value'.startsWith(flag)) value = given(); // (-v is also -Verbose: read as -Value, the stricter reading)
+    else if (flag.length > 1 && ['description', 'option', 'scope'].some((f) => f.startsWith(flag))) given();
+  }
+  name ??= positional.shift() ?? '';
+  value ??= positional.shift() ?? '';
+  const program = value.split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|com|bat|cmd)$/, '');
+  if (MESSAGE_WORD.test(name)) return MESSAGE_SHADOW;
+  return ALIAS_RUNS_CODE.has(program) ? ALIAS_RUNS_WHY : null;
+}
 // the scan's hit test for the makers, keeping the segment's names on its words for aliasedProgram
 // (a drive variable only when assigned: $x = $alias:g reads it)
 const aliasMaker = (w, names, i) => {
@@ -9394,6 +9421,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   // #6635: an alias for git (every role: the branch rules hold the lead too), gh or az (every role but the lead)
   const aliased = scanCommands(unbrace(command), ALIAS_MAKERS, (w, i) => {
     if (w.names[i] === 'alias' && w.slice(i + 1).some((arg) => MESSAGE_ALIAS.test(arg))) return MESSAGE_SHADOW;
+    const psAlias = psAliasWhy(w, w.names, i); // #7260
+    if (psAlias) return psAlias;
     const target = aliasedProgram(w, w.names, i);
     if (!target || (target !== 'git' && target !== ALIAS_FILLED && target !== DRIVE_WRITE && can(role, 'merge'))) return null;
     if (target === DRIVE_WRITE) return `${w[i].slice(0, 30)} writes ${target}, which makes a name run git or gh past the role rules: run the program by its own name`;
