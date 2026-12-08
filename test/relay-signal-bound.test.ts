@@ -46,6 +46,11 @@ test('#5190 review: double storage failure exits on the first signal deadline, f
       return [Number(a[0].id), Number(b[0].id)];
     });
     assert.ok(await until(() => existsSync(calls) && /P0001/.test(log())), 'paste happened; receipt and post-paste mark both failed');
+    // The failed mark is logged inside the push. The next inbox ping proves the relay has left that push.
+    let reread = false;
+    const listener = await sql.listen('cb_bind', (message) => { if (message.startsWith(`ping:testbox:${pane}#`)) reread = true; });
+    assert.ok(await until(() => reread), 'relay read its inbox again with the failed mark pending');
+    await listener.unlisten();
     const at = Date.now();
     writeFileSync(action, 'SIGTERM');
     await wait(10_000);

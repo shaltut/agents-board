@@ -89,6 +89,36 @@ const stub = (name: string, body: string) => {
   return join(root, name);
 };
 
+test('#7374: compare whole scripts for five roles without printing their contents', () => {
+  const dir = join(root, 'sample scripts');
+  mkdirSync(dir);
+  for (const name of ['first', 'second']) writeFileSync(join(dir, name + '.sh'), 'echo private-fixture-' + name);
+  const side = (name: string, changed: boolean) => stub(name, `
+    export const scriptReader = (cwd, fs) => file => fs.readFileSync(fs.resolve(cwd, file), 'utf8');
+    export function evaluate(req) {
+      const file = req.command.slice(5).replace(/^'|'$/g, '');
+      const body = req.readScript(file);
+      if (${changed} && body.endsWith('first')) return {allow:false, kind:'role', reason:body};
+      if (${changed}) {
+        const start = process.cpuUsage();
+        while (process.cpuUsage(start).user < 25000) {}
+      }
+      return {allow:true};
+    }`);
+  const base = side('scripts-base', false), head = side('scripts-head', true);
+  const list = corpusFile('script-paths.txt', 'sample scripts/first.sh\nsample scripts/second.sh\n');
+  for (const source of [dir, list]) {
+    const r = run('--scripts', source, '--base', base, '--head', head, '--json');
+    assert.equal(r.status, 1, r.stderr);
+    assert.doesNotMatch(r.stdout + r.stderr, /private-fixture/);
+    const report = JSON.parse(r.stdout);
+    assert.equal(report.asks, 10);
+    assert.deepEqual(report.findings.filter((f: any) => f.head.answer === 'refuse').map((f: any) => f.role).sort(),
+      ['architect', 'builder', 'lead', 'qa', 'reviewer']);
+    assert.equal(report.findings.filter((f: any) => f.file.endsWith('second.sh') && f.slow).length, 5);
+  }
+});
+
 test('#7270: a run that judged nothing, or in which a side threw, is incomplete (exit 3, INCOMPLETE) with or without --fail-looser', () => {
   const throws = stub('throws', 'export const evaluate = () => { throw new Error("x"); };\n');
   const rows = corpusFile('t.json', ['ls', 'echo hi']);
