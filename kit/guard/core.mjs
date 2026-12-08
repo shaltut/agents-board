@@ -12576,7 +12576,16 @@ function unwrapLaunchers(command) {
   }
   return from === 0 ? command : out + command.slice(from);
 }
+// #7294: keep the loop assignment visible and judge each literal board read at its normal command position.
+const BOARD_READ_LOOP = /^([ \t]*for[ \t]+([a-z][a-z0-9_]*)[ \t]+in((?:[ \t]+(?:brief|mine|sessions|jobs))+)[ \t]*;[ \t]*do[ \t]+)cb[ \t]+\$\2[ \t]+--json([ \t]*;[ \t]*done[ \t]*;?[ \t]*)$/;
 export function evaluate(req) { // F5: the verdict lasts one evaluate
+  if (req?.tool === 'shell' && req.shell === 'bash' && req.freshShell === true && typeof req.command === 'string') {
+    const loop = BOARD_READ_LOOP.exec(req.command);
+    if (loop) {
+      const reads = loop[3].trim().split(/[ \t]+/).map(word => `cb ${word} --json`);
+      req = { ...req, command: loop[1] + reads.join('; ') + loop[4] };
+    }
+  }
   // #6375: where the tool itself is PowerShell (psTool: the Claude PowerShell tool, OpenCode's powershell tool; never a shim's
   // guess from the platform, whose command may run under bash), a single-quoted here-string is written as the '...' string it is
   const ps = req?.tool === 'shell' && req.shell === 'powershell' && req.psTool === true && typeof req.command === 'string';
