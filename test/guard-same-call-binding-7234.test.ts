@@ -1,0 +1,45 @@
+// #7234 (found by B8, confirmed by R2): in a fresh shell (#6946) a command-position variable the line never binds ($EDITOR) is the seat's own environment, and
+// echo "$s" piped into source on stdin is read as that. A name the SAME call binds from input (read, mapfile, a command substitution, a loop, printf -v) is
+// not: its value is unknown, and handed to source it is program text the guard cannot read. Refused in a fresh shell and a kept one, for source, dot,
+// /proc/self/fd/0 and a here-string, as the sh consumer already is; the unbound fresh allowance of #6946 stays.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const verdict = (command: string, shell: string | undefined, freshShell: boolean, role = 'builder') => evaluate({ tool: 'shell', shell, role, command, freshShell }).allow;
+const SHELLS = ['bash', undefined] as const;
+
+const BOUND_THEN_SOURCE = [
+  'read s; echo "$s" | source /dev/stdin', 'read s; echo "$s" | . /dev/stdin', 'read s; echo "$s" | source /proc/self/fd/0', 'read -r s; echo "$s" | source /dev/stdin', 'IFS= read -r s; echo "$s" | source /dev/stdin',
+  'read s; printf "%s" "$s" | source /dev/stdin', "read s; printf '%s\\n' \"$s\" | . /dev/stdin", 'read s; echo $s | source /dev/stdin', 'read s; echo ${s} | source /dev/stdin', 'read s; echo "${s}" | . /proc/self/fd/0',
+  's=$(cat in.txt); echo "$s" | source /dev/stdin', 's=$(cat in.txt); echo "$s" | . /dev/stdin', 's=`cat in.txt`; echo "$s" | source /dev/stdin', 's="$(cat in.txt)"; echo "$s" | source /proc/self/fd/0',
+  'mapfile s; echo "${s[@]}" | source /dev/stdin', 'mapfile -t s < in.txt; echo "${s[0]}" | source /dev/stdin', 'readarray s; echo "${s[*]}" | . /dev/stdin', 'declare s; read s; echo "$s" | source /dev/stdin', 'local s; read s; echo "$s" | source /dev/stdin',
+  'for s in a b; do echo "$s" | source /dev/stdin; done', 'select s in a b; do echo "$s" | . /dev/stdin; done', 'printf -v s "%s" x; echo "$s" | source /dev/stdin', 'read s; source /dev/stdin <<< "$s"', 'read s; . /dev/stdin <<< "$s"',
+  'read s; echo "$s" | sh', 'read s; echo "$s" | bash', 's=$(cat in.txt); echo "$s" | sh', 'read s; source <(echo "$s")', 's=$(cat in.txt); source <(echo "$s")', 'read a b; echo "$b" | source /dev/stdin', 'read s; echo "x $s" | source /dev/stdin',
+];
+const UNBOUND = ['echo "$s" | source /dev/stdin', 'echo "$s" | . /dev/stdin', 'printf %s "$s" | source /dev/stdin', 'source <(echo "$s")', '. <(echo "$s")'];
+const HARMLESS = [
+  'read s; echo "$s"', 'read s; echo "$s" > out.txt', 'read s; echo "$s" | cat', 'read s; test -n "$s" && echo ok', 'read s; echo "$s" | wc -c', 's=$(cat in.txt); echo "$s" | grep x', 'read s; echo ls | source /dev/stdin',
+  'echo "ls" | source /dev/stdin', 'echo ls | sh', 'cat /dev/stdin', 'read s; printf %s "$s" | sha256sum', 'for s in a b; do echo "$s"; done', 'mapfile s < in.txt; echo "${s[0]}"',
+];
+
+test('#7234: a name the call binds from input, piped into source on stdin, is refused in a fresh shell and in a kept one', () => {
+  for (const shell of SHELLS) for (const fresh of [true, false]) for (const c of BOUND_THEN_SOURCE) assert.equal(verdict(c, shell, fresh), false, `${shell}/fresh=${fresh}: ${c}`);
+});
+
+test('#7234: ... for every role that can run a shell', () => {
+  for (const role of ['builder', 'reviewer', 'lead', 'architect']) for (const c of BOUND_THEN_SOURCE.slice(0, 12)) assert.equal(verdict(c, 'bash', true, role), false, `${role}: ${c}`);
+});
+
+test('#7234: a variable the line never binds is the seat\'s own in a fresh shell (#6946), and no longer in a kept one', () => {
+  for (const shell of SHELLS) {
+    for (const c of UNBOUND) {
+      assert.equal(verdict(c, shell, true), true, `${shell}/fresh: ${c}`);
+      assert.equal(verdict(c, shell, false), false, `${shell}/kept: ${c}`);
+    }
+  }
+});
+
+test('#7234: text that only reads, prints or pipes to a harmless consumer stays allowed', () => {
+  for (const shell of SHELLS) for (const fresh of [true, false]) for (const c of HARMLESS) assert.equal(verdict(c, shell, fresh), true, `${shell}/fresh=${fresh}: ${c}`);
+});
