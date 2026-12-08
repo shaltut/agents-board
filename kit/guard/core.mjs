@@ -8574,7 +8574,31 @@ const filledCb = (w, i) => filledName(w[i]) && (i < FILLED_REACH ? isProgram(w, 
 const ALIAS_MAKE = /\b(?:alias|set-alias|new-alias|sal|nal|hash|BASH_CMDS|BASH_ALIASES)\b|\balias:/i;
 const ALIAS_FILE = /\b(?:import-alias|ipal)\b/i;
 const CB_WORD = /(?:^|[^\w.-])cb(?:\.(?:cmd|ps1|ts|mjs|js|exe|bat))?(?![\w-])/i;
-const aliasMerge = (text) => {
+// #7269: a read-only search (rg, grep, ag, ack, a git subcommand that only reads) with no substitution, redirect, here-string or program
+// option is left out of that reading: the words alias and hash in its pattern make nothing. Statements are split outside quotes, and an
+// unclosed quote or a pipe on keeps its statement. One pass
+// (a statement of the board's own cb, of gh other than its alias and extension commands, and of git's reading and plain write commands is data
+// the same way: its message or pattern is text, nothing a shell runs; git -c and git config can make a git alias, and stay)
+const SEARCH_STATEMENT = /^[ \t]*(?:(?:rg|grep|egrep|fgrep|ag|ack|cb)(?![\w.-])|gh(?![\w.-])(?![ \t]+(?:alias|extension|api)\b)|git(?:[ \t]+(?:--no-pager|-P|-C[ \t]+[^\s;&|]+))*[ \t]+(?:grep|log|diff|show|status|rev-parse|ls-files|blame|shortlog|describe|add|commit|push|fetch|pull|branch|switch|checkout|merge-base|diff-tree|cat-file|rev-list|restore|worktree)(?![\w-]))/;
+const SEARCH_UNSAFE = /\$\(|\x60|<|>|\$\{|merge-green|(?<![\w-])--(?:pre|hostname-bin|open-files-from)\b/i;
+function withoutSearches(text) {
+  const kept = [];
+  let seg = '', q = '';
+  const flush = (piped = false) => { if (q || piped || !SEARCH_STATEMENT.test(seg) || SEARCH_UNSAFE.test(seg)) kept.push(seg); seg = ''; q = ''; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { seg += c; if (c === q && !(q === '"' && text[i - 1] === '\\')) q = ''; continue; }
+    if (c === '\\') { seg += c + (text[i + 1] ?? ''); i++; continue; }
+    if (c === "'" || c === '"') { q = c; seg += c; continue; }
+    if (';&|\n'.includes(c)) { flush(c === '|' && text[i + 1] !== '|' && text[i - 1] !== '|'); continue; } // (a search piped on is kept: what it prints may be run)
+    seg += c;
+  }
+  flush();
+  return kept.join(';');
+}
+const aliasMerge = (whole) => {
+  if (!ALIAS_FILE.test(whole) && !ALIAS_MAKE.test(whole)) return false;
+  const text = withoutSearches(whole);
   const file = ALIAS_FILE.test(text);
   if (!file && !ALIAS_MAKE.test(text)) return false;
   const t = text.replace(/[\\\x22\x27\x60]/g, '');
