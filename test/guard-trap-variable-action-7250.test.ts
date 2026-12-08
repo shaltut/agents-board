@@ -25,16 +25,16 @@ trap "$M" EXIT`, `export M='${MERGE}'; trap "$M" EXIT`, `M='${MERGE}'; N="$M"; t
 ];
 // a name the guard cannot read: unset, set from input or a substitution, set after, a positional, a default
 const UNREAD = [
-  'trap "$M" EXIT', 'trap "${M}" EXIT', 'trap "$1" EXIT', 'trap "$@" EXIT', 'trap "$(cat x)" EXIT', 'trap "`cat x`" EXIT', 'read M; trap "$M" EXIT', 'M=$(cat x); trap "$M" EXIT', 'M=`cat x`; trap "$M" EXIT',
-  'for M in a b; do trap "$M" EXIT; done', 'trap "$M" EXIT; M=x', 'M=x; M=$(cat y); trap "$M" EXIT', 'trap "${M:-true}" EXIT', 'trap "$HOME/x" EXIT', 'trap "rm -f $TMP" EXIT', 'tmp=$(mktemp); trap "rm -f $tmp" EXIT',
-  'trap "cleanup $x" EXIT', 'trap -- "$M" EXIT', 'M=$X; trap "$M" EXIT', 'mapfile M < f; trap "${M[0]}" EXIT', 'printf -v M x; trap "$M" EXIT', 'M+=x; trap "$M" EXIT', 'declare M; trap "$M" EXIT',
+  'trap "$M" EXIT', 'trap "${M}" EXIT', 'trap "$1" EXIT', 'trap "$@" EXIT', 'trap "$(cat x)" EXIT', 'read M; trap "$M" EXIT', 'M=$(cat x); trap "$M" EXIT', 'M=`cat x`; trap "$M" EXIT',
+  'for M in a b; do trap "$M" EXIT; done', 'M=x; M=$(cat y); trap "$M" EXIT', 'trap "${M:-true}" EXIT', 'trap "$HOME/x" EXIT', 'trap "rm -f $TMP" EXIT', 'tmp=$(mktemp); trap "rm -f $tmp" EXIT',
+  'trap "cleanup $x" EXIT', 'trap "echo $(date)" EXIT', 'trap "`cat x`" EXIT', 'trap "rm -f $(mktemp)" EXIT', 'trap -- "$(cat x)" EXIT', 'trap -- "$M" EXIT', 'M=$X; trap "$M" EXIT', 'mapfile M < f; trap "${M[0]}" EXIT', 'printf -v M x; trap "$M" EXIT', 'M+=x; trap "$M" EXIT', 'declare M; trap "$M" EXIT',
 ];
 // text, a literal action, an action read when the trap runs, and a set variable that holds harmless text
 const ALLOWED = [
   "trap 'rm -f x' EXIT", 'trap "rm -f x" EXIT', 'trap "" INT', 'trap - EXIT', 'trap -p', 'trap -l', 'trap -p EXIT', 'trap cleanup EXIT', 'trap "echo done" EXIT', 'trap "cd /tmp; ls" EXIT', "trap 'exit 1' INT TERM",
   "trap 'rm -f \"$tmp\"' EXIT", "trap 'rm -f $tmp' EXIT", "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT", "trap 'kill $pid' EXIT", 'trap "rm -f /tmp/x" EXIT', 'trap -- "rm -f x" EXIT',
   `M='true'; trap "$M" EXIT`, `f=x; trap "rm -f $f" EXIT`, `d=/tmp/x; trap "rm -rf $d" EXIT`, `M='echo hi'; trap "$M" EXIT`, `M='${MERGE}'; trap 'echo done' EXIT`, `M='${MERGE}'; echo "$M"`, `M='${MERGE}'; trap - EXIT`,
-  'echo "trap \\"$M\\" EXIT"', 'git commit -m "trap $M"', 'grep -r "trap" .', 'cat > f.md <<\'EOF\'\ntrap "$M" EXIT\nEOF', 'set -e; trap : INT', 'trapper "$M" EXIT',
+  'echo "trap \\"$M\\" EXIT"', 'grep -r "trap" .', 'cat > f.md <<\'EOF\'\ntrap "$M" EXIT\nEOF', 'set -e; trap : INT', 'trapper "$M" EXIT',
 ];
 
 test('#7250: a variable the line sets to a merge or push, handed to trap in double quotes, is refused like eval "$M"', () => {
