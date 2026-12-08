@@ -1285,7 +1285,7 @@ const UNREADABLE_DELETE = { test: (text) => {
   let work = 0;
   const parts = filled.split(/([;&|\n]+)/);
   let cd = null, cwd = null;
-  const fresh = new Set(), assigns = new Map(); // #7373
+  const fresh = new Set(); // #7373
   // (eval, source, a . file, a nameref or a ${n:=} can bind any name: no folder is known then; read, for, printf -v and the rest are looked for by the name below)
   // (in what is left of the text when its comments and quoted strings are blanked: "a source path" in an echo is no source command, and a quoted string a shell runs binds
   // names of its own subshell only; ${n:=} binds from inside a string, so it is looked for before)
@@ -1295,8 +1295,18 @@ const UNREADABLE_DELETE = { test: (text) => {
   // R2 on PR 799: also a trap (its quoted text runs as code), a function, alias or hash entry named mktemp, a PATH or IFS word anywhere (a mktemp that is not the tool; a split target)
   const bound = SH_DEFAULT_SET.test(code) || /(?<![\w.-])(?:eval|source|trap|alias|hash|enable)(?![\w.-])|(?<![\w.$-])(?:IFS|PATH)\+?=|(?<![\w.$\/\\-])\.[ \t](?![ \t]*<\()|(?<![\w.-])(?:declare|typeset|local)[ \t]+-\w*n|(?<![\w.-])function[ \t]+mktemp|(?<![\w.-])mktemp[ \t]*\(/.test(bare)
     || /(?:^|[;&|\n({]|(?<![\w.-])(?:then|do|else))[ \t]*(?:eval|source|trap|alias|hash|enable)(?![\w.-])/.test(plain);
-  const otherBinding = (name) => new RegExp(String.raw`(?<![\w.-])(?:(?:read|mapfile|readarray|getopts|select)(?![\w.-])[^;&|\n]{0,256}?(?<![\w$.\/-])${name}(?![\w])|(?:for|let)[ \t]+(?:\w+[ \t]+){0,16}${name}(?![\w])|printf[^;\n|&]{0,256}-v[ \t]*${name}(?![\w]))`).test(plain);
-  if (!bound) for (const m of plain.matchAll(/(?<![\w$.\/-])([A-Za-z_]\w*)(?:\[[^\]\n]{0,64}\])?\+?=/g)) assigns.set(m[1], (assigns.get(m[1]) ?? 0) + 1);
+  // The lead's rule (on PR 799, to end the rounds): the name may stand in the text, quotes taken out, only as its one assignment and as $name or ${name}. Any other word that
+  // is the name (read T, export T, T[0]=, printf -v T, a loop, a second assignment, ${T:=x}, ${T:-x}) leaves it unknown, whatever command it is in. At most 16 are looked at
+  const nameUses = (name) => {
+    let n = 0;
+    for (const m of plain.matchAll(new RegExp(String.raw`(?<![\w.-])${name}(?!\w)`, 'g'))) {
+      const before = plain.slice(Math.max(0, m.index - 2), m.index);
+      if (before.endsWith('$') || (before === '${' && plain[m.index + name.length] === '}')) continue;
+      n++;
+    }
+    return n;
+  };
+  let candidates = 0;
   const loops = new Map(); // for t in a b c; do ...: t -> its items (a list the guard cannot read is left out: allowed, as the ruling says)
   for (const m of filled.matchAll(/(?:^|[;&|\n(]\s*)for[ \t]+(\w+)[ \t]+in[ \t]+([^;\n]{0,2000}?)[ \t]*[;\n][ \t]*do\b/g)) loops.set(m[1], m[2].match(/(?:"[^"]*"|'[^']*'|\S)+/g)?.map((w) => w.replace(/["']/g, '')) ?? []);
   const wordsOf = (seg) => { const ws = shellWords(seg); work += ws.length; return ws.map((w) => w.replace(/["']/g, '')); };
@@ -1305,7 +1315,7 @@ const UNREADABLE_DELETE = { test: (text) => {
     if (work > WORK_MAX || words.some((w) => w.length > WORD_MAX)) return true;
     const piped = s > 0 && /\|/.test(parts[s - 1]) && !/\|\|/.test(parts[s - 1]);
     const set = bound || piped || /(?<!\|)\|(?!\|)|(?<!&)&(?!&)/.test(parts[s + 1] ?? '') ? null : FRESH_SET.exec(parts[s]);
-    if (set !== null && assigns.get(set[1]) === 1 && !otherBinding(set[1])) fresh.add(set[1]);
+    if (set !== null && !fresh.has(set[1]) && ++candidates <= 16 && nameUses(set[1]) === 1) fresh.add(set[1]);
     // a find's own -exec rm -rf {} ; and -delete are the find rule's (it reads the start path and what narrows it): not read here
     const inFind = words.some((w) => /^g?find(?:\.exe)?$/i.test(w.replace(/^[({]+/, '').split(/[\\/]/).pop()));
     if (inFind && cd !== null && findFromHere(words, cd, cwd)) return true; // #7228
