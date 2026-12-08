@@ -30,7 +30,7 @@ test('mergedKeys: the merged PRs of the cache, lower case, newest first, capped;
 
 // the board answers the same with and without the merged list: what it leaves out, the CLI could do nothing with
 test('tick: with merged PRs cached the output is the same as on a cold cache, and gh is not asked again', async () => {
-  const sql = await freshDb(); clients.push(sql);
+  const sql = await freshDb('W7@m', 'W5@m', 'W2@m'); clients.push(sql);
   const URL = 'https://github.com/acme/app/pull/';
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.task_add(project => 'demo', title => 'in progress, merged', status => 'in_progress', assignee => 'W6@m', links => ${sql.json({ pr: URL + '14' })}, actor => 'W6@m')`;
@@ -61,7 +61,7 @@ test('tick: with merged PRs cached the output is the same as on a cold cache, an
 
 // R1 on #6872: a CLI that sends merged to a board whose cb.tick has no such argument (the CLI is installed first) asks again without it
 test('tick: a board whose cb.tick has no merged argument is asked again without it', async () => {
-  const sql = await freshDb(); clients.push(sql);
+  const sql = await freshDb('W7@m', 'W5@m', 'W2@m'); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.task_add(project => 'demo', title => 'in progress, merged', status => 'in_progress', assignee => 'W6@m', links => ${sql.json({ pr: 'https://github.com/acme/app/pull/14' })}, actor => 'W6@m')`;
   // the old board: cb.tick takes two arguments

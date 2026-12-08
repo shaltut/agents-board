@@ -9,7 +9,7 @@ import { BASH } from './bash.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
 
 const dir = mkdtempSync(join(tmpdir(), 'cb-tick-'));
 let n = 0;
@@ -43,7 +43,7 @@ test('tick: nothing due prints nothing', async () => {
 });
 
 test('tick: answers not acted on name who acts, with one command', async () => {
-  const sql = await db();
+  const sql = await db('orch@test');
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.iam('macbook', 'w3:p1', 'W3@macbook', 'demo')`;
   await sql`select cb.ask(project => 'demo', body => 'Which DB?', reply_to => ${sql.json({ machine: 'macbook', pane: 'w3:p1' })}, actor => 'orch@test')`;
@@ -61,7 +61,7 @@ test('tick: answers not acted on name who acts, with one command', async () => {
 });
 
 test('tick: my open questions with ages, flagging ones sent without options', async () => {
-  const sql = await db();
+  const sql = await db('orch@test', 'W1@test');
   await sql`select cb.ask(project => 'demo', body => 'Free one', actor => 'orch@test')`;
   await sql`select cb.ask(project => 'demo', body => 'With options', options => '["A","B"]', actor => 'orch@test')`;
   await sql`select cb.ask(project => 'demo', body => 'Not mine', actor => 'W1@test')`;
@@ -72,7 +72,7 @@ test('tick: my open questions with ages, flagging ones sent without options', as
 });
 
 test('tick: stuck work (silent holder, long block, review with no reviewer, someone else working it)', async () => {
-  const sql = await db();
+  const sql = await db('W9@m');
   await sql`select cb.task_add(project => 'demo', title => 'quiet work', status => 'in_progress', assignee => 'W7@m', actor => 'W7@m')`;
   await sql`select cb.task_add(project => 'demo', title => 'busy work', status => 'in_progress', assignee => 'W8@m', actor => 'W8@m')`;
   await sql`select cb.task_add(project => 'demo', title => 'stuck', status => 'in_progress', assignee => 'W9@m', actor => 'W9@m')`;
@@ -99,7 +99,7 @@ test('tick: stuck work (silent holder, long block, review with no reviewer, some
 });
 
 test('tick: a task held on a sent-back question waits for the rewrite, not "what unblocks it?"; its asker is told to rewrite (#616)', async () => {
-  const sql = await db();
+  const sql = await db('orch@test');
   await sql`select cb.task_add(project => 'demo', title => 'held', status => 'in_progress', assignee => 'orch@test', actor => 'orch@test')`;
   await sql`select cb.ask(project => 'demo', body => 'Port it?', options => '["Yes","No"]', blocking => true, task_id => '1', actor => 'orch@test')`;
   await sql`select cb.send_back('1', 'simplify', 'one decision', 'ahmed')`;
@@ -171,7 +171,7 @@ test('locks: take queues, release hands over and tells the next holder', async (
 });
 
 test('locks: --force releases a dead holder\'s lock (any session, logged); tick offers it for a silent holder', async () => {
-  const sql = await db();
+  const sql = await db('W7@m', 'W5@m', 'W4@m', 'W3@m', 'W2@m');
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.lock_take('db', 'W8@m')`;
   await sql`select cb.lock_take('db', 'W3@m')`;
@@ -254,7 +254,7 @@ test('tick: ready to merge compares the PR head with the reviewed commit; board 
 });
 
 test('tick: a GO with a condition after it is not a bare merge', async () => {
-  const sql = await db();
+  const sql = await db('W5@m');
   const head = (c: string) => c + '0'.repeat(40 - c.length);
   const review = async (pr: number, summary: string, commit: string) => {
     const [{ id }] = await sql`select cb.task_add(project => 'demo', title => ${'Review #' + pr}, status => 'in_progress', labels => '["review"]', assignee => 'W5@m', actor => 'W5@m') as id`;
@@ -281,7 +281,7 @@ test('tick: a GO with a condition after it is not a bare merge', async () => {
 });
 
 test('tick: UNKNOWN mergeability is never a bare merge: re-asked once in the run, else "check first" (#2651)', async () => {
-  const sql = await db();
+  const sql = await db('W5@m');
   for (const pr of [40, 41]) {
     const [{ id }] = await sql`select cb.task_add(project => 'demo', title => ${'Review #' + pr}, status => 'in_progress', labels => '["review"]', assignee => 'W5@m', actor => 'W5@m') as id`;
     await sql`select cb.task_done(${String(id)}, 'GO: fine', ${sql.json({ pr: URL + pr, commit: 'aaa1111' })}, 'W5@m')`;
@@ -309,7 +309,7 @@ test('tick: UNKNOWN mergeability is never a bare merge: re-asked once in the run
 });
 
 test('tick: board vs GitHub uses only the task\'s current links.pr, never PR numbers in its title or history (#233)', async () => {
-  const sql = await db();
+  const sql = await db('W7@m');
   // a follow-up created pointing at its parent PR, then relinked to its own PR
   await sql`select cb.task_add(project => 'demo', title => 'Follow-up to #2792: money-shaped figures only', body => 'see PR #2792', status => 'in_progress',
     assignee => 'W7@m', links => ${sql.json({ pr: URL + '2792' })}, actor => 'orch@test')`;
@@ -481,7 +481,7 @@ test('tick: a merged PR stays cached for good; a closed one is still asked again
 });
 
 test('tick: a short or non-hex reviewed commit never matches the head; a garbage cache is ignored', async () => {
-  const sql = await db();
+  const sql = await db('W3@m');
   await sql`select cb.task_add(project => 'demo', title => 'Review #20', status => 'in_progress', labels => '["review"]', assignee => 'W3@m', actor => 'W3@m')`;
   await sql`select cb.task_done('1', 'GO', ${sql.json({ pr: URL + '20', commit: 'aa' })}, 'W3@m')`;
   await sql`select cb.task_add(project => 'demo', title => 'Review #21', status => 'in_progress', labels => '["review"]', assignee => 'W3@m', actor => 'W3@m')`;
@@ -545,7 +545,7 @@ test('prRef: an Azure DevOps link is never looked up on GitHub, even with GITHUB
 });
 
 test('tick: hostile titles, actors and PR links print as inert commands in bash and PowerShell', async () => {
-  const sql = await db();
+  const sql = await db('W$(touch PWN8)@m');
   const evil = "x’; touch PWN1; ’ $(touch PWN2) `touch PWN3` it's";
   await sql`select cb.task_add(project => 'demo', title => ${evil}, status => 'review', assignee => 'W$(touch PWN4)@m',
     links => ${sql.json({ pr: 'https://github.com/ac;me/a$(touch PWN5)/pull/17' })}, actor => 'W$(touch PWN4)@m')`;

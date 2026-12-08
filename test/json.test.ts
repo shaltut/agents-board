@@ -11,7 +11,7 @@ import { help, OVERVIEW_TEXT } from '../cli/help.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
   return runCb(args, { CB_ACTOR: 'W1@test', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W1@test', 'mac'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
@@ -100,7 +100,7 @@ test('--json: question writes (withdraw, delivered, reask) give an object (#4513
 });
 
 test('--json: cb mine rows say open or closed/moved off you; cb start gives an object (#4513)', async () => {
-  const sql = await db();
+  const sql = await db('W1@test');
   for (const [title, status, who] of [['working', 'in_progress', 'W1@test'], ['moved off', 'in_progress', 'W1@test'], ['finished', 'next', 'W1@test']] as const)
     await sql`select cb.task_add(project => 'demo', title => ${title}, status => ${status}, assignee => ${who}, actor => 'W1@test')`;
   await sql`select cb.task_update('2', '{"assignee": "W9@test"}'::jsonb, 'orch@test')`;

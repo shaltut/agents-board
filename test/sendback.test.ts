@@ -18,7 +18,7 @@ const { sql: serverSql } = await import('../server/db.ts');
 
 const clients: any[] = [];
 after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end()]));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db() { const s = await freshDb('W1@test', 'W9'); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
   return runCb(args, { CB_ACTOR: 'W1@test', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
@@ -41,7 +41,7 @@ const rpc = (fn: string, args: object, headers: Record<string, string> = DASHBOA
 test('send back: out of the waiting lists, into the asker\'s inbox and cb pending; not answerable meanwhile', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  await sql`select cb.iam('mac', 'p3', 'W1@test', 'demo')`;
+  await sql`select cb.iam('mac', 'p3', 'W1@test', 'demo', 'builder')`;
   const id = await ask(sql, { reply_to: { machine: 'mac', pane: 'p3' } });
   await back(sql, id, 'simplify', 'one decision, not three');
   const q = await row(sql, id);
@@ -278,7 +278,7 @@ test('a sent-back blocking question still holds its task when a follow-up lets g
 test('a delivery for an earlier send-back marks nothing, and never raises (the relay loop goes on)', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  await sql`select cb.iam('mac', 'p3', 'W1@test', 'demo')`;
+  await sql`select cb.iam('mac', 'p3', 'W1@test', 'demo', 'builder')`;
   const id = await ask(sql, { reply_to: { machine: 'mac', pane: 'p3' } });
   const pushed = async () => (await sql`select cb.inbox('mac', 'p3') as i`)[0].i.sent_back;
   await back(sql, id, 'simplify');

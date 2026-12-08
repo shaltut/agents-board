@@ -54,7 +54,7 @@ test('subtasks: one level, one project, an open parent, never itself', dbOnly('r
   const q = await add(sql, 'another');
   await assert.rejects(setParent(sql, p, String(q)), new RegExp(`#${p} has subtasks of its own: subtasks go one level deep`));
   await assert.rejects(setParent(sql, q, String(q)), new RegExp(`#${q} cannot be its own subtask`));
-  await sql`select cb.task_done(${String(q)}, 'shipped')`;
+  await sql`select cb.task_done(${String(q)}, 'shipped', actor => 'ahmed')`;
   await assert.rejects(add(sql, 'late', { parent: String(q) }), new RegExp(`#${q} is done: reopen it, or file the card alone`));
 
   // one statement that makes a chain two levels deep is judged on its end state, not row by row
@@ -88,13 +88,13 @@ test('subtasks: a child finishing or reopening notes the parent with its count',
   const sql = await db();
   const p = await add(sql, 'parent');
   const a = await add(sql, 'a', { parent: String(p) }), b = await add(sql, 'b', { parent: String(p) });
-  await sql`select cb.task_done(${String(a)}, 'ok')`;
+  await sql`select cb.task_done(${String(a)}, 'ok', actor => 'ahmed')`;
   assert.ok((await notes(sql, p)).includes(`subtask #${a} done (1 of 2 finished)`));
-  await sql`select cb.task_move(${String(b)}, 'cancelled')`;
+  await sql`select cb.task_move(${String(b)}, 'cancelled', actor => 'ahmed')`;
   assert.ok((await notes(sql, p)).includes(`subtask #${b} cancelled (2 of 2 finished)`));
-  await sql`select cb.task_done(${String(p)}, 'all in')`;
+  await sql`select cb.task_done(${String(p)}, 'all in', actor => 'ahmed')`;
   assert.equal((await notes(sql, p)).filter((n: string) => n.startsWith('closed with open subtasks')).length, 0, 'no warning: all finished');
-  await sql`select cb.task_move(${String(b)}, 'next')`;
+  await sql`select cb.task_move(${String(b)}, 'next', actor => 'ahmed')`;
   assert.ok((await notes(sql, p)).includes(`subtask #${b} reopened (the parent is done)`), 'Q4103: reopening is allowed and noted');
 });
 
@@ -102,8 +102,8 @@ test('subtasks (Q4103): closing a parent with open subtasks closes it and names 
   const sql = await db();
   const p = await add(sql, 'parent');
   const a = await add(sql, 'a', { parent: String(p) }), b = await add(sql, 'b', { parent: String(p) });
-  await sql`select cb.task_done(${String(a)}, 'ok')`;
-  await sql`select cb.task_done(${String(p)}, 'closing early')`;
+  await sql`select cb.task_done(${String(a)}, 'ok', actor => 'ahmed')`;
+  await sql`select cb.task_done(${String(p)}, 'closing early', actor => 'ahmed')`;
   assert.equal((await task(sql, p)).status, 'done');
   const warn = (await notes(sql, p)).filter((n: string) => n.startsWith('closed with open subtasks'));
   assert.deepEqual(warn, [`closed with open subtasks #${b}: they stay open under it`]);

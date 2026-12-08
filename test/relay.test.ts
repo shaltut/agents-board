@@ -35,8 +35,8 @@ after(async () => {
   await worker?.close();
   fs.rmSync(KEYS, { recursive: true, force: true });
 });
-async function db() {
-  const s = await freshDb(); clients.push(s);
+async function db(...seats: string[]) {
+  const s = await freshDb(...seats); clients.push(s);
   // freshDb wipes the keys too: each test's relays get a new one
   if (worker) onKey = worker.env((await s`select cb.key_issue('testbox', 'machine') as key`)[0]!.key, KEYS, 'machine');
   return s;
@@ -66,10 +66,10 @@ test('iam binds a pane to an actor; the CLI acts as it', async () => {
 
 test('inbox: my answered questions and others\' changes to my tasks', async () => {
   const sql = await db();
-  await sql`select cb.iam('macbook', 'w1:p3', 'W1')`;
+  await sql`select cb.iam('macbook', 'w1:p3', 'W1', null, 'builder')`;
   await sql`select cb.task_add(project => 'demo', title => 'T', status => 'in_progress', actor => 'W1')`;
   await sql`select cb.ask(project => 'demo', body => 'which?', task_id => '1', reply_to => ${sql.json({ machine: 'MacBook', pane: 'w1:p3' })}, actor => 'W1')`;
-  await sql`select cb.ask(project => 'demo', body => 'not mine', reply_to => ${sql.json({ machine: 'macbook', pane: 'w2:p1' })})`;
+  await sql`select cb.ask(project => 'demo', body => 'not mine', reply_to => ${sql.json({ machine: 'macbook', pane: 'w2:p1' })}, actor => 'ahmed')`;
   const [{ start }] = await sql`select coalesce(max(id), 0) as start from cb.events`;
   await sql`select cb.answer('1', 'A')`;
   await sql`select cb.answer('2', 'B')`;
@@ -100,7 +100,7 @@ function fakeInbox(path: string, token: string) {
 }
 
 test('relay pushes an answer into its session and marks it delivered', { timeout: 90_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const waitFor = async (cond: () => boolean | Promise<boolean>, ms = 15_000) => {
     const deadline = Date.now() + ms;
     while (!(await cond()) && Date.now() < deadline) await wait(100);
@@ -280,7 +280,7 @@ const expireHold = async (sql: any, pane: string, relay: ReturnType<typeof spawn
 };
 
 test('routine notices wait up to 10 min, then one push; anything important takes them along; a restart mid-hold delivers them once (#3221)', { timeout: 60_000 }, async () => {
-  const sql = await db();
+  const sql = await db('orch');
   await sql`select cb.ensure_project('demo')`;
   const path = process.platform === 'win32' ? String.raw`\\.\pipe\cb-relay-hold-` + process.pid : join(tmpdir(), `cb-relay-hold-${process.pid}.sock`);
   const pane = `p-relay-hold-${process.pid}`, me = 'W8@testbox';
@@ -475,7 +475,7 @@ test('inbox: a digest with a new P0 or a supervisor problem is not marked as a n
 
 // #3221 (Q3128): what the settle window never holds, marked by the board
 test('inbox: a direct question, a person\'s line, a P0 card and a card cancelled, blocked or taken off me are urgent', async () => {
-  const sql = await db();
+  const sql = await db('orch');
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.iam('pc', 'w9:p2', 'W1', 'demo')`;
   await sql`insert into cb.users (name, display) values ('cai', 'Cai')`;
@@ -514,7 +514,7 @@ test('inbox: a direct question, a person\'s line, a P0 card and a card cancelled
 
 // #3221 (Q3128), end to end with a 5 s window
 test('session lines wait the settle window and go in one push; a closed notice waits for one; urgent lines go at once; a held card line survives its card leaving', { timeout: 90_000 }, async () => {
-  const sql = await db();
+  const sql = await db('orch');
   await sql`select cb.ensure_project('demo')`;
   const path = process.platform === 'win32' ? String.raw`\\.\pipe\cb-relay-settle-` + process.pid : join(tmpdir(), `cb-relay-settle-${process.pid}.sock`);
   const pane = `p-relay-settle-${process.pid}`, me = 'W7@testbox';
@@ -645,7 +645,7 @@ test('the hold ends right after the push, before the bookkeeping; a bind to anot
   const pane = `p-relay-hold2-${process.pid}`, me = 'W9@testbox';
   rmSeat(pane);
   fs.writeFileSync(seatFiles(pane).lock, '');
-  await sql`select cb.iam('testbox', ${pane}, ${me}, 'demo')`;
+  await sql`select cb.iam('testbox', ${pane}, ${me}, 'demo', 'builder')`;
   const inbox = fakeInbox(path, 'tok');
   const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_MACHINE: 'testbox', HERDR_PANE_ID: pane, CB_AGENT: '',
                 CLAUDE_CODE_MESSAGING_SOCKET: path, CLAUDE_CODE_MESSAGING_TOKEN: 'tok' };
@@ -707,7 +707,7 @@ test('the hold ends right after the push, before the bookkeeping; a bind to anot
 });
 
 test('a changed answer is pushed again as CHANGED, with the old one; the orchestrator copy says so too (#1346)', { timeout: 30_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const path = process.platform === 'win32' ? String.raw`\\.\pipe\cb-relay-chg-` + process.pid : join(tmpdir(), `cb-relay-chg-${process.pid}.sock`);
   const inbox = fakeInbox(path, 'tok');
   const pane = `p-relay-chg-${process.pid}`;
@@ -937,7 +937,7 @@ test('a session stays in its project: no pulling or messaging across, filing a t
 });
 
 test('sessions overview: who exists, what each is doing, live relay, questions', async () => {
-  const sql = await db();
+  const sql = await db('W6@macbook');
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
   await sql`select cb.task_add(project => 'board', title => 'seed2')`;
   await sql`select cb.iam('pc', 'w2:p2', 'orch', 'iris')`;
@@ -988,7 +988,7 @@ test('huddles: open, add, say reach members only, once; close; admin and project
   await sql`select cb.task_add(project => 'board', title => 'seed')`;
   const bind = [['pc', 'w2:p2', 'orch@shaltoot', 'iris'], ['mac', 'w1:p3', 'W2@macbook', 'iris'], ['mac', 'w1:p4', 'W3@macbook', 'iris'],
                 ['mac', 'w1:p5', 'W4@macbook', 'iris'], ['pc', 'w3:pA', 'board-dev', 'board']];
-  for (const [m, p, a, pr] of bind) { await sql`select cb.iam(${m}, ${p}, ${a}, ${pr})`; await sql`select cb.inbox(${m}, ${p}, 0)`; }
+  for (const [m, p, a, pr] of bind) { await sql`select cb.iam(${m}, ${p}, ${a}, ${pr}, ${a.startsWith('orch') ? 'lead' : 'builder'})`; await sql`select cb.inbox(${m}, ${p}, 0)`; }
   const box = async (m: string, p: string) => (await sql`select cb.inbox(${m}, ${p}, 0) as i`)[0].i.huddles;
 
   const [{ h }] = await sql`select cb.huddle_open('Date parsing', ${sql.json(['W3@macbook'])}, '1', 'W2@macbook') as h`;
@@ -1054,7 +1054,7 @@ test('an answer reaches only the asker: the project lead gets no copy, but its o
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
   await sql`select cb.task_add(project => 'board', title => 'seed2')`;
   for (const [m, p, a, pr] of [['pc', 'w2:p2', 'orch@shaltoot', 'iris'], ['mac', 'w1:p3', 'W2@macbook', 'iris'], ['pc', 'w3:pA', 'orch@pc2', 'board']]) {
-    await sql`select cb.iam(${m}, ${p}, ${a}, ${pr})`; await sql`select cb.inbox(${m}, ${p}, 0)`;
+    await sql`select cb.iam(${m}, ${p}, ${a}, ${pr}, ${a.startsWith('orch') ? 'lead' : 'builder'})`; await sql`select cb.inbox(${m}, ${p}, 0)`;
   }
   await sql`select cb.ask(project => 'iris', body => 'Merge #2786 now?', reply_to => ${sql.json({ machine: 'mac', pane: 'w1:p3' })}, task_id => '1', actor => 'W2@macbook')`;
   await sql`select cb.ask(project => 'iris', body => 'my own q', reply_to => ${sql.json({ machine: 'pc', pane: 'w2:p2' })}, actor => 'orch@shaltoot')`;
@@ -1071,7 +1071,7 @@ test('an answer reaches only the asker: the project lead gets no copy, but its o
 test('an answer from a guest user is attributed to them, not to Ahmed', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
-  await sql`select cb.iam('mac', 'w1:p3', 'W2@macbook', 'iris')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'W2@macbook', 'iris', 'builder')`;
   await sql`select cb.user_add('cai', 'Cai')`;
   await onProject(sql, 'cai', 'iris');
   await sql`select cb.ask(project => 'iris', body => 'E1?', reply_to => ${sql.json({ machine: 'mac', pane: 'w1:p3' })}, to_user => 'cai', actor => 'W2@macbook')`;
@@ -1098,7 +1098,7 @@ test('a new bug goes to its project\'s orchestrator (seen today), else to the pr
   await sql`select cb.task_add(project => 'claude-board', title => 'seed2')`;
   for (const [m, p, a, pr] of [['pc', 'w2:p2', 'orch@shaltoot', 'iris'], ['mac', 'w1:p3', 'W2@macbook', 'iris'],
                                ['mac', 'w1:p7', 'W7@macbook', 'iris'], ['pc', 'w3:pA', 'board-dev@shaltoot', 'claude-board']]) {
-    await sql`select cb.iam(${m}, ${p}, ${a}, ${pr})`; await sql`select cb.inbox(${m}, ${p}, 0)`;
+    await sql`select cb.iam(${m}, ${p}, ${a}, ${pr}, ${a.startsWith('orch') ? 'lead' : 'builder'})`; await sql`select cb.inbox(${m}, ${p}, 0)`;
   }
   const [{ start }] = await sql`select max(id) as start from cb.events`;
   const box = async (m: string, p: string) => (await sql`select cb.inbox(${m}, ${p}, ${start}) as i`)[0].i;
@@ -1206,7 +1206,7 @@ async function stopSeat(pane: string, relay?: ReturnType<typeof spawn>) {
 const watchdogFalses = (pane: string) => { try { return (fs.readFileSync(seatFiles(pane).log, 'utf8').match(/watchdog: agent not alive/g) ?? []).length; } catch { return 0; } };
 
 test('external seat relay starts without CLAUDE_CODE_MESSAGING_SOCKET in its own env and delivers via endpoint file', { timeout: 30_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-ext-${process.pid}`, path = sockPath('ext'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1267,7 +1267,7 @@ test('dead Claude socket stops heartbeating and exits cleanly on the second isAl
 });
 
 test('one transient isAlive false (the endpoint briefly names a missing socket) does not stop the relay', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-blip-${process.pid}`, path = sockPath('blip'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1295,7 +1295,7 @@ test('one transient isAlive false (the endpoint briefly names a missing socket) 
 });
 
 test('two concurrent seat relays on one machine share zero lock, bridge or endpoint files and never cross-deliver', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const panes = [`p-conc-a-${process.pid}`, `p-conc-b-${process.pid}`], paths = [sockPath('conc-a'), sockPath('conc-b')];
   panes.forEach(rmSeat);
   const boxes = paths.map((p) => fakeInbox(p, 'tok'));
@@ -1348,7 +1348,7 @@ test('a --child seeds a stale endpoint file from its env before it exits on a li
 });
 
 test('same pane, new Claude: the endpoint rewritten to a second live socket as the first dies leaves a relay serving the second', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-hand-${process.pid}`, first = sockPath('hand-a'), second = sockPath('hand-b'), f = seatFiles(pane);
   rmSeat(pane);
   const boxA = fakeInbox(first, 'tok'), boxB = fakeInbox(second, 'tok2');
@@ -1469,7 +1469,7 @@ test('a new agent session mid-hold gets the held notices once it binds under the
 // #3222 S1b: the relay reads through cb.inbox_ping, which a board older than this code does not have. It says what to
 // do in its log, and delivers once the board has it, with no restart.
 test('a relay on a board without cb.inbox_ping says to deploy the board first, and delivers once it has it', { timeout: 60_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-old-${process.pid}`, path = sockPath('old-board'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1550,7 +1550,7 @@ renameSync(out + '.tmp', out);
 // outlasted the 10 s this test gave the relay to come up
 const HOOK_RELAY_MS = process.platform === 'win32' ? 45_000 : 10_000;
 test('hooks/claude-endpoint.mjs starts the seat relay when none runs; it serves that seat', { timeout: HOOK_RELAY_MS + 30_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-hook-up-${process.pid}`, path = sockPath('hook-up'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1622,7 +1622,7 @@ test('F2 on POSIX: a --child whose env socket file has no listener does not writ
 });
 
 test('a nested session never takes the seat: its hook and launcher leave a live first session\'s endpoint, which keeps getting the board', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-nest-${process.pid}`, first = sockPath('nest-a'), nested = sockPath('nest-b'), f = seatFiles(pane);
   rmSeat(pane);
   const boxA = fakeInbox(first, 'tok'), boxB = fakeInbox(nested, 'tok2');
@@ -1744,7 +1744,7 @@ for (const [who, role, bound, leads] of LEADS) {
   test(`lead by role: ${who} (role ${role ?? 'unset'}) bound to ${bound} ${leads ? 'triages p, talks in any p huddle' : 'gets none of p\'s'}, no answer copy either way`, async () => {
     const sql = await db();
     await sql`select cb.ensure_project('p'), cb.ensure_project('q')`;
-    await sql`select cb.iam('m', 'w1:p1', 'W1@m', 'p')`;
+    await sql`select cb.iam('m', 'w1:p1', 'W1@m', 'p', 'builder')`;
     await sql`select cb.iam('m', 'w1:p2', 'W2@m', 'p')`;
     await sql`select cb.iam('m', 'w1:p9', ${who}, 'p', ${role})`;
     if (bound !== 'p') await sql`select cb.iam('m', 'w1:p9', ${who}, ${bound})`; // the same name re-binding keeps its role
@@ -1810,7 +1810,7 @@ test('held notices survive a relay restart: the old agent dies, its relay leaves
 test('triagers: a lead that moved to another project in another pane is not p\'s triager; p falls back to its own sessions', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('p'), cb.ensure_project('q')`;
-  await sql`select cb.iam('m', 'w1:p1', 'W1@m', 'p')`;
+  await sql`select cb.iam('m', 'w1:p1', 'W1@m', 'p', 'builder')`;
   await sql`select cb.iam('m', 'w1:p9', 'QO@m', 'p', 'lead')`;
   assert.deepEqual((await sql`select cb.triagers('p') as t`)[0].t, ['QO@m']);
   await sql`select cb.iam('m', 'w1:p8', 'QO@m', 'q', 'lead')`;
@@ -1829,7 +1829,7 @@ async function apiSeat(name: string) {
   const pane = `p-api-${name}-${process.pid}`, path = sockPath(`api-${name}`);
   rmSeat(pane);
   await sql`select cb.ensure_project('demo')`; // cb.iam binds to a project that exists
-  await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'demo')`;
+  await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'demo', 'builder')`;
   await sql`select cb.ask(project => 'demo', body => 'Ship it?', reply_to => ${sql.json({ machine: M, pane })}, actor => 'W1@testbox')`;
   // last: nothing may fail with the inbox open and no one to close it, or the test process never ends
   const inbox = fakeInbox(path, 'tok');

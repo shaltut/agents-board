@@ -8,7 +8,7 @@ import { freshDb, runCb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; } // connects as the dashboard (cb-web)
+async function db() { const s = await freshDb('W1'); clients.push(s); return s; } // connects as the dashboard (cb-web)
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
 
 const ask = async (sql: any, o: { body: string; options?: string[]; parent?: string; if?: string; task?: string; blocking?: boolean; to?: string }) =>
@@ -22,7 +22,7 @@ const inbox = async (sql: any) => (await sql`select cb.inbox('mac', 'w1:p3', 0) 
 
 async function delivered(sql: any) {
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
-  await sql`select cb.iam('mac', 'w1:p3', 'W1', 'demo')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'W1', 'demo', 'builder')`;
   const id = await ask(sql, { body: 'Ship today?', options: ['Yes', 'No'] });
   await answer(sql, id, 'Yes');
   await deliver(sql, id);
@@ -179,7 +179,7 @@ test('follow-ups: the new answer opens its branch (skipped at delivery); the old
 test('a redelivered change leaves the task alone: it was released at the first delivery', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'build it', assignee => 'W1', status => 'in_progress', actor => 'W1')`;
-  await sql`select cb.iam('mac', 'w1:p3', 'W1', 'demo')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'W1', 'demo', 'builder')`;
   const id = await ask(sql, { body: 'Which DB?', options: ['PG', 'Mongo'], task: '1', blocking: true });
   assert.equal((await sql`select status from cb.tasks where id = 1`)[0].status, 'blocked');
   await answer(sql, id, 'PG');
@@ -203,7 +203,7 @@ test('cb pending says CHANGED with the old answer', async () => {
 test('a correction holds no task: a follow-up giving its task back does not hand it to the corrected question', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'build it', assignee => 'W1', status => 'in_progress', actor => 'W1')`;
-  await sql`select cb.iam('mac', 'w1:p3', 'W1', 'demo')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'W1', 'demo', 'builder')`;
   const q1 = await ask(sql, { body: 'Which DB?', options: ['PG', 'Mongo'], task: '1', blocking: true });
   const p = await ask(sql, { body: 'Ship today?', options: ['Yes', 'No'] });
   const f = await ask(sql, { body: 'Which env?', parent: 'Q' + p, if: 'Yes', task: '1', blocking: true });

@@ -19,7 +19,7 @@ const conn = (app: string) => { const c = postgres(TEST_URL, { onnotice: () => {
 async function setup() {
   const sql = await freshDb(); clients.push(sql); // cb-web: Ahmed's dashboard
   await sql`select cb.ensure_project('cedar'), cb.ensure_project('atlas')`;
-  await sql`insert into cb.sessions (machine, pane, actor, project) values ('pc','p1','W1@pc','cedar'), ('pc','p2','W2@pc','cedar'), ('pc','p3','A1@pc','atlas')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p1','W1@pc','cedar','builder'), ('pc','p2','W2@pc','cedar','builder'), ('pc','p3','A1@pc','atlas','builder')`;
   await sql`select cb.task_add(project => 'cedar', title => 'held card', status => 'in_progress', assignee => 'W1@pc', actor => 'W1@pc')`;   // #1
   await sql`select cb.task_add(project => 'cedar', title => 'waiting card', status => 'next', actor => 'W2@pc')`;                          // #2
   await sql`select cb.task_add(project => 'atlas', title => 'atlas card', status => 'next', actor => 'A1@pc')`;                            // #3

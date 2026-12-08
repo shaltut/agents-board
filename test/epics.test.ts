@@ -7,7 +7,7 @@ import { freshDb, runCb as cb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
 /** A session's connection: anything but the dashboard's application_name. */
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
 
@@ -64,13 +64,13 @@ test('epics: progress counts cancelled as finished; done when all are finished o
   assert.equal((await list()).status, 'open', 'an empty epic is open');
   const [a, b, c] = [await add(web, 'a'), await add(web, 'b'), await add(web, 'c')];
   for (const t of [a, b, c]) await web`select cb.task_update(${String(t)}, ${web.json({ epic: 'E' + e })}, 'ahmed')`;
-  await web`select cb.task_done(${String(a)}, 'ok')`;
-  await web`select cb.task_move(${String(b)}, 'cancelled')`;
+  await web`select cb.task_done(${String(a)}, 'ok', actor => 'ahmed')`;
+  await web`select cb.task_move(${String(b)}, 'cancelled', actor => 'ahmed')`;
   let l = await list();
   assert.deepEqual([l.total, l.finished, l.done, l.cancelled, l.status], [3, 2, 1, 1, 'open']);
-  await web`select cb.task_done(${String(c)}, 'ok')`;
+  await web`select cb.task_done(${String(c)}, 'ok', actor => 'ahmed')`;
   assert.equal((await list()).status, 'done');
-  await web`select cb.task_move(${String(c)}, 'in_progress')`;
+  await web`select cb.task_move(${String(c)}, 'in_progress', actor => 'ahmed')`;
   assert.equal((await list()).status, 'open');
   await web`select cb.epic_close(${String(e)}, true, 'ahmed')`;
   assert.equal((await list()).status, 'done', 'Ahmed closed it');
@@ -128,7 +128,7 @@ test('blockers: adding an open one moves the task to Blocked with one event; a f
   const [{ i }] = await sql`select cb.inbox('pc', 'p2', ${evs[0].id - 1}) as i`;
   assert.deepEqual(i.events.map((e: any) => e.summary), [`blocked by #${a}`]);
   // a blocker that is already done records the link without moving anything
-  const c = await add(sql, 'c'); await sql`select cb.task_done(${String(c)}, 'ok')`;
+  const c = await add(sql, 'c'); await sql`select cb.task_done(${String(c)}, 'ok', actor => 'ahmed')`;
   const d = await add(sql, 'd');
   await sql`select cb.task_block(${String(d)}, ${String(c)}, 'W1@pc')`;
   assert.equal((await task(sql, d)).status, 'next');
@@ -136,7 +136,7 @@ test('blockers: adding an open one moves the task to Blocked with one event; a f
 });
 
 test('blockers: done → Next and the assignee is told; with two blockers only after both', async () => {
-  const sql = await db();
+  const sql = await db('W1@pc');
   await sql`select cb.ensure_project('demo'), cb.iam('pc', 'p2', 'W2@pc', 'demo')`;
   const a = await add(sql, 'a'), b = await add(sql, 'b');
   const t = await add(sql, 'waits', { status: 'in_progress', assignee: 'W2@pc' });
@@ -159,7 +159,7 @@ test('blockers: done → Next and the assignee is told; with two blockers only a
 });
 
 test('blockers: a cancelled blocker unblocks; with no assignee the orchestrator gets a message', async () => {
-  const sql = await db();
+  const sql = await db('W1@pc');
   await sql`select cb.ensure_project('demo'), cb.iam('pc', 'o1', 'orch@pc', 'demo')`;
   const a = await add(sql, 'a'), t = await add(sql, 'waits', { status: 'backlog' });
   await sql`select cb.task_block(${String(t)}, ${String(a)}, 'W1@pc')`;
@@ -177,13 +177,13 @@ test('blockers: a cancelled blocker unblocks; with no assignee the orchestrator 
 });
 
 test('blockers: a task also blocked on a question stays blocked until both clear, whichever clears first', async () => {
-  const sql = await db();
+  const sql = await db('W2@pc');
   // blocker clears first: still held by the question; the answer then releases it
   const a = await add(sql, 'a'), t = await add(sql, 't', { status: 'in_progress', assignee: 'W2@pc' });
   await sql`select cb.task_block(${String(t)}, ${String(a)}, 'W1@pc')`;
   const q = Number((await sql`select cb.ask(project => 'demo', body => 'which?', blocking => true, task_id => ${String(t)}, actor => 'W2@pc') as q`)[0].q);
   assert.equal(Number((await task(sql, t)).blocked_on), q);
-  await sql`select cb.task_done(${String(a)}, 'ok')`;
+  await sql`select cb.task_done(${String(a)}, 'ok', actor => 'ahmed')`;
   let x = await task(sql, t);
   assert.deepEqual([x.status, Number(x.blocked_on)], ['blocked', q]);
   await sql`select cb.answer(${String(q)}, 'this one')`;
@@ -199,7 +199,7 @@ test('blockers: a task also blocked on a question stays blocked until both clear
   await sql`select cb.answer_delivered(${String(q2)}, 'W2@pc')`;
   x = await task(sql, u);
   assert.deepEqual([x.status, x.blocked_on], ['blocked', null], 'answered, but #b is still open');
-  await sql`select cb.task_done(${String(b)}, 'ok')`;
+  await sql`select cb.task_done(${String(b)}, 'ok', actor => 'ahmed')`;
   assert.equal((await task(sql, u)).status, 'next');
 
   // a withdrawn question behaves the same
@@ -279,7 +279,7 @@ async function interleave(first: (tx: any) => Promise<unknown>, second: (tx: any
 }
 
 test('races: two blockers finishing at once still release the task (lost wake-up A)', async () => {
-  const sql = await db();
+  const sql = await db('W1@pc', 'W2@pc');
   const a = await add(sql, 'a'), b = await add(sql, 'b'), t = await add(sql, 't');
   await sql`select cb.task_block(${String(t)}, ${String(a)}, 'W1@pc')`;
   await sql`select cb.task_block(${String(t)}, ${String(b)}, 'W1@pc')`;
@@ -289,7 +289,7 @@ test('races: two blockers finishing at once still release the task (lost wake-up
 });
 
 test('races: the answer delivered while the last blocker finishes still releases the task (B)', async () => {
-  const sql = await db();
+  const sql = await db('W2@pc', 'W1@pc');
   const a = await add(sql, 'a'), t = await add(sql, 't', { status: 'in_progress', assignee: 'W2@pc' });
   await sql`select cb.task_block(${String(t)}, ${String(a)}, 'W1@pc')`;
   const q = Number((await sql`select cb.ask(project => 'demo', body => 'which?', blocking => true, task_id => ${String(t)}, actor => 'W2@pc') as q`)[0].q);
@@ -301,7 +301,7 @@ test('races: the answer delivered while the last blocker finishes still releases
 });
 
 test('races: blocking on a task that is being finished never leaves the task held by a done blocker (D)', async () => {
-  const sql = await db();
+  const sql = await db('W1@pc');
   const a = await add(sql, 'a'), t = await add(sql, 't');
   await interleave((x) => x`select cb.task_done(${String(a)}, 'ok', '{}', 'W1@pc')`,
                    (x) => x`select cb.task_block(${String(t)}, ${String(a)}, 'W2@pc')`);
@@ -320,7 +320,7 @@ test('races: an edit that does not name the epic leaves a concurrent epic change
 
 // #3746: the freed task's message goes to the project's lead by role, whatever its name; a lead of another project, no
 test('blockers: with no assignee the project\'s lead-role session gets the message, not another project\'s lead', async () => {
-  const sql = await db();
+  const sql = await db('W1@pc');
   await sql`select cb.ensure_project('demo'), cb.ensure_project('q')`;
   await sql`select cb.iam('pc', 'o1', 'QO@pc', 'demo', 'lead'), cb.iam('pc', 'p1', 'W2@pc', 'demo'), cb.iam('pc', 'o2', 'QL@pc', 'q', 'lead')`;
   const a = await add(sql, 'a'), t = await add(sql, 'waits', { status: 'backlog' });
