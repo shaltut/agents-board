@@ -11988,6 +11988,7 @@ function revealedByLine(text, shell) {
 // (and $ExecutionContext.InvokeCommand.NewScriptBlock, R2 round 1)
 const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Create(?![\w-])|\.NewScriptBlock(?![\w-])/gi;
 // #6935: and bash's eval. Not a path segment (src/eval/x)
+const TRAP_WORD = /(?<![\w.$/\\-])trap(?![\w./\\-])/g;
 const PS_CARRIER = /(?<![\w.$/\\-])(?:iex|invoke-expression|eval)(?![\w./\\-])/gi;
 // the call operators: & anywhere outside quotes but in && and a redirect (>&, &>, <&: R2 round 6: return & $args[0], ($x in & ..)); a . only
 // where a command starts (also after ) return throw exit in), as jq -s . $HOME/x has a . that is an argument
@@ -12081,7 +12082,7 @@ const PS_SETS_NAME = /(?<![\w-])(?:set-variable|sv|new-variable|nv|set-item|si|-
 const PS_CONSTS = new Set(['true', 'false', 'null']);
 const PS_TAIL = /^[ \t]*(?:$|[;\r\n})#])/;
 const SH_TAIL = /^[ \t]*(?:$|&&|[;\r\n})#])/;
-export const PS_UNREAD = 'eval, Invoke-Expression, iex or [scriptblock]::Create runs a string as code, and here that string is a variable the command does not set to one quoted string, so the guard cannot read what it runs: run the command itself, or set the variable to a quoted string in the same command';
+export const PS_UNREAD = 'eval, a trap action, Invoke-Expression, iex or [scriptblock]::Create runs a string as code, and here that string is a variable the command does not set to one quoted string, so the guard cannot read what it runs: run the command itself, or set the variable to a quoted string in the same command. A trap action goes in single quotes, so the variable is read when the trap fires: trap \'rm -f "$tmp"\' EXIT';
 // the quoted spans of t as PowerShell pairs them: [start, end) by start index
 function psSpans(t) {
   const at = new Map();
@@ -12169,7 +12170,7 @@ function psReflectionIn(text) {
 const createdIn = new Map();
 // the text the carriers run, with what the command sets put in (null: no carrier, or nothing to put in), or PS_UNREAD
 export function psCodeStrings(text, freshShell = false, bash = true) {
-  if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*[$("]/i.test(text) && !SH_VAR_HINT.test(text)) return null;
+  if (!/iex|invoke-expression|eval|trap|::create|newscriptblock|[&.][ \t]*[$("]/i.test(text) && !SH_VAR_HINT.test(text)) return null;
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
   const base = text.includes('<<') ? stripMessages(text) : text;
   // a call of iex by its quoted or module-qualified name is iex (& 'iex' $s, Microsoft.PowerShell.Utility\iex $s)
@@ -12297,6 +12298,34 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
   if (bash && t.includes('<<')) {
     const marked = replaceHeredocs(t, (all, line) => line + all.slice(line.length).replace(/[^\n]/g, '\u0000'));
     if (marked.length === t.length) for (let i = 0; i < t.length; i++) if (marked[i] === '\u0000') inBody[i] = 1;
+  }
+  // #7250: trap runs its action as shell code. The action a double-quoted or bare word fills in at the trap line is judged like eval's argument: a
+  // variable set to one quoted string is that text (judged as the literal action is, #7108), any other (unset, read, built, a $1, a name set later)
+  // is unread, in a fresh shell too (it is no program the seat's environment names). A single-quoted action is text read when the trap runs, so it
+  // is no reference here. Not PowerShell's trap { }. Options (-p, -l) and a lone - (reset) have no action
+  if (bash) {
+    for (const m of unmasked.matchAll(TRAP_WORD)) {
+      if (inBody[m.index] || !atCommand(unmasked, m.index)) continue;
+      let k = m.index + m[0].length;
+      for (;;) { // past the options: -p, -l, and the -- that ends them
+        while (k < t.length && (t[k] === ' ' || t[k] === '\t')) k++;
+        const e = wordAt(k), w = t.slice(k, e);
+        if (e === k || w === '-' || !w.startsWith('-')) break;
+        k = e;
+        if (w === '--') { while (k < t.length && (t[k] === ' ' || t[k] === '\t')) k++; break; }
+      }
+      const e = wordAt(k);
+      // (R2 on PR 728: only a word that is ONE single-quoted string, or one $'..', is text read when the trap fires; a quote glued to anything
+      // else ('x;'$M, $'x'"$M", 'a'$(cat b)) is a word the shell fills in, read with its single-quoted pieces as text)
+      const word = t.slice(k, e), wholeSingle = /^'[^']*'$/.test(word) || /^\$'(?:[^'\\]|\\[\s\S])*'$/.test(word);
+      if (e > k && word !== '-' && !wholeSingle) {
+        carriers.push([m.index, m.index + m[0].length]);
+        refsIn(k, e, true);
+        // a substitution's output is part of the action text, run as code when the trap fires: unread (the body is read as typed)
+        // (the word ends at a bare "(", so a $( that opens right after it is the substitution's start)
+        if (/\$\(|\x60/.test(unmasked.slice(k, e)) || /\$\(|\x60/.test(t.slice(k, e).replace(/'[^']*'/g, '')) || (t[e - 1] === '$' && t[e] === '(')) unread = true;
+      }
+    }
   }
   const shellAt = refs.length; // (the refs a shell runs as its code: read by the command-position rule for a variable not set)
   for (const m of unmasked.matchAll(SH_SHELL)) {
