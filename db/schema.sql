@@ -2080,7 +2080,10 @@ begin
   -- #4559: no new seat binds to a project that gets no work; the same name on a pane already bound to it keeps its
   -- binding (a re-bind after a compaction included), and a call that names no project keeps the pane's. Another name
   -- there is a new seat (#4621)
-  select s.project, s.actor, s.prev_actor, s.prev_project, s.prev_at into held from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane);
+  -- #6762: locked, so the restore flag and the upsert below read the same row (a reset by another connection between them
+  -- made the flag read the row before it and the upsert the row after it)
+  select s.project, s.actor, s.prev_actor, s.prev_project, s.prev_at into held from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane)
+     for update;
   -- #6729: the binding a reset by another session id cleared (cb.inbox) comes back to the same name binding to that project
   -- or naming none, within 6 hours of the reset, while that project still exists
   rb := coalesce(held.prev_actor = trim(actor) and held.actor is distinct from trim(actor)
@@ -2576,12 +2579,8 @@ begin
       -- #6798: why the relay is not there, in its own words ("refused: ..." for a refusal), while no relay has checked in since
       'relay_down', case when s.relay_exit_at >= s.last_seen and s.relay_exit_at > now() - interval '24 hours' then s.relay_exit end,
       'unreachable', cb._unreachable(a.actor),  -- #4860
-      'stuck', case
-        -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen
-        when s.delivery_fault is not null and s.last_seen > now() - interval '90 seconds' then 'delivery fails: ' || s.delivery_fault
-        when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal'
-        when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota'
-      end,  -- #5008
+      'stuck', st.causes[1],  -- #5008: the first cause
+      'stuck_all', to_jsonb(st.causes),  -- #6721: every cause that applies, in that order; null when none
       'quota_until', cb._quota_until(a.actor, s.started_at),  -- #6689
       'role', case when cb._pipeline(s.project) then cb._role(a.actor) else s.role end, 'area', s.area, 'model', s.model,
       'running_model', cb._running_model(s.machine, s.pane),  -- #4786
@@ -2610,6 +2609,12 @@ begin
       union select h.assignee from cb._held_parts() h join cb.tasks t on t.id = h.task_id where p is null or t.project = p
     ) a
     left join lateral (select * from cb.sessions s3 where s3.actor = a.actor order by s3.last_seen desc limit 1) s on true
+    -- why the seat is stuck, each cause once (a live relay that cannot deliver hid a standing refusal or quota stop, #6721)
+    left join lateral (select nullif(array_remove(array[
+        -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen
+        case when s.delivery_fault is not null and s.last_seen > now() - interval '90 seconds' then 'delivery fails: ' || s.delivery_fault end,
+        case when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal' end,
+        case when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota' end], null), '{}') as causes) st on true
     where a.actor is not null and a.actor not in ('ahmed', 'relay', 'unknown', 'board', 'supervisor', 'runner') and a.actor not in (select u.name from cb.users u)
     offset 0  -- #4353: a fence. Without it the planner copies r, every subquery above with it, into both sort keys
   ) x), '[]');
@@ -9293,14 +9298,18 @@ end $$;
 -- #6857: the supervisor writes its view of a project once a tick
 create function cb.supervise_view_set(project text, view jsonb) returns void language plpgsql as $$
 #variable_conflict use_variable
-declare p text := cb.read_project(project);
+declare p text := cb.read_project(project); before jsonb;
 begin
   perform cb._supervisor_only();
   if p is null then raise exception 'name the project'; end if;
   if jsonb_typeof(view) is distinct from 'object' then raise exception 'the view is an object'; end if;
   if octet_length(view::text) > 65536 then raise exception 'the view is at most 64 KB'; end if;
+  select v.view into before from cb.supervisor_view v where v.project = p;
   insert into cb.supervisor_view as v (project, at, view) values (p, now(), view)
   on conflict on constraint supervisor_view_pkey do update set at = now(), view = excluded.view;
+  -- #6903: open Supervisor sections re-read when what they show changes (memory is never shown), not on every tick's
+  -- write. Its own channel: no relay listens to it, so a tick never wakes the seats
+  if before is null or before - 'memory' <> view - 'memory' then perform pg_notify('cb_view', p); end if;
 end $$;
 
 -- #6857: the settings page's read: the last view, when it was written, whether it is old (no tick for 3 minutes), and
