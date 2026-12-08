@@ -168,6 +168,32 @@ test('#7198: a default file a command only reads (cp from it, grep, jq, git diff
   assert.deepEqual(wrong, []);
 });
 
+// runner failures at 84843dfc (#5131, #6276 and #fence-agents rows): -o of a shell is set -o, a write target is not run by its own writer, a message is text
+test('#7198: set -o words, a sed -i target and a commit message naming a written file are no run', () => {
+  const rows = [
+    `bash -c -o posix 'ls -l'`,
+    `bash -c -o pipefail 'ls .claude/skills'`,
+    `git commit --allow-empty -m "x; env -i claude -p hi" > /devices/x`,
+    `sed -i "s|x|y|" notes.md; cat .git/config`,
+    `echo hi > notes.txt; git commit -m "update notes.txt with sh"`,
+    `echo hi > notes.txt; echo "sh notes.txt"`,
+    `echo hi > notes.txt; cb log 5 "run sh notes.txt"`,
+    `[[ CB_ROLE >= 1 ]]`,
+    `[[ a > b ]] && echo yes`,
+    `>${D}(cat case.txt) ls`,
+    `>${D}'lo'g echo hi`,
+    `echo hi | ssh -o BatchMode=yes host`,
+  ];
+  const wrong: string[] = [];
+  // only a builder may commit: the commit rows are judged for that role
+  for (const role of ROLES) for (const c of rows) { if (role !== 'builder' && /git commit/.test(c)) continue; const v = run(c, role); if (!v.allow) wrong.push(`${role}: ${c} -> ${v.reason?.slice(0, 60)}`); }
+  assert.deepEqual(wrong, []);
+  // and the real runs of the same shapes still refuse
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of [`echo '${MERGE}' > g; sh -o pipefail g`, `sed -i 's/a/b/' g; sh g`, `echo '${MERGE}' > g; bash -c "sh g"`, `echo '${MERGE}' > g; bash -c 'sh g' | cat`, `echo '${MERGE}' > g; sh g; git commit -m x`]) if (run(c, role).allow) open.push(`${role}: ${c}`);
+  assert.deepEqual(open, []);
+});
+
 test('#7198: a lone . as an argument is not source: jq . f, find ., grep -c . f after a write stay allowed', () => {
   const rows = [
     `python3 gen.py > out.json; jq . out.json`,
