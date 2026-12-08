@@ -1672,6 +1672,7 @@ function runnerArg(raw, w, name, piped, quiet = false) {
   }
   let cut;
   const optionCut = (i) => (cut ??= optionCutter(w, name))(i);
+  const onlyAssignments = raw.every((x) => ASSIGNMENT.test(x)); // M='text' alone; FOO='text' cmd hands the value to a program
   const isCommand = (i) => {
     if (piped) return true;
     const flag = (w[i - 1] ?? '').toLowerCase();
@@ -1691,7 +1692,8 @@ function runnerArg(raw, w, name, piped, quiet = false) {
       if (expandsIn(raw[i], true) || expandsIn(raw[i], false)) return prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true;
       // only inside '...', which the shell keeps as written: a printer prints it, and code that can start no process keeps it as
       // text (python3 -c 'x="```"'). Any other program may hand it to a shell (os.system("git $(echo push) ...")): read whole
-      return !(quiet && (prints[i] || codeRunsNothing(heads[i], flag, w[i])));
+      // #7102: the value of an assignment alone (M='text') is data too: nothing runs it here, and where it is used is judged there
+      return !(onlyAssignments || (quiet && (prints[i] || codeRunsNothing(heads[i], flag, w[i]))));
     }
     return runsAll;
   };
@@ -2422,6 +2424,38 @@ function renamedProgram(w, i, vars = new Set()) {
   // a folder (or any destination under -t) keeps the name: "" for a trailing slash, . .. ~ for a folder
   const renames = rest.some((b) => b !== '' && !/^(?:\.{1,2}|~)$/.test(b));
   return names.size > 1 || renames ? RENAMED : null;
+}
+// #7081: git, gh or az copied by a reader and a file write, not by a copier (cat /usr/bin/gh > g; tee g < /usr/bin/gh; dd if=/usr/bin/gh of=g)
+const COPY_READERS = new Set(['cat', 'head', 'tail', 'tee', 'dd', 'sed', 'base64', 'xxd']);
+// the line writes a file: a stdout redirect, &>, tee or dd's of= (not /dev/null, not stderr: 2> and >&)
+const COPY_WRITE = /(?:&>>?|(?<![&>])(?<!(?:^|[\s;&|(])[2-9])>>?(?![&(]))\s*(?!\/dev\/null(?![\w./-]))\S|\btee\b|\bof=/;
+const COPIED = 'a copy of git, gh or az made with a reader and a file write (cat or tee or dd, a redirect) runs it under another name past the rules that name the program: keep its name, or copy it into a folder (cp /usr/bin/gh /tmp/); the lead handles anything else';
+function copiedByReader(w, i, vars) {
+  if (!isCommandWord(w, i)) return null;
+  const name = cmdName(w[i]);
+  // what x names, as renamedProgram reads an operand; a word after an unquoted $ is run there ($(git ls-files)), not read
+  // shortcut: a glob names the program only with a slash in it (cat /usr/bin/g? > g), so cat * > all stays allowed; cd /usr/bin && cat g? > g is not caught
+  const names = (x, k) => {
+    if ((w.raw?.[k - 1] ?? w[k - 1]) === '$') return false;
+    const base = cmdName(w.raw?.[k] ?? x), bare = cmdName(x);
+    return RENAMABLE.test(base) || RENAMABLE.test(bare)
+      || (/[$\x60]/.test(x) && MENTIONS_RENAMABLE.test(x.replace(SUB_COMMAND, ' ')))
+      || [...vars].some((v) => new RegExp(`^\\$\\{?${v}\\}?$`).test(x))
+      || (/[/\\]/.test(x) && globNamesProgram(bare));
+  };
+  for (let k = i + 1; k < w.length; k++) {
+    let x = w[k];
+    if (RENAME_REDIR.test(x)) {
+      const input = /^\d*<(?!<)/.test(x);
+      const rest = x.replace(RENAME_REDIR, '');
+      if (RENAME_REDIR_BARE.test(x)) k++;
+      if (!input) continue;
+      x = rest || (w[k] ?? '');
+    } else if (x.startsWith('-') || name === 'tee') continue; // tee's operands are what it writes
+    else if (name === 'dd') { if (!x.startsWith('if=')) continue; x = x.slice(3); }
+    if (names(x, k)) return COPIED;
+  }
+  return null;
 }
 const GH = new Set(['gh']);
 const GH_OPT_ARG = /^(?:-R|--repo|--hostname)$/;
@@ -10353,6 +10387,10 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
     renamed = exp.closed ? scanCommands(exp.text, RENAMERS, rename, runnerArg) : RENAMED;
   }
   if (renamed) return renamed;
+  // #7081: the same program copied by a reader and a write
+  // (the line is tested for a write once, not by each reader: 20,000 cat commands read a 220 KB line 20,000 times)
+  const copied = COPY_WRITE.test(command) ? scanCommands(unbrace(command), COPY_READERS, (w, i) => copiedByReader(w, i, programVars), runnerArg) : null;
+  if (copied) return copied;
   if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
   return leadOnlyRules(command, role, shell);
 }
@@ -12645,6 +12683,7 @@ function revealedByLine(text, shell) {
 // (and $ExecutionContext.InvokeCommand.NewScriptBlock, R2 round 1)
 const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Create(?![\w-])|\.NewScriptBlock(?![\w-])/gi;
 // #6935: and bash's eval. Not a path segment (src/eval/x)
+const TRAP_WORD = /(?<![\w.$/\\-])trap(?![\w./\\-])/g;
 const PS_CARRIER = /(?<![\w.$/\\-])(?:iex|invoke-expression|eval)(?![\w./\\-])/gi;
 // the call operators: & anywhere outside quotes but in && and a redirect (>&, &>, <&: R2 round 6: return & $args[0], ($x in & ..)); a . only
 // where a command starts (also after ) return throw exit in), as jq -s . $HOME/x has a . that is an argument
@@ -12742,7 +12781,7 @@ const PS_SETS_NAME = /(?<![\w-])(?:set-variable|sv|new-variable|nv|set-item|si|-
 const PS_CONSTS = new Set(['true', 'false', 'null']);
 const PS_TAIL = /^[ \t]*(?:$|[;\r\n})#])/;
 const SH_TAIL = /^[ \t]*(?:$|&&|[;\r\n})#])/;
-export const PS_UNREAD = 'eval, Invoke-Expression, iex or [scriptblock]::Create runs a string as code, and here that string is a variable the command does not set to one quoted string, or the output of a command substitution, so the guard cannot read what it runs: run the command itself, or set the variable to a quoted string in the same command';
+export const PS_UNREAD = 'eval, a trap action, Invoke-Expression, iex or [scriptblock]::Create runs a string as code, and here that string is a variable the command does not set to one quoted string, or the output of a command substitution, so the guard cannot read what it runs: run the command itself, or set the variable to a quoted string in the same command. A trap action goes in single quotes, so the variable is read when the trap fires: trap \'rm -f "$tmp"\' EXIT';
 // the quoted spans of t as PowerShell pairs them: [start, end) by start index
 function psSpans(t) {
   const at = new Map();
@@ -12851,7 +12890,7 @@ const createdIn = new Map();
 // expansion, glob, tilde or escape), matched where the word stands (sticky: no slice, so a long literal is no different from a short one). Its output is fixed text, read as on main
 const ECHO_LITERAL_C = /"?\$\([ \t]*(?:echo|printf)(?:[ \t]+(?:"[^"$\x60\\]*"|'[^']*'|[\w.\/:=,@%+-]+))+[ \t]*\)"?(?![\w$\x60])/y;
 export function psCodeStrings(text, freshShell = false, bash = true) {
-  if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*[$("]|[ \t]-[A-Za-z]*c[ \t]+"?(?:\$\(|\x60)/i.test(text) && !SH_VAR_HINT.test(text)) return null; // (#5253: a shell -c word that begins with a substitution too)
+  if (!/iex|invoke-expression|eval|trap|::create|newscriptblock|[&.][ \t]*[$("]|[ \t]-[A-Za-z]*c[ \t]+"?(?:\$\(|\x60)/i.test(text) && !SH_VAR_HINT.test(text)) return null; // (#5253: a shell -c word that begins with a substitution too)
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
   const base = text.includes('<<') ? stripMessages(text) : text;
   // a call of iex by its quoted or module-qualified name is iex (& 'iex' $s, Microsoft.PowerShell.Utility\iex $s)
@@ -12979,6 +13018,34 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
   if (bash && t.includes('<<')) {
     const marked = replaceHeredocs(t, (all, line) => line + all.slice(line.length).replace(/[^\n]/g, '\u0000'));
     if (marked.length === t.length) for (let i = 0; i < t.length; i++) if (marked[i] === '\u0000') inBody[i] = 1;
+  }
+  // #7250: trap runs its action as shell code. The action a double-quoted or bare word fills in at the trap line is judged like eval's argument: a
+  // variable set to one quoted string is that text (judged as the literal action is, #7108), any other (unset, read, built, a $1, a name set later)
+  // is unread, in a fresh shell too (it is no program the seat's environment names). A single-quoted action is text read when the trap runs, so it
+  // is no reference here. Not PowerShell's trap { }. Options (-p, -l) and a lone - (reset) have no action
+  if (bash) {
+    for (const m of unmasked.matchAll(TRAP_WORD)) {
+      if (inBody[m.index] || !atCommand(unmasked, m.index)) continue;
+      let k = m.index + m[0].length;
+      for (;;) { // past the options: -p, -l, and the -- that ends them
+        while (k < t.length && (t[k] === ' ' || t[k] === '\t')) k++;
+        const e = wordAt(k), w = t.slice(k, e);
+        if (e === k || w === '-' || !w.startsWith('-')) break;
+        k = e;
+        if (w === '--') { while (k < t.length && (t[k] === ' ' || t[k] === '\t')) k++; break; }
+      }
+      const e = wordAt(k);
+      // (R2 on PR 728: only a word that is ONE single-quoted string, or one $'..', is text read when the trap fires; a quote glued to anything
+      // else ('x;'$M, $'x'"$M", 'a'$(cat b)) is a word the shell fills in, read with its single-quoted pieces as text)
+      const word = t.slice(k, e), wholeSingle = /^'[^']*'$/.test(word) || /^\$'(?:[^'\\]|\\[\s\S])*'$/.test(word);
+      if (e > k && word !== '-' && !wholeSingle) {
+        carriers.push([m.index, m.index + m[0].length]);
+        refsIn(k, e, true);
+        // a substitution's output is part of the action text, run as code when the trap fires: unread (the body is read as typed)
+        // (the word ends at a bare "(", so a $( that opens right after it is the substitution's start)
+        if (/\$\(|\x60/.test(unmasked.slice(k, e)) || /\$\(|\x60/.test(t.slice(k, e).replace(/'[^']*'/g, '')) || (t[e - 1] === '$' && t[e] === '(')) unread = true;
+      }
+    }
   }
   const shellAt = refs.length; // (the refs a shell runs as its code: read by the command-position rule for a variable not set)
   for (const m of unmasked.matchAll(SH_SHELL)) {
