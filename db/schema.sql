@@ -6165,6 +6165,9 @@ create function cb._claimable_role(t cb.tasks, a text) returns boolean language 
     -- fit. A stage that is no step of the flow, an approval (Ahmed's alone) or a step with no capability: nobody
     else coalesce((select case
       when st ->> 'kind' = 'approve' or st ->> 'cap' is null then false
+      -- review #2044: a saved not_by that is no list (JSON null, a string, an object) is a crew rule nobody can read: the card
+      -- waits, and the claim never raises for the rest of the queue (a missing not_by is no rule)
+      when jsonb_typeof(coalesce(st -> 'not_by', '[]'::jsonb)) <> 'array' then false
       else
         -- the design capability goes to the card's area owner first, an architect after architect_after_min or when no owner is live
         case when st ->> 'cap' = 'design' then
