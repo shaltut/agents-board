@@ -74,6 +74,17 @@ test('#7450: a seat with no capabilities has a closed list of GitHub reads', () 
   assert.equal(sh('gh pr review 1 --approve', 'auditor', 'research').allow, true);
 });
 
+test('#7450: GitHub reads cannot select a helper program on a capability-free seat', () => {
+  for (const name of ['GH_PAGER', 'PAGER', 'GH_BROWSER', 'BROWSER', 'GH_EDITOR']) {
+    for (const command of [`${name}=cat gh pr diff 1`, `export ${name}=cat; gh pr view 1 --web`,
+      `export ${name}; gh pr view 1`, `$env:${name} = 'cat'; gh pr view 1`]) {
+      assert.equal(sh(command, 'watcher', 'none').allow, false, command);
+    }
+    assert.equal(sh(`gh search code '${name}'`, 'watcher', 'none').allow, true);
+  }
+  assert.equal(sh('GH_PAGER=cat gh pr view 1', 'reviewer').allow, true);
+});
+
 test('fail closed: a custom role without CB_CAPS, an unreadable CB_CAPS, a bad role name: every tool blocks', () => {
   for (const [role, caps] of [['tester', undefined], ['tester', 'fly'], ['builder', 'build,fly'], ['Bad Name', 'write'], ['x'.repeat(40), 'write']] as const) {
     const v = sh('ls', role, caps);
