@@ -6718,7 +6718,8 @@ create function cb.task_queue(project text, actor text, lim int default 3) retur
 begin
   return query select t.* from cb.tasks t
    where t.status = 'next' and (project is null or t.project = cb.read_project(project)) and (t.assignee is null or t.assignee = actor) and cb._claimable(t, actor)
-   order by t.priority <> 'P0', coalesce(cb._pipeline(t.project) and cb._area(actor) = any(t.labels), false) desc,
+   order by t.assignee is distinct from actor,  -- #6977: a card the lead assigned to me is my next card, before any unassigned one
+            t.priority <> 'P0', coalesce(cb._pipeline(t.project) and cb._area(actor) = any(t.labels), false) desc,
             case when t.priority <> 'P0' then cb._goal_rank(t.id) end nulls last, t.priority, t.rank, t.id limit lim;
 end $$;
 
