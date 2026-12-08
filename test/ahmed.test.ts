@@ -74,6 +74,7 @@ test('the demo seed still runs: it answers as Ahmed the way the dashboard does',
     const r = spawnSync('node', ['db/seed.ts', ...args], { encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL } });
     assert.equal(r.status, 0, r.stderr);
   };
+  await web`select cb.ensure_project('existing')`;
   await web`select cb.iam('macbook', 'w1', 'W1@macbook', 'existing', 'reviewer')`;
   const original = await web`select * from cb.sessions`;
   seed();
