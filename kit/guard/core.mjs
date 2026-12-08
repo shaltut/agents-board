@@ -8742,9 +8742,13 @@ function braceBuildsTrust(command) {
   }, BRACE_RAW);
   return hit;
 }
+// main's #6681 pin: the lead may run echo merge-green x --go | xargs cb. An echo or printf with plain literal words (no $, backtick, glob, brace,
+// paren or backslash) piped into xargs (plain flags only) and cb is read as cb with those words after it: refused only when the feed and cb's own
+// words hold both names. Any other feed, or xargs flag with a value, stays fail closed
+const FEED_CB = /((?:^|[;&|\n(])[ \t]*(?:echo|printf)[ \t]+[^|;&\n$\x60*?[{()\\]*\|[ \t]*)xargs(?:[ \t]+-[A-Za-z]+)*[ \t]+(cb(?:\.\w+)?(?![\w.-])[^|;&\n]*)/g;
 function squadTrustRun(command) {
   if (CB_ALIASED.test(String(command ?? '')) && braceBuildsTrust(String(command ?? ''))) return SQUAD_TRUST;
-  const text = unbrace(String(command ?? '').replace(/`(?=\w)/g, ''));
+  const text = unbrace(String(command ?? '').replace(/`(?=\w)/g, '')).replace(FEED_CB, (all, head, rest) => (/squad/i.test(all) && /trust/i.test(all) ? all : head + rest));
   const run = scanCommands(text, CB_NAMES, (w, i) => {
     const words = w.slice(i + 1), squads = [], trusts = [];
     words.forEach((x, j) => { if (couldSpell(x, 'squad')) squads.push(j); if (couldSpell(x, 'trust')) trusts.push(j); });
