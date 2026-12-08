@@ -6160,9 +6160,7 @@ function scriptPayloads(command, shell) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command)) return [];
-  // #4865: the strings in a literal property filter are comparison operands, not an interpreter and its argv.
-  if (PS_GET_FILTER.test(command) && plainFilters(command)) return [];
-  const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
+  const text = sparePatterns(stripMessages(withoutFilterComparisons(String(command ?? ''))), shell);
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000 };
   if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'))) return null;
@@ -9182,6 +9180,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
       const { path: p, cwd, deployHost: vps, interpreter, checkOnly } = pending[i], key = `${cwd}\n${p}\n${vps}\n${interpreter || pending[i].shell || false}\n${checkOnly === true}`;
+      // The null device supplies no code. The stdin rules judge the feed and reject an interactive read.
+      if (interpreter === true && (p === '/dev/null' || p === '/dev/stdin' || p === '/dev/fd/0')) continue;
       if (interpreter === 'test' && readScript.isSeatTest?.(p)) continue;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -10229,7 +10229,6 @@ const PS_COMPARED = String.raw`(?:[ \t]+-(?:eq|ne|like|notlike|match|notmatch|gt
 // the item that leads needs a property: where a shell fills in $_ before PowerShell reads it, a bare one is a program
 const PS_BODY = String.raw`[ \t]*(?=\$(?:_|PSItem)\.)${PS_MEMBER}${PS_COMPARED}(?:[ \t]+-(?:and|or)(?:[ \t]+-not)?[ \t]+${PS_VALUE}${PS_COMPARED})*[ \t]*`;
 const PS_FILTER_EXPR = new RegExp(`^${PS_BODY}$`, 'i');
-const PS_GET_FILTER = new RegExp(String.raw`^[ \t]*Get-[A-Za-z]+[ \t]*\|[ \t]*(?:Where-Object|\?)[ \t]*\{${PS_BODY}\}[ \t]*$`, 'i');
 // plain characters (no # < > $ @ & ( ) { } or backtick), strings with nothing to fill in or escape, and filter blocks. Each
 // string or block starts with a character that is not plain, so the repeat reads the text one way only: linear
 const PS_PLAIN = String.raw`[\w \t\r\n.:,/\\|;?%*=+\[\]-]*`;
@@ -10240,6 +10239,17 @@ const PS_PLAIN_COMMAND = new RegExp(String.raw`^${PS_PLAIN}(?:(?:${PS_STRING}|\{
 // string to PowerShell and nothing to bash), \ before a quote (an escape to bash only) and --% (PowerShell takes what
 // follows as it stands)
 const plainFilters = (t) => !PS_QUOTE.test(t) && !/[\x22\x27]{2}|\\[\x22\x27]|-[\x22\x27\x60\u2018-\u201f]*-[\x22\x27\x60\u2018-\u201f]*%/.test(t) && PS_PLAIN_COMMAND.test(t);
+
+// #4865: comparisons in a property filter contain values, even when one literally names an interpreter.
+function withoutFilterComparisons(text) {
+  if (!text.includes('{') || !plainFilters(text)) return text;
+  let headEnd = -1;
+  return text.replace(SEGMENT, (segment, at) => {
+    if (headEnd === at - 1 && text[at - 1] === '{' && text[at + segment.length] === '}' && PS_FILTER_EXPR.test(segment)) return ' ';
+    headEnd = PS_FILTER_HEAD.test(segment) ? at + segment.length : -1;
+    return segment;
+  });
+}
 
 function sessionIn(cmd, fed, depth, vars = new Map()) {
   if (depth > SESSION_DEPTH) return 'a command nested deeper than the guard reads';
