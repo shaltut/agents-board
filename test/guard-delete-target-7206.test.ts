@@ -26,6 +26,9 @@ const REFUSED = [
   'rm -rf $(git rev-parse --show-toplevel)/*', 'rm -rf "$(git rev-parse --show-toplevel)"/', 'rm -rf "$(git rev-parse --show-toplevel)/.."', 'rm -rf $t/*', 'rm -rf "$t"/*', 'Remove-Item -Recurse -Force "$t\\*"', 'Remove-Item -Recurse -Force "$x\\.."', 'rd /s /q %t%\\*',
   'rm -rf /tmp/$x/..', 'rm -rf build/$x/..',
   // a substitution that names the root or the temp root
+  // R2 at 2118063b: a loop whose literal item list names the root or every entry of the temp root, and a whole-target substitution that is not mktemp
+  'for d in /tmp/*; do rm -rf $d; done', 'for d in / /tmp; do rm -rf "$d"; done', 'for d in /tmp/* /x; do rm -rf ${d}; done', 'for t in /tmp; do rm -rf $t; done', 'for d in a /; do rm -rf "$d"; done', 'for d in /tmp/.*; do rm -rf $d; done',
+  'rm -rf $(dirname /tmp/x)', 'rm -rf "$(dirname /tmp/x)"', 'rm -rf $(git rev-parse --show-toplevel)', 'rm -rf `dirname /tmp/x`', 'rm -rf "$(cat roots.txt)"',
   'rm -rf $(echo /tmp)', 'rm -rf "$(echo /tmp)"', 'rm -rf `echo /tmp`', 'rm -rf $(echo /)', 'rm -rf "$(printf /tmp)"', 'Remove-Item -Recurse -Force $(Get-Item /tmp)',
   // a spelling of the root or the temp root itself
   'rm -rf /./tmp', 'rm -rf /tmp/.', 'rm -rf /tmp/./', 'rm -rf /tmp/../tmp', 'rm -rf /tmp/..', 'rm -rf /./', 'rm -rf /..', 'rm -rf //', 'rm -rf /tmp/{*,.*}', 'rm -rf /tmp/{a,b}* /tmp/*', 'rm -rf /tmp/.[!.]* /tmp/*',
@@ -38,7 +41,7 @@ const ALLOWED = [
   // literal names, an anchored target, a variable's or substitution's literal child, a bare quoted variable (empty is a no-op), a loop variable, $(mktemp -d)
   'rm -rf /tmp/ihop_*', 'rm -rf build/$x', 'rm -rf "build/$x"', 'rm -rf "$TMPDIR/x"', 'rm -rf $TMPDIR/ihop_*', 'rm -rf $HOME/x', 'rm -rf "$PWD/build"', 'Remove-Item -Recurse -Force $env:TEMP\\ihop_x',
   'rm -rf "$dir/build"', 'rm -rf "${dir}/ihop_x"', 'rm -rf "$CB_TEST_DIR/x"', 'rm -rf $WT/.cache/y', 'Remove-Item -Recurse -Force "$dir\\build"', 'rm -rf "$(git rev-parse --show-toplevel)/build"', 'rm -rf $(git rev-parse --show-toplevel)/dist',
-  'rm -rf "$x"', 'rm -rf $x', 'rm -rf ${x}', 'rm -rf "$WORKTREE"', 'rm -rf $(mktemp -d)', 'rm -rf "$(mktemp -d)"', 'Remove-Item -Recurse -Force $x', 'for t in a b; do rm -rf "$t"; done', 'for t in /tmp; do rm -rf $t; done', 'Get-ChildItem | ForEach-Object { Remove-Item -Recurse -Force $_ }',
+  'rm -rf "$x"', 'rm -rf $x', 'rm -rf ${x}', 'rm -rf "$WORKTREE"', 'rm -rf $(mktemp -d)', 'rm -rf "$(mktemp -d)"', 'Remove-Item -Recurse -Force $x', 'for t in a b; do rm -rf "$t"; done', 'for t in /tmp/ihop_*; do rm -rf "$t"; done', 'for d in *; do rm -rf "$d"; done', 'for d in $(ls); do rm -rf $d; done', 'for d in a b; do rm -rf ${d}; done', 'Get-ChildItem | ForEach-Object { Remove-Item -Recurse -Force $_ }',
   't=build; rm -rf $t', 't=/tmp/ihop_a; rm -rf $t/*', 'd=/tmp/ihop_a; cd $d && rm -rf *', 't=build; rm -rf "$t"/*', 't=$(echo /tmp/ihop_a); rm -rf $t', 'read t; rm -rf $t',
   // not recursive, not a delete, a find with its own rule, or a find with a literal start that is no root feeding xargs
   'rm -f $t', 'rm $(ls /tmp/x)', 'xargs rm -f', 'echo x | xargs echo', 'ls | xargs ls', 'find . -name x -exec rm -rf {} +', "find /tmp -maxdepth 1 -name 'ihop_*' -exec rm -rf {} +", 'ls $(echo /tmp)', 'cat $t', 'cd /tmp && ls *',
