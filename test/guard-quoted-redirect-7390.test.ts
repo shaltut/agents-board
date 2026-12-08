@@ -67,3 +67,22 @@ test('a shell that reads the file as its program still has it judged, with or wi
     assert.ok(!r.allow && /note\.md|CB_ROLE|^running /.test(String(r.reason)), `${role}: ${c} -> ${r.allow ? 'allowed' : r.reason}`);
   }
 });
+
+// the note is written by the same command (as a seat posts a card note): the file is not there to read, so what is judged is what the command says
+const askNew = (command: string, role = 'builder') =>
+  evaluate({ tool: 'shell', command, shell: 'bash', psTool: false, role, protectedBranches: ['main'], cwd: '/data/w/b', readScript: () => null, hosts: [] } as never) as { allow: boolean; reason?: string };
+test('a note written by heredoc and posted with a redirect inside bash -lc is data, whatever it says; a shell that reads it still judges it', () => {
+  const write = (body: string) => `cat > ${N} <<'EOF'\n${body}\nEOF\n`;
+  for (const body of ['plan: three PRs, then the checks', 'unset CB_ROLE']) {
+    for (const post of [`bash -lc 'cb log 7 - < ${N} 2>&1 | tail -1'`, `bash -lc 'export P=1; cb log 7 - < ${N} 2>&1 | tail -1; cb tell A@h "ok: <today>."'`]) {
+      for (const role of ['builder', 'reviewer']) {
+        const r = askNew(write(body) + post, role);
+        assert.ok(r.allow, `${role}: ${body} + ${post} -> ${r.reason}`);
+      }
+    }
+  }
+  for (const post of [`bash -lc 'bash < ${N}'`, `bash < ${N}`, `bash ${N}`, `bash -c 'cat | sh' < ${N}`]) {
+    const r = askNew(write('unset CB_ROLE') + post);
+    assert.ok(!r.allow, `refused: ${post}`);
+  }
+});
