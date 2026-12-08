@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { codexAdapter, codexModelProblem, createCodexAdapter } from '../cli/agents/codex.ts';
-import { rewriteMenu } from './fixtures/codex-rewrite-menu.ts';
+import { dismissedMenu, rewriteMenu } from './fixtures/codex-rewrite-menu.ts';
 import { READ_ONLY_ROLES } from '../kit/guard/core.mjs';
 import { HANDLED_TOOLS, parseCodexInput, runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { ADAPTERS, defaultModelFor, getAdapter } from '../cli/agents/index.ts';
@@ -140,7 +140,7 @@ test('#7186: an open refusal menu overrides done or idle until the normal prompt
     const opened = await status(rewriteMenu);
     assert.equal(opened.state, 'blocked');
     assert.equal(opened.safeToClose, false);
-    for (const normal of [rewriteMenu + '\n› New request', rewriteMenu.replace("This content can't be shown", 'Choose a model')]) {
+    for (const normal of [dismissedMenu, rewriteMenu + '\n› New request', rewriteMenu.replace('ⓘ This content can’t be shown', 'Choose a model')]) {
       assert.deepEqual(await status(normal), { state: agent_status, safeToClose: true });
     }
   }
