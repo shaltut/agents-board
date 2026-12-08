@@ -11276,7 +11276,7 @@ function funsubRead(text) {
   return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
 // Only a fresh PowerShell process proves a local message variable has no later reader.
-const PS_TELL_LITERAL = /^([ \t]*\$(m|msg|message|note|body)[ \t]*=[ \t]*)('[^'\r\n\x00-\x1f\u2018-\u201f]*')([ \t]*(?:;|\r?\n)[ \t]*cb[ \t]+tell[ \t]+[A-Za-z0-9_][A-Za-z0-9_.@-]*[ \t]+)\$\2([ \t]*)(?![\s\S])/i;
+const PS_TELL_LITERAL = /^[ \t]*\$(?<name>m|msg|message|note|body)[ \t]*=[ \t]*(?<literal>'[^'\x00-\x1f\u2018-\u201f]*')[ \t]*(?:;|\r?\n)[ \t]*(?<tell>cb[ \t]+tell[ \t]+[A-Za-z0-9_][A-Za-z0-9_.@-]*[ \t]+)\$\k<name>[ \t]*(?![\s\S])/i;
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   bashOnly = req?.shell === 'bash'; // #6859
   nameCache = new Map();
@@ -11284,7 +11284,7 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
   try {
     if (req?.tool === 'shell' && req.shell === 'powershell' && req.freshShell === true && typeof req.command === 'string') {
       const message = PS_TELL_LITERAL.exec(req.command);
-      if (message) req = { ...req, command: message[1] + "''" + message[4] + message[3] + message[5] };
+      if (message) req = { ...req, command: message.groups.tell + message.groups.literal };
     }
     // #6914: a python heredoc body that can start no process is read with its backticks as blanks (PowerShell has no heredoc)
     const inert = req?.tool === 'shell' && typeof req.command === 'string' && req.shell !== 'powershell' ? inertScript(req.command) : null;
