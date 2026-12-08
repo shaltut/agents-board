@@ -13,11 +13,12 @@ const heredoc = (head: string, body: string) => `${head} <<'EOF'\n${body}\nEOF`;
 const SHELLS = ['bash', undefined] as const;
 
 const TEXT_HEADS = ['cat > f.md', 'cat > notes.txt', 'gh pr comment 5 --body-file -', 'gh pr create --title t --body-file -', 'git commit -F -', 'cb log 7235 --file -'];
-// the last body line ends in a backtick span (or a backslash): the line that merged with the delimiter
+// the last body line ends in a backtick span: the line that merged with the delimiter. A last line that ends in a BACKSLASH and also holds a
+// backtick span stays refused (revealed(), above the joined reading, joins it): fail closed, not this card
 const PROSE_BODIES = [
   `read ${BT}x${BT}`, `mapfile ${BT}x${BT}`, `printf -v ${BT}x${BT}`, `read -r ${BT}name${BT}`, `x read ${BT}y${BT}`, `Notes: read ${BT}x${BT}`,
   `first line\nread ${BT}x${BT}`, `The file read and a ${BT}node -e${BT} require\nends with ${BT}x${BT}`, `read ${BT}a${BT} and ${BT}b${BT}`,
-  `see ${BT}read x${BT}`, `read $(x) ${BT}y${BT}`, `read x \\`, `read ${BT}x${BT} \\`, `getopts ${BT}x${BT}`,
+  `see ${BT}read x${BT}`, `read $(x) ${BT}y${BT}`, `read x \\`, `getopts ${BT}x${BT}`,
 ];
 
 test('#7235: a prose body ending in a backtick span, fed to a text reader, is text', () => {
