@@ -122,6 +122,20 @@ test('#7397: transcript comparison keeps shell and cwd, filters by call time, an
   assert.deepEqual(out.byReason, { role: 1 });
   assert.ok(!quiet.stdout.includes(home) && !quiet.stdout.includes(privateText));
   assert.ok(go('--show-commands').stdout.includes(privateText));
+
+  save('.claude/projects', [{ ...record('Bash', home), cwd: undefined }, record('Bash', 'relative')]);
+  save('.codex/sessions', [
+    call('exec_command', { cmd: privateText, workdir: home }),
+    call('exec_command', { cmd: privateText }), call('exec_command', { cmd: privateText, workdir: 'relative' }),
+    { timestamp, type: 'turn_context', payload: { cwd: home } },
+    call('exec_command', { cmd: privateText, workdir: 'relative' }),
+    call('exec_command', { cmd: privateText, workdir: join(home, 'relative') }),
+  ]);
+  const mixed = go();
+  assert.equal(mixed.status, 3, mixed.stderr);
+  const partial = JSON.parse(mixed.stdout);
+  assert.deepEqual([partial.commands, partial.same, partial.errors], [2, 2, 4]);
+  assert.ok(!mixed.stdout.includes(home) && !mixed.stdout.includes(privateText));
 });
 
 test('#7374: compare whole scripts for five roles without printing their contents', () => {
