@@ -72,10 +72,10 @@ test('a supervisor key is served exactly what the supervisor calls', () => {
   assert.deepEqual(Object.keys(OPS).filter((fn) => OPS[fn]!.kinds.includes('supervisor')).sort(), called);
 });
 
-// a write's actor is who is writing, except in these two, where it names the session acted on: a new one is a decision
-test('only the supervisor\'s two writes about another session take any actor, and only its key calls them', () => {
+// A new write that accepts a target session as its actor needs an explicit decision.
+test('only the supervisor writes about another session under its target actor', () => {
   const flagged = Object.keys(OPS).filter((fn) => OPS[fn]!.actorTarget).sort();
-  assert.deepEqual(flagged, ['seat_switch', 'supervise_mark']);
+  assert.deepEqual(flagged, ['seat_return', 'seat_switch', 'supervise_mark']);
   for (const fn of flagged) assert.deepEqual(OPS[fn]!.kinds, ['supervisor'], fn);
 });
 

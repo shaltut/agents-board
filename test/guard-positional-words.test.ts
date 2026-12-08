@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
-import { cpuNow, sized, withinBudgetOrGrowth } from './guard-timing.ts';
+import { cpuNow, slowGrowth, timeFreshGuard } from './guard-timing.ts';
 
 // #5132 (PR 308 final check): words after a bash -c string, a seat variable name split by empty quotes, and an empty
 // substitution inside a command word. Only judged with evaluate(), never run.
@@ -186,18 +186,14 @@ test('#5132: PowerShell backtick escapes and quoted heredoc bodies are not read 
     ['backticks', (k) => BT.repeat(50000 * k)], ['powershell escapes', (k) => `Write-Host "${(BT + 't').repeat(25000 * k)}"`],
   ];
   const timeIt = (c: string) => {
-    const from = performance.now();
+    const from = cpuNow();
     evaluate({ tool: 'shell', command: c, role: 'builder', protectedBranches: ['main'] });
-    return performance.now() - from;
+    return cpuNow() - from;
   };
   const slowRuns: string[] = [];
   for (const [name, make] of longRuns) {
-    let t1 = timeIt(make(1)), t2 = timeIt(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
-      t1 = Math.min(t1, timeIt(make(1) + ' '.repeat(again)));
-      t2 = Math.min(t2, timeIt(make(2) + ' '.repeat(again)));
-    }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slowRuns.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    const failure = slowGrowth(make, timeIt, 3);
+    if (failure) slowRuns.push(`${name}: ${failure}`);
   }
   assert.deepEqual(slowRuns, []);
   const refusedRead = [`bash <<'EOF'\nr${BT}true${BT}m -rf ${T}\nEOF`, `cat <<'EOF' | bash\nr${BT}true${BT}m -rf ${T}\nEOF`, `sh <<'EOF'\nr$(true "\\\\")m -rf ${T}\nEOF`];
@@ -305,12 +301,8 @@ true`,
   };
   const slow: string[] = [];
   for (const [name, make] of cases) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
-      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
-      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
-    }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    const failure = slowGrowth(make, time, 3);
+    if (failure) slow.push(`${name}: ${failure}`);
   }
   assert.deepEqual(slow, []);
 });
@@ -356,7 +348,6 @@ test('#5132: long runs of positional words, quotes and substitutions are judged 
     'export ' + 'C""'.repeat(n(50000)) + 'B_ROLE=1', 'export CB_' + '""'.repeat(n(100000)) + 'ROLE=1', 'r' + '`true`'.repeat(n(30000)) + 'm -rf x',
     'echo ' + 'C$(true)'.repeat(n(30000)), 'a=$1; '.repeat(n(30000)),
   ]; };
-  const runOf = (list: string[]) => sized((again: number) => { for (const c of list) ask(c + ' '.repeat(again)); }, list.join(''));
-  withinBudgetOrGrowth('#5132 positional words', runOf(build(1)), runOf(build(0.25)), 4000);
+  timeFreshGuard('#5132 positional words', build(1), build(0.25), 'main', 4000);
 });
 

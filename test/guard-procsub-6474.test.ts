@@ -1,6 +1,7 @@
 // #6474: a redirect into a process substitution that runs a shell (> >(sh), tee >(bash)) feeds that shell, as | sh does: the
 // text it hands over is judged as typed. Pure: only asked of the guard, never run.
 import { test } from 'node:test';
+import { slowGrowth } from './guard-timing.ts';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
 
@@ -68,9 +69,7 @@ test('#6474: long runs of digits, blanks or substitutions are read in linear tim
     (k: number) => `echo ${'1 '.repeat(20000 * k)}> >(cat)`, (k: number) => `echo "${'<('.repeat(20000 * k)}"`,
     (k: number) => `exec ${' '.repeat(40000 * k)}> >(cat)`, (k: number) => `exec 1>${'exec1>'.repeat(10000 * k)} >(cat)`,
     (k: number) => `${'exec 1>a '.repeat(5000 * k)}`, (k: number) => `exec ${'1>a '.repeat(7)}${'exec 2>b '.repeat(5000 * k)}`]) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) { t1 = Math.min(t1, time(make(1) + ' ')); t2 = Math.min(t2, time(make(2) + ' ')); }
-    assert.ok(t2 < 300 || t2 / Math.max(t1, 20) <= 3.2, `${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    assert.equal(slowGrowth(make, time, 2), null);
   }
 });
 

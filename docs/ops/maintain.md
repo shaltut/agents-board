@@ -908,6 +908,12 @@ caller never follows a `--fresh` one; failed and cancelled jobs never are; `--fr
 that ends between the read and the follower write (`job_finish` takes no queue lock) is never followed: a pass still
 serves, else a new job is queued.
 
+A waiting job's pin is cleared or changed in place with `cb job move <id> --unpin` or `--runner <machine>` (#6712;
+`cb.job_pin`): the job keeps its place. The requester, the project's lead or an architect, or Ahmed; the new pin passes
+the rule the queue applies (a live runner that offers the recipe with these parameters), and unpinning needs a live
+runner that takes the job. A running or ended job is refused, and so is a job another seat follows (#6802: it asked
+for that runner too); the follow and the change take the same queue lock.
+
 Set up, once, on the PC:
 
 1. Copy `docs/ops/runner.example.json` to `~/.claude-board/runner.json` (or point `CB_RUNNER_CONFIG` at it). Set
@@ -1223,10 +1229,11 @@ new setting and wind-down work the same. The squad `count` per role is the most 
   the old choice, and a seat already closed is restored on the next check.
   A stop on the backup goes to the next entry; with none left the seat stays (`no_backup`, said once). A seat herdr
   shows `blocked` that its agent adapter will not close is not switched: its log says `skip closing` each tick. If the
-  start on the backup fails, the seat is restored on that backup, not moved to the next. **There is no automatic way
-  back**: a seat stays on its backup until a save that changes the squad, until the switch is turned off (which ends
-  every backup in the project), or until `cb squad primary <project> <seat>` (the lead or the owner). It then changes
-  at its next start or idle restart. `cb squad up` does not apply backups;
+  start on the backup fails, the seat is restored on that backup. When the primary reported a future quota reset,
+  the supervisor waits for a confirmed idle, empty backup prompt during the 24 hours after that reset. It records
+  the pane before closing it so another tick can resume the same return. A supervisor pause defers the return.
+  Disabling supervision or the project, changing the squad, turning off automatic backup, or clearing the backup
+  with `cb squad primary <project> <seat>` stops the pending return. `cb squad up` does not apply backups;
 - restarts the PC runner (herdr tab `runner`, `cb runner`) when `runner.json` exists and the runner has not beaten
   for 3 minutes, at most once per 10 minutes (first closing the runner tab it opened before, that pane only). A start that does not beat, or a log port still held by an old
   runner, is told to each supervised project's lead once an hour.
@@ -1636,6 +1643,47 @@ run for 30 minutes (`CB_TEST_PG_IDLE_MIN` changes the 30); the next run there st
 --list` shows every running worktree cluster with its idle time; `--reap [minutes] [--dry]` stops the unused ones now.
 The main checkout's 5434 cluster and a runner job's are never touched. Changing the code is
 in [CLAUDE.md](../../CLAUDE.md).
+
+### The guard differential (#7270)
+
+A reviewer may give a GO to a guard change that only refuses more (Q4265) when it newly allows nothing. `scripts/guard-diff.mjs`
+is the one harness for that count: it judges a corpus of command strings with two copies of `kit/` (a base, usually
+`origin/main`, and a head) and prints how many rows the head newly allows (looser), newly refuses (stricter) and leaves
+alone, by role, and the first N looser rows per role. Pure: no database, nothing is run, only `evaluate()` is asked.
+
+```
+node scripts/guard-diff.mjs --base origin/main [--head <ref|sha|folder>] [--tests] [--corpus rows.json ...]
+                            [--roles builder,reviewer,lead] [--shells bash,none,powershell] [--show 10] [--json] [--fail-looser]
+```
+
+- `--base` and `--head` are a git ref or sha (its `kit/` is read with `git show`, nothing is checked out) or a folder that
+  holds `kit/guard/core.mjs`; the head is this checkout by default.
+- `--tests` (the default with no `--corpus`) takes every string literal of `test/guard*.test.ts` and `test/agents.test.ts`
+  as a command: about 15,000 rows. A command a test builds with `+` or `${}` is not one; give those in a corpus file.
+- `--corpus` is a JSON array of strings, `{"product": [[...], [...]], "join": ""}` (every combination, one part from each
+  list: line starts x wrappers x writers x continuations), or an `.mjs` whose default export is an array or a function that
+  returns one. Repeat it to add more. A repeated row is judged once.
+- A count is about one base, one head and one corpus: the run prints the commit of the base and of the head (a folder is named as one) and the
+  corpus, and a PR body quotes all three with the numbers. Main moves: for a PR, take the base as the PR's merge base
+  (`--base $(git merge-base origin/main <head>)`), or judge the merge the runner tests as the head; a later main can show rows the PR never touched.
+- Each side runs from its own copy of its `kit/` tree, so two sides that name one folder, or a ref against itself, share no module state.
+- `--fail-looser` exits 1 when looser is more than 0 (a recipe can end red on it). A run that judged no row, or in which one side threw on any
+  ask, is incomplete: it prints INCOMPLETE and exits 3, with or without the flag, and certifies nothing.
+- The cost is per ask (row x role x shell): about 90,000 asks (the default corpus, 3 roles, 2 shells) take about 50 seconds.
+
+Proposal, not installed: a runner recipe `guard-diff` in the repo's runner config (each runner machine's own file, changed with the
+owner's yes as for any recipe), so that a reviewer can ask for the count without a worktree:
+
+```json
+"guard-diff": {
+  "params": { "base": { "pattern": "^[A-Za-z0-9@._/-]{1,100}$", "min": 1, "max": 1 } },
+  "steps": [["node", "scripts/guard-diff.mjs", "--base", "{base}", "--fail-looser"]],
+  "timeout": 1800
+}
+```
+
+`cb run guard-diff --pr 733 --base origin/main` would then run the PR head merged on main against that base, with the default corpus.
+Any runner can take it (no database).
 
 ### The password of the PC's clusters (#4946)
 
