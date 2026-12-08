@@ -10566,6 +10566,46 @@ function psLiteral(t, start, end) {
   if (q === '"' && /[$`\\]/.test(body)) return null; // (a backslash is bash's escape: no plain string to either shell)
   return here ? body : body.split(q + q).join(q);
 }
+const REFLECTION_HINT = /invoke|add-type|new-object|createinstance|gettype|\btype\s*\]/i;
+const REFLECTION_REASON = 'PowerShell reflection invocation, external source or a computed source or type name needs merge rights: use a direct call and a literal type or source';
+// Keep literal operands distinct from computed ones. Quoted member and command names are names only after their operator.
+function psReflection(text) {
+  const plain = text.includes('\x60') ? text.replace(PS_ESCAPE, psPlain) : text;
+  if (!REFLECTION_HINT.test(plain)) return false;
+  return withUncommented(text).some(psReflectionIn);
+}
+function psReflectionIn(text) {
+  const parts = [];
+  let end = 0;
+  for (const [at, next] of psSpans(text)) {
+    parts.push(text.slice(end, at).replace(/[\x01\x02]/g, '?').replace(PS_ESCAPE, psPlain));
+    const literal = psLiteral(text, at, next);
+    if (literal === null && text.slice(at, next).includes('$(') && REFLECTION_HINT.test(text.slice(at, next).replace(PS_ESCAPE, psPlain))) return true;
+    let before = at - 1;
+    while (before >= 0 && /\s/.test(text[before])) before--;
+    const named = literal !== null && /^[\w.-]+$/.test(literal) && /[.&:]/.test(text[before] ?? '');
+    parts.push(named ? literal : literal === null ? '\x02' : '\x01');
+    end = next;
+  }
+  parts.push(text.slice(end).replace(/[\x01\x02]/g, '?').replace(PS_ESCAPE, psPlain));
+  const code = parts.join('');
+  if (/\.\s*invokemember\s*\(/i.test(code)) return true;
+  if (/\.\s*invoke\s*\(/i.test(code) && /\.\s*(?:get(?:declared|runtime)?(?:method|member)s?\s*\(|psobject\s*\.\s*methods\b)/i.test(code)) return true;
+  // GetType() without a name inspects an existing object. A literal type token also suffices for Activator.
+  if (/(?:\.|::)\s*gettype\s*\((?!\s*(?:\)|\x01\s*[,)]))/i.test(code)) return true;
+  if (/::\s*createinstance\s*\((?!\s*(?:\[[\w.]+\]\s*[,)]|\x01\s*,\s*\x01\s*[,)]))/i.test(code)) return true;
+  if (/\[\s*(?:system\.)?type\s*\]\s*(?:[$\x02]|\((?!\s*\x01\s*\)))/i.test(code)) return true;
+  // Only accept complete literal source declarations. Unknown option binding or a path leaves the source unreadable.
+  const cmdlet = /(?:^|[;&|=({\r\n]|\.\s|\breturn\s)[ \t]*(?:[\w.]+\\)?(add-type|new-object)\b/gi;
+  const source = /[ \t]+(?:-(?:(?:type|member)definition|assemblyname)(?:[ \t]+|:))?(?:\x01|[\w.]+)(?:[ \t]+-(?:name|namespace|language)[ \t]+(?:\x01|[\w.]+))*[ \t]*(?=$|[\r\n;|)}])/iy;
+  const typeName = /[ \t]+(?:-typename(?:[ \t]+|:))?(?:\x01|[\w.]+)(?=$|[\s;|)}])/iy;
+  for (const match of code.matchAll(cmdlet)) {
+    const operand = match[1].toLowerCase() === 'add-type' ? source : typeName;
+    operand.lastIndex = match.index + match[0].length;
+    if (!operand.test(code)) return true;
+  }
+  return false;
+}
 // a text psCodeStrings returned -> where its Creates stood, so its own reading of that text still knows them (one evaluate)
 const createdIn = new Map();
 // the text the carriers run, with what the command sets put in (null: no carrier, or nothing to put in), or PS_UNREAD
@@ -11138,6 +11178,7 @@ function evaluateOne(req) {
       }
       // #6629: the strings a script that can start a process may hand to a shell. They are read a few levels down already, so a
       // string is judged without reading its own strings again
+      if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(command)) return block('role', REFLECTION_REASON);
       if (fromScript) return null;
       const scripted = scriptPayloads(command, shell);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
