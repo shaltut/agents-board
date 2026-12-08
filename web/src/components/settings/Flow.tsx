@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { rpc } from '@/lib/api'
+import { failureOverride } from '@/lib/flow'
 import { Notice } from './bits'
 
 type Step = { key: string; kind: string; label?: unknown; cap?: unknown; optional_for?: unknown; not_by?: unknown; on_fail?: unknown }
@@ -22,7 +23,7 @@ export function Flow({ project }: { project: string }) {
     <div className="overflow-x-auto">
       <table className="w-full text-left text-sm">
         <caption className="pb-3 text-left font-semibold">{saved ? 'Saved flow' : 'Default flow'} · version {version}</caption>
-        <thead><tr>{['Step', 'Kind', 'Capability', 'Optional for', 'Cannot be done by the same person as', 'Failure target'].map(title =>
+        <thead><tr>{['Step', 'Kind', 'Capability', 'Optional for', 'Cannot be done by the same person as', 'Failure target override'].map(title =>
           <th key={title} scope="col" className="border-b px-2 py-2">{title}</th>)}</tr></thead>
         <tbody>{steps.map(step => (
           <tr key={step.key} className="border-b align-top">
@@ -33,7 +34,7 @@ export function Flow({ project }: { project: string }) {
             <td className="px-2 py-2">{step.kind === 'approve' ? 'Board owner' : setting(step.cap)}</td>
             <td className="px-2 py-2">{setting(step.optional_for)}</td>
             <td className="px-2 py-2">{setting(step.not_by)}</td>
-            <td className="px-2 py-2">{setting(step.on_fail)}</td>
+            <td className="px-2 py-2">{failureOverride(step)}</td>
           </tr>
         ))}</tbody>
       </table>
