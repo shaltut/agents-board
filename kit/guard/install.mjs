@@ -418,12 +418,13 @@ const opencodePlugins = (env, home) => Object.entries(OPENCODE_PLUGINS)
   .map(([name, template]) => ({ file: join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'plugins', name), template }));
 /** #6639: the Cursor CLI's Grok build loads every ~/.grok/hooks/*.json (GROK_HOME moves the folder); the guard's is its own file. */
 export const grokHookFile = (env, home) => join(env.GROK_HOME || join(home, '.grok'), 'hooks', 'cb-guard.json');
-/** The least timeout a Grok guard hook may have: its default is 5 s, and a timeout with failClosed denies every call. */
-export const GROK_MIN_TIMEOUT_S = 15;
+const agentTimeoutSeconds = (agent) => hookTimeoutMs(AGENT_SHIMS[agent]) / 1000;
+/** A shorter Grok timeout can deny a slow guard even when the hook is fail-closed. */
+export const GROK_MIN_TIMEOUT_S = agentTimeoutSeconds('cursor');
 // Grok's hooks fail open unless the handler sets failClosed; args makes the command one program, started with no shell, so
 // no shell quoting or PATH lookup stands between Grok and node
 const cursorHookDoc = (node, shim) => ({ hooks: { PreToolUse: [{ matcher: AGENT_MATCHERS.cursor,
-  hooks: [{ type: 'command', command: fwd(node), args: [fwd(shim)], timeout: 30, failClosed: true }] }] } });
+  hooks: [{ type: 'command', command: fwd(node), args: [fwd(shim)], timeout: GROK_MIN_TIMEOUT_S, failClosed: true }] }] } });
 // #6639, Ahmed's Q4041: a Grok seat's guard is root-owned. Grok enforces the hooks of /etc/grok/managed_config.toml: no
 // /hooks toggle, ~/.grok/disabled-hooks entry or allow_managed_hooks_only pin skips them, and they run before folder
 // trust. The hook runs a copy of the guard and of node in /etc/grok/cb-guard, so no file the seat's user can write (a
@@ -448,7 +449,7 @@ export function grokSystemToml(etc = GROK_SYSTEM_DIR) {
     + `# Only the hooks of this layer run: a nested Grok, a project or a user hook cannot rewrite a call after the guard judged it.\n`
     + `allow_managed_hooks_only = true\n`
     + `[[hooks.PreToolUse]]\nmatcher = ${JSON.stringify(AGENT_MATCHERS.cursor)}\nhooks = [\n`
-    + `  { type = "command", command = ${q(p.node)}, args = [${q(p.shim)}], timeout = 30, failClosed = true },\n]\n`;
+    + `  { type = "command", command = ${q(p.node)}, args = [${q(p.shim)}], timeout = ${GROK_MIN_TIMEOUT_S}, failClosed = true },\n]\n`;
 }
 /** The one line a person runs to install it (the installer never calls sudo itself). */
 export const grokSudoCommand = (node, installer, check = false) => `sudo "${node}" "${installer}"${check ? ' --check' : ''} --agents cursor`;
@@ -581,7 +582,7 @@ export function wireAgents(targetDir, { agents = [], seats = [], env = process.e
       const kept = e.hooks.filter((h) => !namesShim(h?.command, AGENT_SHIMS.codex));
       return kept.length === e.hooks.length ? [e] : kept.length ? [{ ...e, hooks: kept }] : [];
     });
-    pre.push({ matcher: AGENT_MATCHERS.codex, hooks: [{ type: 'command', command: codexCommand(node, join(target, AGENT_SHIMS.codex)), timeout: 30 }] });
+    pre.push({ matcher: AGENT_MATCHERS.codex, hooks: [{ type: 'command', command: codexCommand(node, join(target, AGENT_SHIMS.codex)), timeout: agentTimeoutSeconds('codex') }] });
     writeIfChanged(hooksFile, `${JSON.stringify({ ...doc, hooks: { ...(doc.hooks ?? {}), PreToolUse: pre } }, null, 2)}\n`, changed);
     writeIfChanged(tomlFile, toml.toml, changed);
   })();
@@ -600,7 +601,7 @@ export function wireAgents(targetDir, { agents = [], seats = [], env = process.e
         if (dup !== null) { problems.push(`agy: ${file} repeats the key "${dup}": rewriting it would drop one, so fix it by hand`); continue; }
       } catch (e) { problems.push(`agy: ${file} is not JSON or cannot be read (${e?.message ?? e}): fix it by hand`); continue; }
       if (!isObj(doc)) { problems.push(`agy: ${file} is not a JSON object: fix it by hand`); continue; }
-      const group = { PreToolUse: [{ matcher: AGENT_MATCHERS.agy, hooks: [{ type: 'command', command: agyCommand(shim), timeout: 15 }] }] };
+      const group = { PreToolUse: [{ matcher: AGENT_MATCHERS.agy, hooks: [{ type: 'command', command: agyCommand(shim), timeout: agentTimeoutSeconds('agy') }] }] };
       writeIfChanged(file, `${JSON.stringify({ ...doc, 'cb-guard': group }, null, 2)}\n`, changed);
       // the hook file never shows up as a change in the seat's repo
       const ex = seatExclude(s);
@@ -630,6 +631,12 @@ export function checkAgentWiring(targetDir, { agents = [], seats = [], env = pro
   const readJson = (f) => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
   const guardHooks = (entries, shim) => (Array.isArray(entries) ? entries : []).filter((e) => isObj(e) && e.enabled !== false && e.matcher === '.*')
     .flatMap((e) => (Array.isArray(e.hooks) ? e.hooks : [])).filter((h) => isObj(h) && h.enabled !== false && (h.type ?? 'command') === 'command' && runsFile(h.command, shim, win, home));
+  const checkTimeoutAndProbe = (agent, hooks) => {
+    const minimum = agentTimeoutSeconds(agent);
+    if (hooks.some(h => !Number.isFinite(h.timeout) || h.timeout < minimum)) {
+      problems.push(`${agent}: each guard hook must set a timeout of at least ${minimum} s: ${fix(agent)}`);
+    } else probeThrough(agent, { command: hooks[0].command });
+  };
 
   if (agents.includes('codex')) {
     const dir = codexDir(env, home), shim = join(target, AGENT_SHIMS.codex);
@@ -638,7 +645,7 @@ export function checkAgentWiring(targetDir, { agents = [], seats = [], env = pro
     if (t.profile !== undefined && t.profiles.get(t.profile) === false) problems.push(`codex: ${join(dir, 'config.toml')} selects profile "${t.profile}", which sets hooks = false: change it by hand`);
     const hooks = guardHooks(readJson(join(dir, 'hooks.json'))?.hooks?.PreToolUse, shim);
     if (!hooks.length) problems.push(`codex: no PreToolUse hook with matcher .* in ${join(dir, 'hooks.json')} runs ${shim}: ${fix('codex')}`);
-    else probeThrough('codex', { command: hooks[0].command });
+    else checkTimeoutAndProbe('codex', hooks);
   }
   if (agents.includes('agy')) {
     const shim = join(target, AGENT_SHIMS.agy);
@@ -648,7 +655,7 @@ export function checkAgentWiring(targetDir, { agents = [], seats = [], env = pro
       const group = readJson(file)?.['cb-guard'];
       const hooks = isObj(group) && group.enabled !== false ? guardHooks(group.PreToolUse, shim) : [];
       if (!hooks.length) problems.push(`agy: no cb-guard PreToolUse hook with matcher .* in ${file} runs ${shim}: ${fix('agy')}`);
-      else probeThrough('agy', { command: hooks[0].command });
+      else checkTimeoutAndProbe('agy', hooks);
     }
   }
   if (agents.includes('opencode')) {
@@ -671,10 +678,10 @@ export function checkAgentWiring(targetDir, { agents = [], seats = [], env = pro
     const hooks = (Array.isArray(handlers) ? handlers : []).filter((e) => isObj(e) && e.matcher === '.*').flatMap((e) => (Array.isArray(e.hooks) ? e.hooks : []))
       .filter((h) => isObj(h) && (h.type ?? 'command') === 'command' && typeof h.command === 'string' && Array.isArray(h.args) && h.args.length === 1
         && hookPath(fwd(h.args[0]), win, home) === hookPath(fwd(shim), win, home));
-    const good = hooks.filter((h) => h.failClosed === true && typeof h.timeout === 'number' && h.timeout >= GROK_MIN_TIMEOUT_S);
     if (!hooks.length) problems.push(`cursor: no PreToolUse hook with matcher .* in ${file} runs ${shim} as node's one argument: ${fix('cursor')}`);
-    else if (!good.length) problems.push(`cursor: the hook in ${file} must set failClosed: true and a timeout of at least ${GROK_MIN_TIMEOUT_S} s (Grok's hooks fail open otherwise): ${fix('cursor')}`);
-    else probeThrough('cursor', { argv: [good[0].command, good[0].args[0]] });
+    else if (hooks.some(h => h.failClosed !== true || !Number.isFinite(h.timeout) || h.timeout < GROK_MIN_TIMEOUT_S)) {
+      problems.push(`cursor: each guard hook in ${file} must set failClosed: true and a timeout of at least ${GROK_MIN_TIMEOUT_S} s: ${fix('cursor')}`);
+    } else probeThrough('cursor', { argv: [hooks[0].command, hooks[0].args[0]] });
   }
   return { ok: problems.length === 0, problems, probes };
 }
