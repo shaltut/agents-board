@@ -1049,6 +1049,83 @@ export function rootTargetAt(text, index) {
 // endpoint file and relay state on the host, so one rm -rf of it takes all seats there down.
 const TEMP_ROOT = String.raw`(?:/+(?:private/)?(?:var/)?tmp(?:/+\*?)?|\$\{?(?:tmpdir|temp|tmp)(?::?[-=][^}\s]*)?\}?["']?(?:/\*?)?|\$env:(?:temp|tmp)(?:[/\\]\*?)?|%(?:temp|tmp)%(?:[/\\]\*?)?)`;
 const TEMP_TARGET = new RegExp(String.raw`["'\\]*${TEMP_ROOT}(?=["'\s;&|)]|$)`, 'iy');
+// #7206: a recursive delete whose target the guard cannot read as text. The rules above read the target as written; a target built by a change of
+// folder (cd /tmp && rm -rf *), fed through xargs or a pipe, made by a substitution or backtick, held in a variable the command never sets, or spelled
+// /./tmp or /tmp/{*,.*} passed. Refused for every role (the guard does not try to resolve a substitution), unless the target is fully literal: a folder
+// change and a glob that are both literal and not a root or the temp root (cd /tmp/ihop_x && rm -rf *), an anchored name (build/$x, $TMPDIR/ihop_*), or a
+// variable the same command sets to a literal (fillVars reads those first). One pass over the segments; linear.
+const DELETE_VERB = /^(?:rm|remove-item|ri|rd|rmdir|del|erase)$/i;
+const CD_VERB = /^(?:cd|chdir|pushd|set-location|sl|push-location)$/i;
+const RELATIVE_GLOB = /^(?:\.\/)?(?:\.?\*+|\.\[!?\.\]\*)\/?$/;
+const ANCHORED = /^(?:\$\{?(?:home|tmpdir|temp|tmp|pwd)\}?|\$env:(?:temp|tmp|userprofile)|%(?:temp|tmp|userprofile)%)[\\/][\w.-][^$`]*$/i;
+const VAR_CHILD = /^(?:\$\{?\w+\}?|%\w+%|\$env:\w+)[\\/]+\.?[A-Za-z0-9_][^$`]*$/;
+const DOTNET_DELETE =/\[(?:System\.)?IO\.Directory\]::Delete\(\s*([^,)]*)/gi;
+function normalPath(p) {
+  const abs = p.startsWith('/'), out = [];
+  for (const part of p.split(/[\\/]+/)) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') { if (out.length && out.at(-1) !== '..') out.pop(); else if (!abs) out.push('..'); continue; }
+    out.push(part);
+  }
+  return (abs ? '/' : '') + out.join('/');
+}
+// a place a delete must not start from: a root, the home folder, a drive, or the temp root
+const rootLike = (p) => p === '/' || p === '~' || /^~\/?$/.test(p) || /^[a-z]:\/?$/i.test(p.replace(/\\/g, '/')) || TEMP_WORD.test(p) || /^\$\{?home\}?\/?$/i.test(p) || /^\$env:userprofile[\\/]?$/i.test(p);
+// why a target cannot be read: a text, or null when it is fine
+function unreadableTarget(raw, cd) {
+  const t = raw.replace(/["']/g, '');
+  if (t === '') return null;
+  if (/\$\(|\x60/.test(t)) return 'a substitution';
+  if (/[$%]/.test(t)) {
+    // a variable is fine after a literal start (build/$x), as the variable's literal child ($dir/build, $dir/ihop_*: a named entry is never a root,
+    // the temp root or everything in it), or as an anchor ($TMPDIR/x); a bare variable, $x/*, $x/.. and the like are not read
+    if (ANCHORED.test(t) || (VAR_CHILD.test(t) && !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(t)) || /^[^$%\\/]+[\\/][^$%]*(?:\$\{?\w+\}?[^$%]*)*$/.test(t)) return null;
+    return 'a variable the command does not set';
+  }
+  const p = /^[a-z]:/i.test(t) || t === '~' || t.startsWith('~/') ? t.replace(/\\/g, '/') : normalPath(t);
+  const abs = p.startsWith('/') || /^[a-z]:/i.test(p) || p.startsWith('~');
+  if (abs && (rootLike(p.replace(/\/+$/, '') || '/') || rootLike(p))) return 'a root or the temp root';
+  if (/^\/+(?:private\/)?(?:var\/)?tmp\/+(?:\{[^}]*\}|\.?\*+|\.\[!?\.\]\*)/i.test(p)) return 'every entry of the temp root';
+  if (cd === 'root' && RELATIVE_GLOB.test(t)) return 'a glob in a root or the temp root';
+  return null;
+}
+const UNREADABLE_DELETE = { test: (text) => {
+  const filled = fillVars(text); // t=build; rm -rf $t reads as rm -rf build
+  const parts = filled.split(/([;&|\n]+)/);
+  let cd = null, cwd = null;
+  for (let s = 0; s < parts.length; s += 2) {
+    const words = parts[s].trim().split(/\s+/).map((w) => w.replace(/["']/g, '')).filter(Boolean);
+    const piped = s > 0 && /\|/.test(parts[s - 1]) && !/\|\|/.test(parts[s - 1]);
+    for (let i = 0; i < words.length; i++) {
+      const name = words[i].replace(/\.(?:exe|com|bat|cmd)$/i, '').split(/[\\/]/).pop();
+      if (CD_VERB.test(name)) {
+        const target = words.slice(i + 1).find((w) => !/^-/.test(w));
+        if (target === undefined) continue;
+        if (/[$`]/.test(target)) { cd = 'root'; cwd = null; } else {
+          const next = target.startsWith('/') || /^[a-z]:/i.test(target) || target.startsWith('~') ? (target.startsWith('~') || /^[a-z]:/i.test(target) ? target.replace(/\\/g, '/') : normalPath(target)) : cwd === null ? null : normalPath(`${cwd}/${target}`);
+          cwd = next;
+          cd = next === null ? (/^\.\.(?:[\\/]|$)/.test(target) ? 'root' : 'safe') : rootLike(next.replace(/\/+$/, '') || '/') ? 'root' : 'safe';
+        }
+        continue;
+      }
+      if (!DELETE_VERB.test(name)) continue;
+      const rest = words.slice(i + 1);
+      const flags = rest.filter((w) => /^-/.test(w) || /^\/[a-z]{1,3}$/i.test(w));
+      const bsd = /^(?:rd|rmdir|del|erase)$/i.test(name);
+      const recursive = bsd ? flags.some((f) => /^\/[a-z]*s[a-z]*$/i.test(f)) : /^rm$/i.test(name) ? flags.some((f) => /^-[a-z]*r[a-z]*$/i.test(f) || f === '--recursive') : flags.some((f) => /^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?$/i.test(f));
+      if (!recursive) continue;
+      if (words.slice(0, i).some((w) => /^xargs$/i.test(w.split(/[\\/]/).pop()))) return true;
+      const operands = rest.filter((w) => !/^-/.test(w) && !(bsd && /^\/[a-z]{1,3}$/i.test(w)));
+      if (piped && operands.length === 0) return true;
+      if (operands.some((w) => unreadableTarget(w, cd) !== null)) return true;
+    }
+  }
+  for (const m of filled.matchAll(DOTNET_DELETE)) {
+    const arg = (m[1] ?? '').trim();
+    if (unreadableTarget(arg, null) !== null || /^\$(?!\{?(?:home|tmpdir|temp|tmp|pwd)\b)/i.test(arg.replace(/["']/g, ''))) return true;
+  }
+  return false;
+} };
 const RM_TEMP = { test: (text) => {
   for (const m of text.matchAll(RM_RUN)) {
     if (!m[1] || !m[1].split(/[ \t]+/).some((x) => RECURSIVE_WORD.test(x.replace(/[$"'\\]/g, '')))) continue;
@@ -1158,6 +1235,7 @@ const PATTERNS = [
   // recursive rm (any flag order, -r/-R/--recursive, with or without -f; a non-TTY rm -r never prompts);
   // the target is a bare / /* ~ ~/ ~/* ~/.* (also quoted), not ~/tmp/x
   ['rm -rf /', RM_ROOT],
+  ['recursive delete whose target the guard cannot read as text (a glob after a cd to a root or the temp root, a target from xargs or a pipe, a substitution, a variable the command does not set, /./tmp, /tmp/{*,.*}): write the target out', UNREADABLE_DELETE],
   ['recursive delete of the temp root itself or everything in it (/tmp, /tmp/*, $TMPDIR, $env:TEMP: it holds every seat\'s relay state on this host; name the entries: /tmp/<prefix>*)', RM_TEMP],
   ['find that deletes under a root, drive or home folder (name a folder under it instead: find ~/w ... works)', FIND_ROOT_DELETE],
   ['mkfs.', String.raw`\bmkfs\.`],

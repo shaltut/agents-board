@@ -21,7 +21,7 @@ const REFUSED = [
   'rm -rf $(echo /tmp)', 'rm -rf "$(echo /tmp)"', 'rm -rf `echo /tmp`', 'rm -rf /tmp/$(echo ..)', 'rm -rf build/$(echo ../..)', 'Remove-Item -Recurse -Force $(Get-Item /tmp)',
   // a variable the command never sets
   'rm -rf $t', 'rm -rf "$t"/*', 'rm -rf ${t}', 'rm -rf $t/*', 'rm -rf "$t"', 'rm -rf $d/..', 'Remove-Item -Recurse -Force $t', 'Remove-Item -Recurse -Force "$t\\*"', 'rd /s /q %t%', 'for t in /tmp; do rm -rf $t; done',
-  't=$(echo /tmp); rm -rf $t', 'read t; rm -rf $t',
+  't=$(echo /tmp); rm -rf $t', 'read t; rm -rf $t', 'rm -rf "$dir/.."', 'rm -rf $d/../x', 'rm -rf "$dir"/*', 'rm -rf "$dir/*"', 'rm -rf $dir/', 'rm -rf $dir/{a,b}/..', 'rm -rf $(git rev-parse --show-toplevel)/dist',
   // a spelling of the root or the temp root itself
   'rm -rf /./tmp', 'rm -rf /tmp/.', 'rm -rf /tmp/./', 'rm -rf /tmp/../tmp', 'rm -rf /tmp/..', 'rm -rf /./', 'rm -rf /..', 'rm -rf //', 'rm -rf /tmp/{*,.*}', 'rm -rf /tmp/{a,b}* /tmp/*', 'rm -rf /tmp/.[!.]* /tmp/*',
   '[IO.Directory]::Delete("/tmp", $true)', '[System.IO.Directory]::Delete($env:TEMP, $true)', "[IO.Directory]::Delete('C:\\', $true)", '[IO.Directory]::Delete($t, $true)',
@@ -32,7 +32,8 @@ const ALLOWED = [
   'cd /tmp/ihop_x/.. && rm -rf ihop_x', 'cd /tmp && rm -rf ihop_x', 'cd /tmp && rm -rf ihop_*',
   // literal names, an anchored target with a variable after its literal start, and a variable the command sets to a literal
   'rm -rf /tmp/ihop_*', 'rm -rf build/$x', 'rm -rf "build/$x"', 'rm -rf "$TMPDIR/x"', 'rm -rf $TMPDIR/ihop_*', 'rm -rf $HOME/x', 'rm -rf "$PWD/build"', 'Remove-Item -Recurse -Force $env:TEMP\\ihop_x',
-  't=build; rm -rf $t', 't=/tmp/ihop_a; rm -rf $t/*', 'd=/tmp/ihop_a; cd $d && rm -rf *', 't=build; rm -rf "$t"/*',
+  'rm -rf "$dir/build"', 'rm -rf "${dir}/ihop_x"', 'rm -rf "$CB_TEST_DIR/x"', 'rm -rf $WT/.cache/y', 'Remove-Item -Recurse -Force "$dir\\build"',
+  't=build; rm -rf $t','t=/tmp/ihop_a; rm -rf $t/*', 'd=/tmp/ihop_a; cd $d && rm -rf *', 't=build; rm -rf "$t"/*',
   // not recursive, not a delete, or a find with its own rule
   'rm -f $t', 'rm $(ls /tmp/x)', 'xargs rm -f', 'echo x | xargs echo', 'ls | xargs ls', 'find . -name x -exec rm -rf {} +', "find /tmp -maxdepth 1 -name 'ihop_*' -exec rm -rf {} +", 'ls $(echo /tmp)', 'cat $t', 'cd /tmp && ls *',
   'cd /tmp && rm *.log', 'Get-ChildItem $env:TEMP | Select-Object -First 3', 'Get-ChildItem | Remove-Item', 'cb log 7206 "rm -rf $t in a message"',
