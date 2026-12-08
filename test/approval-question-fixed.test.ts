@@ -27,8 +27,8 @@ async function seed() {
 test('#7313: a seat cannot rewrite the approval question, as board or as itself', async () => {
   const { sql, seat, id, row } = await seed();
   for (const who of ['board', 'B1@m']) {
-    await assert.rejects(seat`select cb.reask(${String(id)}, 'Approve the design of something else?', actor => ${who})`, /is the board's approval question: its words are fixed/);
-    await assert.rejects(seat`select cb.reask(${String(id)}, context => 'other text', actor => ${who})`, /is the board's approval question: its words are fixed/);
+    await assert.rejects(seat`select cb.reask(${String(id)}, 'Approve the design of something else?', actor => ${who})`, /is the board's approval question: only Ahmed changes it/);
+    await assert.rejects(seat`select cb.reask(${String(id)}, context => 'other text', actor => ${who})`, /is the board's approval question: only Ahmed changes it/);
   }
   const [after] = await sql`select body, context, options from cb.questions where id = ${id}`;
   assert.equal(after.body, row.body); assert.equal(after.context, row.context); assert.deepEqual(after.options, row.options);
@@ -37,8 +37,8 @@ test('#7313: a seat cannot rewrite the approval question, as board or as itself'
 test('#7313: a seat cannot put a picture on it, with question_image_add or with reask_post', async () => {
   const { sql, seat, id } = await seed();
   for (const who of ['board', 'B1@m']) {
-    await assert.rejects(seat`select cb.question_image_add(${String(id)}, ${PNG}, 'x', false, ${who})`, /is the board's approval question: its words are fixed/);
-    await assert.rejects(seat`select cb.reask_post(${String(id)}, 'Approve?', images => ${seat.json([{ data: PNG.toString("base64"), caption: "x" }])}, actor => ${who})`, /is the board's approval question: its words are fixed/);
+    await assert.rejects(seat`select cb.question_image_add(${String(id)}, ${PNG}, 'x', false, ${who})`, /is the board's approval question: only Ahmed changes it/);
+    await assert.rejects(seat`select cb.reask_post(${String(id)}, 'Approve?', images => ${seat.json([{ data: PNG.toString("base64"), caption: "x" }])}, actor => ${who})`, /is the board's approval question: only Ahmed changes it/);
   }
   assert.equal((await sql`select count(*)::int as n from cb.question_images where question_id = ${id}`)[0].n, 0);
 });
@@ -64,6 +64,11 @@ test('#7313: a seat cannot withdraw or reassign an approval question outside the
     await assert.rejects(seat`select cb.withdraw(${String(id)}, ${who})`, /is the board's approval question: only Ahmed changes it/);
     await assert.rejects(seat`select cb.question_assign(${String(id)}, 'guest1', ${who})`, /is the board's approval question: only Ahmed changes it/);
   }
+  // another signed-in admin is on the dashboard connection too, under their own name: not Ahmed
+  await assert.rejects(sql`select cb.withdraw(${String(id)}, 'guest1')`, /is the board's approval question: only Ahmed changes it/);
+  await assert.rejects(sql`select cb.question_assign(${String(id)}, 'guest1', 'guest1')`, /is the board's approval question: only Ahmed changes it/);
+  await assert.rejects(sql`select cb.reask(${String(id)}, 'Approve something else?', actor => 'guest1')`, /is the board's approval question: only Ahmed changes it/);
+  await assert.rejects(sql`select cb.question_image_add(${String(id)}, ${PNG}, 'x', false, 'guest1')`, /is the board's approval question: only Ahmed changes it/);
   const [row] = await sql`select status, assigned_to from cb.questions where id = ${id}`;
   assert.equal(row.status, 'open'); assert.equal(row.assigned_to, null);
   await sql`select cb.question_assign(${String(id)}, 'guest1', 'ahmed')`;

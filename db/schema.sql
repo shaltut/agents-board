@@ -1556,9 +1556,7 @@ declare qid bigint := cb.norm_id(regexp_replace(trim(coalesce(id, '')), '^[qQ]',
 begin
   select * into q from cb.questions x where x.id = qid for update;
   if q.id is null then raise exception 'question Q% not found', qid; end if;
-  if q.approval_for is not null and not cb._is_dashboard() then -- #7313: as cb.reask, the board's approval question is fixed
-    raise exception 'Q% is the board''s approval question: its words are fixed, so no picture goes on it', qid;
-  end if;
+  perform cb._approval_owned(qid); -- #7313: as cb.reask
   if a <> q.asked_by then raise exception 'Q% was asked by %: only its asker adds pictures to it', qid, q.asked_by; end if;
   if q.status not in ('open', 'dormant', 'sent_back') then
     raise exception 'Q% is already %: pictures go on a question still waiting for its answer, so ask a new one', qid, q.status;
@@ -1856,10 +1854,7 @@ declare qid bigint := cb.norm_id(regexp_replace(trim(coalesce(id, '')), '^[qQ]',
 begin
   select * into q from cb.questions x where x.id = qid for update;
   if q.id is null then raise exception 'question Q% not found', qid; end if;
-  -- #7313: the board's design-approval question has fixed words, and 'board' is no reserved name: only Ahmed's dashboard rewrites it
-  if q.approval_for is not null and not cb._is_dashboard() then
-    raise exception 'Q% is the board''s approval question: its words are fixed, so it takes no rewrite. Change the page (cb page set) and ask again', qid;
-  end if;
+  perform cb._approval_owned(qid); -- #7313: the board's approval question has fixed words; its page is changed with cb page set
   if not cb._is_dashboard() and a <> q.asked_by then
     raise exception 'only Q%''s asker (%) or Ahmed can rewrite it', qid, q.asked_by;
   end if;
@@ -4881,6 +4876,7 @@ drop function if exists cb.stage_pass cascade;
 drop function if exists cb.stage_fail cascade;
 drop function if exists cb._approval_answered cascade;
 drop function if exists cb._approval_guard cascade;
+drop function if exists cb._approval_owned cascade;
 drop function if exists cb._claimable cascade;
 drop function if exists cb._agent cascade;
 drop function if exists cb._squad_lacks cascade;
@@ -5820,6 +5816,18 @@ begin
   return nxt;
 end $$;
 
+-- #7313: a live approval question (approval_for set) is Ahmed's alone to rewrite, add a picture to, withdraw, reassign or send back, whatever its
+-- asker's name says ('board' is no reserved name). Ahmed himself: cb._is_owner (the dashboard AND the actor ahmed: another signed-in admin is on
+-- cb-web too, under their own name). The board's own transition: cb.stage_ok, set by the designer's cb fail. Every path that changes such a
+-- question calls this one check: cb.reask, cb.question_image_add (so reask_post), and cb._approval_guard (withdraw, question_assign, send_back).
+create function cb._approval_owned(qid bigint) returns void language plpgsql as $$
+begin
+  if not cb._is_owner(current_setting('cb.actor', true)) and current_setting('cb.stage_ok', true) is distinct from 'on'
+     and exists (select 1 from cb.questions q where q.id = qid and q.approval_for is not null and q.status in ('open', 'answered', 'dormant', 'sent_back')) then
+    raise exception 'Q% is the board''s approval question: only Ahmed changes it, on the board', qid;
+  end if;
+end $$;
+
 -- An approval question is never withdrawn, sent back or reassigned on its own: the card would wait with no live question.
 -- Only cb.stage_fail (the designer taking the card back) gets through, with cb.stage_ok on.
 create function cb._approval_guard(qid bigint) returns void language plpgsql as $$
@@ -5832,12 +5840,7 @@ begin
   if tid is not null and current_setting('cb.stage_ok', true) is distinct from 'on' then
     raise exception 'Q% is the approval for #%: the designer takes it back with cb fail % "<why>"', qid, tid, tid;
   end if;
-  -- #7313: the same outside the pipeline step (the pipeline switched off, the card moved on): a live approval question is Ahmed's alone to
-  -- withdraw, reassign or send back. 'board' is no reserved name, so the asker check proves nothing here.
-  if not cb._is_dashboard() and current_setting('cb.stage_ok', true) is distinct from 'on'
-     and exists (select 1 from cb.questions q where q.id = qid and q.approval_for is not null and q.status in ('open', 'answered', 'dormant', 'sent_back')) then
-    raise exception 'Q% is the board''s approval question: only Ahmed changes it, on the board', qid;
-  end if;
+  perform cb._approval_owned(qid); -- #7313
 end $$;
 
 -- Ahmed answered an approval question (first answer or a change). Still at approval: Approve sends the card to build,
