@@ -7,7 +7,7 @@ import { freshDb, runCb as cb, dbOnly } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db(...seats: string[]) { const s = await freshDb(...seats); clients.push(s); return s; }
 
 const add = async (sql: any, title: string, o: Record<string, string | null> = {}) =>
   Number((await sql`select cb.task_add(project => ${o.project ?? 'demo'}, title => ${title}, status => ${o.status ?? 'next'},
@@ -139,7 +139,7 @@ test('subtasks (Q4102): the parent a seat would file under', dbOnly('calls cb.au
 });
 
 test('cli: cb add files under the held card, --parent none opts out, cb bug never; show and resume list them', async () => {
-  const sql = await db();
+  const sql = await db('W1@test');
   await sql`select cb.ensure_project('demo')`;
   assert.equal(cb(['add', 'demo', 'mine', '-s', 'in_progress']).out, '#1');
   let r = cb(['add', 'demo', 'follow-up']);

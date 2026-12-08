@@ -271,7 +271,7 @@ test('a blocking parent hands its task to a blocking follow-up', async () => {
 
 test('the follow-up\'s answer is its own delivery, quoting the parent question and answer', async () => {
   const sql = await db();
-  await sql`select cb.iam('mac', 'p3', 'W1')`;
+  await sql`select cb.iam('mac', 'p3', 'W1', null, 'builder')`;
   const p = await yesNo(sql, { reply_to: { machine: 'mac', pane: 'p3' } });
   const f = await ask(sql, { body: 'Which env first?', options: ['STG', 'VAL'], parent: String(p), if: 'Yes', reply_to: { machine: 'mac', pane: 'p3' } });
   await answer(sql, p, 'Yes');

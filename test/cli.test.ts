@@ -217,6 +217,7 @@ test('cb sessions lists who is working on what; cb session shows one', async () 
   await sql`select cb.task_add(project => 'iris', title => 'stale port', status => 'in_progress', actor => 'worker-7@macbook')`;
   await sql`update cb.events set at = now() - interval '2 hours' where actor = 'worker-7@macbook'`;
   await sql`select cb.ask(project => 'iris', body => 'fire?', actor => 'W6@macbook')`;
+  await sql`delete from cb.sessions where actor = 'W6@macbook'`; // the question outlives its seat
   await sql`select cb.task_add(project => 'iris', title => 'next one', status => 'next', assignee => 'W6@macbook', actor => 'W6@macbook')`;
   const r = cb(['sessions', 'iris']);
   assert.equal(r.code, 0, r.err);
@@ -468,15 +469,15 @@ test('a task number is never a project: cb log 130 logs on task #130; numeric pr
 });
 
 test('cb ask warns when no relay listens on the asking name (#550)', async () => {
-  const sql = await db('W1@test');
+  const other = API ? 'claude-board@pc' : 'claude-board';
+  const sql = await db(other, 'W9@test');
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
-  await sql`select cb.iam('pc', 'w1:p2', 'board-dev@pc', 'demo')`; // this pane's relay: live (last_seen = now)
+  await sql`select cb.iam('pc', 'w1:p2', 'board-dev@pc', 'demo', 'builder')`; // this pane's relay: live (last_seen = now)
   const env = { HERDR_PANE_ID: 'w1:p2', CB_MACHINE: 'pc', CB_ACTOR: '' };
   const ask = (...extra: string[]) => cb(['ask', 'demo', 'ship it?', '-o', 'Yes', '-o', 'No', ...extra], env);
 
   // a worker key writes only as a name of its own machine (page 3222 3.3); the database takes any name
   if (API) assert.match(ask('--as', 'claude-board').err, /a write with this key names an actor of its machine, like name@pc/);
-  const other = API ? 'claude-board@pc' : 'claude-board';
   const w = ask('--as', other);
   assert.equal(w.code, 0, w.err); // never refuses: asking on someone's behalf is legitimate
   assert.match(w.out, /^Q\d+ posted/);

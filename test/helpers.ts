@@ -84,9 +84,10 @@ export async function freshDb(...seats: string[]) {
   // #6854: the role library's built-ins, which the wipe took with every other table
   await sql`select cb._seed_roles()`;
   if (seats.length) await sql`
-    insert into cb.sessions (machine, pane, actor, role)
+    insert into cb.sessions (machine, pane, actor, role, last_seen)
     select coalesce(nullif(split_part(a, '@', 2), ''), 'test'), a, a,
-           case when split_part(a, '@', 1) = 'orch' then 'lead' else 'builder' end
+           case when split_part(a, '@', 1) = 'orch' then 'lead' else 'builder' end,
+           now() - interval '1 day'
     from unnest(${seats}::text[]) a`;
   return sql;
 }

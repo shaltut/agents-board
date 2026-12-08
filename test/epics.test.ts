@@ -229,7 +229,7 @@ test('unblock: removing the last open blocker moves the task to Next; one event'
 });
 
 test('cli: cb block / unblock, --epic on add and edit, cb epics; done says what it unblocked', async () => {
-  const web = await db();
+  const web = await db('W1@test');
   await web`select cb.ensure_project('demo')`;
   const e = Number((await web`select cb.epic_create('demo', 'Payer gateway', '', 'ahmed') as id`)[0].id);
   assert.equal(cb(['add', 'demo', 'first', '-s', 'next', '--epic', `E${e}`]).out, '#1');

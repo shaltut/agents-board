@@ -61,7 +61,7 @@ test('unknown rpc is 404 listing functions', async () => {
 test('task detail has history', async () => {
   await db();
   await rpc('task_add', { project: 'demo', title: 'T1' });
-  await rpc('task_move', { id: '1', status: 'next' });
+  await rpc('task_move', { id: '1', status: 'next', actor: 'ahmed' });
   const res = await app.request('/api/tasks/1');
   const body = await res.json();
   assert.equal(body.task.title, 'T1');
@@ -117,14 +117,14 @@ test('rpc labels array and rich options', async () => {
   await rpc('task_add', { project: 'demo', title: 'T1', labels: ['x', 'y'] });
   const t = await (await app.request('/api/tasks/1')).json();
   assert.deepEqual(t.task.labels, ['x', 'y']);
-  const res = await rpc('ask', { project: 'demo', body: 'Q?', options: [{ label: 'A', description: 'why A' }], multi: true });
+  const res = await rpc('ask', { project: 'demo', body: 'Q?', options: [{ label: 'A', description: 'why A' }], multi: true, actor: 'ahmed' });
   assert.equal(res.status, 200);
 });
 
 test('rpc booleans survive (blocking ask blocks task)', async () => {
   const sql = await db();
   await rpc('task_add', { project: 'demo', title: 'T1', status: 'in_progress' });
-  await rpc('ask', { project: 'demo', body: 'Q?', blocking: true, task_id: 1, multi: true });
+  await rpc('ask', { project: 'demo', body: 'Q?', blocking: true, task_id: 1, multi: true, actor: 'ahmed' });
   const [t] = await sql`select status from cb.tasks where id = 1`;
   const [q] = await sql`select multi from cb.questions where id = 1`;
   assert.equal(t.status, 'blocked');
