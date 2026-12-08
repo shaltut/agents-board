@@ -16,7 +16,17 @@ const REFUSED = [
   'Remove-Item -Recurse -Force $env:TEMP', 'Remove-Item -Recurse -Force $env:TEMP\\*', 'Remove-Item -Recurse -Force $env:TMP', 'Remove-Item $env:TEMP -Recurse', 'Remove-Item -Recurse -Force "$env:TEMP"', 'ri -r -fo $env:TEMP\\*',
   'rm -r -fo $env:TEMP', 'rd /s /q %TEMP%', 'rd /s /q %TEMP%\\', 'rmdir /s /q %TMP%', 'del /s /q %TEMP%\\*', 'Remove-Item -Recurse -Force /tmp', 'Remove-Item -Recurse -Force /tmp/*',
 ];
+// R2 at e49c8d4e: a find over the whole temp root deletes everything in it; -name/-path-style narrowing is what keeps a prefix cleanup apart. Also macOS's
+// /private/tmp and a doubled slash
+REFUSED.push(
+  'find /tmp -mindepth 1 -delete', 'find /tmp -mindepth 1 -exec rm -rf {} +', 'find /tmp -maxdepth 1 -delete', 'find /var/tmp -delete', 'find $TMPDIR -mindepth 1 -delete', 'find "$TMPDIR" -delete',
+  'find /tmp -user u -mmin +180 -delete', 'find /tmp -type f -delete', 'find /tmp -mindepth 1 -exec rm -rf {} \\;', "ssh dev-vps 'find /tmp -mindepth 1 -delete'", 'find /tmp/ -delete', 'find /tmp/* -maxdepth 0 -delete',
+  'find /tmp -maxdepth 0 -name tmp -delete', 'find /tmp -maxdepth 0 -exec rm -rf {} +', 'find /private/tmp -mindepth 1 -delete', 'rm -rf /private/tmp', 'rm -rf /private/tmp/*', 'rm -rf /private/var/tmp',
+  'rm -rf //tmp', 'rm -rf //tmp/*', 'find //tmp -mindepth 1 -delete',
+);
 const ALLOWED = [
+  String.raw`find /tmp -maxdepth 1 -name 'a*' -delete`, "find /tmp -path '/tmp/ihop*' -delete", "find /tmp -iname 'IHOP*' -exec rm -rf {} +", "find /tmp -type f -name '*.log' -delete", "find $TMPDIR -name 'x*' -mmin +60 -delete",
+  'find /tmp -maxdepth 1', 'find /tmp -mindepth 1 -maxdepth 1 -name x', "find /tmp -regex '/tmp/ihop.*' -delete", 'find /tmp -mindepth 1 -print', 'find /tmp -mindepth 1 -exec ls {} +', 'rm -rf /private/tmp/x',
   // named entries under the temp root
   'rm -rf /tmp/a*', 'rm -rf /tmp/ihop_x', 'rm -rf /tmp/x/', 'rm -rf /tmp/a /tmp/b', 'rm -rf "$TMPDIR/x"', 'rm -rf $TMPDIR/build', 'rm -rf "${TMPDIR}/ihop_"*', 'rm -rf /var/tmp/x', 'rm -rf $TEMP/x',
   'Remove-Item -Recurse -Force $env:TEMP\\x', 'Remove-Item -Recurse -Force $env:TEMP\\ihop_*', 'rd /s /q %TEMP%\\x', 'rm -rf dist', 'rm -rf ./tmp', 'rm -rf tmp', 'rm -rf build/tmp', 'rm -rf /home/u/tmp',

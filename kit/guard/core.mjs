@@ -1044,7 +1044,7 @@ export function rootTargetAt(text, index) {
 // #7203: the OS temp root itself, or every entry in it: /tmp, /var/tmp, $TMPDIR, $TEMP, $env:TEMP, %TEMP% (also ${TMPDIR:-/tmp}), bare, with a
 // trailing slash or /*. A name under it (/tmp/x, $TMPDIR/build) is not: the delimiter that must follow rules it out. It holds every seat's messaging
 // endpoint file and relay state on the host, so one rm -rf of it takes all seats there down.
-const TEMP_ROOT = String.raw`(?:/(?:var/)?tmp(?:/\*?)?|\$\{?(?:tmpdir|temp|tmp)(?::?[-=][^}\s]*)?\}?["']?(?:/\*?)?|\$env:(?:temp|tmp)(?:[/\\]\*?)?|%(?:temp|tmp)%(?:[/\\]\*?)?)`;
+const TEMP_ROOT = String.raw`(?:/+(?:private/)?(?:var/)?tmp(?:/+\*?)?|\$\{?(?:tmpdir|temp|tmp)(?::?[-=][^}\s]*)?\}?["']?(?:/\*?)?|\$env:(?:temp|tmp)(?:[/\\]\*?)?|%(?:temp|tmp)%(?:[/\\]\*?)?)`;
 const TEMP_TARGET = new RegExp(String.raw`["'\\]*${TEMP_ROOT}(?=["'\s;&|)]|$)`, 'iy');
 const RM_TEMP = { test: (text) => {
   for (const m of text.matchAll(RM_RUN)) {
@@ -1085,9 +1085,15 @@ const REMOVER_WORD = /(?<![\w.-])(?:rm|rmdir|unlink|shred|srm|rimraf|remove-item
 const WINDOWS_SHELL = /^(?:cmd|pwsh|powershell)(?:\.exe)?$/i;
 const SHELL_REMOVER = /(?<![\w.:-])(?:ri|del|erase|rd|rmdir)(?:\/[a-z](?::[a-z-]*)?)*(?![\w.\\/-])/i;
 const FIND_END = '\x01';
+// the temp root as a find starting point (/tmp, /tmp/, /tmp/*, /var/tmp, /private/tmp, $TMPDIR, quoted), and the tests that narrow a find to named entries
+const TEMP_WORD = new RegExp(String.raw`^["']*${TEMP_ROOT}["']*$`, 'i');
+const FIND_NARROW = /^-(?:i?name|i?path|i?wholename|i?regex|i?lname)$/i;
 function findRemovesRoot(segment) {
   let starts = false, root = false, running = false, windows = false, removes = false;
   const words = segment.split(/\s+/);
+  // #7203: a temp root as a starting point counts unless a name or path test narrows the find (the prefix cleanup), or -maxdepth 0 makes the root itself the target
+  const narrowed = words.some((x) => FIND_NARROW.test(x.replace(/["']/g, "")));
+  const zeroDepth = words.some((x, k) => /^-maxdepth$/.test(x) && words[k + 1] === "0");
   for (let k = 0; k < words.length; k++) {
     if (running) {
       if (words[k] === FIND_END || (words[k] === '+' && words[k - 1] === '{}')) running = false;
@@ -1105,7 +1111,7 @@ function findRemovesRoot(segment) {
     if (!starts) continue;
     if (FIND_GLOBAL.test(word)) { if (word === '-D') k++; continue; }
     if (FIND_EXPRESSION.test(words[k].replace(/["']/g, ''))) { starts = false; continue; }
-    root ||= FIND_ROOT.test(word);
+    root ||= FIND_ROOT.test(word) || (TEMP_WORD.test(word) && (!narrowed || zeroDepth)); // #7203
   }
   return root && (removes || FIND_DELETE_WORD.test(segment));
 }
