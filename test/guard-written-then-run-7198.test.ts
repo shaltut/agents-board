@@ -100,7 +100,6 @@ test('#7198: a file made by cp, mv, ln, install, dd, curl, sed -i, a decoder, a 
     `python3 -c "open('g','w').write('${MERGE}')"; sh g`,
     `awk 'BEGIN{print "${MERGE}" > "g"}'; sh g`,
     `tr a b < /tmp/f > /tmp/g; bash /tmp/g`,
-    `cp /tmp/a /tmp/b; sh ${D}x`,
     `python3 gen.py out.sh; sh out.sh`,
     `bash make.sh /tmp/g; sh /tmp/g`,
     `printf '%s' '${MERGE}' | base64 > /tmp/g; sh /tmp/g`,
@@ -127,6 +126,8 @@ test('#7198: a computed run target after a write of a text the guard holds is re
     `echo '${MERGE}' > /tmp/f; source ${D}n`,
     `echo '${MERGE}' > /tmp/f; ${D}n`,
     `echo '${MERGE}' > "${D}HOME/f"; sh /home/u/f`,
+    // main (#7230) refuses a run of a variable the command never set, whatever came before it: this row was allowed before that rule
+    `cp /tmp/a /tmp/b; sh ${D}x`,
   ];
   const open: string[] = [];
   for (const role of ROLES) for (const c of rows) { const v = run(c, role); if (v.allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 80)}`); }

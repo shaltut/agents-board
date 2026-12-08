@@ -13786,11 +13786,11 @@ const COMPUTED = /[$\x60*?[{]/;
 const IMPLICIT_FILES = { make: ['Makefile', 'makefile', 'GNUmakefile'], gmake: ['Makefile', 'makefile', 'GNUmakefile'], just: ['Justfile', 'justfile'], rake: ['Rakefile'], ninja: ['build.ninja'], npm: ['package.json'], yarn: ['package.json'], pnpm: ['package.json'], npx: ['package.json'] };
 // the text of a message the statement carries (an option -m, --message, --body, --title; the words of an echo or printf with no pipe) as blanks of the same length
 const MESSAGE_SPAN = /'[^']*'|"(?:[^"\\]|\\.)*"/g;
-const MESSAGE_OPT = /(?:^|\s)(?:-m|-b|-t|--message|--body|--title|--subject|--description)(?:=|\s+)$/;
+const WRITTEN_MESSAGE_OPT = /(?:^|\s)(?:-m|-b|-t|--message|--body|--title|--subject|--description)(?:=|\s+)$/;
 function blankMessages(s) {
   if (/[\\\x60]/.test(s)) return s; // an escape or a backtick: the quotes may not pair the way the shell pairs them
   const all = !s.includes('|') && /^\s*(?:echo|printf|cb\s+(?:tell|log|note|ask))\b/.test(s);
-  return s.replace(MESSAGE_SPAN, (m, off) => (all || MESSAGE_OPT.test(s.slice(Math.max(0, off - 12), off)) ? ' '.repeat(m.length) : m));
+  return s.replace(MESSAGE_SPAN, (m, off) => (all || WRITTEN_MESSAGE_OPT.test(s.slice(Math.max(0, off - 12), off)) ? ' '.repeat(m.length) : m));
 }
 // the language a runner reads a written file in: a shell's text is judged as shell, the rest as the heredoc an interpreter reads (its strings that start a process)
 const langOf = (name) => (/^python[\d.]*$|^py$/.test(name) ? 'python3' : /^(?:ruby|rake)$/.test(name) ? 'ruby' : /^(?:node|nodejs|deno|bun)$/.test(name) ? 'node' : /^(?:npm|yarn|pnpm|npx)$/.test(name) ? 'package' : /^(?:perl|php|lua)$/.test(name) ? name : /^(?:awk|gawk|mawk)$/.test(name) ? 'awk' : name === 'sed' ? 'sed' : 'shell');
@@ -13853,7 +13853,7 @@ const STDIN_FILTERS = ['sort', 'uniq', 'tr', 'sed', 'awk', 'gawk', 'mawk', 'jq',
 const STDIN_PLAIN = new Set([...NO_WRITE, ...STDIN_FILTERS]);
 // what a statement writes and whether the guard reads the text it writes whole: a first stage that is cat (no operands) or tee, for a heredoc,
 // or echo or printf of words with no expansion, and then only tee stages; its texts are the printed words
-function statementWrites(statement, heredoc) {
+function writtenStatementWrites(statement, heredoc) {
   const stages = cutAt(statement, '|').map((st) => stageWrites(wordsOf(st)));
   const files = [...new Set(stages.flatMap((st) => st.files))];
   const first = stages[0], restTee = stages.slice(1).every((st) => st.cmd === 'tee');
@@ -13892,14 +13892,14 @@ function writtenBodies(command) {
     for (const s of cutAt(d.line, ';&\n')) {
       if (!s.includes('<<')) continue;
       headers.add(s);
-      const w = statementWrites(s, true);
+      const w = writtenStatementWrites(s, true);
       for (const f of w.files) { const e = note(f, -1); if (w.texts) e.bodies.add(d.body); }
     }
   }
   const statements = cutAt(outside, ';&\n').filter((s) => s.trim()); // a run of ; or blank lines is no statement (#4834: 600 KB of them)
   statements.forEach((s, at) => {
     if (headers.has(s)) return;
-    const w = statementWrites(s, false);
+    const w = writtenStatementWrites(s, false);
     const arr = w.texts && shared(w.texts); // the one array of texts of the statement, added once to each file (files x words would be quadratic)
     for (const f of w.files) { const e = note(f, at); if (arr) e.bodies.add(arr); }
   });
