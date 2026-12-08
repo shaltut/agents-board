@@ -231,12 +231,16 @@ test('#6986: each parked card gets one morning digest line with its current wait
   }
   await sql`select cb.task_move('1', 'blocked', 'Held by B1', 'orch@pc')`;
   await sql`select cb.task_move('2', 'blocked', 'Revised wait', 'orch@pc')`;
+  await sql`select cb.task_block('3', '1', 'orch@pc')`;
+  await sql`select cb.ask(project => 'demo', body => 'Which release?', blocking => true, task_id => '4', actor => 'orch@pc')`;
   const lines = async (last: string | null, utc: string) =>
     (await sql`select cb._parked_digest('demo', ${last}::date, ${utc}::timestamp) as lines`)[0].lines;
   assert.equal(await lines(null, '2026-12-08 07:59'), null);
   const morning = await lines(null, '2026-12-08 08:00');
   assert.equal(morning.split('\n').length, 7);
   assert.match(morning, /#2 .*Revised wait/);
+  assert.match(morning, /#3 .*waits on #1/);
+  assert.match(morning, /#4 .*Q\d+: Which release\?/);
   assert.doesNotMatch(morning, /Held by B1|Waiting for decision 0/);
   assert.equal(await lines('2026-12-08', '2026-12-08 12:00'), null);
   assert.equal(await lines('2026-12-08', '2026-12-09 08:00'), morning);
