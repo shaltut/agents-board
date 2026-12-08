@@ -273,6 +273,13 @@ test('#7198: a program that runs a computed name and writes a file in the same s
     `echo ${MERGE} > r.sh; f=x.sh; bash $f > out.log`,
     'for f in tests/*.sh; do cat x > "$f.out"; bash "$f"; done',
     'f=x.sh; cat y > "$f.out"; bash r.sh',
+    // R2's NO-GO at 5103d417: an earlier pipeline stage writes the file and a later stage runs it through a variable
+    'f=x.sh; cp evil.sh x.sh | bash $f',
+    'f=x.sh; mv evil.sh x.sh | bash $f',
+    'f=x.sh; ln -sf evil.sh x.sh | bash $f',
+    'f=x.sh; base64 -d e > x.sh | bash $f',
+    'f=x.sh; cp evil.sh x.sh | bash $f > x.sh',
+    'f=x.sh; cat y > "$f.out" | bash "$f"',
   ]) assert.equal(run(c, role).allow, false, `${role}: ${c}`);
 });
 

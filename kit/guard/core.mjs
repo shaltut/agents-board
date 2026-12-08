@@ -12224,10 +12224,11 @@ function writtenBodies(command) {
   const arrays = new Map(); // the same list of texts, one array
   const shared = (a) => { const k = a.join('\0'); if (!arrays.has(k)) { a.id = arrays.size; arrays.set(k, a); } return arrays.get(k); };
   const wildAt = new Set(); // the statements that write a file under a name the shell fills in (-1: a heredoc header)
+  const wildKeys = new Map(); // statement -> the base names of those files
   // at: the statement that writes it, so a program that runs in that same statement (bash $f > out.log) is not taken for running its own output
   const note = (file, at) => {
-    if (COMPUTED.test(file)) wildAt.add(at);
     const key = baseName(file);
+    if (COMPUTED.test(file)) { wildAt.add(at); if (!wildKeys.has(at)) wildKeys.set(at, new Set()); wildKeys.get(at).add(key); }
     if (!written.has(key)) written.set(key, { bodies: new Set(), unread: false, stmts: new Set() });
     const e = written.get(key);
     e.stmts.add(at);
@@ -12252,8 +12253,9 @@ function writtenBodies(command) {
   // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
   // statement mentions). A computed operand (a $, a backtick, a glob, a brace) may name any file written, so each one is run; a literal
   // operand an earlier statement that can change a file mentions is a file written a way the guard cannot read
-  const operandsOf = statements.map((s) => cutAt(s, '|').flatMap((st) => runnerOperands(wordsOf(st))));
-  const computedAt = new Set(), runnerAt = new Set(); // the statements with a computed runner operand, and with any runner operand
+  const stageOps = statements.map((s) => cutAt(s, '|').map((st) => runnerOperands(wordsOf(st))));
+  const operandsOf = stageOps.map((stages) => stages.flat());
+  const computedAt = new Map(), runnerAt = new Map(); // statement -> the first pipeline stage with a computed runner operand, with any runner operand
   const named = new Set();
   const mentionedAt = new Map(); // base name -> the first statement that mentions it and could write it
   statements.forEach((s, j) => {
@@ -12268,18 +12270,30 @@ function writtenBodies(command) {
   const langs = new Map(); // base name -> the languages the runners that name it read it in
   const allLangs = new Set(['shell']);
   const langsOf = (key) => { if (!langs.has(key)) langs.set(key, new Set()); return langs.get(key); };
-  operandsOf.forEach((lists, j) => {
+  stageOps.forEach((stages, j) => stages.forEach((lists, stage) => {
     for (const ops of lists) {
       allLangs.add(ops.lang);
       for (const operand of ops) {
-        runnerAt.add(j);
-        if (/[$\x60*?[{~]/.test(operand)) { computedAt.add(j); continue; }
+        if (!runnerAt.has(j)) runnerAt.set(j, stage);
+        if (/[$\x60*?[{~]/.test(operand)) { if (!computedAt.has(j)) computedAt.set(j, stage); continue; }
         const key = baseName(unquote(operand));
         if (!written.has(key) && mentionedAt.has(key) && mentionedAt.get(key) < j) written.set(key, { bodies: new Set(), unread: true, stmts: new Set() });
         if (written.has(key)) { named.add(key); langsOf(key).add(ops.lang); } // a file a runner names, or reads by default (make reads Makefile)
       }
     }
-  });
+  }));
+  // what a statement writes from the pipeline stage of its runner or after it (bash $f > out.log, bash $f | tee out.log) is that runner's own output;
+  // what an earlier stage writes (cp evil.sh x.sh | bash $f) is not: the later stage runs it (R2's NO-GO on 5103d417)
+  const splits = new Map();
+  const outputOf = (j, stage) => {
+    const k = j + ':' + stage;
+    if (!splits.has(k)) {
+      const stages = cutAt(statements[j], '|').map((st) => stageWrites(wordsOf(st)).files.map((f) => baseName(unquote(f))));
+      splits.set(k, { own: new Set(stages.slice(stage).flat()), earlier: new Set(stages.slice(0, stage).flat()) });
+    }
+    return splits.get(k);
+  };
+  const ownOutput = (j, key) => { const o = outputOf(j, computedAt.get(j)); return o.own.has(key) && !o.earlier.has(key); };
   if (!written.size && !wildAt.size) return none;
   const runs = new Set(named);
   for (const [at, s0] of statements.entries()) {
@@ -12300,7 +12314,7 @@ function writtenBodies(command) {
   }
   // a computed operand may name any file written; its own statement's output is no file it runs (#7230: bash "$f" > "$f.out", f=x.sh; bash $f > out.log)
   for (const [key, e] of written) {
-    if (![...computedAt].some((j) => !e.stmts.has(j) || e.stmts.size > 1)) continue;
+    if (![...computedAt.keys()].some((j) => e.stmts.size > 1 || !e.stmts.has(j) || !ownOutput(j, key))) continue;
     runs.add(key);
     for (const l of allLangs) langsOf(key).add(l);
   }
@@ -12317,7 +12331,13 @@ function writtenBodies(command) {
       }
     }
   }
-  if ([...wildAt].some((w) => [...runnerAt].some((r) => r !== w))) unread.push('a computed file name'); // a runner in another statement may run it
+  // a file written under a computed name may be run by a runner in another statement, or by one at or before its own stage in the same statement
+  for (const w of wildAt) {
+    const here = runnerAt.get(w);
+    let bad = [...runnerAt.keys()].some((r) => r !== w);
+    if (!bad && here !== undefined) { const o = outputOf(w, here); bad = [...wildKeys.get(w)].some((key) => !o.own.has(key) || o.earlier.has(key)); }
+    if (bad) { unread.push('a computed file name'); break; }
+  }
   return bodies.size > WRITTEN_MAX ? null : { bodies: [...bodies.values()], unread };
 }
 // a body run by a shell is a command line; one an interpreter reads is judged as the heredoc fed to that interpreter (where its strings that start a process are read)
