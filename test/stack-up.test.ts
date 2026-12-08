@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { laneOwns, STACK_UNHEALTHY, stackGate, stackUp, takenPort } from '../cli/runner-job.ts';
 import { allAsideNote, freeLane, LaneBench } from '../cli/recipes.ts';
-import { boardStackGap, STACK_GAP_S } from '../cli/runner-board.ts';
+import { boardStartSettings, STACK_GAP_S } from '../cli/runner-board.ts';
 
 const never = new AbortController().signal;
 
@@ -93,7 +93,7 @@ test('boardStackGap: the board\'s setting when set, else 30 s; a board without t
     if (code) throw Object.assign(new Error('x'), { code });
     return row ?? null;
   };
-  const gap = (row: unknown, code?: string) => boardStackGap(board(row, code), 'pc', (m) => said.push(m));
+  const gap = async (row: unknown, code?: string) => (await boardStartSettings(board(row, code), 'pc', (m) => said.push(m))).stackGap;
   assert.equal(STACK_GAP_S, 30);
   assert.equal(await gap({ stack_gap_set: 45 }), 45);
   assert.equal(await gap({ stack_gap_set: 0 }), 0);

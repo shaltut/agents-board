@@ -218,7 +218,9 @@ test('a runner key runs its own runner and no other; a machine key cannot act as
   assert.equal(await result(await call(mine, 'runner_hello', hello)), 0, 'the runner is the key\'s when none is named');
   assert.equal(await result(await call(theirs, 'runner_hello', { ...hello, runner: 'runner-b' })), 0);
   await result(await call(mine, 'runner_beat', {}));
-  assert.equal((await result(await call(mine, 'runner_settings', { name: 'runner-a' }))).slots_set, null);
+  const settings = await result(await call(mine, 'runner_settings', { name: 'runner-a' }));
+  assert.equal(settings.slots_set, null);
+  const drain = { started: settings.started_at, finished: false };
 
   // a job each runner could take: the job goes to the one that claims it, and only its runner ends it
   const queued = (await sql`select cb.job_add('demo', 'test', 'abcdef1234', ${sql.json({})}, null, 'ahmed') as r`)[0]!.r.id;
@@ -229,7 +231,7 @@ test('a runner key runs its own runner and no other; a machine key cannot act as
   assert.deepEqual(await result(await call(mine, 'jobs_cancelled', { ids: [job.id] })), []);
 
   // naming another runner is refused, on every write; nothing is changed
-  for (const [fn, args] of [['runner_hello', hello], ['runner_beat', {}], ['job_claim', { allow_db: true }], ['job_finish', end], ['runner_reconcile_held', { held: [] }]] as const) {
+  for (const [fn, args] of [['runner_hello', hello], ['runner_beat', {}], ['runner_drain', drain], ['job_claim', { allow_db: true }], ['job_finish', end], ['runner_reconcile_held', { held: [] }]] as const) {
     const res = await call(theirs, fn, { ...args, runner: 'runner-a' });
     assert.equal(res.status, 403, `${fn}: ${await res.text()}`);
   }
@@ -237,6 +239,7 @@ test('a runner key runs its own runner and no other; a machine key cannot act as
     assert.equal((await call(seat, fn, args)).status, 403, `a machine key: ${fn}`);
   }
   assert.equal(await result(await call(mine, 'runner_reconcile_held', { held: [job.id] })), 0, 'the job is still held');
+  await result(await call(mine, 'runner_drain', drain));
   assert.equal(await result(await call(mine, 'job_finish', end)), true);
   const [event] = await sql`select client from cb.events where client = ${idOf(mine)} limit 1`;
   assert.equal(event?.client, idOf(mine));

@@ -74,7 +74,8 @@ test('the runner\'s reads and its reconcile take their lists as jsonb', async ()
   assert.equal((await runner`select cb.runner_settings('pc') as s`)[0].s, null);
   await runner`select cb.runner_hello('pc', 'http://h:1', ${runner.json([])})`;
   await sql`update cb.runners set slots_set = 6, stack_gap_set = 45 where name = 'pc'`;
-  assert.deepEqual((await runner`select cb.runner_settings('pc') as s`)[0].s, { slots_set: 6, lanes_set: null, stack_gap_set: 45 });
+  const [{ s, started }] = await runner`select cb.runner_settings('pc') as s, to_jsonb(started_at) as started from cb.runners where name = 'pc'`;
+  assert.deepEqual(s, { slots_set: 6, lanes_set: null, stack_gap_set: 45, started_at: started });
   const add = async (state: string) => (await sql`insert into cb.jobs (project, recipe, sha, requester, runner, state)
     values ('demo', 'test', ${'a'.repeat(40)}, 'W1@test', 'pc', ${state}) returning id`)[0].id as number;
   const held = await add('running'), lost = await add('running'), stopped = await add('cancelled');

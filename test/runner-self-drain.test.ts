@@ -19,6 +19,8 @@ test('#6284: a local drain stays visible through beats, exits offline and respec
   await runner`select cb.runner_beat('pc')`;
   assert.deepEqual(await status(), ['draining', false, 'draining', true]);
   await runner`select cb.runner_drain('pc', ${started}, true)`;
+  await runner`select cb.runner_drain('pc', ${started}, false)`;
+  await runner`select cb.runner_beat('pc')`;
   assert.deepEqual(await status(), ['on', false, 'on', false]);
   await hello();
   await runner`select cb.runner_drain('pc', ${started}, true)`;

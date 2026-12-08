@@ -14,13 +14,15 @@ export type Board = (fn: string, args: Record<string, unknown>) => Promise<any>;
 export const STACK_GAP_S = 30;
 
 /** The stack gap to run: the board's stack_gap_set (0-300) when set, else STACK_GAP_S. Any failure keeps the default. */
-export async function boardStackGap(board: Board, name: string, say: (m: string) => void): Promise<number> {
+export async function boardStartSettings(board: Board, name: string, say: (m: string) => void) {
   try {
-    const v = (await board('runner_settings', { name }))?.stack_gap_set;
-    return Number.isInteger(v) && v >= 0 && v <= 300 ? v : STACK_GAP_S;
+    const row = await board('runner_settings', { name });
+    const v = row?.stack_gap_set;
+    return { stackGap: Number.isInteger(v) && v >= 0 && v <= 300 ? v : STACK_GAP_S,
+      started: typeof row?.started_at === 'string' ? row.started_at : null };
   } catch (e) {
     if (!older(e)) say(`could not read the board's stack gap (${(e as Error)?.message ?? e}): using ${STACK_GAP_S} s`);
-    return STACK_GAP_S;
+    return { stackGap: STACK_GAP_S, started: null };
   }
 }
 
