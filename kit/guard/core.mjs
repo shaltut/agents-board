@@ -7571,7 +7571,10 @@ const QUOTED_SEP = /[;&|\n]/g;
 // A quoted string that is itself a command line has real separators in it, judged as commands of their own (bash -c "cp a b; cat x",
 // python -c "a; b", eval "a; b", echo "$(cp a b; cat x)"): holding those together would join the commands it holds (pinned #5086 rows).
 const CODE_ARG = /(?:^|[\s;&|(\/\\])(?:eval|iex|invoke-expression|(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|su|python[\d.]*|node(?:js)?|deno|bun|perl|ruby|php|lua|pwsh|powershell|cmd)(?:\.exe)?(?:[ \t]+-[\w-]+(?:[ \t]+[^\s"'-][^\s"']*)?)*?[ \t]+-(?:[a-z]*[cer]|command))[ \t]+$/i;
-const codeString = (before, body) => /\$\(|\x60/.test(body) || CODE_ARG.test(before.slice(-120));
+// ... and the value of a long message option (gh pr comment --body "...", --title, --message) is text for a person, not a command's operand
+// (R2 at b386d827: no shell named, such a body that quotes a command line was refused, and main allows it)
+const MESSAGE_OPT = /(?:^|[\s=])--(?:body|message|title|notes|description|comment)(?:[ \t]+|=)$/i;
+const codeString = (before, body) => /\$\(|\x60/.test(body) || CODE_ARG.test(before.slice(-120)) || MESSAGE_OPT.test(before.slice(-24));
 // bash: a backslash escapes the next character, in double quotes too (\" does not end the string, \; is no separator). PowerShell: a backslash
 // is a path character and no escape, and its escape is the backtick inside double quotes. Where a shell is named, that reading is held;
 // where none is (evaluate's 'unknown'), both are, each judged: the pinned code rows allow the reading where a quoted run is code (R2 on PR 670)

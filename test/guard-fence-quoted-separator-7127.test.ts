@@ -45,6 +45,16 @@ test('#7127: an escaped quote before the separator does not end the holding, wit
   }
 });
 
+test('#7127: a message option\'s value that quotes a command line stays allowed, whatever shell is named (R2 at b386d827)', () => {
+  for (const shell of [undefined, 'bash', 'powershell']) {
+    for (const c of [String.raw`gh pr comment 5 --body "the fence: sed '\$a k;x' -i ~/.bashrc is refused"`, String.raw`gh pr comment 5 --body="the fence: sed '\$a k;x' -i ~/.bashrc is refused"`]) {
+      assert.equal(verdict(c, 'builder', { shell }), true, `${shell}: ${c}`);
+    }
+  }
+  // only a long message option: -b and -m take no such pass, and a bare operand after a flag is no message
+  mustBlock(['cp -b "a;b" ~/.bashrc', 'tee -m "a;b" ~/.bashrc', 'cp --backup "a;b" ~/.bashrc']);
+});
+
 test('#7127: the same separators in the PowerShell reading', () => {
   for (const c of [String.raw`Set-Content -Path $HOME\.claude\settings.json -Value "a;b"`, String.raw`Add-Content $PROFILE "a;b"`, String.raw`Set-Content "a;b" $PROFILE`]) {
     assert.equal(verdict(c, 'builder', { shell: 'powershell' }), false, c);
