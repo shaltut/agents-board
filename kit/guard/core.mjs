@@ -2739,6 +2739,7 @@ function gitConfigFileWriteOne(command, statements = false) {
   // the fence's spellings of a path: quote pairs and a backslash inside a word, ./ and seg/../ folded (.git/con""fig)
   const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f)) || gitDirJoined(t);
   const target = (t) => named(t) || namesDotGit(t);
+  if (!statements && sedWritesTo(text, target)) return GIT_CONFIG_WRITE;
   const judge = statements ? statementJudge(named, target(text)) : null;
   // #5097: a quoted or escaped target as the whole word, which a segment's cut at a quoted separator would hide
   if (!statements && spelledRedirect(text, spelledAs(GIT_FILE_HINT, target))) return GIT_CONFIG_WRITE;
@@ -8263,6 +8264,7 @@ function fenceWriteOne(command, statements = false, cwd = null, filledOnce = fal
   const relativeUnknown = CHANGES_PATH.test(plain) || DIRECTORY_OPTION.test(plain);
   const here = standingIn(cwd);
   const guardedPath = here || relativeUnknown ? (t) => matchesFence(t, relativeUnknown, here) : fencePath;
+  if (!statements && sedWritesTo(text, guardedPath)) return FENCE;
   if (!statements && GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
   if (!statements && spelledRedirect(text, spelledAs(RAW_HINT, guardedPath))) return FENCE;
@@ -8335,6 +8337,7 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands, guardedPa
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
     const also = (target) => (relative && SYSTEM_RELATIVE.test(` ${target}`)) || fromHere(pathWords(target)[0]);
+    if (parent && sedWritesTo(seg, (word) => inFence || also(word.trimStart()))) return FENCE;
     if (redirects(seg, inFence && !names, guardedPath, also)) return FENCE;
     if (writes(seg, printed, () => reads(index))) return FENCE;
     if (makes && (relative || joined || reaches || systemPath(seg))) return FENCE;
@@ -10443,16 +10446,20 @@ const PASS_ARGS = {
 PASS_ARGS.egrep = PASS_ARGS.grep; PASS_ARGS.fgrep = PASS_ARGS.grep;
 function passOperands(spec, args, onCode) {
   const pos = [];
-  let code = false, firstPos = -1;
+  let code = false, inPlace = false, firstPos = -1;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--') { if (firstPos < 0) firstPos = i + 1; pos.push(...args.slice(i + 1)); break; }
     if (spec.count && /^[-+]\d+$/.test(a)) continue; // head -5, tail +5
     if (a.startsWith('--')) {
-      const n = a.split('=')[0];
+      let n = a.split('=', 1)[0];
+      const optionLength = n.length;
+      if (spec === PASS_ARGS.sed && n.length > 2)
+        n = spec.lcode.find((flag) => flag.startsWith(n)) ?? n;
+      if (spec === PASS_ARGS.sed && n.length > 2 && '--in-place'.startsWith(n)) inPlace = true;
       if (spec.lcode.includes(n)) {
         code = true;
-        onCode?.(n, a.includes('=') ? a.slice(n.length + 1) : args[i + 1], a.includes('=') ? i : i + 1);
+        onCode?.(n, a.includes('=') ? a.slice(optionLength + 1) : args[i + 1], a.includes('=') ? i : i + 1);
       }
       if ((spec.lval.includes(n) || spec.lcode.includes(n)) && !a.includes('=')) i++;
       continue;
@@ -10460,7 +10467,7 @@ function passOperands(spec, args, onCode) {
     if (a.startsWith('-') && a.length > 1) {
       for (let c = 1; c < a.length; c++) {
         const ch = a[c];
-        if (ch === spec.suffix) break; // sed -i.bak: the rest is the suffix
+        if (ch === spec.suffix) { inPlace = true; break; } // sed -i.bak: the rest is the suffix
         if (spec.code.includes(ch)) {
           code = true;
           onCode?.(ch, a.slice(c + 1) || args[i + 1], c + 1 < a.length ? i : i + 1);
@@ -10472,7 +10479,47 @@ function passOperands(spec, args, onCode) {
     if (firstPos < 0) firstPos = i;
     pos.push(a);
   }
-  return { pos, code, firstPos };
+  return { pos, code, inPlace, firstPos };
+}
+
+const SED = new Set(['sed']);
+// Consume simple addresses, substitutions and commands before looking for a writer.
+const SED_TOKEN = /[ \t{};,!$\d~+]+|\/(?:[^/\\\n\[]|\\.)*\/[IMim]*|[sy]([^\w\s\\])(?:(?!\1)[^\\\n\[]|\\.)*\1(?:(?!\1)[^\\\n]|\\.)*\1[\dgpIiMm]*|[pPdDgGhHnNxz=]/y;
+function sedLineWrites(line, target) {
+  if (!/[wW]/.test(line)) return false;
+  let at = 0;
+  while (at < line.length) {
+    SED_TOKEN.lastIndex = at;
+    if (!SED_TOKEN.test(line)) break;
+    at = SED_TOKEN.lastIndex;
+  }
+  // The filename or text of these commands extends to the end of the line.
+  if (at === line.length || 'rRaic#'.includes(line[at])) return false;
+  if ('wW'.includes(line[at])) return target(` ${line.slice(at + 1).trimStart()}`);
+  // Unknown syntax: check every possible destination, bounded by the line length.
+  let budget = 8 * line.length + 256;
+  for (const m of line.slice(at).matchAll(/[wW][ \t]*/g)) {
+    const from = at + m.index + m[0].length;
+    budget -= line.length - from;
+    if (budget < 0 || target(` ${line.slice(from)}`)) return true;
+  }
+  return false;
+}
+
+function sedWritesTo(text, target) {
+  if (!/sed/i.test(text.replace(/["'\\`^]/g, ''))) return false;
+  return scanCommands(text, SED, (words, i) => {
+    if (!isCommandWord(words, i)) return null;
+    const scripts = [], args = words.slice(i + 1);
+    const { pos, code, inPlace } = passOperands(PASS_ARGS.sed, args, (flag, value) => {
+      if (flag === 'e' || flag === '--expression') scripts.push(value ?? '');
+    });
+    if (!code && pos.length) scripts.push(pos.shift());
+    if (inPlace && pos.some((file) => target(` ${file}`))) return true;
+    const program = scripts.join('\n');
+    return [program, program.replace(/\\\r?\n/g, '')].some((view, i) =>
+      (!i || view !== program) && view.split(/\r?\n/).some((line) => sedLineWrites(line, target))) || null;
+  }, runnerArg);
 }
 function passReads(name, args) {
   if (name === 'tee' || name === 'tr') return true;
