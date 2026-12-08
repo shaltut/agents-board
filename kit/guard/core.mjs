@@ -11073,6 +11073,115 @@ function funsubRead(text) {
   // and its quotes are dropped (R2, PR 545), so what a group there runs stands in plain code whatever the quotes round it pair as
   return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
+// #7198: a file the command writes (a heredoc to cat or tee, an echo or printf redirect, echo | tee) and runs later in the same command is
+// code, whatever its delimiter or name says: stripMessages drops the body of a quoted heredoc a text writer reads, and the guard cannot read
+// a file the command is still writing. Where a later statement names the file and holds a shell, an interpreter or a wrapper (RUN_WORD), or
+// starts with the file as the program, the body is judged as a command line of its own (and a body that writes and runs another is read the
+// same way, three levels deep, then refused). A file nothing runs stays text. One pass over the statements; bodies capped
+const RUN_WORD = new RegExp(String.raw`(?:^|[\s;&|(\x60"'=])(?:sh|bash|zsh|dash|ksh|ash|csh|tcsh|fish|source|eval|exec|node|nodejs|deno|bun|python[\d.]*|py|ruby|perl|php|lua|pwsh|powershell|awk|gawk|sed|env|xargs|sudo|nohup|setsid|timeout|busybox|command|builtin)(?:\.exe)?(?=[\s;&|)\x60"'<]|$)|(?:^|[\s;&|(])\.(?=\s)`, 'i');
+const WRITTEN_MAX = 32;
+// the text cut at unquoted separators (a backslash and a quote pair as bash reads them; a quote left open runs to the end)
+function cutAt(text, seps) {
+  const out = [];
+  let from = 0, q = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = ''; continue; }
+    if (c === '\\') i++;
+    else if (c === "'" || c === '"') q = c;
+    else if (seps.includes(c)) { out.push(text.slice(from, i)); from = i + 1; }
+  }
+  out.push(text.slice(from));
+  return out;
+}
+const wordsOf = (stage) => cutAt(stage, ' \t\r').filter(Boolean);
+const IS_ASSIGN = /^[A-Za-z_]\w*=/;
+// the files one statement writes: a redirect target and the arguments of tee, as bash words
+function writtenFiles(statement) {
+  const files = [];
+  for (const stage of cutAt(statement, '|')) {
+    const w = wordsOf(stage);
+    for (let i = 0; i < w.length; i++) {
+      const r = /^(?:\d*|&)>>?(.*)$/.exec(w[i]);
+      if (r) {
+        const t = unquote(r[1] || w[i + 1] || '');
+        if (t && !t.startsWith('&') && t !== '/dev/null') files.push(t);
+      } else if (/(?:^|\/)tee$/.test(unquote(w[i]))) {
+        for (let k = i + 1; k < w.length && !/^[\d&]*[<>]/.test(w[k]); k++) if (!w[k].startsWith('-')) files.push(unquote(w[k]));
+      }
+    }
+  }
+  return files;
+}
+// the text an echo or printf of the statement writes: each argument alone, all of them joined by a space and by a line end, \n as a line end
+function printedTexts(statement) {
+  const texts = [];
+  for (const stage of cutAt(statement, '|')) {
+    const w = wordsOf(stage);
+    let k = 0;
+    while (k < w.length && IS_ASSIGN.test(w[k])) k++;
+    if (!/^(?:echo|printf)$/.test(unquote(w[k] ?? ''))) continue;
+    const args = [];
+    for (let i = k + 1; i < w.length; i++) {
+      if (/^[\d&]*[<>]/.test(w[i])) { if (/^[\d&]*>>?$/.test(w[i])) i++; continue; }
+      args.push(unquote(w[i]).replaceAll('\\n', '\n'));
+    }
+    texts.push(...args, args.join(' '), args.join('\n'));
+  }
+  return texts;
+}
+// the bodies of the files the command writes and later runs; null: more than the guard reads
+function writtenBodies(command) {
+  if (!/>|\btee\b/.test(command)) return [];
+  const docs = [];
+  const outside = replaceHeredocs(command, (all, line, id) => {
+    const nl = all.indexOf('\n'), last = all.lastIndexOf('\n');
+    docs.push({ line, body: last > nl ? all.slice(nl + 1, last) : '' });
+    return `${line}\n${id}`;
+  });
+  const written = new Map(); // base name of the file -> its candidate bodies
+  const add = (file, body) => {
+    const key = baseName(file);
+    if (!written.has(key)) written.set(key, new Set());
+    written.get(key).add(body);
+  };
+  for (const d of docs) for (const s of cutAt(d.line, ';&\n')) for (const f of writtenFiles(s)) add(f, d.body);
+  const statements = cutAt(outside, ';&\n');
+  for (const s of statements) {
+    const files = writtenFiles(s);
+    if (files.length) for (const t of printedTexts(s)) for (const f of files) add(f, t);
+  }
+  if (!written.size) return [];
+  const runs = new Set();
+  for (const s of statements) {
+    let runner = null;
+    for (const m of s.matchAll(NAME_TOKEN)) {
+      const key = baseName(m[0]);
+      if (!written.has(key) || runs.has(key)) continue;
+      // where it is written: after > or >> or tee
+      if (/(?:>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?$/.test(s.slice(Math.max(0, m.index - 40), m.index))) continue;
+      runner ??= RUN_WORD.test(s) || baseName(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*["']?(\S*)/.exec(s)[1].replace(/["']/g, '')) ;
+      if (runner === true || runner === key) runs.add(key);
+    }
+  }
+  const bodies = new Set();
+  for (const key of runs) for (const b of written.get(key)) if (b.trim()) bodies.add(b);
+  return bodies.size > WRITTEN_MAX ? null : [...bodies];
+}
+function judgeWritten(req, depth) {
+  const bodies = writtenBodies(req.command);
+  if (bodies === null || (depth >= 3 && bodies.length)) {
+    return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files three deep): split the command' };
+  }
+  for (const body of bodies) {
+    const sub = { ...req, command: body };
+    const r = evaluateOne(sub);
+    if (!r.allow) return { ...r, reason: `a file this command writes and then runs holds code the guard refuses: ${r.reason}` };
+    const deeper = judgeWritten(sub, depth + 1);
+    if (deeper) return deeper;
+  }
+  return null;
+}
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   bashOnly = req?.shell === 'bash'; // #6859
   nameCache = new Map();
@@ -11083,6 +11192,10 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     if (inert !== null && inert !== req.command) req = { ...req, command: inert };
     const first = evaluateOne(req);
     const command = req?.command;
+    if (first.allow && typeof command === 'string') { // #7198: a file the command writes and runs
+      const written = judgeWritten(req, 0);
+      if (written) return written;
+    }
     if (!first.allow || typeof command !== 'string' || !funsubGate(command)) return first;
     const read = funsubRead(command);
     if (read === command) return first;
