@@ -1153,16 +1153,44 @@ function cdKind(target, cwd) {
   if (next === null) return [/^\.\.(?:[\\/]|$)/.test(t) ? 'root' : 'safe', null];
   return [rootStart(next) ? 'root' : 'safe', next];
 }
-// does a find with literal start paths that are no root feed this pipeline: find . -name x -print0 | xargs -0 rm -rf
-function findFeeds(words) {
-  const at = words.findIndex((w) => /^g?find(?:\.exe)?$/i.test(w.split(/[\\/]/).pop()));
-  if (at < 0) return false;
+// #7228: a find whose start path is the folder the shell stands in, or above it, and that deletes: after a cd to a root, the home folder or the temp root it
+// deletes everything there unless a positive literal name or path test narrows it (the prefix cleanup). A start is "here" when it is missing, a variable or a
+// substitution ($PWD, $(pwd): the folder itself or a place the guard cannot read) or a glob after a root cd, or a relative path that resolves from the cd's own
+// path (cd /tmp: . and ..; cd /tmp/x: .. is the temp root). An absolute start is the find rule's.
+function startHere(w, cd, cwd) {
+  if (hasVar(w)) return cd === 'root';
+  if (/^(?:\/|~|[a-z]:)/i.test(w)) return false;
+  if (RELATIVE_GLOB.test(w)) return cd === 'root';
+  if (cwd !== null) return rootStart(normalPath(`${cwd}/${w}`));
+  return cd === 'root' && /^(?:|\.\.(?:\/.*)?)$/.test(pathOf(w));
+}
+const findAt = (words) => words.findIndex((w) => /^g?find(?:\.exe)?$/i.test(w.replace(/^[({]+/, '').split(/[\\/]/).pop()));
+function findStarts(words, at) {
   const starts = [];
   for (const w of words.slice(at + 1)) {
     if (/^(?:-|\\?[(!]|!)/.test(w)) break;
     starts.push(w);
   }
-  return starts.length > 0 && starts.every((w) => !hasVar(w) && !rootStart(pathOf(w)));
+  return starts;
+}
+function findFromHere(words, cd, cwd) {
+  const at = findAt(words);
+  if (at < 0) return false;
+  const starts = findStarts(words, at);
+  const here = starts.length === 0 ? cd === 'root' : starts.some((w) => startHere(w, cd, cwd));
+  const deletes = words.some((w) => /^-delete[)}]*$/.test(w)) || (words.some((w) => /^-(?:exec|execdir|ok|okdir)$/.test(w)) && words.some((w) => REMOVER_WORD.test(w)));
+  const zeroDepth = words.some((x, k) => x === '-maxdepth' && words[k + 1] === '0');
+  return here && deletes && !findNarrowedEverywhere(words, zeroDepth);
+}
+// does a find with literal start paths that are no root, and none that is the folder a root cd left us in, feed this pipeline: find . -name x -print0 | xargs -0 rm -rf
+function findFeeds(words, cd, cwd) {
+  const at = findAt(words);
+  if (at < 0) return false;
+  const starts = findStarts(words, at);
+  if (starts.length === 0 && cd === 'root') return findNarrowedEverywhere([...words, '-delete'], false);
+  if (starts.length === 0) return false;
+  if (starts.some((w) => (!hasVar(w) ? rootStart(pathOf(w)) : false) || (cd !== null && startHere(w, cd, cwd)))) return findNarrowedEverywhere([...words, '-delete'], false) && !starts.some((w) => !hasVar(w) && /^(?:\/|~)/.test(w) && rootStart(pathOf(w)));
+  return starts.every((w) => !hasVar(w));
 }
 // The words of a segment, linear: a $( ) or a backtick pair or a quoted part is kept inside its word. The $( ) pairs are matched once, with a stack
 // (an unclosed $( stays plain text, and costs nothing more), a quote that never closes takes the rest of the segment. Over WORD_MAX characters a word is cut off
@@ -1193,12 +1221,30 @@ function shellWords(seg) {
   }
   return words;
 }
-const DELETE_HINT = /(?<![\w.-])(?:rm|remove-item|ri|rd|rmdir|del|erase)(?![\w.-])/i;
+const SHELL_LEADER = /(?<![\w.-])(?:ssh|(?:ba|z|da|k)?sh|eval|pwsh|powershell|cmd)(?![\w.-])/gi;
+function unquoteShellStrings(text) {
+  const drop = new Set();
+  let leaders = 0;
+  for (const m of text.matchAll(SHELL_LEADER)) {
+    if (++leaders > 200) break;
+    let q = m.index + m[0].length;
+    while (q < text.length && text[q] !== '"' && text[q] !== "'" && text[q] !== '\n') q++; // the first quoted string of that line
+    if (text[q] !== '"' && text[q] !== "'") continue;
+    const end = text.indexOf(text[q], q + 1);
+    if (end > q) { drop.add(q); drop.add(end); }
+  }
+  if (drop.size === 0) return text;
+  let out = '';
+  for (let i = 0; i < text.length; i++) if (!drop.has(i)) out += text[i];
+  return out;
+}
+const DELETE_HINT = /(?<![\w.-])(?:rm|remove-item|ri|rd|rmdir|del|erase)(?![\w.-])|(?<![\w-])-delete(?![\w-])/i; // and a find's -delete (#7228)
 const WORK_MAX = 20000; // words a command may hold and still be read; past it a command with a delete verb is refused (no real command is that long)
 const UNREADABLE_DELETE = { test: (text) => {
   if (!DELETE_HINT.test(text) && !DOTNET_DELETE_HINT.test(text)) return false;
   if (text.length > 400000) return true;
-  const filled = SHELL_ESCAPES(text.includes('$') ? fillVars(text) : text); // t=build; rm -rf $t reads as rm -rf build. ; ends a find's -exec, no segment
+  // the quote marks of a string a shell runs (ssh h '...', bash -c '...', eval '...') are dropped before the segments are cut, so its && are read; echo '...' stays text
+  const filled = unquoteShellStrings(SHELL_ESCAPES(text.includes('$') ? fillVars(text) : text)); // t=build; rm -rf $t reads as rm -rf build. ; ends a find's -exec, no segment
   let work = 0;
   const parts = filled.split(/([;&|\n]+)/);
   let cd = null, cwd = null;
@@ -1211,6 +1257,7 @@ const UNREADABLE_DELETE = { test: (text) => {
     const piped = s > 0 && /\|/.test(parts[s - 1]) && !/\|\|/.test(parts[s - 1]);
     // a find's own -exec rm -rf {} ; and -delete are the find rule's (it reads the start path and what narrows it): not read here
     const inFind = words.some((w) => /^g?find(?:\.exe)?$/i.test(w.replace(/^[({]+/, '').split(/[\\/]/).pop()));
+    if (inFind && cd !== null && findFromHere(words, cd, cwd)) return true; // #7228
     for (let i = 0; i < words.length; i++) {
       const name = words[i].replace(/^[({]+/, '').replace(/\.(?:exe|com|bat|cmd)$/i, '').split(/[\\/]/).pop(); // (cd /tmp && rm -rf *): the word is "(cd"
       if (CD_VERB.test(name)) {
@@ -1228,7 +1275,7 @@ const UNREADABLE_DELETE = { test: (text) => {
       if (xargs || (piped && operands.length === 0)) {
         // fed by stdin: only a find with literal start paths that are no root is read
         const producer = xargs && !piped ? null : wordsOf(parts[s - 2] ?? '');
-        if (!(producer && findFeeds(producer))) return true;
+        if (!(producer && findFeeds(producer, cd, cwd))) return true;
         continue;
       }
       if (operands.some((w) => unreadableTarget(w, cd) !== null)) return true;
