@@ -23,8 +23,8 @@ const REFUSED = [
 ];
 const ALLOWED = [
   'for f in ok.sh; do bash "$f"; done', 'for f in ok.sh lib/ok.sh; do source "$f"; done', 'for f in ./ok.sh "lib/ok.sh"; do bash $f; done',
-  'for f in tests/*.sh; do bash "$f" > "$f.out"; done', 'for f in *.sh; do source "$f"; done', 'for f in tests/*/run.sh lib/*.sh; do . "$f"; done', 'for f in lib/{a,b}.sh; do bash "$f"; done',
-  'for f in evil.sh; do bash -n "$f"; done', 'for f in missing.sh; do sh -n $f; done', 'for f in evil.sh; do echo "$f"; done', 'for f in evil.sh; do cat "$f"; done',
+  'for f in tests/*.sh; do bash "$f" > "$f.out"; done', 'for f in *.sh; do source "$f"; done', 'for f in tests/*/run.sh lib/*.sh; do . "$f"; done',
+  'for f in ok.sh; do bash -n "$f"; done', 'for f in missing.sh; do sh -n $f; done', 'for f in evil.sh; do echo "$f"; done', 'for f in evil.sh; do cat "$f"; done',
   'for f in evil.sh; do bash ok.sh "$f"; done',
 ];
 

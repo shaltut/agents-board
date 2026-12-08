@@ -5269,7 +5269,8 @@ const OPENS_BLOCK = /^(?:if|while|until|for|select|case|function|\{)$|^\(|\(\)/;
 // nothing but assignments (after export and the like), run for certain in this shell, gives a value. A prefix
 // (X=1 cmd) leaves the shell's variable as it was. Any other writer, a condition, a pipe or a subshell makes the name
 // unknown; eval and source make every name unknown, and a nameref does so for the rest of the command. Linear.
-// #7238: the value a for loop over literal words (for f in tests/*.sh) gives its name: one of those words, a file the guard cannot read
+// #7238: the value a for loop over literal words (for f in tests/*.sh) gives its name: one of those words. #7242: the words follow the mark
+// (LOOP_WORD, then each word unquoted, each after \x01), so a word with no glob character is read like a named script
 const LOOP_WORD = '\0loop';
 function varWrites(text) {
   const out = [];
@@ -5302,7 +5303,7 @@ function varWrites(text) {
       }
     } else if (unquote(words[first] ?? '').replace(/^[({]+/, '') === 'for' && /^[A-Za-z_]\w*$/.test(words[first + 1] ?? '') && words[first + 2] === 'in'
       && words.slice(first + 3).every((word) => !/[$\x60]/.test(word.replace(/'[^']*'/g, '')))) {
-      set(words[first + 1], LOOP_WORD);
+      set(words[first + 1], words.slice(first + 3).reduce((all, word) => `${all}\x01${unquote(word)}`, LOOP_WORD));
     } else {
       const printsInto = words.includes('-v');
       let writes = false;
@@ -6585,22 +6586,31 @@ const TOO_MANY_SCRIPTS = 'shell script traversal exceeds the guard limit (32 fil
 // never binds is the seat's inherited environment (#6946, the lead's ruling on #7238): allowed and unread, like a loop's name. Not inside a
 // value another name was set to (g=$f is a binding to something unread)
 const SCRIPT_REF = /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+// #7242: one loop's name in the word gives an array (the word once for each of the loop's words); two loops, or a loop's name inside another
+// value, are LOOP_WORD (allowed, unread)
+const LOOP_MARK = '\x02';
 function fillScriptWord(word, raw, vars, env, depth = 0) {
   const live = raw.replace(/'[^']*'/g, '');
   if (!/[$\x60]/.test(live)) return word;
   if (depth > 3 || /\x60|\$\(|\$\{(?![A-Za-z_]\w*\})|\$(?![A-Za-z_{])/.test(live)) return null;
-  let loop = false, unknown = false;
+  let opaque = false, unknown = false, loopName = null, loopWords = null;
   const text = word.replace(SCRIPT_REF, (all, braced, bare) => {
     const name = braced ?? bare, value = vars.get(name);
-    if (value === LOOP_WORD) { loop = true; return all; }
-    if (value === undefined && depth === 0 && env(name)) { loop = true; return all; }
+    if (typeof value === 'string' && value.startsWith(LOOP_WORD)) {
+      if (loopName !== null && loopName !== name) opaque = true;
+      else { loopName = name; loopWords = value.split('\x01').slice(1); }
+      return LOOP_MARK;
+    }
+    if (value === undefined && depth === 0 && env(name)) { opaque = true; return all; }
     if (typeof value !== 'string' || value === UNKNOWN_HOST) { unknown = true; return all; }
     const filled = fillScriptWord(value, value, vars, env, depth + 1);
     if (filled === null) unknown = true;
-    else if (filled === LOOP_WORD) loop = true;
-    return filled ?? all;
+    else if (typeof filled !== 'string' || filled === LOOP_WORD) opaque = true;
+    return typeof filled === 'string' ? filled : all;
   });
-  return unknown ? null : loop ? LOOP_WORD : text;
+  if (unknown) return null;
+  if (opaque) return LOOP_WORD;
+  return loopWords === null ? text : loopWords.map((w) => text.replaceAll(LOOP_MARK, w));
 }
 const BLOCK_LEAD = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until']);
 function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
@@ -6631,6 +6641,10 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
         const filled = fillScriptWord(p, rawWord, vars, environment);
         if (filled === null && !checkOnly) unread?.push(p); // #7238 (bash -n reads and runs nothing)
         if (filled === null || filled === LOOP_WORD) return;
+        if (Array.isArray(filled)) { // #7242: a glob or brace word cannot be read: it stays allowed unread
+          for (const w of filled) if (w && !/[$\x60*?[{]/.test(w)) add(w, via, checkOnly);
+          return;
+        }
         p = filled;
       }
       if (/[$\x60*?]/.test(p)) return;
@@ -6643,7 +6657,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
     for (;;) {
       const n = cmdName(w[i] ?? '');
       if (ASSIGNMENT.test(w[i] ?? '')) prefix(w[i++]);
-      else if (SCRIPT_LEAD.has(n) || (unread && BLOCK_LEAD.has(n))) i++;
+      else if (SCRIPT_LEAD.has(n) || BLOCK_LEAD.has(n)) i++; // (#7242: a loop's body is read too)
       else if (n === 'env') {
         for (i++; w[i] && (w[i].startsWith('-') || ASSIGNMENT.test(w[i])); i++) {
           const option = unquote(raw[i]), s = ENV_SPLIT.exec(option);
