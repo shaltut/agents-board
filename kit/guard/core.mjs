@@ -5759,6 +5759,8 @@ function awkPipePayload(program, out) {
 // GNU sed executes the pattern space for a bare e or an e substitution flag. Input may supply any part of it.
 function sedPayload(script, out) {
   if (!script.includes('e')) return true;
+  // r/R and w/W take a filename through end of line; its letters are not sed commands.
+  if (/^(?:\/[\w .-]+\/p;[ \t]*)?(?:\d+(?:,\d+)?|\$)?[rRwW][ \t]+[\w./ -]+$/.test(script)) return true;
   const command = /^(?:\d+(?:,\d+)?|\$)?[ \t]*!?[ \t]*e[ \t]+([^\r\n]+)$/.exec(script.trim());
   if (command) { out.push(command[1]); return true; }
   const whole = /^s([^\\\s\w])\^\.\*\$\1((?:(?!\1)[^&\\\r\n])+)\1e$/.exec(script);
