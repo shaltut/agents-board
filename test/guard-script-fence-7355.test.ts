@@ -41,6 +41,9 @@ test('#7355: a long script or command that writes a fenced path is still refused
   for (const [command, body, shell] of [
     ['bash x.sh', `${PAD}cp /tmp/a ${S}\n${PAD}`], ['bash x.sh', `d=~/.claude\n${PAD}cp /tmp/a "$d/settings.json"`],
     ['pwsh -File x.ps1', `${PAD}${opencode}`], ['pwsh -File x.ps1', `${PAD}${opencode}`, 'powershell'],
+    // #7388 read line by line: jq made another program lines above keeps every filter, as in a short text
+    ['bash x.sh', `jq() { cp x "$1"; }\n${PAD}jq '.claude/settings.json'\n`], ['bash x.sh', `alias jq='cp x'\n${PAD}jq '.c*/settings.json'\n`],
+    ['bash x.sh', `hash -p /bin/cp jq\n${PAD}jq '.claude/settings.json'\n`],
   ]) if (ask(command, body, shell)) open.push(`${command}: ${body.slice(-80)}`);
   const typed = (command: string, shell: string) => (evaluate({ tool: 'shell', command, role: 'builder', shell, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
   if (typed(`${PAD}cp /tmp/a ${S}`, 'bash')) open.push('typed: a long command that copies to the hook settings');
