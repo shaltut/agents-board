@@ -5760,6 +5760,12 @@ begin
   if tid is not null and current_setting('cb.stage_ok', true) is distinct from 'on' then
     raise exception 'Q% is the approval for #%: the designer takes it back with cb fail % "<why>"', qid, tid, tid;
   end if;
+  -- #7313: the same outside the pipeline step (the pipeline switched off, the card moved on): a live approval question is Ahmed's alone to
+  -- withdraw, reassign or send back. 'board' is no reserved name, so the asker check proves nothing here.
+  if not cb._is_dashboard() and current_setting('cb.stage_ok', true) is distinct from 'on'
+     and exists (select 1 from cb.questions q where q.id = qid and q.approval_for is not null and q.status in ('open', 'answered', 'dormant', 'sent_back')) then
+    raise exception 'Q% is the board''s approval question: only Ahmed changes it, on the board', qid;
+  end if;
 end $$;
 
 -- Ahmed answered an approval question (first answer or a change). Still at approval: Approve sends the card to build,
