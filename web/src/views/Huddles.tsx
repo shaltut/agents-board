@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 import { ArrowDown, ArrowLeft, CornerDownLeft, ListPlus, Plus, RotateCw } from 'lucide-react'
 import { get, qs, rpc, useLiveProjects } from '@/lib/api'
 import { ago, clock, day, lineAuthor, splitActor } from '@/lib/format'
-import { after, joinPages, mentionAt, newDay, unread, type Seen } from '@/lib/chat'
+import { after, completeMention, joinPages, mentionAt, newDay, unread, type Seen } from '@/lib/chat'
 import { useWho } from '@/components/Account'
 import { defaultRecipient } from '@/lib/asks'
 import { go, type Route } from '@/lib/route'
@@ -452,10 +452,10 @@ function Composer({ id, members, onSay }: { id: number; members: string[]; onSay
   const edit = (t: string) => { setText(t); drafts.set(id, t) }
   function pick(member: string) {
     if (!token) return
-    const insert = '@' + member + ' '
-    edit(text.slice(0, token.start) + insert + text.slice(token.end).replace(/^ /, ''))
+    const completed = completeMention(text, token, member)
+    edit(completed.text)
     setCaret(null)
-    requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(token.start + insert.length, token.start + insert.length) })
+    requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(completed.caret, completed.caret) })
   }
   async function send() {
     const message = text.trim()

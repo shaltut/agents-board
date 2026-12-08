@@ -1,7 +1,20 @@
 // #6851: the huddle thread as a chat. Pure functions from web/src/lib/chat.ts; no database.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { after, joinPages, mentionAt, mentionSpans, newDay, unread } from '../web/src/lib/chat.ts';
+import { after, completeMention, joinPages, mentionAt, mentionSpans, newDay, unread } from '../web/src/lib/chat.ts';
+
+test('completing a mention preserves draft punctuation and places the caret before it', () => {
+  const members = ['review', 'review.docs'];
+  for (const [draft, expected] of [
+    ['Ask @rev: please check.', 'Ask @review: please check.'],
+    ['Ask @rev.', 'Ask @review.'],
+    ['Ask @review.docs.', 'Ask @review.'],
+  ]) {
+    const token = mentionAt(draft, 'Ask @rev'.length, members);
+    assert.ok(token);
+    assert.deepEqual(completeMention(draft, token, 'review'), { text: expected, caret: 'Ask @review'.length });
+  }
+});
 
 test('mention picking and highlighting preserve exact names and skip email', () => {
   const names = ['review', 'review+docs@demo'];

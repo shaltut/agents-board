@@ -32,6 +32,11 @@ export function mentionAt(text: string, caret: number, members: readonly string[
   return { start, end: full ? Math.max(caret, start + 1 + full.length) : caret + rest.length, query }
 }
 
+export function completeMention(text: string, token: { start: number; end: number }, member: string) {
+  const insert = '@' + member + ' '
+  return { text: text.slice(0, token.start) + insert + text.slice(token.end).replace(/^ /, ''), caret: token.start + insert.length }
+}
+
 /** Pages arrive newest first, each oldest to newest inside: the thread is them reversed and joined. */
 export const joinPages = <L>(pages: readonly { lines: L[] }[]): L[] => pages.toReversed().flatMap((p) => p.lines)
 
