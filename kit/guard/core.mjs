@@ -13597,6 +13597,7 @@ const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Cr
 const TRAP_WORD = /(?<![\w.$/\\-])trap(?![\w./\\-])/g;
 const PS_CARRIER = /(?<![\w.$/\\-])(?:iex|invoke-expression|eval)(?![\w./\\-])/gi;
 const PS_EXPRESSION_NAME = /\b(?:iex|invoke-expression)\b/i;
+const PS_LABEL_VALUES = new RegExp('^[ \\t]*' + PS_LITERAL_LIST + '[ \\t]*$');
 // the call operators: & anywhere outside quotes but in && and a redirect (>&, &>, <&: R2 round 6: return & $args[0], ($x in & ..)); a . only
 // where a command starts (also after ) return throw exit in), as jq -s . $HOME/x has a . that is an argument
 const PS_CALL_OP = String.raw`(?:(?<![&<>])&(?![&>])|\.(?<=(?:^|[;\r\n({|&=)]|(?<![\w-])(?:return|throw|exit|in))[ \t]*\.))`;
@@ -14647,8 +14648,9 @@ function evaluateOne(req) {
       if (fed === null) return block('input', FED_UNREADABLE);
       // PowerShell evaluates these bodies before passing the surrounding string to its recipient.
       if (role && shell === 'powershell' && command.includes('$(') && PS_EXPRESSION_NAME.test(command)) {
-        for (const body of substitutionBodies(command, true, true)) {
-          if (PS_EXPRESSION_NAME.test(body)) fed.push(body);
+        // Identical bodies get the same check in this command and share one budget slot.
+        for (const body of new Set(substitutionBodies(command, true, true))) {
+          if (PS_EXPRESSION_NAME.test(body) && !PS_LABEL_VALUES.test(body)) fed.push(body);
         }
       }
       const filters = filterPayloads(command);
