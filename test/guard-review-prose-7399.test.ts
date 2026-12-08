@@ -17,14 +17,17 @@ test('#7399: a quoted PR comment body documents the trust command', () => {
   assert.equal(result.allow, true, result.reason);
 });
 
-const powershell = (command: string) => evaluate({ tool: 'shell', role: 'builder', shell: 'powershell', psTool: true, freshShell: true, command });
-
-test('#7399: collecting board command output in a PowerShell array', () => {
-  const result = powershell("$o = @(); $o += cb move 1 backlog 'text'; $o += cb edit 2 --assignee none");
-  assert.equal(result.allow, true, result.reason);
-});
-
-test('#7399: a PowerShell here-string lists folders to skip', () => {
-  const result = powershell("$script = @'\n$skip = @('.git', 'build')\n'@\nWrite-Output $script");
-  assert.equal(result.allow, true, result.reason);
-});
+for (const role of ['lead', 'builder']) {
+  const rows = [
+    ['collecting board output', "$o += cb move 1 next 'Lead: the outage makes cb job log fail for every job.' 2>&1"],
+    ['folder exclusion and separate output in a literal here-string', "$js = @'\nif (['node_modules','dist','.git'].includes(e.name)) continue;\nfs.writeFileSync(OUT + '/x.json', JSON.stringify(res));\n'@"],
+    ['remote settings read', String.raw`ssh h 'zsh -lc "export PATH=\$HOME/.local/bin:\$PATH; grep -c NAME ~/.claude/settings.json"' 2>&1`],
+    ['remote redirect to a list file', `ssh h 'bash -lc "cd ~/x && grep a/ list.txt > l3.txt; node a.mjs ~/.claude-board/guard/core.mjs < l3.txt"'`],
+  ];
+  for (const [label, command] of rows) {
+    test(`#7399: ${role}, PowerShell, ${label}`, () => {
+      const result = evaluate({ tool: 'shell', role, shell: 'powershell', psTool: true, freshShell: true, command });
+      assert.equal(result.allow, true, result.reason);
+    });
+  }
+}
