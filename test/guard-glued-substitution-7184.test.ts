@@ -37,6 +37,8 @@ test('#7192: a program word built with a command substitution is refused for a r
     // a redirect before the program word, and a heredoc a pipe hands to a shell (R1 on PR 695)
     '>/tmp/o $(echo bash) -c "echo hi"', '2>/dev/null $(echo bash) -c "echo hi"', '>$(f) $(echo bash) -c "echo hi"', '2> err.txt $(echo gh) pr view 5',
     "cat <<'EOF' | bash\n$(echo bash) -c \"echo hi\"\nEOF", 'cat <<EOF | bash\n$(echo bash) -c "echo hi"\nEOF',
+    // a shell's heredoc after a reader on the same line: the body is the shell's
+    "python3 x.py && bash <<'EOF'\n$(echo bash) -c \"echo hi\"\nEOF", "cat notes.txt; sh <<EOF\n$(echo gh) pr view 5\nEOF",
   ]) for (const role of ['builder', 'reviewer', 'qa']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(open, []);
 });
@@ -54,6 +56,9 @@ test('#7184, #7192: a substitution in an argument, a path before the name, or $(
     'cat <<EOF | tee notes.txt\n$(date) started\nEOF', 'cat <<EOF || true\n$(date) started\nEOF', 'echo "$(echo `echo )`; date)"', 'echo "$(a `)`)" "$(date)"',
     // a PowerShell -c string with its backtick escapes is code, not a program word (#5114's row)
     'pwsh -c "Get-Content `"notes.md`""', 'pwsh -c "Write-Host `"hi`""',
+    // a reader's heredoc after other commands on its line (#4949's rows, #46403)
+    "cd /tmp && python3 -I - <<'EOF'\n`--dry-run` is read before `--force`\nEOF", "cd 'a dir' && node <<'EOF'\n`--dry-run` is read before `--force`\nEOF",
+    "true; cat <<'EOF'\n`git status` first\nEOF",
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // the lead may merge, however the name is spelled, and may run a program a substitution names
   for (const shell of SHELLS) for (const c of [`bash"$(true)" -c "${merge}"`, 'bas"$(echo h)" -c "echo hi"'])
