@@ -914,6 +914,7 @@ function substitutionsOf(q) {
 // #6919: the typed line may be PowerShell ('powershell' or 'unknown'); only an explicit PowerShell hook can hide a here-string.
 // a payload fed to another shell and check() or stripMessages() called alone read as before
 let stripShell = null;
+let psToolStrings = false;
 // A PowerShell here-string (pwsh 7.6, by its parser): @' or @" that starts a word (a blank before the @) and ends its line
 // (blanks allowed), up to the first line starting with ' then @ (" then @), at its very start. Where it ends, the
 // position after its @; -1 to read the text as before. Fail closed: the first line that starts, after any blanks, with
@@ -2067,10 +2068,10 @@ function substEnd(t, k, depth) {
   }
   return t.length;
 }
-function dqSubstitutions(raw, value) {
-  return !value.includes("'") || !/\$\(| \$ /.test(value) || !raw.includes('"') ? null : wordSubstitutions(raw);
+function dqSubstitutions(raw, value, ps) {
+  return !value.includes("'") || !/\$\(| \$ /.test(value) || !raw.includes('"') ? null : wordSubstitutions(raw, ps);
 }
-function wordSubstitutions(raw) {
+function wordSubstitutions(raw, ps = false) {
   // one walk over the word's quote state (the part of a word that is a double-quoted string too, a--x="..", "a"'b'"c"): a single-quoted part
   // is skipped whole, a substitution outside it is collected, in a string or not
   const spans = [];
@@ -2083,7 +2084,8 @@ function wordSubstitutions(raw) {
     else if (c === ' ' && raw.startsWith(' $ ', k)) { const e = raw.indexOf(' $ ', k + 3); spans.push(`$(${raw.slice(k + 3, e < 0 ? raw.length : e)})`); if (e < 0) break; k = e + 2; }
     else if (c === '$' && raw[k + 1] === '(') { const e = substEnd(raw, k + 2, 1); spans.push(raw.slice(k, e)); k = e - 1; }
   }
-  return spans.length ? spans.join('\n') : null;
+  // #7403: in a PowerShell string the opening $ is syntax. Recheck each grouped body without treating $ as a command.
+  return spans.length ? (ps ? spans.map(span => span.slice(1)) : spans).join('\n') : null;
 }
 // #7196: word i of a segment is NAME="..." in a statement of assignments alone, no other word of the command text names NAME (the text is
 // message-stripped: --body "$M" is gone from it) and no set -a / allexport exports it, so nothing can run the string's text as code
@@ -2222,7 +2224,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     let isCommand;
     for (const i of quotes) {
       // #7187: the substitutions of a double-quoted word, whatever apostrophes stand around them, are code the shell runs
-      const subs = dqSubstitutions(raw[i], w[i]);
+      const subs = dqSubstitutions(raw[i], w[i], psToolStrings && stripShell === 'powershell' && !scriptText);
       if (subs) {
         const hit = scanCommands(subs, names, fn, quoted, isHit, true, piped[k] || fed || feeds(k));
         if (hit) return hit;
@@ -6585,6 +6587,7 @@ function sourcesInput(seg) {
   return /^\/(?:dev|proc)(?:\/|$)/i.test(parts.join('/'));
 }
 const PIPE_END = /(?<!\|)\|&?[\s{}]*$/;
+const PS_BLOCK_ENDS_STATEMENT = /\}[ \t\r]*[;\n]/y;
 // #7021: ssh with a destination and no remote command runs the remote user's shell on its stdin, so a pipe or a
 // here-string into it is judged as that shell. -n and -f read /dev/null, -N runs nothing, -W forwards the stream to a
 // port; a word after the destination is the remote program (ssh host cat, ssh host bash) and is not this.
@@ -6626,7 +6629,7 @@ function runsStdin(segment) {
   const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(segment) || sshReadsStdin(segment);
   return shell && !SEARCHES.has(names[0]) && !runsOwnCode(segment.match(GIT_TOKEN) ?? []);
 }
-function stdinFed(raw, segments) {
+function stdinFed(raw, segments, psStatements = false) {
   const runs = new Set();
   // #5253: start[k] is where segment k's pipeline begins (a segment piped into continues the one before it); codeFeeds are the segments whose
   // output reaches a shell that takes its CODE from stdin (the stages before it in its pipeline, or a here-string's own stage); stdinShells are the
@@ -6634,6 +6637,11 @@ function stdinFed(raw, segments) {
   let lastPiped = 0, pending = false, end = 0, stdinCode = false, pipeStart = 0, added = 0;
   const start = [], codeFeeds = new Set(), stdinShells = new Set();
   for (const [k, m] of segments.entries()) {
+    // #7403: a script block's closing brace continues the stage only until the statement ends.
+    if (pending && psStatements && raw[end] === '}') {
+      PS_BLOCK_ENDS_STATEMENT.lastIndex = end;
+      if (PS_BLOCK_ENDS_STATEMENT.test(raw)) pending = false;
+    }
     pending ||= PIPE_END.test(raw.slice(end, m.index));
     end = m.index + m[0].length;
     if (!pending) { pipeStart = k; added = k; }
@@ -7003,7 +7011,7 @@ function fedPayloadsOf(typed, strict = true) { // strict: a seat (a role); #5253
   const raw = blankComments(stripMessages(typed));
   if (!raw.includes('|') && !raw.includes('<<<')) return [];
   const segments = [...raw.matchAll(SEGMENT)];
-  const fed = stdinFed(raw, segments);
+  const fed = stdinFed(raw, segments, psToolStrings && stripShell === 'powershell' && !scriptText);
   const out = [];
   // #5253: only where a shell takes its code from the pipe or the here-string (bash x.sh and bash -c "ls" ignore them), and only for what is in
   // that shell's own pipeline (R3: another pipeline of the line is no feed)
@@ -14298,6 +14306,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
   const ps = req?.tool === 'shell' && req.shell === 'powershell' && req.psTool === true && typeof req.command === 'string';
   const once = (r) => {
     bashOnly = r?.shell === 'bash';
+    psToolStrings = ps;
     nameCache = new Map();
     unquoteCache = new Map();
     stripLong = new Map();
@@ -14308,7 +14317,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
       return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
     } finally {
       lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = scriptGitSegments = scriptParts = null;
-      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear();
+      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; createdIn.clear();
     }
   };
   const first = once(req);
