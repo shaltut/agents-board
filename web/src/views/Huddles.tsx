@@ -446,7 +446,7 @@ function Composer({ id, members, onSay }: { id: number; members: string[]; onSay
   const [caret, setCaret] = useState<number | null>(null)
   const [index, setIndex] = useState(0)
   const [sending, setSending] = useState(false)
-  const token = caret === null ? null : mentionAt(text, caret)
+  const token = caret === null ? null : mentionAt(text, caret, members)
   const options = token ? members.filter((m) => m.toLowerCase().startsWith(token.query.toLowerCase())) : []
   const active = Math.min(index, options.length - 1)
   const edit = (t: string) => { setText(t); drafts.set(id, t) }

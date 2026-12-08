@@ -1,11 +1,35 @@
 // The huddle thread as a chat (#6851). No imports: test/chat.test.ts runs it in node.
 
-/** Match the same word start as cb._huddle_post; an email address never opens the picker. */
-export function mentionAt(text: string, caret: number) {
-  const left = /(?<![\p{L}\p{N}_@.+-])@([\p{L}\p{N}_@.:-]*)$/u.exec(text.slice(0, caret))
-  if (!left) return null
-  const rest = /^[\p{L}\p{N}_@-]*(?:[.:][\p{L}\p{N}_@-]+)*/u.exec(text.slice(caret))![0]
-  return { start: left.index, end: caret + rest.length, query: left[1] }
+// Keep boundaries and longest literal member selection in sync with cb._huddle_post.
+const starts = /(?<![^\s(\[])@/gu
+const ends = /^[\]).,!?;:]*(?:\s|$)/u
+function memberAt(tail: string, members: readonly string[]) {
+  let longest = ''
+  for (const name of members) {
+    if (name.length > longest.length && tail.startsWith(name) && ends.test(tail.slice(name.length))) longest = name
+  }
+  return longest
+}
+
+export function mentionSpans(text: string, members: readonly string[]) {
+  const spans: { start: number; end: number }[] = []
+  for (const { index: start } of text.matchAll(starts)) {
+    if (spans.length && start < spans[spans.length - 1].end) continue
+    const name = memberAt(text.slice(start + 1), members)
+    if (name) spans.push({ start, end: start + 1 + name.length })
+  }
+  return spans
+}
+
+export function mentionAt(text: string, caret: number, members: readonly string[] = []) {
+  const matches = Array.from(text.slice(0, caret).matchAll(starts))
+  const start = matches.at(-1)?.index
+  if (start === undefined) return null
+  const query = text.slice(start + 1, caret)
+  if (/\s/u.test(query) && !members.some(name => name.toLowerCase().startsWith(query.toLowerCase()))) return null
+  const full = memberAt(text.slice(start + 1), members)
+  const rest = /^[^\s,;!?()[\]]*/u.exec(text.slice(caret))![0]
+  return { start, end: full ? Math.max(caret, start + 1 + full.length) : caret + rest.length, query }
 }
 
 /** Pages arrive newest first, each oldest to newest inside: the thread is them reversed and joined. */

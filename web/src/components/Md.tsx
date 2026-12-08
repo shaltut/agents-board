@@ -1,6 +1,7 @@
 import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { cn } from '@/lib/utils'
+import { mentionSpans } from '@/lib/chat'
 
 // Sessions write questions and context in Markdown (GFM: tables, links, lists, code). Raw HTML is never rendered
 // (react-markdown's default), unsafe link schemes are dropped, and a picture is a link, not a fetch: a question must
@@ -14,19 +15,27 @@ const components: Components = {
 const inlineComponents: Components = { ...components, p: ({ node, ...p }) => <span {...p} /> }
 
 type ElementChild = NonNullable<ExtraProps['node']>['children'][number]
-function markMentions(names: string[]) {
-  const mentioned = new Set(names)
+function markMentions(source: string, names: string[]) {
+  // Markdown may split a single name across text nodes (for example a GFM email link).
+  const spans = mentionSpans(source, names)
   function visit(parent: { children: (ElementChild | { type: 'doctype' })[] }) {
     parent.children = parent.children.flatMap((child): typeof parent.children => {
       if (child.type === 'element') visit(child)
       if (child.type !== 'text') return [child]
+      const from = child.position?.start.offset
+      const to = child.position?.end.offset
+      if (from === undefined || to === undefined) return [child]
       const parts: ElementChild[] = []
       let end = 0
-      for (const match of child.value.matchAll(/(?<![\p{L}\p{N}_@.+-])@([\p{L}\p{N}_][\p{L}\p{N}_@-]*(?:[.:][\p{L}\p{N}_@-]+)*)/gu)) {
-        if (!mentioned.has(match[1])) continue
-        parts.push({ type: 'text', value: child.value.slice(end, match.index) },
-          { type: 'element', tagName: 'mark', properties: {}, children: [{ type: 'text', value: match[0] }] })
-        end = match.index + match[0].length
+      for (const span of spans) {
+        if (span.start >= to || span.end <= from) continue
+        const offset = Math.max(from, span.start)
+        const value = source.slice(offset, Math.min(to, span.end))
+        const index = child.value.startsWith(value, offset - from) ? offset - from : child.value.indexOf(value, end)
+        if (index < end) continue
+        parts.push({ type: 'text', value: child.value.slice(end, index) },
+          { type: 'element', tagName: 'mark', properties: {}, children: [{ type: 'text', value }] })
+        end = index + value.length
       }
       return end ? [...parts, { type: 'text', value: child.value.slice(end) }] : [child]
     })
@@ -35,7 +44,7 @@ function markMentions(names: string[]) {
 }
 
 export function Md({ children, className, inline, mentions }: { children: string; className?: string; inline?: boolean; mentions?: string[] }) {
-  const md = <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={mentions?.length ? [markMentions(mentions)] : undefined} components={inline ? inlineComponents : components}>{children}</ReactMarkdown>
+  const md = <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={mentions?.length ? [markMentions(children, mentions)] : undefined} components={inline ? inlineComponents : components}>{children}</ReactMarkdown>
   return inline ? <span className={cn('prose-cb prose-inline', className)}>{md}</span> : <div className={cn('prose-cb', className)}>{md}</div>
 }
 

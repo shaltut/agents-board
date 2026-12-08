@@ -2908,7 +2908,8 @@ $$;
 
 -- admin = Ahmed or the huddle project's lead (cb._is_lead: the lead role, whatever the name; #3746).
 create function cb._huddle_post(h cb.huddles, action text, message text, a text) returns bigint language plpgsql as $$
-declare new_id bigint; gp text := cb._huddle_guest(h, a); mentions text[]; outsider text;
+declare new_id bigint; gp text := cb._huddle_guest(h, a); mentions text[];
+  tail text := message; at_sign integer; recipient text; outsider text;
 begin
   if h.status = 'closed' then raise exception 'huddle #% is closed', h.id; end if;
   -- #6367: a guest only talks; adding people and closing are the huddle project's lead's and Ahmed's
@@ -2920,11 +2921,27 @@ begin
     raise exception '% is not in huddle #% (members can talk; cb huddle show %)', a, h.id, h.id;
   end if;
   if action = 'say' and strpos(message, '@') > 0 then
-    select array_agg(distinct hit[1]) into mentions from regexp_matches(message,
-      '(?<![[:alnum:]_@.+-])@([[:alnum:]_][[:alnum:]_@-]*(?:[.:][[:alnum:]_@-]+)*)', 'g') as hit;
-    select n into outsider from unnest(mentions) n where not exists
-      (select 1 from cb.huddle_members m where m.huddle_id = h.id and m.actor = n) limit 1;
-    if found then raise exception '@%: Add this seat to the huddle first.', outsider; end if;
+    loop
+      -- Match a word start, not an @ inside an email. Keep separators for the next scan.
+      at_sign := regexp_instr(tail, '(^|[[:space:]]|\(|\[)@', 1, 1, 1);
+      exit when at_sign = 0;
+      tail := substr(tail, at_sign);
+      select m.actor into recipient from cb.huddle_members m
+        where m.huddle_id = h.id and starts_with(tail, m.actor)
+          and substr(tail, length(m.actor) + 1) ~ '^[]).,!?;:]*([[:space:]]|$)'
+        order by length(m.actor) desc limit 1;
+      if found then
+        if array_position(mentions, recipient) is null then mentions := array_append(mentions, recipient); end if;
+        tail := substr(tail, length(recipient) + 1);
+      else
+        if tail !~ '^[]).,!?;:]*([[:space:]]|$)' then
+          outsider := substring(tail from '^[^[:space:]]+');
+          raise exception '@%: Add this seat to the huddle first.', outsider;
+        end if;
+        -- The consumed @ cannot itself be a word separator.
+        tail := 'x' || tail;
+      end if;
+    end loop;
   end if;
   insert into cb.events (actor, project, task_id, kind, summary, data)
   values (a, h.project, h.task_id, 'huddle', message,
