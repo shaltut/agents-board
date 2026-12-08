@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parse, resolve } from 'node:path';
 import { loadConfig, checkParams, excludedLanes, expand, freeLane, jobCwd, jobEnv, missingPaths, published, relPaths, withBoard } from '../cli/recipes.ts';
-import { boardHello } from '../cli/runner-board.ts';
+import { boardHello, boardStartSettings } from '../cli/runner-board.ts';
 
 const example = () => loadConfig(readFileSync('docs/ops/runner.example.json', 'utf8'));
 
@@ -312,6 +312,23 @@ test('freeLane: the lowest lane no running job holds, none when all are taken', 
 });
 
 // review M2/M3 (#4527): the runner's start against the board, with a stand-in for the database (no board needed)
+test('a failed settings read after registration leaves the runner its own drain receipt', async () => {
+  const text = cfgWith({ steps: [['a']] }), file = loadConfig(text);
+  let registered = false;
+  const board = async (fn: string) => {
+    if (fn === 'runner_hello') {
+      registered = true;
+      return { ended: 2, started_at: '2026-01-01T10:00:00.123456Z' };
+    }
+    if (registered) throw new Error('board unavailable');
+    return null;
+  };
+  const hello = await boardHello(board, 'pc', '', text, file, () => {});
+  assert.equal((await boardStartSettings(board, 'pc', () => {})).stackGap, 30);
+  assert.equal(hello.started, '2026-01-01T10:00:00.123456Z');
+  assert.equal(hello.ended, 2);
+});
+
 test('boardHello: a board older than the runner keeps runner.json and the 3-argument hello; a refused setting goes back to the board', async () => {
   const text = cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(2, { slots: 4 }));
   const file = loadConfig(text);

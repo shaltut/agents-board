@@ -7,13 +7,12 @@ const runner = postgres(TEST_URL, { connection: { application_name: 'cb-runner/t
 after(() => Promise.all([runner.end(), sql.end()]));
 
 test('#6284: a local drain stays visible through beats, exits offline and respects restart and owner pause', async () => {
-  const hello = () => runner`select cb.runner_hello('pc', '', '[]')`;
+  const hello = async () => (await runner`select cb.runner_hello('pc', '', '[]', 1, 0, null, '[]', true)->>'started_at' as started`)[0].started;
   const status = async () => {
     const [{ jobs, page }] = await sql`select cb.jobs_list()->'runners'->0 as jobs, cb.runner_queue()->'runners'->0 as page`;
     return [jobs.mode, jobs.live, page.mode, page.alive];
   };
-  await hello();
-  const [{ started }] = await runner`select cb.runner_settings('pc')->>'started_at' as started`;
+  const started = await hello();
   await assert.rejects(sql`select cb.runner_drain('pc', ${started}, false)`, /only the runner/);
   await runner`select cb.runner_drain('pc', ${started}, false)`;
   await runner`select cb.runner_beat('pc')`;
@@ -22,10 +21,12 @@ test('#6284: a local drain stays visible through beats, exits offline and respec
   await runner`select cb.runner_drain('pc', ${started}, false)`;
   await runner`select cb.runner_beat('pc')`;
   assert.deepEqual(await status(), ['on', false, 'on', false]);
-  await hello();
+  const replacement = await hello();
+  assert.notEqual(started, replacement);
+  await runner`select cb.runner_drain('pc', ${started}, false)`;
   await runner`select cb.runner_drain('pc', ${started}, true)`;
   assert.deepEqual(await status(), ['on', true, 'on', true]);
   await sql`update cb.runners set mode = 'paused' where name = 'pc'`;
-  await runner`select cb.runner_drain('pc', (cb.runner_settings('pc')->>'started_at')::timestamptz, true)`;
+  await runner`select cb.runner_drain('pc', ${replacement}, true)`;
   assert.deepEqual(await status(), ['paused', false, 'paused', false]);
 });
