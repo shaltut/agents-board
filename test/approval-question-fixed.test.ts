@@ -59,6 +59,7 @@ test('#7313: a seat cannot withdraw or reassign an approval question outside the
   const { sql, seat, id } = await seed();
   await sql`update cb.projects set pipeline = false where slug = 'demo'`;
   await sql`insert into cb.users (name, display, role) values ('guest1', 'Guest One', 'admin')`;
+  await sql`insert into cb.user_projects (user_name, project) values ('guest1', 'demo')`;
   for (const who of ['board', 'B1@m']) {
     await assert.rejects(seat`select cb.withdraw(${String(id)}, ${who})`, /is the board's approval question: only Ahmed changes it/);
     await assert.rejects(seat`select cb.question_assign(${String(id)}, 'guest1', ${who})`, /is the board's approval question: only Ahmed changes it/);
