@@ -80,3 +80,27 @@ test('#7447: a page step with the design capability goes to the architect; an ap
   const signoff = await card(sql, 'signoff');
   assert.deepEqual(await takers(sql, signoff), [], 'only Ahmed answers an approval');
 });
+
+test('#7447: cb next tells the holder of a step under its own key how to finish it, by the step\'s kind', async () => {
+  const sql = await setup();
+  const finish = async (stage: string) => {
+    const id = await card(sql, stage);
+    return (await sql`select cb._finish_line(t, 'B1@mac') as f from cb.tasks t where t.id = ${id}`)[0].f;
+  };
+  assert.match(await finish('spec'), /cb page set \d+ -f page\.md, then cb pass \d+ "<summary>"/);
+  assert.match(await finish('signoff'), /waiting for Ahmed \(Q\d+\)/);
+  assert.match(await finish('make'), /cb pass \d+ "<summary>" --pr <url>/);
+  assert.match(await finish('check'), /cb pass \d+ "<verdict>" or cb fail \d+ "<what is wrong>"/);
+  assert.match(await finish('ship'), /merge it, then cb pass \d+ "<what merged>" --commit <sha>/);
+  assert.match(await finish('verify'), /cb pass \d+ "<checked on dev>" or cb fail \d+ "<what fails>"/);
+});
+
+test('#7447: the default flow: review is never claimed by whoever designed or built the card', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.project_pipeline('demo', true, 'ahmed')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values
+    ('mac', 'p1', 'R1@mac', 'demo', 'reviewer'), ('mac', 'p2', 'R2@mac', 'demo', 'reviewer'), ('mac', 'p3', 'R3@mac', 'demo', 'reviewer')`;
+  const id = await card(sql, 'review', { design: 'R1@mac', build: 'R2@mac' });
+  assert.deepEqual(await takers(sql, id), ['R3@mac']);
+});
