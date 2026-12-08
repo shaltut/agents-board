@@ -8370,7 +8370,8 @@ function mergeGreenWords(command, names) {
   // expression the words split off as its own command: a filled word @G is left in its place, which is no program; round 2:
   // round 3: every brace outside a ${name} may be a placeholder xargs -I, find -exec or parallel fills in ({}, {x}, {1}), a
   // brace expansion ({a,b}, {1..2}) or a group: a filled word @B stands beside it, so after merge-green it may be --go)
-  return scanCommands(command.replace(/\x60(?=\w)/g, '').replace(/(?<=[ \t])\(/g, '@G (')
+  // Keep paired backticks intact for scanCommands; only an unpaired tick can escape the next letter.
+  return scanCommands(command.replace(/\x60\x60|\x60(?=\w)/g, (ticks) => ticks.length === 2 ? ticks : '').replace(/(?<=[ \t])\(/g, '@G (')
     .replace(/\$\{[^{}]*\}|[{}]/g, (m) => (m.length > 1 ? m : ` @B ${m} `)), names, (w, i) => {
     const [green, goes, filled] = later(w);
     // after Start-Process the subcommand is not placed (past FILLED_REACH words, fail closed, the same)
