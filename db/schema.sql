@@ -3450,6 +3450,27 @@ begin
        -- #4559: quiet since the project was enabled, not since the wrap-up before it was disabled
        and t.assignee not in (select u.name from cb.users u)
        and coalesce(greatest(l.at, (select pr.state_at from cb.projects pr where pr.slug = t.project)), '-infinity') < now() - interval '30 minutes'), '[]'),
+    -- #6688: a reviewer, qa or investigator seat holds a review card or a PR's mirror card (in progress, or in review) and has written nothing on it for 45
+    -- minutes: no event of its own on the card (a log, a note, a move) and no verdict row of the card's PR. silent is per seat
+    -- (nothing written anywhere); this is per card, so a reviewer busy on another PR still shows here. last_at: its last word on the
+    -- card, else when the card came to it (its last move or assignee change, else the card's first event)
+    'review_stale', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'title', t.title, 'assignee', t.assignee, 'status', t.status, 'last_at', l.at)
+        order by l.at, t.id)
+      from cb.tasks t cross join lateral (
+        select greatest(
+          coalesce((select max(e.at) from cb.events e where e.task_id = t.id and (e.kind = 'moved' or (e.kind = 'updated' and e.data ? 'assignee'))),
+                   (select min(e.at) from cb.events e where e.task_id = t.id), t.created_at),
+          (select max(e.at) from cb.events e where e.task_id = t.id and e.actor = t.assignee),
+          (select max(v.at) from cb.verdicts v where v.actor = t.assignee and v.withdrawn_at is null
+              and (v.task_id = t.id or (v.project = t.project and cb._is_pr_link(t.links ->> 'pr', v.repo, v.pr, v.project, t.project))
+                   -- a mirror card has no links.pr: its PR is in its title (compared as text: a title is free text, and an out-of-range number must not fail the tick) and the repo in the poller's events
+                   or (t.title ~ '^GitHub PR #[0-9]' and v.pr::text = substring(t.title from '^GitHub PR #([0-9]+)')
+                       and exists (select 1 from cb.events g where g.task_id = t.id and lower(g.data ->> 'github') = v.repo))))) as at) l
+     where t.status in ('in_progress', 'review') and (p is null or t.project = p) and not off and cb._live(t.project)
+       -- (a PR's mirror card, "GitHub PR #n", is delivered work too: the poller opens it in review for the watch's reviewer)
+       and (cb._is_review(t.labels, t.title) or t.title ~ '^GitHub PR #[0-9]') and cb._role(t.assignee) in ('reviewer', 'qa', 'investigator')
+       and t.assignee not in (select u.name from cb.users u)
+       and l.at < now() - interval '45 minutes'), '[]'),
     'blocked', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'title', t.title, 'assignee', t.assignee, 'since', coalesce(b.at, t.updated_at),
         'note', r.summary, 'question', q.id, 'question_body', q.body, 'question_status', q.status, 'question_for', coalesce(q.assigned_to, 'ahmed'))
         order by coalesce(b.at, t.updated_at))
