@@ -748,7 +748,7 @@ const seatVarR3 = [
   `env C'B'_ROLE= codex exec x`, String.raw`env CB_ROLE\= codex exec x`, 'for CB_ROLE in x; do codex exec y; done',
 ];
 const seatVarR3Fine = [String.raw`CB_R\OLE= codex`, `C'B'_ROLE= codex`, 'f() { local CB_ROLE; echo hi; }; f', 'typeset CB_ROLE', 'read -r line < f.txt',
-  'printf -v out %s x', 'mapfile -t lines < f.txt', 'for f in *.ts; do echo $f; done', 'eval "$(ssh-agent -s)"', 'x=1; eval "echo $x"',
+  'printf -v out %s x', 'mapfile -t lines < f.txt', 'for f in *.ts; do echo $f; done', 'x=1; eval "echo $x"',
   `bash -c 'for f in a b; do echo $f; done'`, 'printf "%s\\n" "$CB_ROLE"', '[Environment]::GetEnvironmentVariable("CB_ROLE")'];
 
 // #4669: a process started with a fresh environment (sudo, a login to this machine, a scheduler, WSL, WMI, another user,
@@ -2242,9 +2242,9 @@ const codeStrings = ['bash -c "sudo codex exec x"', "sh -c 'batch' < j", 'bash -
   // Invoke-Expression takes its string after common parameters too, and any parameter may bind its value with a colon
   'iex -Command:"sudo codex"', "iex -c:'Start-ScheduledTask x'", 'Invoke-Expression -Verbose "sudo codex"', "iex -ea 0 'sudo codex'", 'iex -ErrorAction SilentlyContinue "sudo codex"',
   "iex -vb -Debug -wa:0 -ov x -Command 'sudo codex'", 'iex -Command: "sudo codex"', "iex -Verbose:$false -c 'sudo codex'"];
-const codeStringsFine = ['bash -c "ls -la"', "sh -c 'echo sudo is not run here'", 'eval "$(ssh-agent -s)"', 'eval "$(direnv hook bash)"', "bash -c 'sudo --version'", 'bash -c "crontab -l"',
+const codeStringsFine = ['bash -c "ls -la"', "sh -c 'echo sudo is not run here'", "bash -c 'sudo --version'", 'bash -c "crontab -l"',
   'sh -x build.sh', 'bash -C -x run', 'cmd /c "dir /b"', 'pwsh -c "Get-ScheduledTask"', 'pwsh -NoProfile -File x.ps1', 'rg --pre cat x f',
-  'bash -c "ls; true"', 'bash -c "echo a | wc -l"', "bash -c 'echo $1' _ x", 'eval -- "$(direnv hook bash)"',
+  'bash -c "ls; true"', 'bash -c "echo a | wc -l"', "bash -c 'echo $1' _ x",
   'git commit -m "eval sudo codex"', 'cb log 1 "bash -c su"', `grep -n "bash -c 'sudo'" f`, 'echo "bash -c sudo"', 'node -c "sudo.js"', 'python -c "print(1)"', 'git -c core.pager=cat log',
   'cmd //c "dir /b"', 'cmd //c ver', 'iex -Verbose "Get-Date"', "iex -ea 0 'Get-ScheduledTask'", 'iex -Command:"Get-Date"', `echo "it's fine" && s'h' -c 'echo a'`];
 test('#4741: a command string a shell, eval or rg --pre runs is walked like the command line', () => {
@@ -2262,7 +2262,7 @@ const hiddenStrings = ['bash -c su', 'bash -c "sudo codex"', "sh -c 'batch'", 'e
   'pwsh -c "Start-ScheduledTask x"', "iex 'Start-ScheduledTask x'", 'rg --pre=sudo x f', 'env -S su', 'env -S "sudo codex"', 'ssh "$H" "sudo codex"',
   'bash -c "bash -c \'sudo codex\'"', 'bash -c "ssh localhost uptime; true"'];
 const hiddenStringsFine = ['bash -c "ls -la"', 'bash -c ls', 'eval echo hi', 'cmd /c "dir /b"', 'pwsh -c "Get-ScheduledTask"', 'rg --pre cat x f', 'env -S "ls -la"',
-  'bash -c "ls; true"', 'eval "$(direnv hook bash)"', 'git commit -m "eval sudo codex"'];
+  'bash -c "ls; true"', 'git commit -m "eval sudo codex"'];
 test('#4741: a command string stays judged after text that throws the quote count off', () => {
   for (const p of thrownOff) {
     for (const c of hiddenStrings) assert.match(evaluate({ tool: 'shell', command: p + c, role: 'builder' }).reason ?? '', /fresh environment/, p + c);
@@ -3841,7 +3841,7 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     `bash${' -x'.repeat(100)} -c "ls -la"`, `bash${' -o pipefail'.repeat(80)} -c "grep -c \\"x\\" notes.md"`,
     // ordinary command strings with their own quoting
     String.raw`bash -c "echo \"\\n\""`, String.raw`bash -c "grep -rn \"rm\" docs"`, String.raw`bash -c "cd \"$HOME/x\" && ls"`, String.raw`ssh h "ls -la \"/srv/a b\""`,
-    String.raw`bash -c "git log --format=\"%h %s\" -3"`, 'eval "$(ssh-agent -s)"', `pwsh -c "Get-Content ${BQ}"notes.md${BQ}""`, `pwsh -c "Write-Host ""rm"""`,
+    String.raw`bash -c "git log --format=\"%h %s\" -3"`, `pwsh -c "Get-Content ${BQ}"notes.md${BQ}""`, `pwsh -c "Write-Host ""rm"""`,
     String.raw`bash -c "printf '%s\n' \"$x\""`, String.raw`bash -c "sed -n 's/\\(a\\)/\\1/p' notes.md"`,
     // an argument a level down stays an argument
     String.raw`bash -c "echo 'r\"\"m'"`, `bash -c "grep -c 'rm' notes.md"`, 'echo $"hello"', `Get${BQ}-Date`, `sh -c 'echo $"r"m'`,

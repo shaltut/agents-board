@@ -48,8 +48,8 @@ test('#7184, #7192: a substitution in an argument, a path before the name, or $(
     'x=$(date +%s); echo "$x"', '[ -n "$(git status --porcelain)" ] && echo dirty', 'kill $(cat app.pid)',
     '$(which node) server.js', '"$(command -v python3)" -m http.server', '`which node` -v', '"$(git rev-parse --show-toplevel)/scripts/check.sh"',
     '$(dirname "$0")/run.sh --fast',
-    // a heredoc body cat reads, eval's own words, a redirect after the program, a braced parameter
-    "echo \"$(cat <<'EOF'\n- runs `git status`, then $(date)\nEOF\n)\"", 'eval "$(ssh-agent -s)"', 'ls 2>/dev/null $(date +%F)', 'echo ${PORT} $(pgrep -f vite)',
+    // a heredoc body cat reads, a redirect after the program, a braced parameter (eval of a substitution is #7201's)
+    "echo \"$(cat <<'EOF'\n- runs `git status`, then $(date)\nEOF\n)\"", 'ls 2>/dev/null $(date +%F)', 'echo ${PORT} $(pgrep -f vite)',
     // a heredoc piped only to readers, or with || after it; a backtick span holding a ) inside a $( ) (R1, #4837's rows)
     'cat <<EOF | tee notes.txt\n$(date) started\nEOF', 'cat <<EOF || true\n$(date) started\nEOF', 'echo "$(echo `echo )`; date)"', 'echo "$(a `)`)" "$(date)"',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
