@@ -8909,11 +8909,14 @@ function later(w) {
 // the program the shell fills in (filledName: not a path ending in a literal name, not $x, in a list), where a program
 // stands (after & or . in PowerShell too)
 // #7341: the word after a package runner's value option is its value, not the program (pnpm --filter "$1" "$2": "$1" names the
-// package; the program is "$2"). Back from the option, past options and their values, to the runner (SESSION_RUNNERS)
+// package; the program is "$2"). Back from the option, past options and their values, to the runner (SESSION_RUNNERS), at most
+// RUNNER_WALK words: a longer run of -x value pairs (% { $_ -and $_ ... }) is read as on main, the filled word a program, so each
+// word's walk is bounded and the reading stays linear
+const RUNNER_WALK = 32;
 const runnerOptionValue = (w, i) => {
   const o = w[i - 1] ?? '';
   if (!o.startsWith('-')) return false;
-  for (let k = i - 2; k >= 0; k--) {
+  for (let k = i - 2; k >= Math.max(0, i - 2 - RUNNER_WALK); k--) {
     const spec = SESSION_RUNNERS[cmdName(w[k])];
     if (spec) return spec.val.has(o) || (spec.before?.has(o) ?? false);
     if (!w[k].startsWith('-') && !(w[k - 1] ?? '').startsWith('-')) return false;
