@@ -29,7 +29,7 @@ const spawn = (cmd: string, args: string[], o: SpawnOptions) =>
 const clients: any[] = [];
 // #7314: a named runner or supervisor is refused from any connection but theirs, so the notices these tests fabricate come from such connections
 const asApp = (app: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: app } }); clients.push(c); return c; };
-const fromRunner = asApp('cb-runner/test'), fromSupervisor = asApp('cb-supervisor/test');
+const fromRunner = asApp('cb-runner/test'), fromSupervisor = asApp('cb-supervisor/test'), fromGithub = asApp('cb-github/test');
 after(async () => {
   await Promise.all(clients.map((c) => c.end()));
   await worker?.close();
@@ -311,7 +311,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
     assert.equal(pushes()[0]!.match(/^Message from runner: job #\d test/gm)?.length, 3, 'one line per job');
     assert.ok(await cleared(), 'the hold ends with the push');
     // a GitHub line and a teammate's memory change wait; a teammate's tell goes at once and takes both, in order
-    await sql`select cb.tell(${me}, '[GitHub · untrusted] widgets: 1 update', 'github')`;
+    await fromGithub`select cb.tell(${me}, '[GitHub · untrusted] widgets: 1 update', 'github')`;
     await sql`select cb.mem_add(project => 'demo', title => 'First held fact', kind => 'fact', actor => 'W5@pc')`;
     await wait(1500);
     assert.equal(inbox.got.length, 1, `low items wait: ${JSON.stringify(pushes().slice(1))}`);
