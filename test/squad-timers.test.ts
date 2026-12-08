@@ -226,7 +226,7 @@ test('digests go every 15 minutes, at once on a P0, and never empty', async () =
 test('no project sends the lead per-event answer copies; pipeline projects also skip the other copies (#5935)', async () => {
   const { sql, age } = await setup();
   await sql`select cb.ensure_project('old')`;
-  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p5','orch@pc2','old',null), ('mac','p6','W2@mac','old',null)`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p5','orch@pc2','old',null), ('mac','p6','W2@mac','old','builder')`;
   const q = async (proj: string, who: string) => Number((await sql`select cb.ask(project => ${proj}, body => 'ok?', actor => ${who}) as id`)[0].id);
   const dq = await q('demo', 'B1@mac'), oq = await q('old', 'W2@mac');
   await sql`select cb.answer(${String(dq)}, 'yes')`; await sql`select cb.answer(${String(oq)}, 'yes')`;

@@ -36,6 +36,7 @@ test('#6874: signed-in dashboard members retain writes and unbound seats are ref
   await sql`select cb.task_move(${String(id)}, 'next', actor => 'member')`;
   await sql`select cb.ask_post('demo', 'Question?', actor => 'member')`;
   await assert.rejects(() => sql`select cb.task_move(${String(id)}, 'done', actor => 'unbound')`, /lacks move/);
+  await assert.rejects(() => sql`select cb.task_done(${String(id)}, 'closed', actor => 'github')`, /lacks move/);
   await assert.rejects(() => sql`select cb.task_move(${String(id)}, 'done', actor => 'board')`, /own name/);
 });
 

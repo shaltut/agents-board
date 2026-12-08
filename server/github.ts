@@ -285,6 +285,7 @@ type Fetched = { repo: string; since: string } & Awaited<ReturnType<typeof fetch
 /** One repo's board writes, in its own transaction: its cards (create, log, close), its checkpoint, and its part of
  *  the message, appended to its target's outbox (sent by flush). Removed or re-added meanwhile: not ours to write. */
 async function write(tx: any, f: Fetched, until: number, now: Date, task: number, owner: string | null) {
+  await tx`set local application_name = 'cb-github'`;
   const key = KEY + f.repo, name = f.repo.split('/')[1];
   const [cur] = await tx`select value from cb.settings where key = ${key} for update`;
   if (!cur || cur.value.since !== f.since) return;

@@ -5,12 +5,7 @@ import { freshDb, TEST_URL } from './helpers.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() {
-  const s = await freshDb(); clients.push(s);
-  await s`select cb.ensure_project('demo')`;
-  await s`select cb.iam('test', 'questions', 'W1', 'demo', 'builder')`;
-  return s;
-}
+async function db() { const s = await freshDb('W1'); clients.push(s); return s; }
 
 async function blockedTask(sql: any) {
   await sql`select cb.task_add(project => 'demo', title => 'T1', status => 'in_progress')`;

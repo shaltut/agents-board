@@ -52,7 +52,7 @@ test('cb.notify emits table:project for project writes and bare table (untargete
   const sql = await db();
   const web = webDb();
   await sql`select cb.ensure_project('alpha'), cb.ensure_project('beta')`;
-  await sql`select cb.iam(${M}, 'p1', 'W1@testbox', 'alpha')`;
+  await sql`select cb.iam(${M}, 'p1', 'W1@testbox', 'alpha', 'builder')`;
   await sql`select cb.iam(${M}, 'p2', 'W2@testbox', 'beta')`;
 
   const heard: string[] = [];
@@ -150,7 +150,7 @@ test('live relay skips other-project notices and never drops any notice meant fo
   const cleanup = () => { for (const f of files) fs.rmSync(f, { force: true }); clearClaudeEndpoint(M, pane, sock); };
   cleanup();
 
-  await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'alpha')`;
+  await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'alpha', 'builder')`;
   await sql`select cb.iam(${M}, 'p-other', 'W2@testbox', 'beta')`;
   await sql`select cb.iam(${M}, 'p-alpha2', 'W3@testbox', 'alpha')`; // a same-project sender: the tell fence (#6178) refuses beta's W2
   const inbox = fakeInbox(sock, 'tok');
@@ -257,7 +257,7 @@ test('worker API mode: relay skips other-project SSE notices (0 inbox_ping calls
   const cleanup = () => { for (const f of files) fs.rmSync(f, { force: true }); clearClaudeEndpoint(M, pane, sock); fs.rmSync(keysDir, { recursive: true, force: true }); };
   for (const f of files) fs.rmSync(f, { force: true });
 
-  await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'alpha')`;
+  await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'alpha', 'builder')`;
   await sql`select cb.iam(${M}, 'p-other', 'W2@testbox', 'beta')`;
   await sql`select cb.iam(${M}, 'p-alpha2', 'W3@testbox', 'alpha')`; // a same-project sender: the tell fence (#6178) refuses beta's W2
   const issued = (await sql`select cb.key_issue(${M}, 'machine') as key`)[0]!.key as string;

@@ -479,7 +479,7 @@ test('squad_set validates agent gate, per-agent models in fallback, and seats (#
 // Q2357: a card that waits on a person's answer is not chased for silence
 async function waitingCard(sql: any) {
   await sql`select cb.ensure_project('demo')`;
-  await sql`select cb.iam('pc', 'p1', 'W1@pc', 'demo')`;
+  await sql`select cb.iam('pc', 'p1', 'W1@pc', 'demo', 'builder')`;
   await sql`select cb.iam('pc', 'p2', 'orch@pc', 'demo')`;
   await sql`select cb.task_add(project => 'demo', title => 'Fix the thing', status => 'in_progress', assignee => 'W1@pc', actor => 'W1@pc')`;
   await sql`select cb.task_ping_set('1', true, 'ahmed')`;
