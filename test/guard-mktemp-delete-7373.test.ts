@@ -15,7 +15,7 @@ const ask = (command: string, role: string, shell: string | undefined) =>
 
 const ALLOWED = [
   // the team script's shape: a plain path S, the folder under it from mktemp -d -p $S, work in it, then cd / and the delete
-  'S=/tmp/x; cd /home/u/ql; T=$(mktemp -d -p $S); git archive origin/main apps | tar -x -C $T; cd $T/apps/y; ls; cd /; rm -rf $T',
+  'S=/tmp/x; cd /home/u/proj; T=$(mktemp -d -p $S); git archive origin/main apps | tar -x -C $T; cd $T/apps/y; ls; cd /; rm -rf $T',
   'T=$(mktemp -d); cd /; rm -rf $T', 'T=$(mktemp -d -p /tmp/x); cd /tmp; rm -rf "$T"', 'T=$(mktemp -d --tmpdir=/tmp/x); cd /; rm -rf $T', 'T=$(mktemp -d --tmpdir); cd /; rm -rf ${T}',
   'T=$(mktemp -d -t foo.XXXX); cd /; rm -rf $T', 'T=$(mktemp -d /tmp/x.XXXX); cd /; rm -rf $T', 'S=/tmp/x; T=$(mktemp -d "$S/w.XXXX"); cd /; rm -rf $T', 'T=`mktemp -d`; cd /; rm -rf $T',
   'export T=$(mktemp -d); cd /; rm -rf $T', 'local T=$(mktemp -d); cd /; rm -rf $T', 'T="$(mktemp -d -p /tmp/x)"; cd /; rm -rf $T',
