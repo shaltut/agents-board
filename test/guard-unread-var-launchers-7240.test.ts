@@ -27,6 +27,8 @@ test('#7240: an unread variable run as code behind a launcher, or glued to the c
   // a variable set to one quoted string is that text: its merge is refused
   for (const c of [`s='${merge}'; timeout 5 bash -c "$s"`, `s='${merge}'; stdbuf -oL sh -c "$s"`, `s='${merge}'; find . -exec sh -c "$s" \\;`, `s='import os; os.system("${merge}")'; python3 -c"$s"`, `s='import os; os.system("${merge}")'; timeout 5 python3 -c"$s"`])
     for (const shell of SHELLS) if (ask(c, 'builder', shell)) open.push(`builder/${shell ?? 'unnamed'}: ${c}`);
+  // under freshShell the glued spelling keeps main's verdict (a #6957 glue rule refuses it behind stdbuf's -o word): never looser than main
+  for (const c of ['stdbuf -oL bash -c"$S"', 'stdbuf -oL python3 -c"$S"', 'stdbuf -o0 bash -c"$S"', 'stdbuf -oL python3 -c"$S" \\;']) if (ask(c, 'builder', 'bash', true)) open.push(`fresh: ${c}`);
   // the same hole with no variable: the strings of a script's code are judged behind a launcher too (#6629 read only a bare program or a short wrapper list)
   for (const c of [`timeout 5 python3 -c 'import os; os.system("${merge}")'`, `stdbuf -oL node -e 'require("child_process").execSync("${merge}")'`,
     `nice -n 5 perl -e 'system("${merge}")'`, `find /tmp -exec ruby -e 'system("${merge}")' \\;`, `flock -n /tmp/l python3 -c 'import os; os.system("${merge}")'`])
