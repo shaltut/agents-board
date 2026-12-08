@@ -8118,6 +8118,7 @@ drop function if exists cb.board_now cascade;
 drop function if exists cb.runner_queue cascade;
 drop function if exists cb.job_retry cascade;
 drop function if exists cb.job_move cascade;
+drop function if exists cb.job_pin cascade;
 drop function if exists cb.job_hold cascade;
 drop function if exists cb.runner_set cascade;
 drop function if exists cb.runner_limits_set cascade;
@@ -8271,6 +8272,8 @@ create function cb._need_runner(p text, repo text, recipe text, params jsonb def
 #variable_conflict use_variable
 declare why text; rn cb.runners;
 begin
+  -- #6802: --fresh on a commit only forces a new run: the capability matters for a PR job alone. Here, so queueing, retrying and moving a pin read it one way
+  fresh := coalesce(fresh, false) and pr is not null;
   -- #6388: a pinned job needs that runner live and offering the recipe with these parameters; no other runner counts
   if pin is not null then
     select * into rn from cb.runners r where r.name = pin;
@@ -8499,7 +8502,7 @@ begin
   -- #6438: --fresh on a PR job: a stale merge ref ends it failed (the runner's flag). #6802: on a commit it only forces a new run
   fresh := coalesce(fresh, false);
   low := coalesce(low, false); -- #6841: omitted means a normal job, including a board that has the argument and a caller that does not send it
-  perform cb._need_runner(p, r, recipe, params, pin, pr, fresh => fresh and pr is not null, train => train is not null); -- named: both are booleans after pr
+  perform cb._need_runner(p, r, recipe, params, pin, pr, fresh => fresh, train => train is not null); -- named: both are booleans after pr
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
   if not fresh then
     -- a second round only when the job read in the first ended before the follower write (below)
@@ -8786,10 +8789,10 @@ begin
     n := n + 1;
     begin  -- best effort, as cb._job_tell_one: an unknown requester must not stop the others
       perform set_config('cb.actor', 'runner', true); -- #7314: the board's tick runs on the dashboard's connection: borrowed, not passed
-      new_id := cb.tell(j.requester, format('job #%s %s%s at %s pinned to %s, still queued: %s, so no runner takes it. Cancel it and queue it again without --runner or on a live runner (cb jobs lists them): cb job cancel %s',
+      new_id := cb.tell(j.requester, format('job #%s %s%s at %s pinned to %s, still queued: %s, so no runner takes it. Move it and keep its place: cb job move %s --unpin (any runner that offers it takes it), or cb job move %s --runner <a live runner from cb jobs>',
         j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
         case when j.train is not null then 'train ' || array_to_string(j.train, ',') when j.pr is not null then format('PR #%s', j.pr) else left(j.sha, 7) end,
-        j.pin, why, j.id));
+        j.pin, why, j.id, j.id));
       perform set_config('cb.actor', coalesce(saved, ''), true);
       if j.task_id is not null then update cb.events e set data = e.data || jsonb_build_object('task', j.task_id) where e.id = new_id; end if;
     exception when others then null;
@@ -9210,6 +9213,34 @@ begin
     end loop;
   end if;
   return jsonb_build_object('id', j.id, 'moved', k <> i);
+end $$;
+
+-- #6712: clear or change a waiting job's pin in place, so it keeps its place in the queue (cancel and queue again loses it). The requester, the
+-- project's lead or an architect, or Ahmed. A new pin passes the rule the queue applies (cb._need_runner): a live runner that offers the
+-- recipe with these parameters; null (unpin) needs a live runner that takes the job, as queueing it unpinned would. The stuck-pin notice
+-- (cb.job_pins_due) may fire again for the new pin. A job that other seats follow (#6802) keeps its pin: they asked for that runner.
+create function cb.job_pin(id bigint, runner text default null, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); j cb.jobs; was text;
+begin
+  perform pg_advisory_xact_lock(hashtext('cb-job-queue')); -- job_add's follow takes it too: a follower is never added half way through a change
+  select * into j from cb.jobs x where x.id = id for update;
+  if not found then raise exception 'no job #%: cb jobs lists queued and running jobs, cb jobs --ended the ended ones', id; end if;
+  if not cb._is_owner(a) and j.requester <> a and not cb._is_lead(a, j.project) and not cb._is_architect(a, j.project) then
+    raise exception 'only the requester, the project''s lead or Ahmed can change the pin of job #%', id;
+  end if;
+  if j.state <> 'queued' then raise exception 'job #% is not waiting any more: it started or ended', id; end if;
+  was := j.pin;
+  if was is not distinct from runner then return jsonb_build_object('id', j.id, 'pin', was, 'was', was, 'changed', false); end if;
+  -- R4 (PR 746): a seat that followed the job (cb.job_add returned it for the same check on the same runner) is told its end there
+  if cardinality(j.followers) > 0 then
+    raise exception 'job #% is followed by %, who asked for this check on %: cb job cancel % and queue it again where you want it, or ask %',
+      id, array_to_string(j.followers, ', '), coalesce(was, 'any runner'), id, j.followers[1];
+  end if;
+  perform cb._need_runner(j.project, j.repo, j.recipe, j.params, runner, j.pr, fresh => j.fresh, train => j.train is not null); -- the one rule job_add and job_retry use
+  update cb.jobs x set pin = runner, pin_told_at = null where x.id = id;
+  perform pg_notify('cb_jobs', id::text); -- the runners look at it now, not at their next tick
+  return jsonb_build_object('id', j.id, 'pin', runner, 'was', was, 'changed', true);
 end $$;
 
 -- Hold or release a project's waiting jobs (#4527): Ahmed or the project's lead. Running jobs carry on; the runner keeps

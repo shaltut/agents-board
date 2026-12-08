@@ -908,6 +908,12 @@ caller never follows a `--fresh` one; failed and cancelled jobs never are; `--fr
 that ends between the read and the follower write (`job_finish` takes no queue lock) is never followed: a pass still
 serves, else a new job is queued.
 
+A waiting job's pin is cleared or changed in place with `cb job move <id> --unpin` or `--runner <machine>` (#6712;
+`cb.job_pin`): the job keeps its place. The requester, the project's lead or an architect, or Ahmed; the new pin passes
+the rule the queue applies (a live runner that offers the recipe with these parameters), and unpinning needs a live
+runner that takes the job. A running or ended job is refused, and so is a job another seat follows (#6802: it asked
+for that runner too); the follow and the change take the same queue lock.
+
 Set up, once, on the PC:
 
 1. Copy `docs/ops/runner.example.json` to `~/.claude-board/runner.json` (or point `CB_RUNNER_CONFIG` at it). Set
