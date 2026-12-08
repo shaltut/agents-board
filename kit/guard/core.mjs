@@ -8901,15 +8901,16 @@ for (const name of GLUE_NAME_WORDS) {
 const GLUE_UNMODELLED_PAREN = /[\\#]|<<|\$\{|(?<![\w-])case(?![\w-])/;
 const GLUE_NAME_BUILT = 'a command or variable name built with a substitution the guard cannot read exactly: write the name out';
 const PARAMETER = /\$(?:\{|[A-Za-z_]\w*|[0-9@*?#!$-])/g;
+const PS_PARAMETER = /\$(?:\{|(?:[A-Za-z_]\w*:)?(?:\w+|[?^$]))/g;
 const PARAM_MARK = '\x07';
 const PARAM_NAMES = new Set(['parameter-built']);
 const PARAM_NEIGHBOR = /[\w.$`-]/;
 const METHOD_AFTER = /\.(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\(/y;
-function parameterBuildsCommand(text) {
-  const read = maskLiteral(dataBodyBlanked(text));
+function parameterBuildsCommand(text, ps = false) {
+  const read = maskLiteral(ps ? text : dataBodyBlanked(text), ps);
   const closeBrace = read.includes('${') ? substitutionEnds(read).closeBrace : null;
   let marked = '', from = 0;
-  for (const m of read.matchAll(PARAMETER)) {
+  for (const m of read.matchAll(ps ? PS_PARAMETER : PARAMETER)) {
     if (m.index < from) continue;
     const end = m[0] === '${' ? closeBrace.get(m.index) : m.index + m[0].length;
     if (end === undefined) continue;
@@ -8927,8 +8928,22 @@ function parameterBuildsCommand(text) {
     from = end;
   }
   if (!from) return false;
+  marked += text.slice(from);
+  if (ps) {
+    for (const part of marked.matchAll(SEGMENT)) {
+      const raw = part[0].match(WORD) ?? [];
+      const dot = raw[0] === '.', word = raw[dot ? 1 : 0];
+      if (!word) continue;
+      const called = dot || marked[part.index - 1] === '&';
+      // A quoted string or a variable at the head of a PowerShell statement is a value.
+      if (!called && /^["'$@[(\x07]/.test(word)) continue;
+      const name = word.replace(/["']/g, '').split(/[\\/]/).at(-1);
+      if (name.includes(PARAM_MARK) && name !== PARAM_MARK) return true;
+    }
+    return false;
+  }
   // Keep the expansion in its shell word while the shared scanner locates the program.
-  return scanCommands(marked + text.slice(from), PARAM_NAMES, () => true, runnerArg, (w, _names, i) => {
+  return scanCommands(marked, PARAM_NAMES, () => true, runnerArg, (w, _names, i) => {
     const word = w[i];
     if (!word.includes(PARAM_MARK) || ASSIGNMENT.test(word)) return false;
     const name = word.slice(word.lastIndexOf('/') + 1);
@@ -10970,7 +10985,7 @@ function evaluateOne(req) {
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
       const parameterCommands = new Set();
       const judge = (command, depth, fromScript = false) => {
-      if (shell !== 'powershell' && command.includes('$')) parameterCommands.add(command);
+      if (command.includes('$')) parameterCommands.add(command);
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
       const spellings = readings(command, shell, shell !== 'bash').flatMap((r) => unredirected(r)); // #4776, #4803
@@ -11050,10 +11065,10 @@ function evaluateOne(req) {
       const session = typed.map((text) => stdinSession(text, shell)).find(Boolean) ?? null;
       if (session) return block('role', SESSION(session));
       if (unreadVar) return block('role', unreadVar);
-      // Check the Bash source after the existing verdicts; PowerShell's extra readings are not Bash commands.
+      // Judge the typed source after existing verdicts, using the named shell's expansion rules.
       for (const text of parameterCommands) {
-        const joined = text.replace(/\\\r?\n/g, '');
-        if (parameterBuildsCommand(text) || (joined !== text && parameterBuildsCommand(joined))) return block('role', GLUE_NAME_BUILT);
+        const ps = shell === 'powershell', joined = text.replace(ps ? /`\r?\n/g : /\\\r?\n/g, '');
+        if (parameterBuildsCommand(text, ps) || (joined !== text && parameterBuildsCommand(joined, ps))) return block('role', GLUE_NAME_BUILT);
       }
       return { allow: true };
     }
