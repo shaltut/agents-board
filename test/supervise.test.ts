@@ -1507,6 +1507,27 @@ test('#4969: a key revoked mid-tick ends cb supervise; a proxy 401 without x-cb-
 });
 
 // ---- #5008: Codex provider refusal detection and lead notification (never resent, rephrased, switched or closed) ----
+test('#7186: a done seat on the refusal menu is reported once to the lead and in sessions', async () => {
+  const { sql, sup } = await setup();
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder', { agent: 'codex', model: 'gpt-6.1-sol' });
+  const held = await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' });
+  const h = fakeHerdr({ status: 'done', read: onPane('w1:p9', rewriteMenu) });
+  h.live.set('orch-macbook', 'w1:p1');
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  const d = deps(sup, h.run);
+  await tick(d);
+  await tick(d);
+  const notices = await tells(sql);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].summary, /refusal.*menu/i);
+  assert.ok(notices[0].summary.includes(`#${held}`));
+  const row = (await sql`select cb.sessions_overview('sv') as r`)[0].r.find((s: any) => s.actor === 'sv-B1@macbook');
+  assert.match(row.stuck, /refusal/);
+  assert.deepEqual(prompts(h.calls), []);
+  assert.deepEqual(exits(h.calls), []);
+});
+
 test('#5008: a Codex seat stuck on a provider refusal is logged once, tells the lead with its held card, and never resends, switches or closes', async () => {
   const { sql, sup } = await setup();
   await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, fallback: [HAIKU] } } })}, 'ahmed')`;
@@ -1745,3 +1766,4 @@ test('#6902: a restarted supervisor does not refuse the same restart again', asy
   assert.ok(!again.some((l) => l.includes('cannot start here')), again.join('\n'));
   assert.equal((await events(sql, 'restart')).length, 1);
 });
+import { rewriteMenu } from './fixtures/codex-rewrite-menu.ts';
