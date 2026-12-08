@@ -1,0 +1,82 @@
+// #7447 (#6857, first slice): cb next follows the project's flow. A card's step is looked up in its project's flow and claimed
+// by that step's capability and its crew rule (not_by), under whatever key Ahmed gave it. Before, the claim matched six fixed
+// stage names, so a renamed step could be passed but never claimed, and its card stalled. The default flow claims as before
+// (the stage tests pin that); here, saved flows.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { freshDb } from './cb-run.ts';
+
+const clients: any[] = [];
+after(() => Promise.all(clients.map((c) => c.end())));
+
+const step = (key: string, kind: string, cap: string | null, o: { not_by?: string[]; on_fail?: string | null } = {}) =>
+  ({ key, label: key, kind, cap, optional_for: [], not_by: o.not_by ?? [], on_fail: o.on_fail ?? null });
+// every kind, none under its old stage name
+const FLOW = [
+  step('spec', 'page', 'design'),
+  step('signoff', 'approve', null, { on_fail: 'spec' }),
+  step('make', 'change', 'build'),
+  step('check', 'verdict', 'review', { not_by: ['make', 'spec'], on_fail: 'make' }),
+  step('ship', 'merge', 'merge'),
+  step('verify', 'check', 'qa', { not_by: ['make'], on_fail: 'make' }),
+];
+async function setup() {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.project_pipeline('demo', true, 'ahmed')`;
+  await sql`insert into cb.flows (project, version, steps, updated_by) values ('demo', 2, ${sql.json(FLOW as any)}, 'ahmed')`;
+  await sql`insert into cb.roles (name, caps, scope, letter) values ('dual', '{build,review}', 'repo', 'D')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values
+    ('mac', 'p1', 'B1@mac', 'demo', 'builder'), ('mac', 'p2', 'R1@mac', 'demo', 'reviewer'), ('mac', 'p3', 'D1@mac', 'demo', 'dual'),
+    ('mac', 'p4', 'Q1@mac', 'demo', 'qa'), ('mac', 'p5', 'A1@mac', 'demo', 'architect'), ('pc', 'p6', 'orch@pc', 'demo', null)`;
+  return sql;
+}
+const card = async (sql: any, stage: string, crew: object = {}) => {
+  const id = Number((await sql`select cb.task_add(project => 'demo', title => 'c', type => 'feature', status => 'next', actor => 'orch@pc') as id`)[0].id);
+  await sql`select cb._stage_move(${id}, ${stage}, ${null}, 'x')`;
+  await sql`update cb.tasks set crew = ${sql.json(crew as any)} where id = ${id}`;
+  return id;
+};
+/** Who of the six seats may claim the card, by cb._claimable_role (what cb next, cb start and cb tick ask). */
+const takers = async (sql: any, id: number) =>
+  (await sql`select s.actor from cb.sessions s, cb.tasks t where t.id = ${id} and cb._claimable_role(t, s.actor) order by s.actor`)
+    .map((r: any) => r.actor);
+const claim = async (sql: any, actor: string) =>
+  (await sql`select id from cb.task_claim('demo', ${actor})`).map((r: any) => Number(r.id));
+
+test('#7447: a change step under its own key is claimed through cb next by a session with its capability', async () => {
+  const sql = await setup();
+  const id = await card(sql, 'make');
+  assert.deepEqual(await takers(sql, id), ['B1@mac', 'D1@mac']);
+  assert.deepEqual(await claim(sql, 'R1@mac'), [], 'no build capability: nothing to claim');
+  assert.deepEqual(await claim(sql, 'B1@mac'), [id]);
+  assert.equal((await sql`select assignee from cb.tasks where id = ${id}`)[0].assignee, 'B1@mac');
+});
+
+test('#7447: a verdict step is claimed by its capability, never by whoever did the steps its not_by names', async () => {
+  const sql = await setup();
+  const id = await card(sql, 'check', { make: 'D1@mac' });
+  assert.deepEqual(await takers(sql, id), ['R1@mac'], 'D1 can review but did make');
+  await sql`update cb.tasks set crew = ${sql.json({ spec: 'R1@mac' })} where id = ${id}`;
+  assert.deepEqual(await takers(sql, id), ['D1@mac'], 'R1 did spec, the other step its not_by names');
+  assert.deepEqual(await claim(sql, 'R1@mac'), []);
+  assert.deepEqual(await claim(sql, 'D1@mac'), [id]);
+});
+
+test('#7447: a merge step goes to the merge capability, a check step to qa but not to whoever did make', async () => {
+  const sql = await setup();
+  const ship = await card(sql, 'ship');
+  assert.deepEqual(await takers(sql, ship), ['orch@pc']);
+  const verify = await card(sql, 'verify', { make: 'B1@mac' });
+  assert.deepEqual(await takers(sql, verify), ['Q1@mac']);
+  await sql`update cb.tasks set crew = ${sql.json({ make: 'Q1@mac' })} where id = ${verify}`;
+  assert.deepEqual(await takers(sql, verify), [], 'Q1 did make');
+});
+
+test('#7447: a page step with the design capability goes to the architect; an approval step to no session', async () => {
+  const sql = await setup();
+  const spec = await card(sql, 'spec');
+  assert.deepEqual(await takers(sql, spec), ['A1@mac'], 'no area owner on this project: the architect takes it');
+  const signoff = await card(sql, 'signoff');
+  assert.deepEqual(await takers(sql, signoff), [], 'only Ahmed answers an approval');
+});
