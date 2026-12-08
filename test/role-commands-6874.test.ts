@@ -40,6 +40,16 @@ test('#6874: a hand-started session with no role keeps move and ask', async () =
   assert.equal((await sql`select count(*)::int as n from cb.events where kind = 'message'`)[0].n, 0);
 });
 
+test('#6874: an unregistered caller can move a card but cannot deliver a question', async () => {
+  const sql = await setup();
+  const [{ id }] = await sql`select cb.task_add('demo', 'A card', actor => 'L@pc') as id`;
+  await sql`select cb.task_move(${String(id)}, 'next', actor => 'unregistered@pc')`;
+  await assert.rejects(() => sql`select cb.ask_post('demo', 'Posted?', actor => 'unregistered@pc')`, /cb sessions/i);
+  await assert.rejects(() => sql`select cb.ask('demo', 'Direct?', actor => 'unregistered@pc')`, /cb sessions/i);
+  assert.equal((await sql`select count(*)::int as n from cb.questions`)[0].n, 0);
+  assert.equal((await sql`select count(*)::int as n from cb.events where kind = 'message'`)[0].n, 0);
+});
+
 test('#6874: signed-in dashboard members retain writes', async () => {
   const sql = await setup();
   await sql`insert into cb.users(name, display) values ('member', 'Member')`;
