@@ -8,6 +8,13 @@ import { evaluate } from '../kit/guard/core.mjs';
 const run = (role: string, command: string) => evaluate({ tool: 'shell', role, command } as never);
 const ROLES = ['builder', 'lead', 'architect', 'reviewer'];
 
+test('a later command reading a previous argument keeps the message boundary visible', () => {
+  const message = "cb tell lead 'meeting notes'";
+  assert.equal(run('builder', message).allow, true);
+  assert.equal(run('builder', message + '; echo scheduled').allow, true);
+  assert.equal(run('builder', message + '; echo "$_"').allow, false);
+});
+
 test('a dropped body that a later statement reads back and runs is judged as commands', () => {
   const rows = [
     `gh pr edit 1 --body 'x\nunset CB_ROLE'; eval "$_"`, `cb log 5 'x\nunset CB_ROLE'; eval "$_"`, `gh pr comment 1 --body 'x\nunset CB_ROLE'; eval $_`, `git commit -m 'x\nunset CB_ROLE'; eval "$_"`,
