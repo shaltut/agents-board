@@ -58,3 +58,12 @@ test('#7148: a real change, text after the end line, an unquoted heredoc and a b
   for (const role of ROLES) for (const c of refused) if (ask(c, role).allow) wrong.push(`${role}: ${c.slice(0, 110)}`);
   assert.deepEqual(wrong, []);
 });
+
+// R1 on PR 674: a quoted heredoc that is a script file's text, not a message, keeps main's #6927 gate whatever the spelling of the writer
+test('#7148: a quoted heredoc written to a file stays whole where it names a seat variable, however cat is spelt', () => {
+  const body = '`unset CB_ROLE`';
+  const wrong: string[] = [];
+  for (const head of ['cat > r.mjs', 'cat>r.mjs', 'cat>>r.mjs', 'cat >> r.mjs', 'cat > "r x.mjs"', "cat > 'r x.mjs'", 'cat -- > r.mjs', 'tee r.mjs'])
+    for (const role of ROLES) if (ask(`${head} <<'EOF'\n${body}\nEOF`, role).allow) wrong.push(`${role}: ${head}`);
+  assert.deepEqual(wrong, []);
+});
