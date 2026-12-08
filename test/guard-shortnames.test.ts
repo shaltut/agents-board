@@ -2,6 +2,7 @@
 // file. Node's JS realpathSync keeps short names; realpathSync.native expands them, so core judges that form too, for
 // every agent's shim. Needs a volume with 8.3 names: skipped where the short name does not exist.
 import { after, test } from 'node:test';
+import { slowGrowth } from './guard-timing.ts';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -75,9 +76,8 @@ test('#5006: editPathForms and editFence read a path of blanks in linear time', 
   const slow: string[] = [];
   for (const [name, make] of [['blanks then a name', (k: number) => ' '.repeat(100000 * k) + 'x'], ['blanks and dots', (k: number) => ' .'.repeat(50000 * k) + 'x'], ['blank folders', (k: number) => ('  /').repeat(40000 * k) + 'x'],
     ['blanks at the end', (k: number) => 'x' + ' '.repeat(100000 * k)], ['dots', (k: number) => '.'.repeat(100000 * k) + 'x']] as const) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) { t1 = Math.min(t1, time(make(1) + ' '.repeat(again))); t2 = Math.min(t2, time(make(2) + ' '.repeat(again))); }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(name + ': ' + Math.round(t1) + ' ms, ' + Math.round(t2) + ' ms at twice the size');
+    const failure = slowGrowth(make, time, 3);
+    if (failure) slow.push(`${name}: ${failure}`);
   }
   assert.deepEqual(slow, []);
 });
