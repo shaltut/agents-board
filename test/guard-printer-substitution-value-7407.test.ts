@@ -33,6 +33,7 @@ const REFUSED = [
   `bash -lc 'git $(echo "$X")'`, `bash -lc 'git push $(echo "$X")'`, `bash -lc 'rm $(echo "$X")'`, `bash -lc 'bash -c $(echo "$X")'`, `bash -lc 'sh -c "$(echo "$X")"'`,
   `bash -c "a=$(echo "$J")"`, `bash -lc "a=$(echo "$J")"`, `bash -c "echo $(echo "$J")"`, `bash -c "$(echo "$X")"`, `bash -c "$(echo ls) $X"`, `bash -lc "JID=$(echo "$J" | grep x)"`,
   `echo "$(echo "$X")" | bash`, `echo "a=$(echo "$X")" | sh`,
+  `bash -lc 'echo "$(echo "$X")" | sh'`, `bash -lc 'echo "$(echo "$X")" | bash'`, `bash -lc 'echo "a=$(echo "$X")" | sh'`, `bash -lc 'printf "%s" "$(echo "$X")" | bash'`, `bash -c 'echo "$(echo "$X")" | sh'`, // refused by #7422's reading of -c layers
   `bash -lc '[ x ] && $(echo "$Y")'`, `bash -lc 'if [ x ]; then $(echo "$Y"); fi'`, `bash -lc 'cb run x; $(echo "$Y")'`, `bash -lc 'cb run x | $(echo "$Y")'`, `bash -lc 'test x && $(echo "$Y")'`,
   `bash -lc 'echo x; $(echo "$X")'`, `bash -lc 'echo x\n$(echo "$X")'`, `bash -lc 'a=$(echo "$X") $(echo "$Y")'`, `bash -lc 'echo "$(echo "$X"; $(echo "$Y"))"'`, `bash -lc 'echo "$(echo "$X" | $(echo "$Y"))"'`,
   `bash -lc 'printf "%s" "$(echo "$X")"; $(printf "%s" "$Y")'`, `bash -lc 'a=\`echo "$X"\`; \`echo "$Y"\`'`, `bash -lc '\`echo "$X"\`'`, `bash -lc 'x=\`echo "$X"\` \`echo "$Y"\`'`,
