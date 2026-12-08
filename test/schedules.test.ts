@@ -193,6 +193,27 @@ test('a failed job files one bug card to the lead; another failure does not file
   assert.equal((await bugs()).length, 2, 'a failure after a pass files a new card');
 });
 
+test('scheduled failure and recovery writes restore the caller, including when a recovery note fails', async () => {
+  const { pc, sql, made, due } = await setup();
+  const schedule = await made();
+  for (const [day, state] of [[5, 'failed'], [6, 'failed'], [7, 'passed'], [8, 'passed']] as const) {
+    await due(`2026-12-0${day}T02:00Z`);
+    await pc.begin(async (tx: any) => {
+      const [{ j }] = await tx`select cb.job_claim('pc', true) as j`;
+      await tx`select set_config('cb.actor', 'runner', true)`;
+      if (day === 7) await tx`alter table cb.events add constraint reject_test_note
+        check (summary not like 'schedule % passed again:%') not valid`;
+      await tx`update cb.jobs set state = ${state} where id = ${j.id}`;
+      assert.equal((await tx`select current_setting('cb.actor') as actor`)[0].actor, 'runner');
+      if (day === 7) await tx`alter table cb.events drop constraint reject_test_note`;
+      const [{ bug_id }] = await tx`select bug_id from cb.schedules where id = ${schedule.id}`;
+      assert.equal(bug_id === null, day === 8);
+    });
+  }
+  const notes = await sql`select actor from cb.events where kind = 'note' and summary like ${'schedule #' + schedule.id + ' % again:%'}`;
+  assert.deepEqual(notes.map((n: any) => n.actor), ['board', 'board']);
+});
+
 test('a recipe gone at queue time files the bug card, with no job', async () => {
   const { pc, made, due, jobs, bugs } = await setup();
   await made();
