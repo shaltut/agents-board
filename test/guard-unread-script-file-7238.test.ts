@@ -1,8 +1,10 @@
-// #7238 (split from #7230, the lead's ruling): bash, sh, source and . given a variable as the script file run a script the guard never read.
-// For a role that cannot merge it is refused, unless the SAME line binds the variable to a literal path (f=x.sh; bash $f: the file is then
-// read as #4852 reads one) or to the words of a for loop over literal words or globs (for f in tests/*.sh; do bash "$f"; done: #4852's pinned
-// rows). A variable the line fills at run time (read, $(...), $1, a loop over $FILES or "$@", printf -v) or does not bind at all is unread.
-// The lead merges, so the rule does not apply to that role; a hand-started session (no role) keeps the dangerous-command rules only.
+// #7238 (split from #7230, the lead's ruling, scoped like #6946 and PR 604): bash, sh, source and . given a variable as the script file run a
+// script the guard never read. For a role that cannot merge it is refused where the shell is kept (the name may have been set earlier, unseen), and
+// where the line itself binds the name to anything but a literal path (f=x.sh; bash $f: the file is then read as #4852 reads one) or the words of a
+// for loop over literals (for f in tests/*.sh; do bash "$f"; done: #4852's pinned rows). In a fresh shell (every tool call starts one) a name the
+// line never binds is the seat's inherited environment: source "$HOME/.nvm/nvm.sh", source "$VENV/bin/activate" and bash "$f" stay allowed there, as
+// on main. $1, "$@", $(..) and a backtick are no environment: refused in both. The lead merges, so the rule does not apply to that role;
+// a hand-started session (no role) keeps the dangerous-command rules only; PowerShell's . $c is no bash source.
 // Pure: every string is only asked of the guard, none is run.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,40 +17,51 @@ const NO_MERGE = ['builder', 'reviewer', 'qa', 'investigator', 'architect'];
 const SHELLS = ['bash', undefined] as const;
 const merge = 'gh pr ' + 'merge 5';
 
-// every spelling that runs a script by a variable the line does not bind to a literal
-const UNREAD = [
+// a name the line never binds: the seat's environment in a fresh shell, unknown where the shell is kept
+const UNBOUND = [
   'bash "$f"', 'bash $f', 'sh "$f"', 'sh $f', 'zsh "$f"', 'dash $f', 'ksh "$f"', 'bash "${f}"', 'sh ${f}', 'bash -x "$f"', 'bash -e $f arg', 'bash -eu -o pipefail "$f"', 'bash "$f" > out.log', 'bash "$f" 2>&1',
   'source "$f"', 'source $f', '. "$f"', '. $f', 'source "${f}"', 'source "$f" arg', 'builtin source "$f"',
   'exec bash "$f"', 'nohup bash "$f"', 'time bash $f', 'cd x && bash "$f"', 'true; bash "$f"', 'echo hi | bash "$f"', 'X=1 bash "$f"', '{ bash "$f"; }', '(bash "$f")', 'if true; then bash "$f"; fi',
-  'bash "$1"', 'bash "$@"', 'bash "$DIR/run.sh"', 'bash "$f.sh"', 'source "$BASE/lib/$f.sh"', 'bash "${DIR}/run.sh"', 'sh "$(pwd)/x.sh"', 'bash "$(cat name)"', 'bash `cat name`',
-  // bound at run time
+  'bash "$DIR/run.sh"', 'bash "$f.sh"', 'source "$BASE/lib/$f.sh"', 'bash "${DIR}/run.sh"',
+  'f=x.sh; bash "$g"', 'for f in tests/*.sh; do bash "$g"; done',
+  'source "$HOME/.nvm/nvm.sh"', 'source "$VENV/bin/activate"', 'bash "$SCRIPTS/x.sh"', 'bash "$PWD/x.sh"', 'cd "$OLDPWD" && . "$OLDPWD/env.sh"',
+];
+// the line binds the name to something the guard cannot read, or the word is no variable's value at all: refused in both
+const UNREAD = [
+  'bash "$1"', 'bash "$@"', 'sh "$(pwd)/x.sh"', 'bash "$(cat name)"', 'bash `cat name`', 'bash "${f:-x.sh}"', 'bash "${f%.sh}"', 'source "$$.sh"', 'source "${f[0]}"',
   'read f; bash "$f"', 'read -r f; bash "$f"', 'f=$(ls x*); bash "$f"', 'f=`ls x*`; bash "$f"', 'f=$1; bash "$f"', 'f=$X; bash "$f"', 'f="$X/x.sh"; bash "$f"', 'f=x.sh; f=$y; bash "$f"', 'f=x.sh; read f; bash $f',
-  'printf -v f "%s" x.sh; bash "$f"', 'mapfile f < list; bash "${f[0]}"', 'while read f; do bash "$f"; done < list',
+  'printf -v f "%s" x.sh; bash "$f"', 'mapfile f < list; bash "${f[0]}"', 'while read f; do bash "$f"; done < list', 'f+=x; bash "$f"', 'declare f; bash "$f"', 'local f; bash "$f"', '((f=1)); bash "$f"', 'bash "${f:=x.sh}"',
   'for f in $(ls); do bash "$f"; done', 'for f in $FILES; do bash "$f"; done', 'for f in "$@"; do bash "$f"; done', 'for f in `ls`; do sh $f; done', 'for f in tests/*.sh $EXTRA; do bash "$f"; done', 'for f in $(ls); do source "$f"; done',
   'f=x.sh; for f in $(ls); do bash $f; done', 'select f in $(ls); do bash "$f"; done',
-  // used before it is bound, or a name the line binds is not the one run
-  'bash "$f"; f=x.sh', 'f=x.sh; bash "$g"', 'for f in tests/*.sh; do bash "$g"; done', 'g=$f; bash "$g"',
-  // a prefix assignment is not set where the command's own words are expanded: $f is still the environment's
-  'f=x.sh bash "$f"',
-  // a fresh shell has no variable the line did not set: the environment's path is a script the guard never read
-  'source "$HOME/.nvm/nvm.sh"', 'source "$VENV/bin/activate"', 'bash "$SCRIPTS/x.sh"', 'bash "$PWD/x.sh"',
+  // used before it is bound, a prefix assignment (not set where the command's own words are expanded), a name bound to another name's unread value
+  'bash "$f"; f=x.sh', 'f=x.sh bash "$f"', 'g=$f; bash "$g"', 'g=$h; f=$g/x.sh; bash "$f"',
+  // after source or eval any name may be set
+  'source a.sh; bash "$f"', 'eval "$x"; source "$f"',
 ];
-const ENVIRONMENT = new Set(UNREAD.slice(-4));
 
-test('#7238: a script given by a variable the line does not bind to a literal is refused for a role that cannot merge', () => {
+test('#7238: a script given by a variable the line binds to anything but a literal is refused, in a fresh shell too', () => {
   const open: string[] = [];
   for (const c of UNREAD) for (const role of NO_MERGE) for (const shell of SHELLS) for (const freshShell of [false, true]) {
-    if (ENVIRONMENT.has(c) && freshShell) continue; // (its own test below)
     if (ask(c, { role, shell, freshShell })) open.push(`${role}/${shell ?? 'unnamed'}/fresh=${freshShell}: ${c}`);
   }
   assert.deepEqual(open, []);
 });
 
-test('#7238: ... and an environment variable as the path is unread in a fresh shell too (the ruling: refuse unless the line binds it)', () => {
+test('#7238: a variable the line never binds is refused where the shell is kept, and is the seat\'s environment in a fresh one (#6946)', () => {
   const open: string[] = [];
-  for (const c of ENVIRONMENT) for (const role of NO_MERGE) for (const shell of SHELLS) if (ask(c, { role, shell, freshShell: true })) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
+  for (const c of UNBOUND) for (const role of NO_MERGE) for (const shell of SHELLS) {
+    if (ask(c, { role, shell, freshShell: false })) open.push(`kept ${role}/${shell ?? 'unnamed'}: ${c}`);
+    if (!ask(c, { role, shell, freshShell: true })) open.push(`must allow fresh ${role}/${shell ?? 'unnamed'}: ${c}`);
+  }
   assert.deepEqual(open, []);
 });
+
+test('#7238: PowerShell\'s . $c is no bash source: left to its own rules', () => {
+  const shut: string[] = [];
+  for (const c of ['. $PSScriptRoot/x.ps1', "$c = 'Get-Date'; . $c", '. $profile']) for (const role of NO_MERGE) if (!ask(c, { role, shell: 'powershell' })) shut.push(`${role}: ${c}`);
+  assert.deepEqual(shut, []);
+});
+
 
 // a variable the line binds to a literal, or a loop over literal words or globs: #4852's pinned rows stay allowed
 const BOUND = [
@@ -80,7 +93,7 @@ test('#7238: text that names the shape and a variable that is only an argument s
 
 test('#7238: the lead, who merges, and a hand-started session keep the shapes the others lose', () => {
   const shut: string[] = [];
-  for (const c of UNREAD.slice(0, 40)) {
+  for (const c of [...UNBOUND.slice(0, 20), ...UNREAD.slice(0, 20)]) {
     if (!ask(c, { role: 'lead' })) shut.push(`lead: ${c}`);
     if (!ask(c, { role: null })) shut.push(`no role: ${c}`);
   }
