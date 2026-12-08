@@ -56,6 +56,8 @@ test('a seat with messages waiting is named though it writes nothing, until they
   assert.deepEqual([(await of(sql, 'demo-R2@pc')).waiting, (await of(sql, 'demo-R2@pc')).wrote_mins], [2, null]);
   assert.match(cb(['tick', 'demo']), /demo-R2@pc has no relay: 2 messages waiting/);
   assert.match(cb(['sessions', 'demo']), /demo-R2@pc[^\n]*\n\s+⚠ messages to it wait: 2 messages waiting/);
+  // #6742: the waiting messages are not the "in next" count: this seat has no card in next, and is still listed
+  assert.match(cb(['sessions', 'demo']), /demo-R2@pc[^\n]* · 0 in next · /);
   await sql`select cb.broadcast_seen('pc', 'wM:p3', (select max(id) from cb.events))`;
   assert.equal(await of(sql, 'demo-R2@pc'), null);
   assert.deepEqual(await listed(sql), []);
