@@ -120,6 +120,22 @@ test('#7209: a write and a load in one pipeline, subshell, group or if/while/for
   const open: string[] = [];
   for (const role of ROLES) for (const c of rows) if (run(c, role).allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 80)}`);
   assert.deepEqual(open, []);
+  // R2's FAIL on e2262c90: a case arm
+  const arms = [
+    `case x in x) echo ${B} > conftest.py; pytest;; esac`,
+    `case x in a|x) echo ${B} > conftest.py; pytest ;; esac`,
+    `case x in\n  x)\n    echo ${B} > conftest.py\n    pytest\n    ;;\nesac`,
+    `case x in "a b") echo ${B} > conftest.py; pytest;; esac`,
+    `case x in (x) echo ${B} > conftest.py; pytest;; esac`,
+    `case x in x) cat > conftest.py <<'E'\n${MERGE}\nE\npytest;; esac`,
+    `case x in x) echo ${B} > conftest.py;& y) pytest;; esac`,
+    `case x in x) echo ${B} > conftest.py;; esac; pytest`,
+    `case ${D}x in *) echo ${B} | tee conftest.py | pytest;; esac`,
+  ];
+  const armOpen: string[] = [];
+  for (const role of ROLES) for (const c of arms) if (run(c, role).allow) armOpen.push(`${role}: ${JSON.stringify(c).slice(0, 80)}`);
+  assert.deepEqual(armOpen, []);
+  for (const c of [`case x in x) echo 'use ${MERGE} when green' > r.md; cat r.md;; esac`, `case x in x) pytest;; esac; echo 'use ${MERGE} when green' > conftest.md`, `case x in x) echo hi;; esac`]) assert.equal(run(c, 'builder').allow, true, c);
   // and the same shapes with a plain command, or the write after the load, stay allowed
   const text = `'use ${MERGE} when green'`;
   for (const c of [`(echo ${text} > r.md; cat r.md)`, `if echo ${text} > r.md; then cat r.md; fi`, `for i in 1 2; do echo ${text} > r.md; done`, `echo ${text} > r.md; for f in *.md; do cat ${D}f; done`,

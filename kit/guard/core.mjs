@@ -11530,6 +11530,22 @@ function unwrapStatement(s) {
   }
   return t;
 }
+// a case: its header (case WORD in) and the pattern of an arm ( pat) or (pat) or a|"b c") come before the command of a statement; the ;; ;& ;;& ending an arm
+// are split off as empty statements. An arm pattern is read only between a case and its esac
+const CASE_HEAD = /^\s*case\s+\S+\s+in\b\s*/;
+const ARM = /^\s*\(?(?:"[^"]*"|'[^']*'|[^\s()|;"'])+(?:\|(?:"[^"]*"|'[^']*'|[^\s()|;"'])+)*\)\s*/;
+const stripArm = (s) => s.replace(ARM, '');
+function normalizeStatements(raw) {
+  let inCase = 0;
+  return raw.map((r) => {
+    let s = unwrapStatement(r);
+    const head = CASE_HEAD.exec(s);
+    if (head) { s = s.slice(head[0].length); inCase++; }
+    if (inCase > 0) s = stripArm(s);
+    if (/^\s*esac\b/.test(s)) inCase = Math.max(0, inCase - 1);
+    return unwrapStatement(s);
+  });
+}
 // gh pr create|edit|comment --body-file|-F f and git commit -F|--file f read f as text (the lead's ruling on #7209): the files named, or null for any other stage
 function textFiles(st) {
   const w = stageWrites(wordsOf(st));
@@ -11599,7 +11615,8 @@ function writtenBodies(command) {
   });
   const written = new Map(); // base name of the file -> { bodies, unread }
   let wild = false; // a file written under a name the shell fills in
-  const statements = cutAt(outside, ';&\n').map(unwrapStatement);
+  const statements = normalizeStatements(cutAt(outside, ';&\n'));
+  const stmtSet = new Set(statements);
   const note = (file, at) => {
     if (COMPUTED.test(file)) wild = true;
     const key = baseName(file);
@@ -11611,8 +11628,10 @@ function writtenBodies(command) {
   };
   const headers = new Set();
   for (const d of docs) {
-    for (const s of cutAt(d.line, ';&\n').map(unwrapStatement)) {
-      if (!s.includes('<<')) continue;
+    for (const raw of cutAt(d.line, ';&\n')) {
+      if (!raw.includes('<<')) continue;
+      // the same words the statement list lost (a case header, an arm pattern): the form that is in the list is the statement
+      const s = [unwrapStatement(raw), unwrapStatement(stripArm(unwrapStatement(raw).replace(CASE_HEAD, '')))].find((x) => stmtSet.has(x)) ?? unwrapStatement(raw);
       headers.add(s);
       const at = Math.max(0, statements.indexOf(s));
       const w = statementWrites(s, true);
