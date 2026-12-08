@@ -43,7 +43,7 @@ test('#7182: compiler providers, compilation methods and assembly instance calls
     "$assembly.CreateInstance('Example')",
   ];
   assert.deepEqual(commands.filter(command => judge(command).allow), []);
-  assert.equal(judge(commands[4], 'merge').allow, true);
+  assert.equal(judge('New-Object Microsoft.CSharp.CSharpCodeProvider', 'merge').allow, true);
   assert.equal(judge("Write-Output 'CSharpCodeProvider.CompileAssemblyFromSource()'").allow, true);
 });
 

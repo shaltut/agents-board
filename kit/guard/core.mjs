@@ -10607,7 +10607,8 @@ function psReflectionIn(text) {
   // Even a literal source compiles arbitrary code. Only an explicit assembly-name load avoids compiling source.
   const cmdlet = /(?:^|[;&|=({\r\n]|\.\s|\breturn\s)[ \t]*(?:[\w.]+\\)?(add-type|new-object)\b/gi;
   const assembly = /[ \t]+-assemblyname(?:[ \t]+|:)(?:\x01|[\w.-]+)[ \t]*(?=$|[\r\n;|)}])/iy;
-  const typeName = /[ \t]+(?:-typename(?:[ \t]+|:))?(?:\x01|[\w.]+)(?=$|[\s;|)}])/iy;
+  // Brackets belong to a literal generic or array type. A following parenthesis starts constructor arguments.
+  const typeName = /[ \t]+(?:-(?:typename|comobject)(?:[ \t]+|:))?(?:\x01|[\w.]+(?:\[[\w.,[\]]*\])?)(?=$|[\s;|()}])/iy;
   for (const match of code.matchAll(cmdlet)) {
     const operand = match[1].toLowerCase() === 'add-type' ? assembly : typeName;
     operand.lastIndex = match.index + match[0].length;
