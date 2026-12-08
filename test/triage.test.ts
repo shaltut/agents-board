@@ -287,10 +287,10 @@ test('review I1: the whole card as filed passes the last check; a message that s
   const m = mask('cannot reach https://board.example.com/release.json for ahmed@example.com at /home/ubuntu/work/board/.env');
   assert.equal(m, 'cannot reach ‹v› for ‹v› at ‹v›');
   assert.equal(redactionProblem(m), null);
-  // "mac1" is cb vocabulary, so it survives the mask; on a machine named mac1 the facts block would name it
-  seed(home, [{ cmd: 'brief', kind: 'db', code: '42883', msg: 'function missing on mac1', pane: 'p1' }]);
+  // Use a machine name from the fault vocabulary so the message survives masking.
+  seed(home, [{ cmd: 'brief', kind: 'db', code: '42883', msg: 'function missing on desktop', pane: 'p1' }]);
   plan(dir, { ...BUG, kind: 'db' });
-  const r = cb(['triage'], dir, home, { CB_MACHINE: 'mac1' });
+  const r = cb(['triage'], dir, home, { CB_MACHINE: 'desktop' });
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /held +ft-\S+ +db 42883 .*failed the redaction check \(a machine name\)/);
   assert.equal((await bugs(sql)).filter((b: any) => /42883/.test(b.body)).length, 0);
