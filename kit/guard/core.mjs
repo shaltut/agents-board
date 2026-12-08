@@ -1393,6 +1393,49 @@ const unquote = (w) => {
 // Each is built once per segment (the earlier words' names become prefix flags, so a long segment stays linear) and
 // answers for word i.
 const EVERY_QUOTED = () => () => true;
+// R2 round 4 (a DEBUG trap runs echo's text): no deny list of ways to change what echo does is complete, so the text reading
+// needs a line that does nothing else. Every command at its top level (outside quotes and $( ), whose bodies run in a subshell
+// and are read as commands anyway) is echo or printf, after shell words (do, then, !, ...) and bare assignments (h=$(...)); for
+// is followed by its name and list. A backtick, a # outside double quotes, a ( or ) outside a $( ), or a quote left open ends the
+// reading. One pass
+const PRINT_PREFIX = /^(?:do|done|then|else|elif|if|fi|while|until|!|\{|\}|true|:|[A-Za-z_]\w*=\S*)$/;
+function onlyPrints(text) {
+  let bare = '';
+  const stack = []; // '"' or '(' (a $( ) body)
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], top = stack.at(-1);
+    if (c === '`' || (c === '#' && top !== '"')) return false;
+    if (c === '\\') { bare += '__'; i++; continue; }
+    if (top === '"') {
+      if (c === '"') stack.pop();
+      else if (c === '$' && text[i + 1] === '(') { stack.push('('); i++; bare += '_'; }
+      bare += '_';
+      continue;
+    }
+    if (c === "'") {
+      const end = text.indexOf("'", i + 1);
+      if (end < 0) return false;
+      bare += '_'.repeat(end - i + 1);
+      i = end;
+    } else if (c === '"') { stack.push('"'); bare += '_'; }
+    else if (c === '$' && text[i + 1] === '(') { stack.push('('); i++; bare += '__'; }
+    else if (c === '(') { if (!top) return false; stack.push('('); bare += '_'; }
+    else if (c === ')') { if (top !== '(') return false; stack.pop(); bare += '_'; }
+    else bare += top ? '_' : c;
+  }
+  if (stack.length) return false;
+  for (const seg of bare.split(/[;&|\n\r]+/)) {
+    const words = seg.trim().split(/[ \t]+/).filter(Boolean);
+    let k = 0;
+    while (k < words.length && PRINT_PREFIX.test(words[k])) k++;
+    if (k === words.length || words[k] === 'echo' || words[k] === 'printf' || words[k] === 'for') continue;
+    return false;
+  }
+  return true;
+}
+// and a line that may make echo or printf something else (a function, an alias, enable -n with hash -p, a sourced file, an
+// exported function) takes no text reading (R2 round 3): one bounded regex, fail closed
+const REDEFINES_PRINT = /\b(?:alias|enable|hash|function|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[\s;&|({])\.[ \t]|(?:echo|printf)[ \t]*\(/;
 const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
 const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
@@ -1566,6 +1609,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (/^\|&?\n*$/.test(gap)) piped[k] = into[k + 1] || piped[k + 1];
     else if (gap === '&' && /[<>]$/.test(m[0])) piped[k] = piped[k + 1];
   }
+  let printLine, redefines; // #6927: asked of the whole text once a call, not once a word (linear)
   const misses = [new Set(), new Set()];
   for (const [k, { raw, name, grouped }] of segs.entries()) {
     const w = raw.map(unquote);
@@ -1583,11 +1627,21 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
       if (kind) {
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
         let runs = w[i].slice(gluedLength(raw[i], w[i]));
+        // #6927: a whole double-quoted word that only expands, on a line that only prints (onlyPrints: no trap, function, alias or
+        // other command beside the echo or printf), with no redirect, backslash or backtick: its substitutions alone are read, each
+        // as a ( ) group, so a $ before them is no filled word ("$p $h | $(head -1 f)"). substitutionsOf: null when they cannot be
+        // told apart; then the reading below
+        const parts = kind === 'expands' && /^"(?:\\[\s\S]|[^"\\])*"$/.test(raw[i]) && !/[\\\x60]/.test(raw[i]) && !w[i].includes(' $ ')
+          && (printLine ??= !/[<>]/.test(cmd) && !REDEFINES_PRINT.test(cmd) && onlyPrints(cmd)) // once a call: linear
+          && !w.some((x) => /^-\w*v/.test(x)) // (printf -v stores the text)
+          ? substitutionsOf(raw[i]) : null;
+        if (parts !== null) runs = parts.slice(1, -1).replace(/\$\(/g, '(').replace(/\x60([^\x60]*)\x60/g, '($1)');
         // #6375: an argument that only expands ('expands') runs its substitutions alone: the text before the first is cut and a plain
         // word _ stands in its place, so the substitution keeps its place as an argument ("$r: $(gh ...)" holds no program $r:).
         // A word glued to the substitution ("$name`.txt", "$p-$(x)") stays, so the cut is at the start of that word. A string
-        // that starts its segment is the command word itself: read whole, as before
-        let at = kind === 'expands' && i > 0 ? runs.search(/\$\(| \$ /) : -1;
+        // that starts its segment is the command word itself: read whole, as before. (#6927: not on a line that may redefine echo
+        // or printf: there the whole word is read)
+        let at = parts === null && kind === 'expands' && i > 0 && !(redefines ??= REDEFINES_PRINT.test(cmd)) ? runs.search(/\$\(| \$ /) : -1;
         if (at > 0 && /\S/.test(runs[at - 1])) at = Math.max(runs.lastIndexOf(' ', at - 1), runs.lastIndexOf('\t', at - 1)) + 1;
         if (at > 0) runs = `_ ${runs.slice(at)}`;
         const innerFed = piped[k] || fed || feeds(k);
@@ -5424,14 +5478,37 @@ function bodyLeavesQuote(text) {
   }
   return false;
 }
-const countLost = (text) => MISCOUNTS.test(text) || REDEFINES.test(text) || leftOpen(text)
+// #6927: a quoted string that both readings end at the same quote and take as plain text gives no miscount from inside it:
+// single quotes holding no smart quote (PowerShell ends a string at one), not after $ or @ ($'..' and @'..' read their own
+// way); double quotes holding no $, backtick, backslash or smart double quote (literal to both, the same length); with bash
+// known (the hook says so), double quotes holding nothing bash expands or substitutes once its escapes are out. Only up to the first mark found outside such strings: from there on, where a string starts is not known.
+// One pass over the text; each mark is tested on its token and the two characters before it
+const QUOTE_TOKEN = /"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^"'\\]+|["']/y;
+function quoteMiscounts(text, bash) {
+  if (!MISCOUNTS.test(text)) return false;
+  QUOTE_TOKEN.lastIndex = 0;
+  for (let m, before = ''; (m = QUOTE_TOKEN.exec(text));) {
+    const t = m[0], prev = before.slice(-1);
+    // (an @ beside either quote may be a PowerShell here-string's start or end, "@ or @": not plain)
+    const plain = t.length > 1 && prev !== '$' && prev !== '@' && t[1] !== '@' && t.at(-2) !== '@' && text[QUOTE_TOKEN.lastIndex] !== '@' && (
+      (t[0] === "'" && t.endsWith("'") && !/[\u2018-\u201B]/.test(t)) ||
+      (t[0] === '"' && t.endsWith('"') && (bash ? !/[$\x60]/.test(t.slice(1, -1).replace(/\\[\s\S]/g, ''))
+        : !/[$\x60\\“-‟]/.test(t.slice(1, -1)))));
+    if (!plain && MISCOUNTS.test(before.slice(-2) + t)) return true;
+    before = plain ? "''" : t;
+  }
+  return false;
+}
+// (bash's own double quotes only on a line that only prints: a program renamed on the line (cp /bin/sh ~/bin/grep; grep "...")
+// may read the text as code, #6375's rows)
+const countLost = (text, bash = false) => quoteMiscounts(text, bash && !REDEFINES_PRINT.test(text) && onlyPrints(text)) || REDEFINES.test(text) || leftOpen(text)
   || (/grep|\brg\b/i.test(text) && SEARCH_PROGRAM.test(text.replace(/["'\\]/g, ''))) || (text.includes('<<') && bodyLeavesQuote(text));
 // walked: the strings already followed, over all levels of one command. Two ways to find one (eval's words joined, and
 // a quoted one of them alone) lead to the same strings below, so without it the work doubles at every level of nesting.
 // One seen before was walked and passed: a block would have ended the whole walk
 function freshRead(command, hosts, role, deployHost, depth = 0, walked = new Set()) {
   return freshEnvOne(command, hosts, role, deployHost, depth, false, walked)
-    ?? (countLost(stripMessages(String(command ?? ''), depth > 0)) ? freshEnvOne(command, hosts, role, deployHost, depth, true, walked) : null);
+    ?? (countLost(stripMessages(String(command ?? ''), depth > 0), depth === 0 && walked.bash === true) ? freshEnvOne(command, hosts, role, deployHost, depth, true, walked) : null);
 }
 // #4823: the words that reach a shell on its stdin. A segment before a stage that is piped into a shell (or iex) feeds it,
 // whatever lies between (tee, a ( ) or { } group): failing closed costs only a quoted line that starts with a launcher.
@@ -5994,6 +6071,14 @@ function scriptPayloads(command, shell) {
 }
 // flat: the second reading. It follows the same strings as the first, since after a lost quote count only it sees them.
 // A string it follows gets the second reading only, so the readings never multiply from one level to the next
+// #6927: one command with no ; & | newline or backtick outside quotes, no <, and each > to a plain data file name (.txt .md .log
+// .json .csv). Quoted strings are blanked first (bash quoting: '...' whole, "..." with its escapes). One pass each: linear
+const BLANK_QUOTED = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g;
+const DATA_TARGET = />>?[ \t]*[\w./-]+\.(?:txt|md|log|json|csv)(?=[ \t]|$)/g;
+function onlyWritesText(command) {
+  const bare = command.replace(BLANK_QUOTED, '""');
+  return !/[;&|\n\r<\x60\\]/.test(bare) && !bare.replace(DATA_TARGET, ' ').includes('>') && !REDEFINES_PRINT.test(command) && onlyPrints(command);
+}
 function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   if (depth > 8) return FRESH_ENV('commands nested deeper than the guard reads');
   const stripped = stripMessages(String(command ?? ''), depth > 0); // past 0 it is the inside of a followed string
@@ -6064,7 +6149,12 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       }
       if (ends(i)) open = 0;
       // #6622: a $( ) in the word counts too, with no space in it: "$(batch)" runs batch
-      const runs = /["'\\]/.test(w[i]) && (/[\s;&|]/.test(u[i]) || u[i].includes('$(')) && runsQuote(i);
+      let runs = /["'\\]/.test(w[i]) && (/[\s;&|]/.test(u[i]) || u[i].includes('$(')) && runsQuote(i);
+      // #6927: with bash known, a double-quoted word whose every $ and backtick is escaped (\$( ), \`at\`) substitutes nothing
+      // (PowerShell has no such escape, so only where the hook says bash)
+      // and only when the line is one echo/printf whose output goes nowhere or to a data file (> s.sh; bash s.sh would run it)
+      if (runs === 'expands' && depth === 0 && walked.bash === true && !/[$\x60]/.test(w[i].slice(1, -1).replace(/\\[\s\S]/g, ''))
+        && onlyWritesText(String(command ?? ''))) runs = false;
       if (runs) {
         const why = follow(u[i].slice(gluedLength(w[i], u[i])), runs);
         if (why) return why;
@@ -6315,9 +6405,11 @@ function ticksRead(written, shell) {
     .some((t) => FRESH_NAME.test(t) || CODE_CARRIER.test(t) || FRESH_FIND_WORD.test(t) || /(?<![\w.-])env(?![\w.-])|win32|wmic/i.test(t));
   return named ? read : null;
 }
-const freshEnv = (raw, hosts, role = null, deployHost) => {
+// shell: the hook's word for the shell ('bash' lets the miscount test take bash's own quoting at the top level, #6927)
+const freshEnv = (raw, hosts, role = null, deployHost, shell) => {
   const joined = joinLines(raw);
-  return freshRead(raw, hosts, role, deployHost) ?? (joined === raw ? null : freshRead(joined, hosts, role, deployHost));
+  const walk = () => Object.assign(new Set(), { bash: shell === 'bash' });
+  return freshRead(raw, hosts, role, deployHost, 0, walk()) ?? (joined === raw ? null : freshRead(joined, hosts, role, deployHost, 0, walk()));
 };
 // #6375: the body of a quoted heredoc a script interpreter reads (#4949's header) is that language's text: `batch = 15` or a
 // TypeScript string holding delete process.env[X] there is data, no scheduler and no child. Only a body that can start no process
@@ -6366,9 +6458,9 @@ function pyRunsNothing(code) {
   return true;
 }
 const scriptRunsNothing = (split) => PY_HEADER.test(split.header) && pyRunsNothing(split.body);
-const freshEnvOutsideScript = (raw, hosts, role, deployHost) => {
+const freshEnvOutsideScript = (raw, hosts, role, deployHost, shell) => {
   const split = scriptBody(raw, false, true);
-  return freshEnv(split && scriptRunsNothing(split) ? split.outside : raw, hosts, role, deployHost);
+  return freshEnv(split && scriptRunsNothing(split) ? split.outside : raw, hosts, role, deployHost, shell);
 };
 const FRESH_ENV = (what) => `starting a process with a fresh environment (${what}): another user (sudo, su), a login to this machine, a scheduler (at, cron, systemd-run, schtasks, launchctl), WSL, WMI, or a pane that tmux, screen or herdr starts or types into gives it an environment without CB_ROLE and CB_AGENT, so it runs outside the seat with the dangerous-command rules only. Run the command in this pane itself; for a change to how your seat runs: cb ask`;
 
@@ -7697,6 +7789,9 @@ function bodyEnd(text, at, ps) {
 // reading is bounded and the linear-time pins stay as they are.
 const MESSAGE_DOC = /"\$\([ \t]*cat[ \t]*<<-?[ \t]*['"]/;
 const MESSAGE_DOC_MAX = 32768;
+// #6927: and the same for a quoted heredoc outside any substitution that stripMessages drops as text (cat > r.mjs <<'EOF' with
+// `read '$1'` in a JS line): bash expands nothing in it. A body it keeps (bash <<'EOF', cat <<'EOF' | sh) is read as before
+const TEXT_DOC = /<<-?[ \t]*['"]/;
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
   const outside = cut(command), joined = joinLines(command);
   const own = seatVarChangeOne(command, outside, typed, ps) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed, ps));
@@ -7708,7 +7803,7 @@ function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0
     }
   }
   if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
-  const scanned = typed && command.length <= MESSAGE_DOC_MAX && MESSAGE_DOC.test(outside) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
+  const scanned = typed && command.length <= MESSAGE_DOC_MAX && (MESSAGE_DOC.test(outside) || TEXT_DOC.test(outside)) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
   // a body left unread at the depth limit is refused, not passed
   if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(scanned, ps).length > 0 ? SEAT_VARS_CHANGE : null;
   for (const body of substitutionBodies(scanned, ps)) {
@@ -8685,8 +8780,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const hostList = Array.isArray(hosts) ? hosts : [];
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
   const ticked = ticksRead(spared, shell); // #6622: a second reading, which only adds refusals
-  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnvOutsideScript(spared, hostList, role, deployHost)
-    ?? (ticked === null ? null : freshEnvOutsideScript(ticked, hostList, role, deployHost));
+  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnvOutsideScript(spared, hostList, role, deployHost, shell)
+    ?? (ticked === null ? null : freshEnvOutsideScript(ticked, hostList, role, deployHost, shell));
   if (seatVars) return seatVars;
   const rgConfig = ripgrepConfigSet(String(command ?? '')); // #6956
   if (rgConfig) return rgConfig;
