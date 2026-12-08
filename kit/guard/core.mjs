@@ -5566,6 +5566,7 @@ function sourcesInput(seg) {
   // (a redirect that the cut at & ends, source 0<& 0 /dev/stdin: the path is in the next segment, so it is read as the input)
   if (i >= words.length) return /[<>]$/.test(words.at(-1) ?? '') && i > 1;
   const path = handedOn(words[i]);
+  if (path === '-') return true; // #7234: treat a pipe into source - like the stdin device forms.
   if (/^[<>]?\(|^[$\x60<]/.test(path) || words[i] === '<' || /<\(/.test(seg.slice(seg.indexOf(words[i - 1]) + words[i - 1].length))) return true;
   const folded = path.replace(/\/{2,}/g, '/').replace(/(?:\/\.)+(?=\/|$)/g, '');
   const parts = [];
@@ -7602,7 +7603,7 @@ function helperParts(text) {
   parts.push([tail, false]);
   return parts;
 }
-function positionalCode(text, script = false, scope = null) {
+function positionalCode(text, script = false, scope = null, inheritedSource = false) {
   if (!ARG_VALUE.test(text)) return null;
   const command = stripMessages(text);
   if (!ARG_VALUE.test(command)) return null;
@@ -7624,7 +7625,7 @@ function positionalCode(text, script = false, scope = null) {
     || /\bfunction\b/i.test(command));
   if (!script && !generated && !definition) return null;
   const segments = [...command.matchAll(SEGMENT)];
-  if (generated && (command.includes('|') || command.includes('<'))) {
+  if (generated && !inheritedSource && (command.includes('|') || command.includes('<'))) {
     const fed = stdinFed(command, segments);
     if (segments.some(([seg], k) => (fed(k, true) || ((script || definition) && seg.includes('<'))) && sourcesInput(seg))) return ARG_CODE;
   }
@@ -9098,7 +9099,7 @@ function psUnticked(command, shell) {
   // a command that names neither gh nor az (quotes and escapes taken out) holds nothing the second scan reads
   return text === command || !/gh|az/i.test(text.replace(/[\x22\x27\\^]/g, '')) ? null : text;
 }
-export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
+export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, inheritedSource = false } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -9151,7 +9152,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     }
     } finally { scriptText = false; }
   }
-  const argCode = positionalCode(String(command ?? ''));
+  const argCode = positionalCode(String(command ?? ''), false, null, inheritedSource);
   if (argCode) return argCode;
   const secret = secretRead(String(command ?? ''), shell);
   if (secret) return secret;
@@ -11031,6 +11032,14 @@ const SH_SOURCE = /(?<![\w.$\/\\-])(?:source|\.)[ \t]+(?=<\()/g;
 const SH_PRINTS_LIT = /^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s(?:\\n)?))[ \t]+'([^']{0,65536})'[ \t]*$/;
 const SH_DEFAULT_SET =/\$\{[A-Za-z_]\w{0,199}:?=/;
 const SH_PRINTS_ONE =/^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s(?:\\n)?))[ \t]+"\$(?:\{([A-Za-z_]\w{0,199})\}|([A-Za-z_]\w{0,199}))"[ \t]*$/;
+const SOURCE_STDIN = new RegExp('^[ \\t]*(?:source|\\.)[ \\t]+' + STDIN + '[ \\t]*$');
+function printsInheritedSource(text) {
+  if (!text.includes('$') || !text.includes('source') && !text.includes('.')) return false;
+  const pipe = text.indexOf('|');
+  if (pipe >= 0) return SH_PRINTS_ONE.test(text.slice(0, pipe)) && SOURCE_STDIN.test(text.slice(pipe + 1));
+  const sub = /^[ \t]*(?:source|\.)[ \t]+<\(([^()\r\n]*)\)[ \t]*$/.exec(text);
+  return sub !== null && SH_PRINTS_ONE.test(sub[1]);
+}
 // what else can bind a name in bash: a declaration, read, printf -v, mapfile, a loop word, getopts, ${s:=}, and a source or . of a file,
 // which can set any name (eval is a carrier: what it runs is read as code). With one of these in the line a variable not set there is not the environment's own
 const SH_SETS_ANY = /(?<![\w.$\/\\-])(?:source(?![ \t]+<\()|declare|typeset|read|mapfile|readarray|getopts|for|select|let|printf[^;\n|&]{0,256}-v)(?![\w.\/\\-])|(?<![\w.$\/\\-])\.[ \t](?![ \t]*<\()|\$\{[A-Za-z_]\w{0,199}:?=/;
@@ -11612,6 +11621,8 @@ function evaluateOne(req) {
       const budget = { left: 32 };
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
       const judge = (command, depth, fromScript = false) => {
+      // Check the whole typed command before alternate readings can separate a source from its input binding.
+      const inheritedSource = freshShell === true && !depth && shell !== 'powershell' && printsInheritedSource(command);
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
       const spellings = readings(command, shell, shell !== 'bash').flatMap((r) => unredirected(r)); // #4776, #4803
@@ -11641,7 +11652,7 @@ function evaluateOne(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd });
+          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, inheritedSource });
           if (byRole) return block('role', byRole);
         }
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
