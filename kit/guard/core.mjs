@@ -6093,10 +6093,32 @@ const SED_NAME = /(?<!\\)\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
 const SED_PLAIN = /^[\w.-]*$/;
 const SED_LITERAL_VALUE = /^(?:[^\s$\x60\\'"();&|<>]*|'[^'$\x60\\]*'|"[^"$\x60\\]*")$/;
 const SAFE_BEFORE_SED = /^[ \t]*(?:cd|echo|printf|cat|ls|pwd|true|head|tail|grep|wc|sort)(?![\w.-])[^$\x60(){}<>\\]*$/;
+// The text cut at its separators (; newline && || | &) that sit outside quotes, as piece, separator, piece ... Null when the shell may read it another way: a
+// backslash, an open quote, or a comment (a separator in a quote or a comment is not one, R2 on #7311).
+function splitOutsideQuotes(text) {
+  const parts = [];
+  let start = 0, quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') return null;
+    if (quote) { if (c === quote) quote = ''; continue; }
+    if (c === "'" || c === '"') { quote = c; continue; }
+    if (c === '#' && (i === 0 || /[\s;&|]/.test(text[i - 1]))) return null;
+    if (c !== ';' && c !== '\n' && c !== '&' && c !== '|') continue;
+    const sep = (c === '&' || c === '|') && text[i + 1] === c ? c + c : c;
+    parts.push(text.slice(start, i), sep);
+    i += sep.length - 1;
+    start = i + 1;
+  }
+  if (quote) return null;
+  parts.push(text.slice(start));
+  return parts;
+}
 function plainNamesBefore(before) {
   const vars = new Map();
   // pieces and the separators between them, in order: piece, separator, piece ...
-  const parts = before.split(/(;|\n|&&|\|\||\||&)/);
+  const parts = splitOutsideQuotes(before);
+  if (parts === null) return null;
   parts.pop(); // the sed's own statement so far: a prefix assignment (n=5 sed ...) is in the sed's environment, not set for its words
   for (let at = 0; at < parts.length; at += 2) {
     const piece = parts[at];

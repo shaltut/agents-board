@@ -27,11 +27,16 @@ const REFUSED = [
   // R2 on 602ec652: an assignment behind ||, && or a pipe, or one with an & after it, may not run or runs in a subshell: the name keeps what it had
   'x=1e; true || x=5; sed -n "$x" f', 'x=1e; grep -q q f && x=5; sed -n "$x" f', 'x=1e; x=5 | true; sed -n "$x" f', 'x=1e; echo hi | x=5; sed -n "$x" f', 'x=1e; x=5 & sed -n "$x" f', 'x=1e; false && x=5; sed -n "${x}" f', 'x=1e; { x=5; } | cat; sed -n "$x" f',
   "x='a/e touch z #'; true || x=5; sed -n \"/$x/p\" f", "x='a/e touch z #'; test -f f && x=5; sed -n \"/$x/p\" f", "x='a/e touch z #'; echo | x=5; sed -n \"/$x/p\" f", "x='a/e touch z #'; x=5 & sed -n \"/$x/p\" f",
+  // R2 on 11549622: a separator inside quotes, or in a comment, does not end a statement: bash keeps x=1e
+  'x=1e; echo "a;x=5;echo"; sed -n " $x" f', "x=1e; echo 'a;x=5'; sed -n \" $x\" f", 'x=1e; echo "a\nx=5\necho"; sed -n " $x" f', 'x=1e; echo hi # a;x=5\nsed -n " $x" f',
+  "x='a/e touch z #'; echo \"a;x=5;echo\"; sed -n \"/$x/p\" f", "x='a/e touch z #'; echo 'a;x=5'; sed -n \"/$x/p\" f",
   // one name is plain, the other is not
   "a=3; sed -n \"${a},${b}p\" f", "a=3; b='9;e date'; sed -n \"${a},${b}p\" f",
 ];
 // the everyday forms stay: line numbers and a plain word from names the line sets before, and programs with nothing to fill in
 const ALLOWED = [
+  // (a quoted separator in an earlier command that sets nothing)
+  'echo "a;b"; n=5; sed -n "${n}p" f',
   // (the assignment runs: at the start, after a ; or a newline, with && or || after it)
   'x=5 && sed -n "$x,\\$p" f', 'x=5 || sed -n "$x,\\$p" f', 'y=1; x=5 && sed -n "${x}p" f', 'n=5\nsed -n "${n}p" f',
   // (a word sed earlier on the line, set again to a plain word after it)
