@@ -23,6 +23,14 @@ const typed = (command: string, shell?: string) => evaluate({
 // ("\"'"eval'')< <('')
 const SHAPE = '("\\"' + "'" + '"eval' + "''" + ')< <(' + "''" + ')\n';
 
+test('#7365: a nested Bash here-string has a target and its substitution is still judged', () => {
+  const report = (command: string) => 'grep -q item <<<"$(' + command + ')"\n';
+  const read = ask(report('head -1 <<<"$rows"'), 'bash');
+  assert.equal(read.allow, true, read.reason);
+  assert.equal(ask(report('unset CB_ROLE <<<"$rows"'), 'bash').allow, false);
+  assert.equal(ask(report('head -1 <<EOF\nitem\nEOF\n'), 'bash').allow, false);
+});
+
 test('#7046: bash keeps an escaped quote, so a closed redirect after eval is not unended', () => {
   for (const got of [ask(SHAPE, 'bash'), typed(SHAPE, 'bash')]) {
     assert.equal(got.allow, true, got.reason);
