@@ -702,7 +702,7 @@ function onlyPrinted(text, p) {
 }
 // A literal notification may end in a display or output command. Keep parsing everything after its message.
 const BOARD_ARGS = /[ \t]+[\w@.:-]+[ \t]+/y;
-const BOARD_END = /""(?:[ \t]+--(?:json|free))*[ \t]*\|/y;
+const MESSAGE_PIPE = /""(?:[ \t]+--(?:json|free))*[ \t]*\|/y;
 const BOARD_SINK = /[ \t]*(?:(?:Out-Null|Out-Host|Out-File|Where-Object|Select-Object|tee|sort|findstr|more)|Select-String(?:[ \t]+-NotMatch)?(?:[ \t]+(?:'[\w .:-]+'|[\w.:-]+))?)[ \t]*(?=$|[;\n])/iy;
 function messageFed(text, docs, literalMessages) {
   const heads = new RegExp(MESSAGE_HEAD, 'g');
@@ -785,9 +785,9 @@ function messageFed(text, docs, literalMessages) {
         if (!SHOWS_ONLY.test(w[1])) {
           BOARD_ARGS.lastIndex = m.index + m[0].length;
           if (strict || depth || !/^cb[ \t]+(?:tell|log|ask)$/.test(m[0]) || !BOARD_ARGS.test(text) || !literalMessages.has(BOARD_ARGS.lastIndex)) return true;
-          BOARD_END.lastIndex = BOARD_ARGS.lastIndex;
+          MESSAGE_PIPE.lastIndex = BOARD_ARGS.lastIndex;
           BOARD_SINK.lastIndex = s.after;
-          if (!BOARD_END.test(text) || BOARD_END.lastIndex !== s.after || !BOARD_SINK.test(text)) return true;
+          if (!MESSAGE_PIPE.test(text) || MESSAGE_PIPE.lastIndex !== s.after || !BOARD_SINK.test(text)) return true;
         }
         from = PIPE_WORD.lastIndex;
         strict = true;
