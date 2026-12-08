@@ -495,6 +495,8 @@ drop function if exists cb.task_tag cascade;
 drop function if exists cb.task_move cascade;
 drop function if exists cb.task_update cascade;
 drop function if exists cb.task_done cascade;
+drop function if exists cb._require_move cascade;
+drop function if exists cb._command_cap cascade;
 drop function if exists cb.log cascade;
 drop function if exists cb.guest_text cascade;
 drop function if exists cb.task_claim cascade;
@@ -1158,12 +1160,12 @@ begin
   return new_id;
 end $$;
 
-create or replace function cb._command_cap(a text, cap text) returns boolean language sql stable as $$
+create function cb._command_cap(a text, cap text) returns boolean language sql stable as $$
   select (cb._can(a, cap) and exists (select 1 from cb.sessions s where s.actor = a)) or (current_setting('application_name') = 'cb-web' and
     (a = 'ahmed' or exists (select 1 from cb.users u where u.name = a and u.role = 'admin')))
 $$;
 
-create or replace function cb._require_move(a text, tid bigint) returns void language plpgsql as $$
+create function cb._require_move(a text, tid bigint) returns void language plpgsql as $$
 begin
   if not cb._command_cap(a, 'move') then
     raise exception '% lacks move for #%. Ask your project lead to move the card.', coalesce(cb._role(a), a), tid;
@@ -1315,11 +1317,12 @@ begin
   end if;
 end $$;
 
--- The GitHub poller also closes cards, after its own project and merge checks.
-create or replace function cb._task_done(tid bigint, summary text, links jsonb)
+create function cb.task_done(id text, summary text, links jsonb default '{}', actor text default null)
 returns void language plpgsql as $$
 #variable_conflict use_variable
+declare tid bigint := cb.norm_id(id);
 begin
+  perform cb._require_move(cb.set_actor(actor), tid);
   perform set_config('cb.note', coalesce(summary, ''), true);
   if links is not null and links <> '{}' then
     perform set_config('cb.data', jsonb_build_object('links', links)::text, true);
@@ -1328,14 +1331,6 @@ begin
   if not found then raise exception 'task #% not found', tid; end if;
   perform set_config('cb.note', '', true);
   perform set_config('cb.data', '', true);
-end $$;
-
-create function cb.task_done(id text, summary text, links jsonb default '{}', actor text default null)
-returns void language plpgsql as $$
-declare tid bigint := cb.norm_id(id);
-begin
-  perform cb._require_move(cb.set_actor(actor), tid);
-  perform cb._task_done(tid, summary, links);
 end $$;
 
 create function cb.log(project text, summary text, task_id text default null, data jsonb default '{}', actor text default null)
@@ -6813,6 +6808,7 @@ begin
   select * into s from cb.project_role_settings x where x.project = p;
   who := coalesce(s.ask_first, 'lead');
   line := 'Ask first when stuck or a decision is needed: ' || case
+    when not cb._role_can(role, 'ask') then 'your project lead. Use cb ask to send a message; the lead replies via cb tell.'
     when (who = 'lead' and role = 'lead') or (who not in ('lead', 'ahmed') and lower(who) = lower(coalesce(actor, '')))
       then 'seats in this project ask you. Decide from Ahmed''s rulings (`cb mem find`); ask him on the board only what you cannot decide.'
     when who = 'lead' then 'the lead (`cb tell <name>`; `cb sessions` names it). The lead decides from Ahmed''s rulings or asks him on the board.'
@@ -10937,9 +10933,15 @@ begin
       perform cb.log(t.project, format('%s; #%s is at %s: its pipeline finishes it', lead, t.id, t.stage), t.id::text, '{}', a);
     else
       begin
-        perform cb._task_done(t.id, format('%s%s: its %s names this card%s', lead, coalesce(' at ' || (link ->> 'commit'), ''),
+        -- The poller closes only the card validated above, under its own actor and the ordinary task triggers.
+        perform set_config('cb.note', format('%s%s: its %s names this card%s', lead, coalesce(' at ' || (link ->> 'commit'), ''),
           case when t.id = any(cb._pr_own_cards(head, null)) then 'branch' else 'Fixes line' end,
-          case when pj.lvl = 'p2' and t.priority in ('P0', 'P1') then format('; %s, let through by its tag %s', t.priority, tag) else '' end), link);
+          case when pj.lvl = 'p2' and t.priority in ('P0', 'P1') then format('; %s, let through by its tag %s', t.priority, tag) else '' end), true);
+        perform set_config('cb.data', jsonb_build_object('links', link)::text, true);
+        update cb.tasks x set status = 'done', links = x.links || link where x.id = t.id;
+        if not found then raise exception 'task #% not found', t.id; end if;
+        perform set_config('cb.note', '', true);
+        perform set_config('cb.data', '', true);
         outcome := 'done';
       exception when others then
         outcome := 'refused';

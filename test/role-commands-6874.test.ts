@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { freshDb } from './cb-run.ts';
+import { freshDb, runCb } from './cb-run.ts';
 
 const clients: Awaited<ReturnType<typeof freshDb>>[] = [];
 after(() => Promise.all(clients.map(sql => sql.end())));
@@ -46,4 +46,19 @@ test('#6874: a restricted ask delivers one lead message and no owner question', 
   await assert.rejects(() => sql`select cb.ask_post('demo', 'Ambiguous?', actor => 'W@mac')`, /cb sessions/i);
   assert.equal((await sql`select count(*)::int as n from cb.questions`)[0].n, 0);
   assert.equal((await sql`select count(*)::int as n from cb.events where kind = 'message'`)[0].n, 1);
+});
+
+test('#6874: cb ask shows a message receipt in text and JSON', async () => {
+  await setup();
+  const ask = (body: string, ...args: string[]) =>
+    runCb(['ask', 'demo', body, '--free', '--as', 'W@mac', ...args]);
+  const plain = ask('First question?');
+  assert.equal(plain.code, 0, plain.err);
+  assert.match(plain.out, /Question sent to L@pc\. Expect a reply via cb tell\./);
+  const json = ask('Second question?', '--json');
+  assert.equal(json.code, 0, json.err);
+  const receipt = JSON.parse(json.out);
+  assert.equal(receipt.to, 'L@pc');
+  assert.ok(receipt.message_id);
+  assert.equal(receipt.id, undefined);
 });

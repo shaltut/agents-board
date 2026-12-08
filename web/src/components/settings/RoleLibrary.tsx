@@ -21,7 +21,7 @@ export const useSquadOptions = () => useQuery({ queryKey: ['squad-options'], que
 
 // what each capability lets a seat do, in the words of the design page (v6)
 export const CAPS: [string, string][] = [
-  ['lead', 'runs the project: triage, asks Ahmed, starts the squad'], ['steer', 'moves queued jobs, reached across projects'],
+  ['lead', 'runs the project: triage and squad starts'], ['steer', 'moves queued jobs, reached across projects'],
   ['merge', 'merges pull requests'], ['design', 'writes and passes designs'], ['build', 'builds cards and opens pull requests'],
   ['review', 'reviews pull requests (GO, NO-GO)'], ['qa', 'checks a merged change (PASS, FAIL)'], ['research', 'takes research cards'],
   ['write', 'edits files, commits and pushes a feature branch'],

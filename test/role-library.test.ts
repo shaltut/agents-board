@@ -133,3 +133,18 @@ test('a capability word outside the list is refused', async () => {
   await assert.rejects(() => sql`insert into cb.roles (name, caps, scope) values ('odd', '{fly}', 'project')`, /check|capabilit/);
   await assert.rejects(() => sql`insert into cb.roles (name, caps, scope) values ('odd', '{}', 'galaxy')`, /check|scope/);
 });
+
+test('#6874: upgrade edited built-ins once and preserve later removals', async () => {
+  const sql = await setup(false);
+  await sql`update cb.roles set caps = array_remove(array_remove(caps, 'move'), 'ask')`;
+  await sql`update cb.roles set caps = '{research}' where name = 'builder'`;
+  await sql`insert into cb.roles (name) values ('watcher')`;
+  await sql`alter table cb.roles drop constraint roles_caps_check`;
+  await applySchema(sql, resolve('db/schema.sql'));
+  const caps = async (name: string) => (await sql`select caps from cb.roles where name = ${name}`)[0].caps;
+  assert.deepEqual(await caps('builder'), ['research', 'move', 'ask']);
+  assert.deepEqual(await caps('watcher'), []);
+  await sql`update cb.roles set caps = '{research}' where name = 'builder'`;
+  await applySchema(sql, resolve('db/schema.sql'));
+  assert.deepEqual(await caps('builder'), ['research']);
+});
