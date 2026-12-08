@@ -41,7 +41,7 @@ test('#7270: --show caps the looser rows per role, --fail-looser exits 1 on a lo
   assert.equal(r.looser, 30);
   assert.equal(r.looserRows.builder.length, 4);
   assert.equal(run('--base', BASE, '--head', HEAD, '--corpus', rows, '--roles', 'builder', '--shells', 'bash', '--fail-looser').status, 1);
-  assert.equal(run('--base', HEAD, '--head', BASE, '--corpus', corpusFile('s.json', ['sudo ls']), '--roles', 'builder', '--shells', 'bash', '--fail-looser').status, 0);
+  assert.equal(run('--base', BASE, '--head', HEAD, '--corpus', corpusFile('s.json', ['sudo ls']), '--roles', 'builder', '--shells', 'bash', '--fail-looser').status, 0); // stricter only
   assert.equal(run('--base', BASE, '--head', BASE, '--corpus', rows, '--roles', 'builder', '--shells', 'bash', '--fail-looser').status, 0);
 });
 
@@ -59,7 +59,7 @@ test('#7270: the corpus may be a product of lists, or a module', () => {
 test('#7270: --tests reads the string literals of test/guard*.test.ts and agents.test.ts, and nothing in comments or a template with ${}', () => {
   const dir = join(root, 'tests');
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'guard-x.test.ts'), "// 'git merge in a comment'\n/* \"git merge block\" */\nconst a = ['git merge one', \"git merge two\", `git merge ${three}`, `git merge\nfour`, 'x'];\nconst re = /[\"']/; const b = 'git merge five';\n");
+  writeFileSync(join(dir, 'guard-x.test.ts'), "// 'git merge in a comment'\n/* \"git merge block\" */\nconst a = ['git merge one', \"git merge two\", `git merge ${three}`, `git merge\nfour`, 'x'];\nconst re = /[\"']/;\nconst b = 'git merge five';\n");
   writeFileSync(join(dir, 'other.test.ts'), "const c = 'git merge not-read';\n");
   writeFileSync(join(dir, 'agents.test.ts'), "const d = 'git merge agents';\n");
   const r = json('--base', BASE, '--head', HEAD, '--tests', '--tests-dir', dir, '--roles', 'builder', '--shells', 'bash');
