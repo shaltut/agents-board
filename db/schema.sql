@@ -3908,6 +3908,7 @@ drop function if exists cb._mem_used cascade;
 drop function if exists cb._memory_cited cascade;
 drop function if exists cb.mem_list cascade;
 drop function if exists cb.mem_show cascade;
+drop function if exists cb.question_show cascade;
 drop function if exists cb.mem_pack cascade;
 drop function if exists cb.mem_stats cascade;
 
@@ -4223,6 +4224,29 @@ begin
   -- why it was retired: the relay leaves an order-shaped reason out and points here
   return cb._mem_json(m) || jsonb_build_object('retired_why', (select e.data ->> 'why' from cb.events e
     where e.kind = 'memory' and e.data ->> 'memory' = m.id::text and e.data ->> 'action' in ('retire', 'reject') order by e.id desc limit 1));
+end $$;
+
+-- #6795: cb mem show Q12 reads one question: it, its answer, the option labels the answer picked, who answered and when, and the
+-- memory the answer made. Only a seat of the question's project reads it (a question may hold anything) or the dashboard; a
+-- session cannot read as ahmed (cb.not_ahmed), and a name with no session reads nothing (the coalesce: a null must not pass).
+-- VOLATILE on purpose, though it writes nothing: the worker API (server/worker.ts bind) holds the actor to the key's own
+-- machine only for a volatile function, and this read authorizes by that actor. A stable one would take any actor string.
+create function cb.question_show(id text, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare q cb.questions; a text := nullif(trim(actor), '');
+begin
+  if trim(coalesce(id, '')) !~* '^q?[0-9]+$' then raise exception 'bad question id "%"; use one like Q12', id; end if;
+  select * into q from cb.questions x where x.id = regexp_replace(trim(id), '^[qQ]', '')::bigint;
+  if q.id is null then raise exception 'question Q% not found', regexp_replace(trim(id), '^[qQ]', '')::bigint; end if;
+  if not (cb._is_dashboard() or (a is not null and not cb.ahmed_like(a) and coalesce(cb.session_project_of(a) = q.project, false))) then
+    raise exception 'question Q% is not in your project: cb mem show Q<n> reads the questions of the project your session is bound to', q.id;
+  end if;
+  return jsonb_build_object('id', q.id, 'project', q.project, 'task_id', q.task_id, 'asked_by', q.asked_by, 'body', q.body,
+    'context', q.context, 'options', q.options, 'multi', q.multi, 'status', q.status, 'answer', q.answer,
+    'answered_by', q.answered_by, 'answered_at', q.answered_at, 'created_at', q.created_at,
+    'picked', case when q.answer is null then '[]'::jsonb else to_jsonb(cb._picked(q.options, q.answer, q.multi)) end,
+    'memories', coalesce((select jsonb_agg(jsonb_build_object('id', x.id, 'kind', x.kind, 'status', x.status, 'title', x.title) order by x.id)
+                            from cb.memories x where x.source ->> 'question_id' = q.id::text and cb._mem_visible(x)), '[]'));
 end $$;
 
 -- What a session is told when it binds (cb iam) and in cb brief: Ahmed's rules and rulings (global first), then live
