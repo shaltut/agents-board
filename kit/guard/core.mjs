@@ -292,14 +292,17 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
 const COMMENT_QUOTE = /["'`\u2018-\u201f]/;
 const ANSI_QUOTED = /\$'(?:\\[\s\S]|[^'\\])*'/y;
 const ANY_HEADER = /<<-?[ \t]*(["']?)\\?([A-Za-z_]\w*)\1/y;
-export function uncommented(text) {
+// #7357: every: a whole-line comment blanked too, quote or not (the script reading of the lead-only rules: a comment line that says source
+// turned off the reading of an echo argument as its substitutions, REDEFINES_PRINT). Whole line: its first non-blank character is the #,
+// and no quote, $( ), ( ) or ${ } is open there (R1 on 792: ${x/ #/y} holds no comment); ${ } is tracked in this mode only
+export function uncommented(text, every = false) {
   if (!text.includes('#')) return text;
   let ends;
   const open = [], pending = [];
   let out = '', done = 0, i = 0, ansi = true, block = true;
-  const comment = (to) => {
+  const comment = (to, whole = false) => {
     const said = text.slice(i, to);
-    if (COMMENT_QUOTE.test(said)) { out += text.slice(done, i) + said.replace(/[^\r\n]/g, ' '); done = to; }
+    if (whole || COMMENT_QUOTE.test(said)) { out += text.slice(done, i) + said.replace(/[^\r\n]/g, ' '); done = to; }
     i = to;
   };
   while (i < text.length) {
@@ -314,6 +317,14 @@ export function uncommented(text) {
     }
     if (c === '\\') { i += 2; continue; }
     if (c === '$' && text[i + 1] === '(') { open.push('('); i += 2; continue; }
+    if (every && c === '$' && text[i + 1] === '{') { open.push('{'); i += 2; continue; }
+    if (open.at(-1) === '{') { // inside ${ }: no comment; a quoted } does not close it
+      if (c === '}') open.pop();
+      else if (c === '"') open.push('"');
+      else if (c === "'") { const end = text.indexOf("'", i + 1); i = end < 0 ? text.length : end; }
+      i++;
+      continue;
+    }
     if (open.at(-1) === '"') { if (c === '"') open.pop(); i++; continue; }
     if (c === '$' && text[i + 1] === "'" && ansi) {
       ANSI_QUOTED.lastIndex = i;
@@ -334,7 +345,7 @@ export function uncommented(text) {
     }
     if (c === '#' && (i === 0 || WORD_START.test(text[i - 1]))) {
       const nl = text.indexOf('\n', i);
-      comment(nl < 0 ? text.length : nl);
+      comment(nl < 0 ? text.length : nl, every && open.length === 0 && /^[ \t]*$/.test(text.slice(text.lastIndexOf('\n', i - 1) + 1, i)));
       continue;
     }
     if (c === '"' || c === '(') open.push(c);
@@ -10530,6 +10541,46 @@ function scriptLiterals(text) {
     return s && at >= s.at ? s.value : all;
   });
 }
+// #7357: a one-line function whose body hands its arguments to a command (q() { cb "$@" 2>&1 | head -1; }: "$@" the body's only
+// positional parameter, last in its command but for redirects) is read, for the lead-only rules, at each call: q run x as cb run x,
+// and "$@" in the body as nothing. Left as written: a name defined twice, never called, or written anywhere but at a command position
+// (eval q, xargs q, f=q, "q"); a body with "$1" or the like, or words after "$@"; every function of a text that sources a file or evals
+// (what q is there is unseen). At most SCRIPT_FUNCTIONS functions, one pass of the text each
+const SCRIPT_FUNCTIONS = 8;
+const SCRIPT_FUNCTION = /^[ \t]*(?:function[ \t]+([A-Za-z_][\w-]*)[ \t]*(?:\(\)[ \t]*)?|([A-Za-z_][\w-]*)[ \t]*\(\)[ \t]*)\{(.*)\}[ \t]*;?[ \t]*$/gm;
+const SCRIPT_POSITIONAL = /\$(?:[0-9*#@]|\{[!#]?[0-9*#@])/g;
+const ARGS_LAST = /(?:^|[;&|({])[ \t]*([^;&|({]*?)[ \t]*(?:"\$@"|\$@)((?:[ \t]+\d*(?:>>?|<)&?[ \t]*[^\s;&|)}]+)*)[ \t]*(?=[;&|)}]|$)/;
+const SCRIPT_UNSEEN = /(?:^|[\n;&|({\x60])[ \t]*(?:(?:then|do|else|elif|if|while|until|!)[ \t]+)*(?:source|eval|\.)(?=[ \t])/;
+function scriptFunctionArgs(text) {
+  if (!text.includes('$@') || SCRIPT_UNSEEN.test(text)) return text;
+  const defs = new Map();
+  for (const m of text.matchAll(SCRIPT_FUNCTION)) {
+    const name = m[1] ?? m[2];
+    if (defs.has(name)) { defs.set(name, null); continue; }
+    const uses = m[3].match(SCRIPT_POSITIONAL) ?? [], last = ARGS_LAST.exec(m[3]);
+    defs.set(name, uses.length === 1 && uses[0] === '$@' && last && last[1] && !/^\$|["'\\]/.test(last[1]) ? { prefix: last[1], def: m[0] } : null);
+  }
+  let out = text, n = 0;
+  for (const [name, d] of defs) {
+    if (!d || ++n > SCRIPT_FUNCTIONS) continue;
+    const at = out.indexOf(d.def);
+    if (at < 0) continue; // (an earlier function's calls changed it: left as written)
+    const end = at + d.def.length, word = new RegExp(`(?<![\\w$./-])${name.replace(/-/g, '\\-')}(?![\\w./=-])`, 'g');
+    const rest = out.slice(0, at) + '\0'.repeat(d.def.length) + out.slice(end);
+    let calls = 0;
+    for (const m of rest.matchAll(word)) {
+      let k = m.index - 1;
+      while (k >= 0 && (rest[k] === ' ' || rest[k] === '\t')) k--;
+      const before = /[A-Za-z_]+$/.exec(rest.slice(Math.max(0, k - 15), k + 1))?.[0];
+      if (!(k < 0 || /[\n;&|({!\x60]/.test(rest[k]) || (before !== undefined && SCRIPT_LEADS.has(before)))) { calls = -1; break; }
+      calls++;
+    }
+    if (calls <= 0) continue;
+    const head = d.def.slice(0, d.def.indexOf('{') + 1);
+    out = out.slice(0, at).replace(word, d.prefix) + head + d.def.slice(head.length).replace(/"\$@"|\$@/, '') + out.slice(end).replace(word, d.prefix);
+  }
+  return out;
+}
 function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) {
   const checked = new Set();
   const freshChecked = new Set();
@@ -10547,8 +10598,9 @@ function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) 
     const inner = innerCommands(stripMessages(r));
     if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
     // #7149: the gh and az rules of a role that may not merge. #7341: with the script's set-once literals read in, and the quotes in
-    // its comments blanked (# RLEAD's kit: a quote bash never pairs, which these rules paired with the next one and lost the lines between)
-    const lead = role ? leadOnlyRules(uncommented(scriptLiterals(r)), role, shell) : null;
+    // its comments blanked (# RLEAD's kit: a quote bash never pairs, which these rules paired with the next one and lost the lines between).
+    // #7357: every comment blanked, and a "$@" wrapper's calls read as its command
+    const lead = role ? leadOnlyRules(uncommented(scriptFunctionArgs(scriptLiterals(r)), true), role, shell) : null;
     if (lead) return lead;
     for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
       // Joining lines and stripping redirects or comments can produce the same script reading.
