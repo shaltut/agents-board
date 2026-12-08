@@ -8861,12 +8861,16 @@ function heredocBodiesBlanked(text) {
       if (++head < pending.length) pending[head].from = k + 1;
       continue;
     }
-    // a line with $(( may hold a shift that reads like a header: nothing on it is blanked, which can only refuse more
-    const blank = SUB_HEREDOC_READER.test(lines[k]) && !lines[k].includes('$((');
+    // a line with $(( may hold a shift that reads like a header, and a line with a pipe may hand the body on to a shell
+    // (cat <<EOF | bash): nothing on either is blanked, which can only refuse more
+    const blank = SUB_HEREDOC_READER.test(lines[k]) && !/\$\(\(|\|/.test(lines[k]);
     for (const m of lines[k].matchAll(SUB_HEREDOC_HEADER)) pending.push({ id: m[2] ?? m[3], from: k + 1, blank });
   }
   return changed ? lines.join('\n') : text;
 }
+// a redirect may stand before the program (2>/dev/null $(x) -c ..., > out $(x)): it and its separate target are skipped too
+const SUB_REDIRECT = /^(?:\d*|&)[<>]/;
+const beforeBuilt = (x, k, w) => beforeProgram(x, k, w) || SUB_REDIRECT.test(x) || (k > 0 && /^(?:\d*|&)[<>]+[&|]?$/.test(w[k - 1]));
 function substitutionBuildsCommand(source, depth = 0) {
   const text = heredocBodiesBlanked(source.replace(SUB_WHICH, (_, a, b) => a ?? b));
   if (!text.includes('$(') && !text.includes('\x60')) return false;
@@ -8908,7 +8912,7 @@ function substitutionBuildsCommand(source, depth = 0) {
     if (!word.includes(PARAM_MARK) || ASSIGNMENT.test(word) || /^\d*[<>]/.test(word)) return false;
     if (w !== words) [words, evalAt] = [w, w.findIndex((x) => cmdName(x) === 'eval')];
     if (evalAt >= 0 && evalAt < i) return false;
-    return word.slice(word.lastIndexOf('/') + 1).includes(PARAM_MARK) && isProgram(w, i);
+    return word.slice(word.lastIndexOf('/') + 1).includes(PARAM_MARK) && (isProgram(w, i) || w.slice(0, i).every(beforeBuilt));
   });
   return built || bodies.some((b) => substitutionBuildsCommand(b, depth + 1));
 }
