@@ -1316,15 +1316,17 @@ function namesImage(n, rest) {
 // seen.lookup / seen.stop: a by-name lookup, or a stop, came earlier in the command; seen.splat: a Terminate named in a
 // hashtable (@{ MethodName = 'Terminate'; Query = ... }), whose query can come after it; inArgs: this text is inside a
 // stop's arguments
+function killWords(seg) {
+  const raw = seg.match(WORD) ?? [];
+  return { raw, w: raw.map(unquote), name: raw.map(cmdName) };
+}
 function scanKills(text, seen, inArgs) {
   // the } that closes a ${...}, and whether the text before that ${ was a block's arguments or a stop's, and which stop
   // (they carry past the ${...})
   let dollarClose = -1, dollarAfter = false, lastAfter = false, dollarArgs = false, lastArgs = false;
   let dollarStop = null, lastStop = null;
   for (const m of text.matchAll(KILL_SEGMENT)) {
-    const raw = m[0].match(WORD) ?? [];
-    const w = raw.map(unquote);
-    const name = raw.map(cmdName);
+    const { raw, w, name } = scriptPart(killWords, m[0]);
     let argsEnd = -1; // the last word of a stop's arguments in this segment
     let openStop = null; // the stop those arguments are for
     // once per segment, not once per word (#4002: per word, both re-read the whole segment: 200 KB took 7 to 16 s)
@@ -4684,22 +4686,17 @@ function hiddenNameref(raw) {
 // quote this walk does not close runs to the end, as the shell's string does. quoted[i]: 1 + the start of the string
 // holding i, 0 outside quotes
 const QUOTED_PROGRAM_DEPTH = 4;
-function quotedSpans(raw) {
-  const quoted = new Int32Array(raw.length);
-  let i = 0;
-  while (i < raw.length) {
-    const c = raw[i];
-    if (c === '\\') { i += 2; continue; }
-    if (c === "'" || c === '"') {
-      const from = i;
-      i++;
-      while (i < raw.length && raw[i] !== c) { quoted[i] = from + 1; if (c === '"' && raw[i] === '\\') { if (i + 1 < raw.length) quoted[i + 1] = from + 1; i += 2; } else i++; }
-      if (i < raw.length) i++;
-      continue;
+function quoteAt(raw) {
+  const spans = raw.matchAll(/\\[\s\S]|'[^']*(?:'|$)|"(?:[^"\\]|\\[\s\S])*["\\]?/g);
+  let span;
+  return (at) => {
+    while (!span || span.index + span[0].length <= at) {
+      span = spans.next().value;
+      if (!span) return -1;
     }
-    i++;
-  }
-  return quoted;
+    // The caller asks only at assigner words, never at the delimiter itself.
+    return span.index < at && span[0][0] !== '\\' ? span.index : -1;
+  };
 }
 // the text a quoted string hands its program: in double quotes \" \$ \` \\ lose their backslash
 function quotedText(raw, from) {
@@ -4709,12 +4706,12 @@ function quotedText(raw, from) {
   return raw.slice(from + 1, Math.min(to, raw.length)).replace(/\\([$`"\\])/g, '$1');
 }
 function assignsThrough(raw, depth = 0) {
-  const quoted = quotedSpans(raw);
+  const quoted = quoteAt(raw);
   let end = 0, read = -1;
   for (const m of raw.matchAll(NAME_ASSIGNERS)) {
     if (m.index < end) continue;
-    if (quoted[m.index]) {
-      const from = quoted[m.index] - 1;
+    const from = quoted(m.index);
+    if (from >= 0) {
       if (from === read) continue;
       read = from;
       if (depth >= QUOTED_PROGRAM_DEPTH || assignsThrough(quotedText(raw, from), depth + 1)) return true;
@@ -5436,44 +5433,53 @@ function varWrites(text) {
     let next = end;
     while (next < text.length && ';&|\n'.includes(text[next])) next++;
     const after = text.slice(end, next);
-    const words = text.slice(at, end).match(ASSIGN_WORD) ?? [];
+    const statement = scriptPart(statementWrites, text.slice(at, end));
     // run only on a condition (&& || before it, or inside a block), or in a subshell (a pipe on either side, or sent to
     // the background)
-    compound ||= words.some((word) => OPENS_BLOCK.test(word));
+    compound ||= statement.compound;
+    nameref ||= statement.nameref;
     const unsure = compound || /&&|\|/.test(before) || /^(?:\|(?!\|)|&(?!&))/.test(after);
-    const set = (key, value) => out.push({ at: end, key, value: nameref ? undefined : value });
-    let k = 0;
-    if (DECLARES.has(words[0])) {
-      for (k = 1; /^[-+]/.test(words[k] ?? ''); k++) {
-        if (words[0] !== 'export' && words[0] !== 'readonly' && /n/.test(words[k])) { nameref = true; set('*'); }
-      }
-    }
-    let first = k;
-    while (PLAIN_SET.test(words[first] ?? '')) first++;
-    if (first === words.length) {
-      for (let i = k; i < words.length; i++) {
-        const [, key, plus, value] = PLAIN_SET.exec(words[i]);
-        set(key, unsure || plus ? undefined : unquote(value));
-      }
-    } else {
-      const printsInto = words.includes('-v');
-      let writes = false;
-      for (let i = first; i < words.length; i++) {
-        const word = unquote(words[i]).replace(/^[({]+/, '');
-        if (word === 'eval' || word === 'source' || (word === '.' && i === first)) set('*');
-        if (writes || (WRITES_NAMES.has(word) && (word !== 'printf' || printsInto))) {
-          writes = true;
-          const name = /^[A-Za-z_]\w*/.exec(word);
-          if (name) set(name[0]);
-        }
-        const assigned = /^[({]*([A-Za-z_]\w*)\+?=/.exec(words[i]);
-        if (assigned) set(assigned[1]);
-      }
-    }
+    for (const { key, value } of statement.writes) out.push({ at: end, key, value: nameref || unsure ? undefined : value });
     before = after;
     at = Math.max(next, at + 1);
   }
   return out;
+}
+function statementWrites(text) {
+  const words = text.match(ASSIGN_WORD) ?? [];
+  const compound = words.some((word) => OPENS_BLOCK.test(word));
+  let nameref = false;
+  const writes = [];
+  const set = (key, value) => writes.push({ key, value });
+  let k = 0;
+  if (DECLARES.has(words[0])) {
+    for (k = 1; /^[-+]/.test(words[k] ?? ''); k++) {
+      if (words[0] !== 'export' && words[0] !== 'readonly' && /n/.test(words[k])) { nameref = true; set('*'); }
+    }
+  }
+  let first = k;
+  while (PLAIN_SET.test(words[first] ?? '')) first++;
+  if (first === words.length) {
+    for (let i = k; i < words.length; i++) {
+      const [, key, plus, value] = PLAIN_SET.exec(words[i]);
+      set(key, plus ? undefined : unquote(value));
+    }
+  } else {
+    const printsInto = words.includes('-v');
+    let writes = false;
+    for (let i = first; i < words.length; i++) {
+      const word = unquote(words[i]).replace(/^[({]+/, '');
+      if (word === 'eval' || word === 'source' || (word === '.' && i === first)) set('*');
+      if (writes || (WRITES_NAMES.has(word) && (word !== 'printf' || printsInto))) {
+        writes = true;
+        const name = /^[A-Za-z_]\w*/.exec(word);
+        if (name) set(name[0]);
+      }
+      const assigned = /^[({]*([A-Za-z_]\w*)\+?=/.exec(words[i]);
+      if (assigned) set(assigned[1]);
+    }
+  }
+  return { writes, compound, nameref };
 }
 function applyWrite(vars, { key, value }) {
   if (key === '*') { // every name is unknown now: any but VPS is simply forgotten, and a forgotten name is no host
@@ -6342,6 +6348,14 @@ function onlyWritesText(command) {
   const bare = command.replace(BLANK_QUOTED, '""');
   return !/[;&|\n\r<\x60\\]/.test(bare) && !bare.replace(DATA_TARGET, ' ').includes('>') && !REDEFINES_PRINT.test(command) && onlyPrints(command);
 }
+function freshWords(seg, flat) {
+  const candidate = (s) => FRESH_NAME.test(s) || CODE_CARRIER.test(s) || FRESH_FIND_WORD.test(s);
+  if (!candidate(seg) && !candidate(unhide(seg.replace(/["']/g, ''))) && !FRESH_NAME.test(unhide(seg))) return null;
+  const tokens = [...seg.matchAll(flat ? WORD : GIT_TOKEN)], w = tokens.map((m) => m[0]);
+  const u = w.map(unquote), names = w.map(cmdName);
+  return { tokens, w, u, names, runsQuote: runnerArg(w, u, names, false), cut: flat && leftOpen(seg) };
+}
+const flatFreshWords = (seg) => freshWords(seg, true);
 function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   if (depth > 8) return FRESH_ENV('commands nested deeper than the guard reads');
   const stripped = stripMessages(String(command ?? ''), depth > 0); // past 0 it is the inside of a followed string
@@ -6389,17 +6403,10 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       const why = text && text !== seg ? followWith(text) : null;
       if (why) return why;
     }
-    if (!FRESH_NAME.test(seg) && !CODE_CARRIER.test(seg) && !FRESH_FIND_WORD.test(seg)) {
-      // a carrier's own name may be split by quotes or a backslash, with what it runs split so that no launcher shows
-      const plain = unhide(seg.replace(/["']/g, ''));
-      if (!FRESH_NAME.test(plain) && !CODE_CARRIER.test(plain) && !FRESH_FIND_WORD.test(plain) && !FRESH_NAME.test(unhide(seg))) continue;
-    }
-    // flat: a quote the cut left alone is dropped, never read as opening a word that swallows the rest
+    const parsed = scriptPart(flat ? flatFreshWords : freshWords, seg);
+    if (!parsed) continue;
     writes ??= varWrites(flat ? blankComments(stripped) : raw);
-    const tokens = [...seg.matchAll(flat ? WORD : GIT_TOKEN)], w = tokens.map((m) => m[0]);
-    const u = w.map(unquote), names = w.map(cmdName);
-    const runsQuote = runnerArg(w, u, names, false);
-    const cut = flat && leftOpen(seg);
+    const { tokens, w, u, names, runsQuote, cut } = parsed;
     const follow = followWith;
     // find's ; ends an action's words, so each word is read once; open: actions since the last one
     const ends = (k) => finds && shellValue(w[k]) === ';';
