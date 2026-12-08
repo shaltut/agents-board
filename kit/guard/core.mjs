@@ -6650,10 +6650,15 @@ function ticksRead(written, shell) {
   return named ? read : null;
 }
 // shell: the hook's word for the shell ('bash' lets the miscount test take bash's own quoting at the top level, #6927)
-const freshEnv = (raw, hosts, role = null, deployHost, shell) => {
+const freshEnv = (raw, hosts, role = null, deployHost, shell, checked) => {
   const joined = joinLines(raw);
-  const walk = () => Object.assign(new Set(), { bash: shell === 'bash' });
-  return freshRead(raw, hosts, role, deployHost, 0, walk()) ?? (joined === raw ? null : freshRead(joined, hosts, role, deployHost, 0, walk()));
+  const read = (text) => {
+    if (checked?.has(text)) return null;
+    const why = freshRead(text, hosts, role, deployHost, 0, Object.assign(new Set(), { bash: shell === 'bash' }));
+    if (!why && checked && checked.size < 256) checked.add(text);
+    return why;
+  };
+  return read(raw) ?? (joined === raw ? null : read(joined));
 };
 // #6375: the body of a quoted heredoc a script interpreter reads (#4949's header) is that language's text: `batch = 15` or a
 // TypeScript string holding delete process.env[X] there is data, no scheduler and no child. Only a body that can start no process
@@ -8089,13 +8094,13 @@ const MESSAGE_DOC_MAX = 32768;
 // #6927: and the same for a quoted heredoc outside any substitution that stripMessages drops as text (cat > r.mjs <<'EOF' with
 // `read '$1'` in a JS line): bash expands nothing in it. A body it keeps (bash <<'EOF', cat <<'EOF' | sh) is read as before
 const TEXT_DOC = /<<-?[ \t]*['"]/;
-function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
+function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false, judgeOne = seatVarChangeOne) {
   const outside = cut(command), joined = joinLines(command);
-  const own = seatVarChangeOne(command, outside, typed, ps) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed, ps));
+  const own = judgeOne(command, outside, typed, ps) ?? (joined === command ? null : judgeOne(joined, joinLines(outside), typed, ps));
   // #6937: after PowerShell's --% a quote opens nothing, so each later line of the text stands as a statement of its own: read line by line
   if (!own && typeof command === 'string' && /[\r\n]/.test(command) && STOP_WORD.test(command)) {
     for (const line of command.split(/\r\n|[\r\n]/)) {
-      const why = judgeSeatVars(line, cut, typed, depth, budget, ps);
+      const why = judgeSeatVars(line, cut, typed, depth, budget, ps, judgeOne);
       if (why) return why;
     }
   }
@@ -8106,13 +8111,12 @@ function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0
   for (const body of substitutionBodies(scanned, ps)) {
     budget.left -= body.length;
     if (budget.left < 0) return SEAT_VARS_CHANGE;
-    const why = judgeSeatVars(body, cut, typed, depth + 1, budget, ps);
+    const why = judgeSeatVars(body, cut, typed, depth + 1, budget, ps, judgeOne);
     if (why) return why;
   }
   return null;
 }
 // a script file's text: no body is left out of the taker walk (#4949), and no text is exempt (#4758)
-const judgeScriptSeatVars = (text) => judgeSeatVars(text, WHOLE, false);
 // #4861: the same verdict with a truer reason when the command names neither seat variable and passes once its inline
 // scripts' text is taken out. Only text the shell hands over as written is taken out: a heredoc with a quoted delimiter
 // whose header line ends at it, or a -c or -e string with no $( or backtick in double quotes
@@ -9116,6 +9120,14 @@ function scriptTextWhy(text, role, hostList, vps, protectedBranches, shell) {
 }
 function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) {
   const checked = new Set();
+  const freshChecked = new Set();
+  const seatChecked = new Set();
+  const judgeOne = (text) => {
+    if (seatChecked.has(text)) return null;
+    const why = seatVarChangeOne(text, text, false, false);
+    if (!why && seatChecked.size < 1024) seatChecked.add(text);
+    return why;
+  };
   for (const r of new Set(readings(text).flatMap((x) => unredirected(x)))) {
     const inner = innerCommands(stripMessages(r));
     if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
@@ -9125,7 +9137,7 @@ function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) 
       // Joining lines and stripping redirects or comments can produce the same script reading.
       if (checked.has(t)) continue;
       if (checked.size < 64) checked.add(t);
-      const why = (role ? judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps) : null) ?? check(t)
+      const why = (role ? judgeSeatVars(t, WHOLE, false, 0, undefined, false, judgeOne) ?? freshEnv(t, hostList, role, vps, undefined, freshChecked) : null) ?? check(t)
         ?? ((b) => (b ? pushReason(b) : null))(protectedPush(t, protectedBranches));
       if (why) return why;
     }
