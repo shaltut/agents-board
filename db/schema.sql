@@ -3436,14 +3436,12 @@ begin
        and not (t.stage is not null and cb._pipeline(t.project))
        -- #6739: cb._reviewed_ids once, not cb._has_reviewer per card (a scan of the project's cards each: 4 of tick's 6 s)
        and not cb._is_review(t.labels, t.title) and t.id not in (select i.id from cb._reviewed_ids(p) i(id))
-       -- #6415: a reviewer seat's note "GO ... at <sha>" or "NO-GO ... at <sha>" since the card last moved into review covers it
-       -- (a squad that routes reviews by its review lead has no reviewer task). The verdict opens the note: an optional seat name
-       -- ("R1:") and PR number, then GO or NO-GO (upper case), ids (#1153, 603), "at" and a sha of 7-40 hex. "Waiting for GO at <sha>"
-       -- is not one (R3 on #6415)
-       and not exists (select 1 from cb.events v where v.task_id = t.id and v.kind = 'note'
-             and v.summary ~ '^[[:space:]]*([A-Za-z0-9-]*R[0-9]+(@[A-Za-z0-9.-]+)?:[[:space:]]+)?(#?[0-9]+[[:space:]]+)?(NO-)?GO[[:space:]]+(#?[0-9]+[[:space:]]+)*at[[:space:]]+[0-9a-f]{7,40}\M'
-             and cb._can(v.actor, 'review')
-             and v.id > coalesce((select max(m.id) from cb.events m where m.task_id = t.id and m.kind = 'moved' and m.data ->> 'to' = 'review'), 0))
+       -- #6415: a GO or NO-GO verdict row (cb verdict; only a reviewer seat or the owner can record one) of the card, or of its PR,
+       -- since the card last moved into review covers it (a squad that routes reviews by its review lead has no reviewer task).
+       -- A note never counts: "Waiting for GO at <sha>" is no verdict (R3 on PR 675). A withdrawn row is not counted
+       and not exists (select 1 from cb.verdicts v where v.kind in ('GO', 'NO-GO') and v.withdrawn_at is null
+             and (v.task_id = t.id or v.repo || '#' || v.pr = cb._pr_key(t.links))
+             and v.at > coalesce((select max(m.at) from cb.events m where m.task_id = t.id and m.kind = 'moved' and m.data ->> 'to' = 'review'), '-infinity'))
        -- held by Ahmed, a user or a lead, "review" means waiting on a person, not on a code review. Any lead (cb._role, as
        -- misheld below, #3746 C10): a lead holds cards of the projects it led before it was bound to another one. "is
        -- distinct from": cb._role is null for a worker with no role, and that row must stay
