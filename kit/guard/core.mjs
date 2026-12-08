@@ -9113,12 +9113,81 @@ const SQUAD_TRUST = 'cb squad trust writes the agents\' own config files to mark
 // Fail closed (review 89 M1): cb takes its options anywhere (cb squad --machine pc trust x, cb --tag squad squad trust x),
 // so any cb command holding both words is blocked, in any case. A PowerShell backtick escape inside a word (squa`d) is
 // dropped first, as pwsh does.
+// #6731: the shell can also build the two words: a brace group or a glob that can spell one (cb squad {trust,x}, cb squad tru?t), a word
+// it fills in right after squad (cb squad $X), words xargs or parallel add from stdin (echo squad trust | xargs cb: the command is left
+// open unless its own first word is a plain subcommand other than squad), and a name made an alias of cb. As the merge rules close them.
+// couldSpell: can the word, read as a glob, be name? * is any run, ? and [..] one letter, a brace group (read as $BRACE_GROUP, unbrace) any
+// run too; one pass over the word per name (a table of the name's few letters, no backtracking)
+function couldSpell(word, name) {
+  const x = word.toLowerCase();
+  if (x === name) return true;
+  if (!/[*?[]|\$BRACE_GROUP/i.test(x)) return false;
+  let at = new Uint8Array(name.length + 1);
+  at[0] = 1;
+  for (let k = 0; k < x.length; k++) {
+    const c = x[k], to = new Uint8Array(name.length + 1);
+    let one = c === '?', run = c === '*';
+    if (c === '$' && x.startsWith('$brace_group', k)) { run = true; k += 11; } else if (c === '[') { const e = x.indexOf(']', k + 2); if (e > 0) { one = true; k = e; } }
+    if (run) { to[0] = at[0]; for (let j = 1; j <= name.length; j++) to[j] = at[j] | to[j - 1]; }
+    else for (let j = 0; j < name.length; j++) if (at[j] && (one || name[j] === c)) to[j + 1] = 1;
+    at = to;
+  }
+  return at[name.length] === 1;
+}
+const CB_ALIASED = /(?:^|[\s=:'"\\/])cb(?:\.(?:exe|cmd|ps1|ts|mjs|js))?(?=$|[\s'";])/i;
+// R1 on PR 682: bash expands one brace word into several words (cb {squad,trust} runs cb squad trust), and an alternative may hold an
+// escaped blank (cb {squad\ trust,x}, cb squad{,\ trust}). unbrace reads a group as one filled word, so the two names sat in one position
+// and no pair of positions held them. A brace group (outside quotes, escaped blanks inside) with a comma that holds both names among its
+// alternatives, or a name in an alternative that holds a blank, builds the command: refused. One pass
+const BRACE_RAW = new RegExp(String.raw`${QUOTED}|\{((?:[^\s{}"'\\]|\\.)*)\}`, 'y');
+function braceBuildsTrust(command) {
+  if (!command.includes('{') || !/squad/i.test(command) || !/trust/i.test(command)) return false;
+  let hit = false, cbIn = false;
+  replaceQuoted(command, (m, inner) => {
+    if (inner === undefined || !inner.includes(',')) return m;
+    const seen = new Set();
+    for (const alt of inner.split(',')) {
+      const plain = alt.replace(/\\(.)/g, '$1'), words = plain.toLowerCase().split(/\s+/).filter(Boolean);
+      if (/\s/.test(plain) && words.some((x) => x === 'squad' || x === 'trust')) hit = true;
+      for (const x of words) seen.add(x);
+      // R1: {cb,squad} trust expands to cb squad trust: an alternative that is cb (a path or an extension too) is the cb word
+      if (words.some((x) => CB_ALIASED.test(` ${x}`))) cbIn = true;
+    }
+    if (seen.has('squad') && seen.has('trust')) hit = true;
+    return m;
+  }, BRACE_RAW);
+  // the caller's early return holds that both names stand in the text; a cb alternative puts the pair after cb
+  return cbIn || (hit && CB_ALIASED.test(command));
+}
+// main's #6681 pin: the lead may run echo merge-green x --go | xargs cb. An echo or printf with plain literal words (no $, backtick, glob, brace,
+// paren or backslash) piped into xargs (plain flags only) and cb is read as cb with those words after it: refused only when the feed and cb's own
+// words hold both names. Any other feed, or xargs flag with a value, stays fail closed
+const FEED_CB = /((?:^|[;&|\n(])[ \t]*(?:echo|printf)[ \t]+(?:[^|;&\n$\x60*?[{()\\ \t][^|;&\n$\x60*?[{()\\]*)?\|[ \t]*)xargs(?:[ \t]+-[A-Za-z]+)*[ \t]+(cb(?:\.\w+)?(?![\w.-])[^|;&\n]*)/g;
 function squadTrustRun(command) {
-  return scanCommands(String(command ?? '').replace(/`(?=\w)/g, ''), CB_NAMES, (w, i) => {
-    let squad = false, trust = false;
-    for (let j = i + 1; j < w.length; j++) { const x = w[j].toLowerCase(); squad ||= x === 'squad'; trust ||= x === 'trust'; }
-    return squad && trust ? SQUAD_TRUST : null;
+  if (braceBuildsTrust(String(command ?? ''))) return SQUAD_TRUST;
+  // lead, PR 682 (option b): the xargs, parallel and shortcut readings need a reason: the text names squad or trust, or the shell fills a word in
+  // R1: the names may be split by quotes or backslashes (sq''uad, sq\uad) or spelled by a glob (s?uad): read the text without them, and each word as a glob
+  const flat = String(command ?? '').replace(/['"\\]/g, '');
+  const named = /squad|trust|[$\x60]/i.test(flat) || flat.split(/[\s;&|()<>]+/).some((x) => /[*?[{]/.test(x) && ((x = unbrace(x)), couldSpell(x, 'squad') || couldSpell(x, 'trust')));
+  const text = unbrace(String(command ?? '').replace(/`(?=\w)/g, '')).replace(FEED_CB, (all, head, rest) => { const flat = all.replace(/['"]/g, ''); return /squad/i.test(flat) && /trust/i.test(flat) ? all : head + rest; });
+  const run = scanCommands(text, CB_NAMES, (w, i) => {
+    const words = w.slice(i + 1), squads = [], trusts = [];
+    words.forEach((x, j) => { if (couldSpell(x, 'squad')) squads.push(j); if (couldSpell(x, 'trust')) trusts.push(j); });
+    if (squads.some((j) => trusts.some((k) => k !== j))) return SQUAD_TRUST;
+    // the word right after a literal squad is the subcommand: one the shell fills in can be trust
+    if (words.some((x, j) => x.toLowerCase() === 'squad' && /^\$/.test(words[j + 1] ?? ''))) return SQUAD_TRUST;
+    if (named && w.slice(0, i).some((x) => ARG_FEEDERS.has(cmdName(x).toLowerCase())) && !/^(?!squad$)[a-z][\w-]*$/i.test(words[0] ?? '')) {
+      return `${SQUAD_TRUST}. cb run by xargs or parallel takes more words from stdin, which can be squad trust: write cb's own subcommand out`;
+    }
+    return null;
   }, runnerArg);
+  if (run) return run;
+  // an alias or a hash table entry for cb runs it under another name, past this rule
+  if (!named) return null;
+  return scanCommands(text, ALIAS_MAKERS, (w, i) => {
+    const args = w.slice(i + 1, i + 1 + ARGS);
+    return args.some((x, k) => w.names[i + 1 + k] === 'cb' || CB_ALIASED.test(x)) ? `${SQUAD_TRUST}. ${w[i].slice(0, 20)} makes an alias for cb, which runs it under another name past the squad trust rule: run cb by its own name` : null;
+  }, runnerArg, aliasMaker);
 }
 
 // #6681: cb merge-green --go merges pull requests, and cb runs gh pr merge itself, so the merge rule below never sees it: every
