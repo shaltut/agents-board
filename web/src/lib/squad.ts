@@ -67,7 +67,7 @@ export interface Seat {
   running_model?: string | null; model_differs?: boolean
 }
 export interface SquadPage {
-  project: string; squad: Squad | null; version: number; pipeline: boolean; supervise: boolean; auto_backup: boolean; close_on_merge: 'off' | 'p2' | 'all'; close_on_merge_tags: string[]; wip_limit: number | null; review_count: number; seats: Seat[]
+  project: string; squad: Squad | null; version: number; pipeline: boolean; supervise: boolean; auto_backup: boolean; group_job_finishes?: boolean; close_on_merge: 'off' | 'p2' | 'all'; close_on_merge_tags: string[]; wip_limit: number | null; review_count: number; seats: Seat[]
   acts_on?: { project: string; winding_down: boolean }[] // #4806: every project with the supervisor switch on
   history: { id: number; at: string; actor: string; version: number | null; via: 'page' | 'cli' | null; squad: Squad }[]
   reminders: { open: number; on: number }

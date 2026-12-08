@@ -262,6 +262,11 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
                              bulk: { sha?: string; card?: string; stale?: boolean } = {}, repin: { unpin?: boolean; runner?: string } = {}): Promise<Result> {
   const usage = 'usage: cb job show|cancel|log|retry <id> [--tail <lines>] · cb job move <id> next|up|down|back | --unpin | --runner <machine> · cb job hold|release <project>';
   // #4527: a project's lead (or Ahmed) holds and releases its project's waiting jobs
+  if (sub === 'notices') {
+    if (!id || (place !== 'on' && place !== 'off')) throw new Error('usage: cb job notices <project> on|off');
+    const enabled = await call('project_finish_notices', { project: id, enabled: place === 'on', actor }, sql);
+    return { out: `Grouped job finishes for ${id}: ${place}`, json: { project: id, enabled }, code: 0 };
+  }
   if (sub === 'hold' || sub === 'release') {
     if (!id) throw new Error(usage);
     await call('job_hold', { project: id, held: sub === 'hold', actor }, sql);

@@ -384,6 +384,7 @@ test('the server: only Ahmed saves project settings; another admin reads them an
     ['github_watch_remove', { repo: 'acme/one' }],
     ['project_auto_backup', { project: 'demo', enabled: true }], // #4787 (Q3157): Ahmed's alone
     ['project_wip_set', { project: 'demo', wip_limit: 35 }], // #6650: on the web Ahmed's (the lead uses cb wip)
+    ['project_finish_notices', { project: 'demo', enabled: true }],
     ['project_close_on_merge', { project: 'demo', level: 'off' }], // #6644
   ];
   for (const [fn, body] of writes) {
