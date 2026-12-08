@@ -12212,7 +12212,7 @@ function statementWrites(statement, heredoc) {
   }
   return { files, texts };
 }
-// the bodies of the files the command writes and later runs, and the names of those it runs whose text it cannot read
+// the bodies of the files the command writes with a text it holds (#7198); a file written any other way is a known gap (#5348)
 function writtenBodies(command) {
   const none = { bodies: [] };
   // a command with no writer and no runner in it writes and runs nothing
