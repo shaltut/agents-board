@@ -9946,13 +9946,11 @@ export const aboveProtected = (path) => typeof path === 'string' && path !== '' 
 // #7267: the answer for the same text and parameters, once an evaluate (checkRole reads a script once for each reading of the command that names it).
 // Keyed by every input, and by the module state the judgement reads: only an answer that came back is kept (a throw is asked again)
 let scriptWhyMemo = null;
-// #7357: readAs, the shell whose quoting the text's readings follow: 'bash' for a shell's script file (a \" there is an escaped quote,
-// #7046), else none named, as before (a .ps1 file, a heredoc body: read both ways)
-function scriptTextWhy(text, role, hostList, vps, protectedBranches, shell, readAs) {
-  if (scriptWhyMemo === null || text.length < STRIP_LONG_MIN) return scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell, readAs);
-  const key = JSON.stringify([role, hostList, vps, protectedBranches, shell, readAs, scriptText, fedWhole === true ? 1 : fedWhole ? 2 : 0, bashOnly, stripShell, seatCaps === null ? null : [...seatCaps], text]);
+function scriptTextWhy(text, role, hostList, vps, protectedBranches, shell) {
+  if (scriptWhyMemo === null || text.length < STRIP_LONG_MIN) return scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell);
+  const key = JSON.stringify([role, hostList, vps, protectedBranches, shell, scriptText, fedWhole === true ? 1 : fedWhole ? 2 : 0, bashOnly, stripShell, seatCaps === null ? null : [...seatCaps], text]);
   if (scriptWhyMemo.has(key)) return scriptWhyMemo.get(key);
-  const why = scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell, readAs);
+  const why = scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell);
   if (scriptWhyMemo.size < 8) scriptWhyMemo.set(key, why);
   return why;
 }
@@ -10068,7 +10066,7 @@ function scriptFunctionArgs(text) {
   }
   return out;
 }
-function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell, readAs) {
+function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) {
   const checked = new Set();
   const freshChecked = new Set();
   const freshLeaves = new Set();
@@ -10081,7 +10079,7 @@ function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell, 
     if (!why && seatChecked.size < 1024) seatChecked.add(text);
     return why;
   };
-  for (const r of new Set(readings(text, readAs).flatMap((x) => unredirected(x)))) {
+  for (const r of new Set(readings(text).flatMap((x) => unredirected(x)))) {
     const inner = innerCommands(stripMessages(r));
     if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
     // #7149: the gh and az rules of a role that may not merge. #7341: with the script's set-once literals read in, and the quotes in
@@ -10458,7 +10456,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       const read = readings(text, bodyShell);
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       {
-        const why = scriptTextWhy(text, role, hostList, vps, protectedBranches, bodyShell, shellScript(p, text) ? 'bash' : undefined);
+        const why = scriptTextWhy(text, role, hostList, vps, protectedBranches, bodyShell);
         if (why === TOO_MANY_STRINGS) return `running ${p.slice(0, 120)}: ${why}`;
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }

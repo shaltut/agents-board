@@ -3,9 +3,9 @@
 // 1. a one-line function that hands its arguments to cb (q() { cb "$@" ... }): cb with a filled subcommand, read as a possible merge,
 //    though every call of q in the file names its own subcommand;
 // 2. a comment holding the word source turned off the reading of a double-quoted echo argument as its substitutions only
-//    (REDEFINES_PRINT, #6375), so "$p: $(...)" read as a program $p: run with a filled word;
-// 3. a file bash runs was also read as PowerShell reads \" (no escape), so a pattern "[\"']" re-paired the quotes after it and a sed
-//    line's two file names read as a filled program and a filled word.
+//    (REDEFINES_PRINT, #6375), so "$p: $(...)" read as a program $p: run with a filled word.
+// (A third cause, a file bash runs also read as PowerShell reads \", is not changed here: that reading is what holds a merge that a
+// bash script hands to pwsh -c; its refuse rows are below.)
 // What really merges, or hands cb its subcommand from anywhere but the call's own words, stays refused. Pure: scripts are only asked of
 // the guard.
 import { test } from 'node:test';
@@ -24,8 +24,6 @@ const FREE = [
   // 2: an echo of substitutions, then a comment that says source
   'echo "$p: $(wc -l < $X/$p.txt) reach $(tr \'\\n\' \' \' < $X/$p.txt)"\n# a note: files (gated in source) -> x/<n>.txt\n',
   '# usage: x.sh <n> -> width: files that import a changed source file\necho "$p $r: width $(wc -l < $S/a-$p.txt) files (old $(wc -l < $M/b-$p.txt)); left $(echo $q | wc -w)"\n',
-  // 3: an escaped double quote beside a single quote in a pattern, then sed with two filled file names
-  'git grep -E "[\\"\']" r\nsed -i \'/x$/!d\' $S/a-$p.txt $S/b-$p.txt\n',
 ];
 
 test('#7357: the shapes of ordinary team scripts are not refused as a merge', () => {
@@ -54,6 +52,9 @@ const HELD = [
   '# a note on source\ncb merge-green --go\n', 'echo "$p: $(cb merge-green --go)"\n# source\n',
   // in a file bash runs, a merge after a string that ends in an escaped backslash ("a\\" ends there)
   'echo "a\\\\" ; cb merge-green --go ; echo \\"b"\n',
+  // a merge a bash script hands to PowerShell: bash passes a" ; gh pr merge 1 ; echo "b to pwsh, which runs it
+  'pwsh -c "a\\" ; gh pr merge 1 ; echo \\"b"\n', 'pwsh -Command "a\\" ; cb merge-green --go ; echo \\"b"\n',
+  'pwsh -c "iex (\'gh pr \' + \'merge 5\')"\n', 'X=1 pwsh -c "iex (\'gh pr \' + \'merge 5\')"\n', 'cat <<E\nx $(pwsh -c "iex (\'gh pr \' + \'merge 5\')")\nE\n',
 ];
 
 test('#7357: a script that merges, or hands cb a subcommand it cannot read, stays refused', () => {
