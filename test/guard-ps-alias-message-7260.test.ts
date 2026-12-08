@@ -33,6 +33,9 @@ test('#7260: a PowerShell alias named after a message command, or of the string 
     `${SAL} -proga 0 x ${STR}`, `${SAL} -Verbose cb ${STR}`, `${SAL} -wi cb ${STR}`,
     // a parameter the guard does not know, or an ambiguous prefix: every word is checked
     `${SAL} -Bogus x cb ${STR}`, `${SAL} -v ${STR} cb`, `${SAL} -In x cb ${STR}`,
+    // ...with the name or value glued to its parameter (R3 on 5f857969): the operand is checked, not the whole token
+    `${SAL} -Bogus x -Name:cb -Value:notepad`, `${SAL} -Bogus x -Value:${STR} -Name:y`, `${SAL} -In:x -Name:cb notepad`, `${SAL} -v:${STR} -n:x`,
+    `${SAL} -Bogus:cb x notepad`, `${SAL} -In x -Name:'cb' -Value:"notepad"`,
     // the string runner under another name
     `${SAL} x ${STR}; x '${merge}'`, `${NAL} -Name run -Value ${STR_FULL}; run '${merge}'`, `sal -v ${STR} -n x`,
   ]) for (const role of ['builder', 'reviewer', 'lead']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c.replaceAll(STR, 'STR')}`);
