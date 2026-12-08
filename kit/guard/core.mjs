@@ -2530,6 +2530,33 @@ function programVariables(command) {
 // a substitution's opener (or && || ; | inside it) and the command it runs: $(git ls-files) and $(cd sub && git rev-parse ...)
 // run git and name files, while what is left of $(which gh), $(printf /usr/bin/gh) or $(realpath "$(which gh)") names the program
 const SUB_COMMAND = /(?:\$\(|[$\x60;]|&&|\|\|?)\s*[\w./-]*/g;
+// #7241: a parameter expansion with an operator (${G:-gh}, ${G-gh}, ${G:+gh}, ${G#x}, ${G/a/b}, ${!G}) makes its text when the shell runs
+// the line, so any value can be git, gh or az. The word splitter ends a word at its brace and unbrace drops it, so each such expansion is
+// written as one mark (ANY_TEXT) before the words are read; one that never closes takes the rest of the line. A plain ${G} stays as it is:
+// the variable rule reads it (cp ${SRC} /tmp/ is a copy of whatever it names)
+const ANY_TEXT = '';
+function markExpansions(text) {
+  const t = String(text ?? '');
+  let out = '', i = 0;
+  while (i < t.length) {
+    const j = t.indexOf('${', i);
+    if (j < 0) break;
+    let d = 1, e = j + 2;
+    for (; e < t.length && d; e++) { if (t[e] === '{') d++; else if (t[e] === '}') d--; }
+    out += t.slice(i, j) + (d === 0 && /^\w*$/.test(t.slice(j + 2, e - 1)) ? t.slice(j, e) : ANY_TEXT);
+    i = e;
+  }
+  return out + t.slice(i);
+}
+// the last part of a source (after its last /) read with each mark as any text: git, gh or az fits ${G:-gh} and ${G:-}, not x${G:-gh}
+function expansionNamesProgram(operand) {
+  const x = String(operand ?? '');
+  if (!x.includes(ANY_TEXT)) return false;
+  const tail = x.slice(x.lastIndexOf('/') + 1).replace(/["']/g, '');
+  let re = '';
+  for (const c of tail) { const piece = c === ANY_TEXT ? '.*' : c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); if (!(piece === '.*' && re.endsWith('.*'))) re += piece; }
+  return ['git', 'gh', 'az', 'git.exe', 'gh.exe', 'az.exe'].some((n) => new RegExp(`^${re}$`, 'i').test(n));
+}
 function renamedProgram(w, i, vars = new Set()) {
   if (!isCommandWord(w, i)) return null; // apt-get install git gh names packages
   const maker = RENAME_LINKS.has(cmdName(w[i])), install = cmdName(w[i]) === 'install';
@@ -2557,6 +2584,7 @@ function renamedProgram(w, i, vars = new Set()) {
       // the splitter writes $(git ls-files) as $ git ls-files: the word after an unquoted $ is run there, not copied
       else if ((w.raw?.[k - 1] ?? w[k - 1]) === '$') continue;
       else if (RENAMABLE.test(base) || RENAMABLE.test(bare)) names.add(RENAMABLE.test(base) ? base : bare);
+      else if (expansionNamesProgram(x)) names.add(x); // #7241: cp /usr/bin/${G:-gh} hub
       else if (/[$\x60]/.test(x) && MENTIONS_RENAMABLE.test(x.replace(SUB_COMMAND, ' '))) names.add(x); // "$(which gh)", "`echo /usr/bin/gh`"
       else if ([...vars].some((v) => new RegExp(`^\\$\\{?${v}\\}?$`).test(x))) names.add(x); // P=$(which gh); ln -s $P g
       else if (globNamesProgram(bare)) names.add(`glob:${bare}`);
@@ -11042,7 +11070,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   // (read on the text with its brace groups too: unbrace drops {,2} and the name it makes)
   const programVars = programVariables(command);
   const rename = (w, i) => renamedProgram(w, i, programVars);
-  let renamed = scanCommands(unbrace(command), RENAMERS, rename, runnerArg);
+  let renamed = scanCommands(unbrace(String(command ?? '').includes('${') && RENAMER_WORD.test(command) ? markExpansions(command) : command), RENAMERS, rename, runnerArg);
   // brace groups are written out only for a copy, link or move; any other command skips the pass
   if (!renamed && String(command ?? '').includes('{') && RENAMER_WORD.test(command)) {
     const exp = expandBraceWords(command);
