@@ -2304,11 +2304,11 @@ const MENTIONS_RENAMABLE = /(?<![\w.-])(?:git|gh|az)(?![\w.-])/;
 const RENAME_LINK_TYPE = /^(?:symboliclink|symlink|hardlink|junction)$/i;
 const RENAME_REDIR = /^\d*(?:>>?|<<?<?|&>>?)/;
 const RENAME_REDIR_BARE = /^\d*(?:>>?|<<?<?|&>>?)&?$/;
-const RENAMED = 'a copy or link of git, gh or az under another name runs it past the rules that name the program: keep its name, or copy it into a folder (cp /usr/bin/gh /tmp/); the lead handles anything else';
+const RENAMED = 'a copy or link of git, gh or az under another name runs it past the rules that name the program: keep its name, or copy it into a folder (cp /usr/bin/gh /tmp/); a folder named like the program takes a trailing slash (cp -r infra/az/ backup); the lead handles anything else';
 // PR 586 review: the shell makes the name after the guard reads it, so an operand is read as the shell will: a brace group written
 // out (gh{,2}: gh and gh2; at most 16 names), a glob that can match git, gh or az (g?, g[h], *: the pattern names one), and a
-// variable the line sets to a text naming one ($P after P=$(which gh)). A copy or move of a folder (-r, -R, -a, --recursive) is no
-// copy of the program: a folder named az, git or gh (cp -r infra/az backup) keeps its name
+// variable the line sets to a text naming one ($P after P=$(which gh)). A folder named az, git or gh is told from the program
+// by its trailing slash only (cp -r infra/az/ backup, #7091): the guard reads no file system
 function expandBraces(x, out = [], budget = { n: 16 }) {
   const m = /^([^{]*)\{([^{}]*)\}([\s\S]*)$/.exec(x);
   if (!m || !m[2].includes(',')) { if (budget.n-- > 0) out.push(x); return out; }
@@ -2382,11 +2382,10 @@ function programVariables(command) {
   }
   return vars;
 }
-const RECURSIVE = /^(?:-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive)$/, RECURSIVE_PS = /^-recurse$/i;
 // a substitution's opener (or && || ; | inside it) and the command it runs: $(git ls-files) and $(cd sub && git rev-parse ...)
 // run git and name files, while what is left of $(which gh), $(printf /usr/bin/gh) or $(realpath "$(which gh)") names the program
 const SUB_COMMAND = /(?:\$\(|[$\x60;]|&&|\|\|?)\s*[\w./-]*/g;
-function renamedProgram(w, i, vars = new Set(), moves = false) {
+function renamedProgram(w, i, vars = new Set()) {
   if (!isCommandWord(w, i)) return null; // apt-get install git gh names packages
   const maker = RENAME_LINKS.has(cmdName(w[i])), install = cmdName(w[i]) === 'install';
   const ops = [];
@@ -2401,21 +2400,14 @@ function renamedProgram(w, i, vars = new Set(), moves = false) {
   }
   if (maker && cmdName(w[i]) !== 'mklink' && !ops.some((k) => RENAME_LINK_TYPE.test(w[k]))) return null; // New-Item makes files and folders too
   const names = new Set(), rest = [];
-  const copier = /^(?:cp|rsync|ditto|copy|copy-item|cpi)$/.test(cmdName(w[i]));
-  // a folder's copy keeps its name, but -r, -R and -a copy a plain file too (PR 586 review, R2): only an operand that is a relative
-  // path, with no lookup, glob or program variable, is taken for a folder; an absolute or ~ path is the program itself
-  const recursive = copier && w.slice(i + 1).some((x) => (/^(?:cp|rsync|ditto)$/.test(cmdName(w[i])) ? RECURSIVE : RECURSIVE_PS).test(x));
-  // an unquoted substitution is split into words ($ command -v ...): what follows its $ is a lookup's, never a folder
-  const afterSub = (k) => w.slice(i + 1, k).some((_, j) => (w.raw?.[i + 1 + j] ?? w[i + 1 + j]) === '$');
-  // R2 at 575025c5: a spelling says nothing of where it points after a cd or through ..; a bare name or ./name may be the program
-  // (consistent with mv gh notes staying refused), so a folder is a path with a slash, no .. segment, and no cwd change in the line
-  const relative = (x, k) => !moves && /[^./\\][/\\]|^\.[/\\]+[^/\\]+[/\\]/.test(x) && !/(?:^|[/\\])\.\.(?:[/\\]|$)/.test(x) && !afterSub(k) && !/^[/~\\]|^[A-Za-z]:|[\x60*?[]|\$\(/.test(x) && ![...vars].some((v) => new RegExp(`\\$\\{?${v}\\b`).test(x));
+  // #7091: the guard reads no file system, so a source whose last part is git, gh or az is the program (a folder link made by an earlier
+  // command, ln -s /usr/bin u, makes u/gh the binary): it counts however the copy is made. Only a trailing slash (cp -r infra/az/ backup)
+  // names a folder, since a trailing slash on a file fails
   // cp x src/*: the last operand of a POSIX copy, move or link is the new name, never the program copied
   const dest = !folder && ops.length > 1 && /^(?:ln|cp|mv|install|rsync|ditto)$/.test(cmdName(w[i])) ? ops.at(-1) : -1;
   for (const k of maker ? ops.filter((o) => !RENAME_LINK_TYPE.test(w[o])) : ops) {
     for (const alt of expandBraces(w[k])) {
       const x = alt, base = cmdName(alt === w[k] ? w.raw?.[k] ?? x : x), bare = cmdName(x); // g\h is gh to bash, C:\t\gh.exe a path
-      if (recursive && k !== dest && relative(x, k)) continue; // cp -r infra/az backup: the folder keeps its name
       if (k === dest) { if (!names.has(base)) rest.push(base); } // cp /usr/bin/git /tmp/git keeps the name
       // the splitter writes $(git ls-files) as $ git ls-files: the word after an unquoted $ is run there, not copied
       else if ((w.raw?.[k - 1] ?? w[k - 1]) === '$') continue;
@@ -10309,8 +10301,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   // #6972: a copy or link of git, gh or az under another name runs them past every rule above and below, which name the program
   // (read on the text with its brace groups too: unbrace drops {,2} and the name it makes)
   const programVars = programVariables(command);
-  const movesDir = /(?:^|[\s;&|(){}])(?:cd|pushd|chdir|sl|Set-Location|ln|mklink|New-Item|ni)(?=[\s;&|)}]|$)/i.test(command); // a relative path then points elsewhere (a cwd change, or a link made in the line)
-  const rename = (w, i) => renamedProgram(w, i, programVars, movesDir);
+  const rename = (w, i) => renamedProgram(w, i, programVars);
   let renamed = scanCommands(unbrace(command), RENAMERS, rename, runnerArg);
   // brace groups are written out only for a copy, link or move; any other command skips the pass
   if (!renamed && String(command ?? '').includes('{') && RENAMER_WORD.test(command)) {
