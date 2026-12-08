@@ -13018,6 +13018,8 @@ function unwrapLaunchers(command) {
 }
 // #7294: keep the loop assignment visible and judge each literal board read at its normal command position.
 const BOARD_READ_LOOP = /^([ \t]*for[ \t]+([a-z][a-z0-9_]*)[ \t]+in((?:[ \t]+(?:brief|mine|sessions|jobs))+)[ \t]*;[ \t]*do[ \t]+)cb[ \t]+\$\2[ \t]+--json([ \t]*;[ \t]*done[ \t]*;?[ \t]*)$/;
+// Only a fresh PowerShell process proves a local message variable has no later reader.
+const PS_TELL_LITERAL = /^[ \t]*\$(?<name>m|msg|message|note|body)[ \t]*=[ \t]*(?<literal>'[^'\x00-\x1f\u2018-\u201f]*')[ \t]*(?:;|\r?\n)[ \t]*(?<tell>cb[ \t]+tell[ \t]+[A-Za-z0-9_][A-Za-z0-9_.@-]*[ \t]+)\$\k<name>[ \t]*(?![\s\S])/i;
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   if (req?.tool === 'shell' && req.shell === 'bash' && req.freshShell === true && typeof req.command === 'string') {
     const loop = BOARD_READ_LOOP.exec(req.command);
@@ -13025,6 +13027,10 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
       const reads = loop[3].trim().split(/[ \t]+/).map(word => `cb ${word} --json`);
       req = { ...req, command: loop[1] + reads.join('; ') + loop[4] };
     }
+  }
+  if (req?.tool === 'shell' && req.shell === 'powershell' && req.freshShell === true && typeof req.command === 'string') {
+    const message = PS_TELL_LITERAL.exec(req.command);
+    if (message) req = { ...req, command: message.groups.tell + message.groups.literal };
   }
   // #6375: where the tool itself is PowerShell (psTool: the Claude PowerShell tool, OpenCode's powershell tool; never a shim's
   // guess from the platform, whose command may run under bash), a single-quoted here-string is written as the '...' string it is
