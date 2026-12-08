@@ -304,7 +304,7 @@ test('#7198: a written awk or sed program that runs a command is refused; a plai
     for (const b of sedBad) for (const c of [`cat > p.sed <<'E'\n${b}\nE\nsed -f p.sed x`, `cat > p.sed <<'E'\n${b}\nE\nsed --file=p.sed x`, `cat > p.sed <<'E'\n${b}\nE\nsed -n -f p.sed x`]) if (run(c, role).allow) open.push(`${role}: ${c.slice(0, 60)}`);
   }
   assert.deepEqual(open, []);
-  for (const c of [`cat > p.awk <<'E'\nBEGIN{print 1}\n{ n++ } END{print n}\nE\nawk -f p.awk x`, `cat > p.sed <<'E'\ns/x/y/g\n# a note\n/a/d\nE\nsed -f p.sed x`, `echo 's/a/b/' > p.sed; sed -f p.sed x`]) assert.equal(run(c, 'builder').allow, true, c);
+  // main's #6996 now refuses awk -f and sed -f whatever the file holds, so no plain program is allowed through them: the written-program judge is a second line
 });
 
 test('#7198: a long command is judged in linear time', () => {
