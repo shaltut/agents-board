@@ -1291,7 +1291,7 @@ const UNREADABLE_DELETE = { test: (text) => {
   // names of its own subshell only; ${n:=} binds from inside a string, so it is looked for before)
   // R2 on PR 799 (round 2): a quoted name binds too (export 'T=/home', read -r "T", printf -v 'T'), so the name's own bindings are looked for with the quote marks taken out (a word
   // in an echoed string then counts: the name is only not known, which refuses), and a binding command word at the start of a statement is read the same way
-  const code = blankComments(filled), bare = code.replace(BLANK_QUOTED, '""'), plain = code.replace(/["']/g, '');
+  const code = blankComments(filled), bare = code.replace(BLANK_QUOTED, '""'), plain = code.replace(/["'\\]/g, ''); // (bash drops a backslash too: export T\=/home, declare T\[0]=/home)
   // R2 on PR 799: also a trap (its quoted text runs as code), a function, alias or hash entry named mktemp, a PATH or IFS word anywhere (a mktemp that is not the tool; a split target)
   const bound = SH_DEFAULT_SET.test(code) || /(?<![\w.-])(?:eval|source|trap|alias|hash|enable)(?![\w.-])|(?<![\w.$-])(?:IFS|PATH)\+?=|(?<![\w.$\/\\-])\.[ \t](?![ \t]*<\()|(?<![\w.-])(?:declare|typeset|local)[ \t]+-\w*n|(?<![\w.-])function[ \t]+mktemp|(?<![\w.-])mktemp[ \t]*\(/.test(bare)
     || /(?:^|[;&|\n({]|(?<![\w.-])(?:then|do|else))[ \t]*(?:eval|source|trap|alias|hash|enable)(?![\w.-])/.test(plain);

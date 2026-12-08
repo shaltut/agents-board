@@ -37,6 +37,8 @@ const REFUSED = [
   // R2 on 4d0ebfb8: quoted names bind too
   "T=$(mktemp -d); export 'T=/home'; cd /; rm -rf $T", 'T=$(mktemp -d); declare "T=/home"; cd /; rm -rf $T', "T=$(mktemp -d); local 'T=/home'; cd /; rm -rf $T", "T=$(mktemp -d); readonly 'T=/home'; cd /; rm -rf $T", "T=$(mktemp -d); declare 'T[0]=/home'; cd /; rm -rf $T",
   'T=$(mktemp -d); read -r "T"; cd /; rm -rf $T', "T=$(mktemp -d); printf -v 'T' %s /home; cd /; rm -rf $T", "T=$(mktemp -d); mapfile -t 'T' < f; cd /; rm -rf $T", "'eval' 'T=/home'; T=$(mktemp -d); cd /; rm -rf $T", '"trap" "T=/home" EXIT; T=$(mktemp -d); cd /; rm -rf $T',
+  // R2 on 23023274: bash drops a backslash in a word
+  'T=$(mktemp -d); export T\\=/home; cd /; rm -rf $T', 'T=$(mktemp -d); declare T\\[0]=/home; cd /; rm -rf $T', 'T=$(mktemp -d); read -r \\T; cd /; rm -rf $T',
   // the lead's rule, to end the rounds: the name may stand only as its one assignment and as $name or ${name}; any other word that is the name leaves it unknown
   'T=$(mktemp -d); export T; cd /; rm -rf $T', 'T=$(mktemp -d); unset T; cd /; rm -rf $T', 'T=$(mktemp -d); : ${T:=/home}; cd /; rm -rf $T',
   'T=$(mktemp -d); echo T; cd /; rm -rf $T', 'T=$(mktemp -d); for T in /home; do cd /; rm -rf $T; done', 'T=$(mktemp -d); (( T = 1 )); cd /; rm -rf $T',
