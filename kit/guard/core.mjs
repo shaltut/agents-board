@@ -11722,7 +11722,7 @@ function writtenBodies(command) {
     if (e.lost) e.unread = true; // a program loads a file whose heredoc was not read: refused, as a copy that is run is
     for (const l of LOADER_LANGS) langsOf(key).add(l);
   }
-  const bodies = new Map(), unread = [], expanded = new Set();
+  const bodies = new Map(), seen = new Set(), unread = [], expanded = new Set();
   for (const key of runs) {
     const e = written.get(key);
     if (e.unread) unread.push(key);
@@ -11730,13 +11730,13 @@ function writtenBodies(command) {
     for (const item of e.bodies) {
       if (typeof item !== 'string') { const mark = item.id + ':' + [...kinds].join(','); if (expanded.has(mark)) continue; expanded.add(mark); }
       for (const b of typeof item === 'string' ? [item] : item) {
-        if (b.trim()) for (const lang of kinds) bodies.set(lang + '\0' + b, { text: b, lang });
-        if (bodies.size > WRITTEN_MAX) return null; // more texts than the guard reads: stop early
+        if (b.trim()) { seen.add(b); for (const lang of kinds) bodies.set(lang + '\0' + b, { text: b, lang }); }
+        if (seen.size > WRITTEN_MAX) return null; // more distinct texts than the guard reads (not text x language pairs): stop early
       }
     }
   }
   if (wild && anyRunnerOperand) unread.push('a computed file name');
-  return new Set([...bodies.values()].map((b) => b.text)).size > WRITTEN_MAX ? null : { bodies: [...bodies.values()], unread };
+  return seen.size > WRITTEN_MAX ? null : { bodies: [...bodies.values()], unread };
 }
 // a body run by a shell is a command line; one an interpreter reads is judged as the heredoc fed to that interpreter (where its strings that start a process are read)
 const LANG_END = 'B7198_END';

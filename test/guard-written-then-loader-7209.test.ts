@@ -168,6 +168,18 @@ test('#7209: a harmless body, no write, a write after the last program, and a co
   assert.deepEqual(open, []);
 });
 
+test('#7209: a few small writes then any program stay allowed: the cap counts distinct texts, not texts x languages', () => {
+  const writes = (n: number) => Array.from({ length: n }, (_, i) => `echo note${i} > n${i}.txt`).join('; ');
+  const open: string[] = [];
+  for (const role of ROLES) for (const prog of ['node x.js', 'python3 x.py', 'make', 'pnpm test', 'pytest -q']) for (const n of [5, 8, 30]) {
+    const c = `${writes(n)}; ${prog}`; const v = run(c, role);
+    if (!v.allow) open.push(`${role}: ${n} writes, ${prog} -> ${v.reason?.slice(0, 50)}`);
+  }
+  assert.deepEqual(open, []);
+  // more distinct texts than the guard reads is still refused
+  assert.equal(run(`${writes(40)}; pytest -q`, 'builder').allow, false);
+});
+
 test('#7209: many writes and programs are judged in linear time', () => {
   const make = (k: number) => Array.from({ length: 150 * k }, (_, i) => `echo ${i} > f${i}.txt; pytest f${i}.txt`).join('; ');
   const time = (c: string) => { const t = performance.now(); run(c, 'builder'); return performance.now() - t; };
