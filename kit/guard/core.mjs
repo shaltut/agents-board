@@ -5733,23 +5733,26 @@ function sshReadsStdin(segment) {
   return host && !drop;
 }
 function stdinFed(raw, segments) {
-  const runs = segments.map((m) => {
-    const names = (m[0].replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
-    // script runs a shell on its input; further on in a stage the word is only a name (tee script)
-    // (and source or . of the stdin device, which runs what it is given)
-    const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(m[0]) || sshReadsStdin(m[0]);
-    return shell && !SEARCHES.has(names[0]) && !runsOwnCode(m[0].match(GIT_TOKEN) ?? []);
-  });
+  const runs = new Set();
   let lastPiped = 0, pending = false, end = 0;
   for (const [k, m] of segments.entries()) {
     pending ||= PIPE_END.test(raw.slice(end, m.index));
     end = m.index + m[0].length;
     if (!m[0].trim()) continue;
-    if (pending && runs[k]) lastPiped = k;
+    const here = m[0].includes('<<<');
+    if (!pending && !here) continue;
+    const names = (m[0].replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
+    // script runs a shell on its input; further on in a stage the word is only a name (tee script)
+    // (and source or . of the stdin device, which runs what it is given)
+    const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(m[0]) || sshReadsStdin(m[0]);
+    if (shell && !SEARCHES.has(names[0]) && !runsOwnCode(m[0].match(GIT_TOKEN) ?? [])) {
+      if (pending) lastPiped = k;
+      if (here) runs.add(k);
+    }
     // the & of 2>&1 and the braces of xargs -I{} cut a stage in two: its tail is the same stage
     pending &&= /[<>]$/.test(m[0]) || raw[end] === '{' || raw[end] === '}';
   }
-  return (k) => k < lastPiped || (runs[k] && segments[k][0].includes('<<<'));
+  return (k) => k < lastPiped || runs.has(k);
 }
 // the command lines a fed segment hands over: each quoted word, each here-string word (quoted or not), and what echo or
 // printf print. null: a printf whose output is too long to work out
@@ -6390,8 +6393,8 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       }
       if (/^[({`]$/.test(w[i])) { cmd = true; continue; }
       if (/^[)}]$/.test(w[i])) { cmd = false; continue; }
-      const originalName = cmdName(w[i]), name = FRESH_NAME.test(originalName) ? originalName : cmdName(unhide(unquote(w[i])));
       if (!cmd) continue;
+      const originalName = names[i], name = FRESH_NAME.test(originalName) ? originalName : cmdName(unhide(u[i]));
       if (ASSIGNMENT.test(u[i])) continue;
       if (u[i] === '!') continue; // cmdName takes the ! off, so the set below never saw it (#4823)
       if (name === 'find') finds = true; // (find is a wrapper too: its -exec words are a command of their own, read above)
@@ -9089,10 +9092,14 @@ export const aboveProtected = (path) => typeof path === 'string' && path !== '' 
 // holds: the seat-variable and fresh-environment rules, and the dangerous-command and push rules the same text typed in the
 // pane would meet
 function scriptTextWhy(text, role, hostList, vps, protectedBranches) {
-  for (const r of readings(text).flatMap((x) => unredirected(x))) {
+  const checked = new Set();
+  for (const r of new Set(readings(text).flatMap((x) => unredirected(x)))) {
     const inner = innerCommands(stripMessages(r));
     if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
     for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
+      // Joining lines and stripping redirects or comments can produce the same script reading.
+      if (checked.has(t)) continue;
+      if (checked.size < 64) checked.add(t);
       const why = (role ? judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps) : null) ?? check(t)
         ?? ((b) => (b ? pushReason(b) : null))(protectedPush(t, protectedBranches));
       if (why) return why;
