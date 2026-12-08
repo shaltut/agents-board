@@ -6688,7 +6688,8 @@ function scriptLangAt(text) {
 // The strings of one reading of the text: each literal as a string (raw and decoded), each run joined by + . .. or nothing, and
 // each comma list of them as a command of quoted words. Calls itself on each string, depth levels down; room bounds the work.
 // line: the reading is one line, whose strings are also read joined by blanks (os.system("git push" + chr(32) + "-f ..."))
-function scriptStringsOf(text, depth, out, room, line = false) {
+// js: [from, to) of this text that is a node, deno or bun body read as written (#7077), or null
+function scriptStringsOf(text, depth, out, room, line = false, js = null) {
   room.left -= text.length;
   if (room.left < 0) return false;
   const groups = []; // a list: { strings: [..] } per comma-separated run
@@ -6755,6 +6756,8 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     if (to < 0 || to >= text.length) to = text.length; // never closed: the rest is its text
     let raw = text.slice(from, to);
     if (/f/i.test(prefix)) raw = raw.replace(F_FIELD, '$X');
+    // (only a template that closes in the body: one that runs past the delimiter holds shell lines)
+    if (quote === '\x60' && js && m.index >= js[0] && to < js[1]) raw = raw.replace(INTERPOLATION, JS_FIELD);
     raw = raw.replace(INTERPOLATION, '$X');
     const decoded = codeEscapes(raw); // a raw string's text is raw itself, read too
     const gap = end < 0 ? null : text.slice(end, m.index);
@@ -6801,11 +6804,32 @@ function scriptPayloads(command, shell) {
   const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000 };
-  if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'))) return null;
-  if (text.includes('\n')) for (const r of text.split('\n')) if (!scriptStringsOf(r, 3, out, room, true)) return null;
+  const js = jsBody(text);
+  if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js)) return null;
+  let at = 0;
+  if (text.includes('\n')) for (const r of text.split('\n')) {
+    if (!scriptStringsOf(r, 3, out, room, true, js && [js[0] - at, js[1] - at])) return null;
+    at += r.length + 1;
+  }
   if ((room.nonLiteralExe || room.filledExe) && room.longList) return EXE_UNREAD;
   out.delete(text);
   return [...out];
+}
+// #7077: node, deno or bun reading its script from a quoted heredoc on the command's first line (#4949's header) gets the body as
+// written, so a backtick there opens a JS template: data, whose ${...} fields the script fills in, not a shell. Such a field is
+// marked JS_FIELD in the strings read; the judge reads it as a filled word ($X) for every rule but the unread-variable one (a
+// program word the script computes is no more readable than g + " push", which is not read either). Ruby and perl run a
+// backtick string as a shell command, and a bare delimiter lets bash run the backticks: neither is marked. Only the first
+// heredoc is placed; a text that holds the mark character already is never marked
+const JS_FIELD = '\uE000';
+const LEAD_FIELD = /^(\s*)\uE000/;
+const JS_HEADER = new RegExp(String.raw`^[ \t]*(?:cd[ \t]+${LITERAL_PATH}[ \t]*&&[ \t]*)?(?:node|deno|bun)(?:\.exe)?(?![\w.-])`);
+function jsBody(text) {
+  if (text.includes(JS_FIELD) || !text.includes('\x60')) return null;
+  const split = scriptBody(text);
+  if (!split || !JS_HEADER.test(split.header)) return null;
+  const from = text.indexOf('\n') + 1;
+  return [from, from + split.body.length];
 }
 // flat: the second reading. It follows the same strings as the first, since after a lost quote count only it sees them.
 // A string it follows gets the second reading only, so the readings never multiply from one level to the next
@@ -7228,7 +7252,8 @@ const SCRIPT_EXT = /\.(?:sh|bash|zsh|ksh|fish|ps1|psm1|cmd|bat)$/i;
 const SCRIPT_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish']);
 const SCRIPT_LEAD = new Set(['nohup', 'time', 'exec', 'command', 'nice', 'builtin']);
 const pathWord = (w) => w.replace(/["']/g, '');
-const scriptPath = (base, p) => !base || /^(?:[a-z]:|[\\/])/i.test(p) ? p : `${base}/${p}`;
+// (#7341: ~/x is the home folder's whatever the cd before it, as /x is)
+const scriptPath = (base, p) => !base || /^(?:[a-z]:|[\\/]|~(?:[\\/]|$))/i.test(p) ? p : `${base}/${p}`;
 const FEEDS = new Set(['cat', 'get-content', 'gc', 'head', 'tail']);
 const TOO_MANY_SCRIPTS = 'shell script traversal exceeds the guard limit (32 files): split the command';
 // #7238: a script word with variables: its text when each name holds a literal the command set (f=x.sh; bash "$f", a few passes deep:
@@ -9339,7 +9364,22 @@ function later(w) {
 }
 // the program the shell fills in (filledName: not a path ending in a literal name, not $x, in a list), where a program
 // stands (after & or . in PowerShell too)
-const filledCb = (w, i) => filledName(w[i]) && (i < FILLED_REACH ? isProgram(w, i) || /^[&.]$/.test(w[i - 1] ?? '') : true)
+// #7341: the word after a package runner's value option is its value, not the program (pnpm --filter "$1" "$2": "$1" names the
+// package; the program is "$2"). Back from the option, past options and their values, to the runner (SESSION_RUNNERS), at most
+// RUNNER_WALK words: a longer run of -x value pairs (% { $_ -and $_ ... }) is read as on main, the filled word a program, so each
+// word's walk is bounded and the reading stays linear
+const RUNNER_WALK = 32;
+const runnerOptionValue = (w, i) => {
+  const o = w[i - 1] ?? '';
+  if (!o.startsWith('-')) return false;
+  for (let k = i - 2; k >= Math.max(0, i - 2 - RUNNER_WALK); k--) {
+    const spec = SESSION_RUNNERS[cmdName(w[k])];
+    if (spec) return spec.val.has(o) || (spec.before?.has(o) ?? false);
+    if (!w[k].startsWith('-') && !(w[k - 1] ?? '').startsWith('-')) return false;
+  }
+  return false;
+};
+const filledCb = (w, i) => filledName(w[i]) && !runnerOptionValue(w, i) && (i < FILLED_REACH ? isProgram(w, i) || /^[&.]$/.test(w[i - 1] ?? '') : true)
   && (later(w)[0][i + 1] === 1 || (i < FILLED_REACH && cbFilled(w[i + 1] ?? '') && !/^@[BG]$/.test(w[i + 1]))); // (not a mark put in below)
 // R2 (rounds 1-3): an alias can carry cb, or a whole cb merge-green command, in more shapes than the guard reads (alias m='env cb',
 // c\b, sal, nal, Set-Item alias:m, Set-Alias -Value (Get-Command cb).Source). Fail closed instead of reading them: a command that
@@ -9912,6 +9952,78 @@ function scriptTextWhy(text, role, hostList, vps, protectedBranches, shell) {
   if (scriptWhyMemo.size < 8) scriptWhyMemo.set(key, why);
   return why;
 }
+// #7341: script text with each variable the script sets once, to a literal, read as that literal where it is used, for the lead-only
+// rules (T="node --test", then nice $T "$1" in a function, runs node, not a possible cb merge-green --go). Only a set that holds
+// whenever a later line runs: a line of its own at the top level (no block, quote, heredoc or comment open before it), the name
+// written nowhere else as a word (no read, printf -v, unset, declare -n, +=, second set; in quotes too), no ${T:=...}, no use before
+// it, and no source, . or eval anywhere, which could change it unseen. Any other variable is left as written. One pass, one replace
+const SCRIPT_SET = /([A-Za-z_]\w*)=((?:'[^'\n]*'|"[^"$`\\\n]*"|[^\s;&|()<>$`\\'"#])*)[ \t]*;?[ \t]*(?=\n|$)/y;
+const SCRIPT_OPENS = new Set(['if', 'case', 'for', 'while', 'until', 'select']), SCRIPT_CLOSES = new Set(['fi', 'esac', 'done']);
+const SCRIPT_WORD = /[A-Za-z_]\w*/y;
+const SCRIPT_LEADS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', 'time', 'builtin', 'command', 'exec', 'nohup', 'env']);
+function scriptLiterals(text) {
+  if (!text.includes('$') || !/^[A-Za-z_]\w*=/m.test(text)) return text;
+  // a command word: what stands at the start of a line or after ; & | ( { or a keyword that starts a command, outside quotes
+  const atCommand = (i) => {
+    let k = i - 1;
+    while (k >= 0 && (text[k] === ' ' || text[k] === '\t')) k--;
+    if (k < 0 || /[\n;&|({!]/.test(text[k])) return true;
+    const before = /[A-Za-z_]+$/.exec(text.slice(Math.max(0, k - 15), k + 1))?.[0];
+    return before !== undefined && SCRIPT_LEADS.has(before);
+  };
+  const sets = new Map(); // name -> { value, at } of a top-level set, or null when it is set more than once
+  // open: the blocks open here ('(', '{', or the keyword); a ) with a case on top ends a case pattern; any other mismatch: not read
+  const open = [], PAIRS = { ')': '(', '}': '{', fi: 'if', esac: 'case' };
+  const close = (x) => {
+    const top = open.at(-1);
+    if (x === ')' && top === 'case') return true;
+    if (x === 'done' ? !['for', 'while', 'until', 'select'].includes(top) : top !== PAIRS[x]) return false;
+    open.pop();
+    return true;
+  };
+  let q = '', lost = false;
+  for (let i = 0; i < text.length && !lost; i++) {
+    const c = text[i];
+    if (q === "'") { if (c === "'") q = ''; continue; }
+    if (q === '"') { if (c === '\\') i++; else if (c === '"') q = ''; continue; }
+    if (c === '\\') { i++; continue; }
+    if (c === "'" || c === '"') { q = c; continue; }
+    if (c === '#' && (i === 0 || /[\s;&|(]/.test(text[i - 1]))) { while (i < text.length && text[i] !== '\n') i++; continue; }
+    if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') { lost = true; break; } // a heredoc body: not read past it
+    if (c === '{' || c === '(') { open.push(c); continue; }
+    if (c === '}' || c === ')') { if (!close(c)) { lost = true; break; } continue; }
+    if (c === '.' && /[ \t]/.test(text[i + 1] ?? '') && atCommand(i)) { lost = true; break; } // . file: what it sets is unseen
+    if (!/[A-Za-z_]/.test(c) || (i > 0 && /[\w$]/.test(text[i - 1]))) continue;
+    if ((i === 0 || text[i - 1] === '\n') && open.length === 0) {
+      SCRIPT_SET.lastIndex = i;
+      const m = SCRIPT_SET.exec(text);
+      if (m) {
+        sets.set(m[1], sets.has(m[1]) ? null : { value: m[2].replace(/'([^']*)'|"([^"]*)"/g, '$1$2'), name: i, at: SCRIPT_SET.lastIndex });
+        i = SCRIPT_SET.lastIndex - 1;
+        continue;
+      }
+    }
+    SCRIPT_WORD.lastIndex = i;
+    const word = SCRIPT_WORD.exec(text)[0];
+    if ((word === 'source' || word === 'eval') && atCommand(i)) { lost = true; break; } // what it sets is unseen
+    if (SCRIPT_OPENS.has(word)) open.push(word);
+    else if (SCRIPT_CLOSES.has(word) && !close(word)) { lost = true; break; }
+    i += word.length - 1;
+  }
+  if (lost || sets.size === 0) return text;
+  // every other appearance of a set name: a word of its own spoils it; a use ($T, ${T}) before the set, or with an operator, too
+  for (const m of text.matchAll(/(\$\{?[!#]?)?(?<![\w])([A-Za-z_]\w*)/g)) {
+    const s = sets.get(m[2]);
+    if (!s) continue;
+    if (!m[1]) { if (m.index !== s.name) sets.set(m[2], null); continue; }
+    const after = text[m.index + m[0].length];
+    if (m.index < s.at || m[1].length > 2 || (m[1] === '${' && after !== '}')) sets.set(m[2], null);
+  }
+  return text.replace(/\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g, (all, braced, bare, at) => {
+    const s = sets.get(braced ?? bare);
+    return s && at >= s.at ? s.value : all;
+  });
+}
 function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) {
   const checked = new Set();
   const freshChecked = new Set();
@@ -9928,7 +10040,9 @@ function scriptTextWhyOnce(text, role, hostList, vps, protectedBranches, shell) 
   for (const r of new Set(readings(text).flatMap((x) => unredirected(x)))) {
     const inner = innerCommands(stripMessages(r));
     if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
-    const lead = role ? leadOnlyRules(r, role, shell) : null; // #7149: the gh and az rules of a role that may not merge
+    // #7149: the gh and az rules of a role that may not merge. #7341: with the script's set-once literals read in, and the quotes in
+    // its comments blanked (# RLEAD's kit: a quote bash never pairs, which these rules paired with the next one and lost the lines between)
+    const lead = role ? leadOnlyRules(uncommented(scriptLiterals(r)), role, shell) : null;
     if (lead) return lead;
     for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
       // Joining lines and stripping redirects or comments can produce the same script reading.
@@ -11468,9 +11582,12 @@ const dataBodyBlanked = (text) => dataHeredocs(text, undefined, (all, line, id) 
   if (/^[ \t]*(?:cat|tee)(?![\w-])/.test(line) && !heredocFiles(line)) return all;
   return line + all.slice(line.length, all.length - id.length).replace(/[^\n]/g, ' ') + id;
 }, true);
-export function stdinSession(command, shell) {
+// #7339: the end line of a heredoc is no command: bash never runs it, so PY (py, the Python launcher) or SCRIPT ended python3 - <<'PY' with a session. Taken
+// out of each heredoc the guard reads as bash does (replaceHeredocs: a quoted delimiter); what follows the end line is still read
+const withoutHeredocEnds = (text, shell) => (shell === 'powershell' || !text.includes('<<') ? text
+  : replaceHeredocs(text, (all, line, id) => (all.startsWith(line) && all.endsWith(id) ? all.slice(0, all.length - id.length) : all)));export function stdinSession(command, shell) {
   const raw = String(command ?? ''), vars = new Map();
-  const cmd = dataHeredocs(raw, shell, (_all, line, id) => `${line}\n${id}`);
+  const cmd = withoutHeredocEnds(dataHeredocs(raw, shell, (_all, line, id) => `${line}\n${id}`), shell);
   vars.powershell = shell === 'powershell'; // read at depth 0 only: an inner string may be another shell's
   for (const m of cmd.matchAll(VAR_SET)) vars.set(m[1], m[2].replace(/^(['"])([^]*)\1$/, '$2'));
   return sessionIn(cmd, false, 0, vars);
@@ -13513,6 +13630,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
 function psBracedPlain(text) {
   if (!text.includes('${')) return null;
   let out = '', from = 0, quoted = false;
+  const js = jsBody(text); // #7077: there ${...} is a JS template's field, kept for its reading (PowerShell parses no heredoc)
   for (let k = text.indexOf('${'); k >= 0; k = text.indexOf('${', k)) {
     let j = k + 2, q = false;
     for (; j < text.length && text[j] !== '}'; j++) {
@@ -13520,6 +13638,7 @@ function psBracedPlain(text) {
       else if (/['"‘-„]/.test(text[j])) q = true;
     }
     if (j >= text.length) break;
+    if (js && k >= js[0] && k < js[1]) { k = j + 1; continue; }
     quoted ||= q;
     out += text.slice(from, k) + '$v';
     from = k = j + 1;
@@ -13645,6 +13764,7 @@ function evaluateOne(req) {
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
+      let inScript = 0; // #7101: judging a string a script hands to a shell (every reading below it too)
       const parameterCommands = new Set();
       const judge = (command, depth, fromScript = false) => {
       if (PARAM_HINT.test(command)) parameterCommands.add(command);
@@ -13683,7 +13803,7 @@ function evaluateOne(req) {
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
         // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
         if (role) {
-          const ps = psCodeStrings(written, freshShell === true, shell !== 'powershell');
+          const ps = psCodeStrings(written, freshShell === true && !inScript, shell !== 'powershell');
           if (ps === PS_UNREAD || ps === PS_CALLED) unreadVar = ps;
           else if (ps !== null && !psJudged.has(ps)) {
             psJudged.add(ps);
@@ -13721,16 +13841,32 @@ function evaluateOne(req) {
       const scripted = scriptPayloads(command, shell);
       if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
-      const alone = scripted.filter((s) => !STANDS_ALONE(s));
-      if (alone.length > SCRIPT_ALONE_MAX) return block('input', SCRIPT_UNREADABLE);
-      const lines = scripted.filter(STANDS_ALONE);
-      for (const payload of lines.length ? [...alone, lines.join('\n')] : alone) {
-        const why = judge(payload, depth + 1, true);
-        if (!why) continue;
-        // the string itself, or the one line of the joined text that is refused alone (only on the way to a refusal)
-        const named = alone.includes(payload) ? payload : lines.find((l) => judge(l, depth + 1, true)) ?? payload;
-        return { ...why, reason: `${why.reason} (a string the script here may hand to a shell: ${JSON.stringify(named.slice(0, 80))})` };
+      // #7077: a JS template's field that is the program word of the string (it starts it) is the script's own program, as
+      // g + " push" is: such a string is judged twice, with that field as a filled word, $X, by every rule but the unread-variable
+      // one (its verdict is dropped), and with it as a plain word by every rule. Any other field (given to a shell, eval, source,
+      // env, a pipe; R1 on PR 648) is $X in both, by every rule
+      const lead = (s, field) => s.replace(LEAD_FIELD, (_m, gap) => gap + field).replaceAll(JS_FIELD, '$X');
+      const led = scripted.filter((s) => LEAD_FIELD.test(s));
+      // #7101: the script fills its fields and may set its own environment, so what it hands a shell is never read as a fresh
+      // shell's (where a variable the line does not set is the seat's own)
+      inScript++;
+      try {
+      for (const [list, unread] of [[scripted.map((s) => lead(s, 'x')), true], [led.map((s) => lead(s, '$X')), false]]) {
+        if (!list.length) continue;
+        const alone = list.filter((s) => !STANDS_ALONE(s));
+        if (alone.length > SCRIPT_ALONE_MAX) return block('input', SCRIPT_UNREADABLE);
+        const lines = list.filter(STANDS_ALONE);
+        for (const payload of lines.length ? [...alone, lines.join('\n')] : alone) {
+          const was = unreadVar;
+          const why = judge(payload, depth + 1, true);
+          if (!unread) unreadVar = was;
+          if (!why) continue;
+          // the string itself, or the one line of the joined text that is refused alone (only on the way to a refusal)
+          const named = alone.includes(payload) ? payload : lines.find((l) => judge(l, depth + 1, true)) ?? payload;
+          return { ...why, reason: `${why.reason} (a string the script here may hand to a shell: ${JSON.stringify(named.slice(0, 80))})` };
+        }
       }
+      } finally { inScript--; }
       return null;
       };
       const verdict = judge(command, 0);

@@ -181,7 +181,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
     // #6388: a pinned job waits for that runner alone: say so when it cannot come, or this sits silent for the 30 minutes
     if (j.state === 'queued' && j.pin) {
       const why = pinProblem(j, (await call('jobs_list', { project: o.project }, sql)).runners);
-      if (why) return { out: `job #${added.id} is pinned to ${shownRunner(j.pin)}, which ${why}: cb job cancel ${added.id} and queue again (without --runner or on a live runner)`, json: j, code: 1 };
+      if (why) return { out: `job #${added.id} is pinned to ${shownRunner(j.pin)}, which ${why}: cb job move ${added.id} --unpin (any runner that offers it takes it) or cb job move ${added.id} --runner <a live runner from cb jobs>`, json: j, code: 1 };
     }
     if (Date.now() > until) return { out: `still running: cb job ${added.id}`, json: j, code: 1 };
     await sleep(o.pollMs ?? 3000);
@@ -257,8 +257,8 @@ async function cancelMany(sql: any, bulk: { sha?: string; card?: string; stale?:
 }
 
 export async function jobCmd(sql: any, sub: string | undefined, id: string | undefined, actor: string, tail?: string, place?: string, here = '',
-                             bulk: { sha?: string; card?: string; stale?: boolean } = {}): Promise<Result> {
-  const usage = 'usage: cb job show|cancel|log|retry <id> [--tail <lines>] · cb job move <id> next|up|down|back · cb job hold|release <project>';
+                             bulk: { sha?: string; card?: string; stale?: boolean } = {}, repin: { unpin?: boolean; runner?: string } = {}): Promise<Result> {
+  const usage = 'usage: cb job show|cancel|log|retry <id> [--tail <lines>] · cb job move <id> next|up|down|back | --unpin | --runner <machine> · cb job hold|release <project>';
   // #4527: a project's lead (or Ahmed) holds and releases its project's waiting jobs
   if (sub === 'hold' || sub === 'release') {
     if (!id) throw new Error(usage);
@@ -280,7 +280,18 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
     return { out: `job #${r.id} queued (${r.ahead} ahead), again for job #${id}`, json: r, code: 0 };
   }
   if (sub === 'move') {
-    if (!['next', 'up', 'down', 'back'].includes(place ?? '')) throw new Error('usage: cb job move <id> next|up|down|back');
+    // #6712: --unpin and --runner change where a waiting job may run, in place (it keeps its place in the queue)
+    const moveUsage = 'usage: cb job move <id> next|up|down|back | --unpin | --runner <machine> (one of them)';
+    if ([place !== undefined, !!repin.unpin, repin.runner !== undefined].filter(Boolean).length !== 1) throw new Error(moveUsage);
+    if (repin.unpin || repin.runner !== undefined) {
+      const to = repin.unpin ? null : repin.runner!;
+      const r = await call('job_pin', { id, runner: to, actor }, sql);
+      const was = r.was ? ` (was ${shownRunner(r.was)})` : '';
+      const out = !r.changed ? (to ? `job #${id} is already pinned to ${shownRunner(to)}` : `job #${id} is not pinned`)
+        : to ? `job #${id} pinned to ${shownRunner(to)}${was}` : `job #${id} is no longer pinned${was}: any runner that offers the recipe takes it`;
+      return { out, json: r, code: 0 };
+    }
+    if (!['next', 'up', 'down', 'back'].includes(place ?? '')) throw new Error(moveUsage);
     const r = await call('job_move', { id, place, actor }, sql);
     return { out: r.moved ? `job #${id} moved ${place}` : `job #${id} is already ${place === 'up' || place === 'next' ? 'first' : 'last'}`, json: r, code: 0 };
   }
