@@ -7263,6 +7263,12 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
     const decoded = codeEscapes(raw); // a raw string's text is raw itself, read too
     const gap = end < 0 ? null : text.slice(end, m.index);
     end = Math.min(text.length, to + quote.length);
+    // #7367: a quoted variable that is the command word of the line ("$P" -e 1 after P=node;) is the program, which the variable rules read; it is no string a script
+    // hands to a shell, and judged alone as one ($P) it was an unread variable, which refused P=node; "$P" -e 1 (allowed before #6629)
+    if (quote === '"' && /^\$(?:\w+|\{\w+\})$/.test(raw) && (m.index > 64 ? /[;&|\n][ \t]*$/ : /(?:^|[;&|\n])[ \t]*$/).test(text.slice(Math.max(0, m.index - 64), m.index)) && /^[ \t]+\S/.test(text.slice(end, end + 8))) {
+      LITERAL_OPEN.lastIndex = end;
+      continue;
+    }
     const joined = run && gap && LIST_PLUS_SPLIT.exec(gap);
     if (joined) {
       METHOD_DOT.lastIndex = end;
