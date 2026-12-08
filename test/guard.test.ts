@@ -33,6 +33,17 @@ test('#7207: piping a board notification to Out-Null preserves its literal messa
   }
 });
 
+test('#7175: a quoted Node config check may read a static path pattern', () => {
+  const command = [
+    "node --input-type=module <<'JS'",
+    "import { checkParams } from './cli/recipes.ts';",
+    'const recipe = ' + JSON.stringify({ params: { files: { pattern: '^scripts/[A-Za-z0-9._/-]+\\.test\\.mjs$', min: 1, max: 20 } } }, null, 2) + ';',
+    "console.log(checkParams(recipe, { files: ['scripts/example.test.mjs'] }));",
+    'JS',
+  ].join('\n');
+  assert.equal(evaluate({ tool: 'shell', role: 'builder', shell: 'bash', stdin: true, command }).allow, true);
+});
+
 test('#7182: a seat with no named shell checks PowerShell reflection too', () => {
   const command = "[string].GetMethod('ToString').Invoke($null, @())";
   assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, false);

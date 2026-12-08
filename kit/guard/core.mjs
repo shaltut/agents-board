@@ -1613,15 +1613,29 @@ const MAN_GLUED = /^(?:-[A-Za-z]*?[PHB]|--(?:pa|pag|page|pager|ht|htm|html|br|br
 const APT_NAMES = new Set(['apt', 'apt-get', 'apt-cache', 'apt-mark', 'apt-config', 'apt-file', 'aptitude']);
 const APT_OPT = /^-[A-Za-z]*o$|^--option$/;
 const APT_GLUED = /^(?:-[A-Za-z]*?o|--option=)(?=[\s\S])/;
+// #6980: variables a program runs through a shell, set in front of it (also after env): man's pager and browser, git's pager,
+// and systemctl's pager (#7028). less runs every LESSOPEN and LESSCLOSE as a command line; a leading | or || (and a
+// - after it) only says how it reads the result, so the command starts after them.
+const ENV_COMMAND = /^(?:MANPAGER|PAGER|BROWSER|GIT_PAGER|SYSTEMD_PAGER)=/i;
+const LESS_COMMAND = /^(?:LESSOPEN|LESSCLOSE)=\s*\|{0,2}-?\s*/i;
 const APT_KEY = /^[^=]*=/; // the Key= before an apt option's value
 // where the command starts inside word i when it is the value of a man or apt option that runs one (the option written on to it, or
 // the word after it), else -1
+const EXPORTER = new Set(['export', 'declare', 'typeset', 'local', 'readonly']);
 function optionCutter(w, name) {
-  const man = [], apt = []; // man[k]: a word before k names man
-  let m = false, a = false;
-  for (const n of name) { man.push(m); apt.push(a); m ||= n === 'man'; a ||= APT_NAMES.has(n); }
+  const man = [], apt = [], lead = []; // man[k]: a word before k names man; lead[k]: only assignments and env come before k
+  let m = false, a = false, l = true, exporting = false;
+  for (let k = 0; k < name.length; k++) {
+    man.push(m); apt.push(a); lead.push(l);
+    m ||= name[k] === 'man'; a ||= APT_NAMES.has(name[k]);
+    if (EXPORTER.has(name[k])) exporting = true;
+    // export, declare, typeset, local and readonly, with every option word after them (-r -x, --), set the variable (#6980)
+    l &&= ASSIGNMENT.test(w[k]) || name[k] === 'env' || EXPORTER.has(name[k]) || (exporting && w[k].startsWith('-'))
+      || (k > 0 && name[0] === 'env' && (w[k].startsWith('-') || /^(?:-u|-C|--unset|--chdir)$/.test(w[k - 1])));
+  }
   return (i) => {
     const x = w[i];
+    if (lead[i]) { const e = ENV_COMMAND.exec(x) ?? LESS_COMMAND.exec(x); if (e) return e[0].length; } // #6980 #7028
     if (man[i]) {
       const g = MAN_GLUED.exec(x);
       if (g) return g[0].length;
@@ -1634,6 +1648,48 @@ function optionCutter(w, name) {
     }
     return -1;
   };
+}
+// export / declare -x / typeset -x NAME= in this segment. Flags and other assignments may sit between the verb and the name.
+function segmentExports(w, name, re) {
+  for (let k = 0; k < name.length; k++) {
+    const n = name[k];
+    let j = k + 1;
+    if (n === 'declare' || n === 'typeset') {
+      if (!/^-[A-Za-z]*x/.test(w[j] ?? '')) continue;
+      j++;
+    } else if (n !== 'export') continue;
+    for (; j < w.length; j++) {
+      if (re.test(w[j])) return true;
+      if (w[j].startsWith('-') || ASSIGNMENT.test(w[j])) continue;
+      break;
+    }
+  }
+  return false;
+}
+// an APT_CONFIG export in an earlier segment of this command, then apt. One linear pass, no walk into quoted text.
+function aptConfigFromExport(command) {
+  const text = dotTargets(stripMessages(String(command ?? ''))).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
+  let set = false;
+  for (const m of text.matchAll(SEGMENT)) {
+    const w = (m[0].match(WORD) ?? []).map(unquote);
+    const name = w.map((x) => cmdName(x));
+    if (set && name.some((n) => APT_NAMES.has(n))) return true;
+    if (segmentExports(w, name, /^APT_CONFIG=/i)) set = true;
+  }
+  return false;
+}
+// -c / --config-file, or -o / --option whose key is Dir:: (Dir::Etc, or any Dir subkey): apt reads that config
+function aptOptionHidesConfig(w, i) {
+  for (let k = i + 1; k < w.length; k++) {
+    const x = w[k];
+    if (/^(?:-[A-Za-z]*c$|-c.|--config-file(?:=|$))/.test(x)) return true;
+    const glued = /^(?:-[A-Za-z]*o|--option=)([\s\S]*)$/.exec(x);
+    let val = null;
+    if (glued && glued[1] !== '') val = glued[1];
+    else if (/^(?:-[A-Za-z]*o|--option)$/.test(x)) { val = w[++k] ?? ''; }
+    if (val != null && /^Dir::/i.test(val.split('=')[0])) return true;
+  }
+  return false;
 }
 const PRINTERS = new Set(['echo', 'printf', 'write-host', 'write-output']);
 // #6375 review: whether no $( ) and no backtick in the whole text can expand: each stands inside '...', read as bash and
@@ -1911,6 +1967,8 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     }
     // the segment as written, for a rule that must see what the words drop (#6635: a ( before a word)
     w.seg = active[k][0];
+    w.scanned = text;
+    w.at = active[k].index;
     for (const i of found) {
       const hit = fn(w, i, raw);
       if (hit) return hit;
@@ -3062,6 +3120,104 @@ function valueRuns(setting, value, role, text) {
   if (branch) return `${setting} runs a command git starts: ${pushReason(branch)}`;
   const why = checkRole(value, role);
   return why ? `${setting} runs a command git starts: ${why}` : null;
+}
+// #4948: the same variables set by an assignment anywhere in the command, not only in front of a git call: each value is judged as
+// the command git will run, as the prefix form is. Fail closed (PR 373 review): every assignment of one of these names counts,
+// whatever stands in front of it (an export or declare word, a quote, a backslash in the name, a brace group, builtin, eval, set -a,
+// a name exported earlier or later, a re-assignment), so no export word has to be recognised. Names may be written split (G\IT_EDITOR,
+// "GIT_EDITOR"=) and the whole assignment may be quoted ('GIT_EDITOR=...'). Linear: each regex is anchored at a name, the values are
+// de-duplicated, and more than MAX_RUN_VALUES of them are refused.
+const RUNS_NAMES = 'GIT_EXTERNAL_DIFF|GIT_SSH_COMMAND|GIT_SSH|GIT_EXEC_PATH|GIT_ASKPASS|SSH_ASKPASS|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PROXY_COMMAND|EDITOR|VISUAL|GIT_PAGER|PAGER';
+const RUN_VALUE = String.raw`((?:${QUOTED}|\\.|[^\s;&|)"'\\])*)`;
+const RUN_ANY = new RegExp(String.raw`(?<![\w.$-])["']?(${RUNS_NAMES})["']?\+?=` + RUN_VALUE, 'gi');
+// a whole assignment in quotes ('GIT_EDITOR=...'): found at its name (one anchored match each), the value read to the next quote of
+// the same kind within MAX_QUOTED_VALUE characters, so no opener scans to the end of the text (PR 373 round two: quadratic)
+const RUN_QUOTED_AT = new RegExp(String.raw`(["'])(${RUNS_NAMES})\+?=`, 'gi');
+const RUN_SET_AT = new RegExp(String.raw`(?<![\w.$-])(["']?)(${RUNS_NAMES})(["']?)\+?=`, 'gi');
+const MAX_QUOTED_VALUE = 2000;
+const PS_RUN_SET = new RegExp(String.raw`\$\{?env:(${RUNS_NAMES})\}?[ \t]*=[ \t]*` + RUN_VALUE + String.raw`|\b(?:Set-Item|New-Item|Set-Content|si|ni|sc)[ \t]+(?:-Path[ \t]+)?env:(${RUNS_NAMES})[ \t]+(?:-Value[ \t]+)?` + RUN_VALUE, 'gi');
+const runValue = (v) => unquote(v).replace(/\\([ \t"'])/g, '$1'); // (a backslash before a blank or quote only: a Windows path keeps its own)
+const MAX_RUN_VALUES = 64;
+// [[NAME, value]] of every such assignment in the typed text, de-duplicated
+function lastingRunValues(command) {
+  const raw = String(command ?? '');
+  if (!/(?:GIT_|EDITOR|VISUAL|PAGER)/i.test(raw)) return [];
+  const text = unhide(stripMessages(raw));
+  const seen = new Map();
+  const add = (name, value) => {
+    // Bound the downstream command scan even when adjacent quoted fragments form one enormous word.
+    const v = value.length > MAX_QUOTED_VALUE ? '$UNREAD_GIT_SETTER_VALUE' : runValue(value);
+    if (v && !(/PAGER$/i.test(name) && PAGER_OK.test(v))) seen.set(`${name.toUpperCase()}\n${v}`, [name.toUpperCase(), v]);
+  };
+  for (const m of text.matchAll(RUN_ANY)) add(m[1], m[2]);
+  for (const m of text.matchAll(RUN_QUOTED_AT)) {
+    const from = m.index + m[0].length, window = text.slice(from, from + MAX_QUOTED_VALUE + 1);
+    const end = window.indexOf(m[1]);
+    // no closing quote in reach: what lies past the window is not judged, so the setter is refused as a value the guard cannot read
+    // (a stand-in with a $, which valueRuns refuses as one the shell fills in)
+    add(m[2], end < 0 ? `$QUOTED_VALUE_TOO_LONG_FOR_THE_GUARD_TO_READ(${window.slice(0, 40)})` : window.slice(0, end));
+  }
+  // #5297: and the whole assignment word, read as bash reads it (to its first blank outside quotes; runValue removes the quotes
+  // piece by piece), not to the next quote of its kind: an escaped inner quote or glued pieces ("GIT_EDITOR=true \"\"; ..." or
+  // 'GIT_EDITOR='x' y') carry the rest of the value. Read from the text before unhide, which drops "" and '' pairs and so
+  // changes where a quoted piece ends; judged beside the reading above, never instead of it
+  const plain = stripMessages(raw);
+  const budget = { left: MAX_SETTER_READ };
+  for (const m of plain.matchAll(RUN_QUOTED_AT)) add(m[2], setterWord(plain, m.index + m[0].length, m[1], budget));
+  // and a value quoted after the = (GIT_EDITOR="sh -c \"...\""): unhide drops the closing "" there, so RUN_ANY loses its end (R2)
+  // (a quote open before the name and not closed before the = is a whole-quoted word: read above, with that quote open)
+  for (const m of plain.matchAll(RUN_SET_AT)) if (!m[1] || m[3]) add(m[2], setterWord(plain, m.index + m[0].length, '', budget));
+  for (const m of text.matchAll(PS_RUN_SET)) add(m[1] ?? m[3], m[2] ?? m[4]);
+  // #5297: GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n / GIT_CONFIG_PARAMETERS set anywhere in the command, in any of those spellings:
+  // a key git runs (core.editor, core.sshCommand, core.pager, ...) is judged with its value, as the prefix form is; a key the
+  // shell fills in cannot be read
+  if (/GIT_CONFIG_/i.test(plain)) {
+    const set = [];
+    for (const m of plain.matchAll(CONFIG_SET_AT)) {
+      const word = setterWord(plain, m.index + m[0].length, m[1] && !m[3] ? m[1] : '', budget);
+      set.push(`${m[2].toUpperCase()}=${word.startsWith('$QUOTED_VALUE') ? word : runValue(word)}`);
+    }
+    for (const [key, value] of configEnvPairs(set)) {
+      if (NON_LITERAL.test(key)) add('GIT_CONFIG_KEY', '$KEY_THE_SHELL_FILLS_IN');
+      else if (keyRuns(key, value, false)) add(key, value === '' ? '$UNREAD_GIT_CONFIG_VALUE' : value);
+    }
+  }
+  return [...seen.values()];
+}
+const CONFIG_SET_AT = /(?<![\w.$-])(["']?)(GIT_CONFIG_(?:KEY_\d+|VALUE_\d+|PARAMETERS))(["']?)=/gi;
+// the raw text of a shell word from `from`, with the quote `open` already open there, to its first blank or operator outside
+// quotes: one pass of at most MAX_QUOTED_VALUE characters. A word that does not end in reach (or a quote left open) is not
+// judged past it, so it is a stand-in with a $, which valueRuns refuses as a value the shell fills in. `budget.left` is shared by
+// every word of one command (MAX_SETTER_READ): setters glued into one long word would each read up to MAX_QUOTED_VALUE of it
+// again, and a command past the budget is refused the same way
+const MAX_SETTER_READ = 64 * MAX_QUOTED_VALUE;
+function setterWord(text, from, open, budget) {
+  let q = open || null, at = -1; // at: where the quote still open opened, when the word itself opened it
+  const end = Math.min(text.length, from + MAX_QUOTED_VALUE, from + Math.max(0, budget.left));
+  for (let i = from; i < end; i++) {
+    const c = text[i];
+    if (q === "'") { if (c === "'") q = null; continue; }
+    if (q === '"') { if (c === '\\') i++; else if (c === '"') q = null; continue; }
+    if (c === '\\') { i++; continue; }
+    if (c === "'" || c === '"') { q = c; at = i; continue; }
+    if (/[\s;&|()<>]/.test(c)) { budget.left -= i - from; return (open || '') + text.slice(from, i); }
+  }
+  budget.left -= end - from;
+  if (end === text.length && !q) return (open || '') + text.slice(from, end);
+  // the text ends inside a quote the word opened: run as it is, an unclosed quote is a syntax error and nothing runs; inside an
+  // outer quote (echo 'export GIT_EDITOR="vim -n"' >> notes.txt, or a bash -c script) that quote is where the word ends (R2)
+  if (end === text.length && at >= from) return (open || '') + text.slice(from, at);
+  return `$QUOTED_VALUE_TOO_LONG_FOR_THE_GUARD_TO_READ(${text.slice(from, from + 40)})`;
+}
+function lastingRunsEnv(command, role) {
+  const values = lastingRunValues(command);
+  if (values.length > MAX_RUN_VALUES) return `more than ${MAX_RUN_VALUES} different values of the variables whose value git runs as a command (GIT_EDITOR, GIT_PAGER, GIT_SSH_COMMAND and the like) in one command: set them in separate commands (#4948)`;
+  const text = String(command ?? '');
+  for (const [name, value] of values) {
+    const why = valueRuns(`${name} (set in the command)`, value, role, text);
+    if (why) return why;
+  }
+  return null;
 }
 // git's words w, git at i, its subcommand at j: why a setting or variable that runs a command (or a read-only role's
 // subtree write) may not run, or null
@@ -5032,6 +5188,8 @@ const builtName = (raw, bare = false) => {
     return /[\w{]/.test(unquote(head.replace(/\$\{[^{}]*\}|\x60[^\x60]*\x60|\$\w+/g, '')));
   }
   const name = eq < 0 ? word : word.slice(0, eq);
+  // An awk pattern ending in / followed by {name= has a literal slash in the apparent assignment name.
+  if (/^[\w./-]*\/\{[A-Za-z_]\w*$/.test(name)) return false;
   const sub = /^([A-Za-z_]\w*)\[.*\]\+?$/.exec(name);
   return sub ? SEAT_VAR.test(sub[1]) : /[$\x60{]/.test(name);
 };
@@ -6469,12 +6627,58 @@ function awkPipePayload(program, out) {
 // alternation of disjoint parts, so the regex does not backtrack
 const SED_PATTERN = String.raw`/(?:[^/\\\n]|\\[^\n])*/[IM]*`;
 const SED_PRINT = new RegExp(String.raw`^[ \t]*(?:\d+(?:~\d+)?|\$|${SED_PATTERN})(?:[ \t]*,[ \t]*(?:\d+|\$|${SED_PATTERN}|[+~]\d+))?[ \t]*(?:![ \t]*)?[p=d][ \t]*$`);
+// #7311: a sed program the shell fills in. The e check reads the text before the shell expands it (x='a/e touch z #'; sed -n "/$x/p" f runs the e), so a
+// program that holds $name, ${name}, $( ), $@ or a backtick outside single quotes is unread, unless every name in it is set on the same line, before the
+// sed, to a plain word (letters, digits, _ . -): then it is read as filled in (n=5; sed -n "${n}p" f; new=bar; sed "s/old/$new/" f). What the line did before
+// the sed must be assignments, or a command known to set no variable: anything else (a function, a loop, a group, read, eval, a prefix assignment of the
+// sed itself) may have changed the names, and the program stays unread. One pass over the text before the sed
+// (the word the scanner hands over has each backtick as " $ ": a $ before a blank is read as an expansion too)
+const SED_EXPANDS = /(?<!\\)(?:\$[A-Za-z_{(@*#?!$0-9 -]|\x60)/;
+const SED_NAME = /(?<!\\)\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+const SED_PLAIN = /^[\w.-]*$/;
+const SED_LITERAL_VALUE = /^(?:[^\s$\x60\\'"();&|<>]*|'[^'$\x60\\]*'|"[^"$\x60\\]*")$/;
+const SAFE_BEFORE_SED = /^[ \t]*(?:cd|echo|printf|cat|ls|pwd|true|head|tail|grep|wc|sort)(?![\w.-])[^$\x60(){}<>\\]*$/;
+// The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
+// the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
+function plainNamesBefore(before) {
+  if (/['"|&#\\]/.test(before)) return null;
+  const vars = new Map();
+  const pieces = before.split(/;|\n/);
+  pieces.pop(); // the sed's own statement so far: a prefix assignment (n=5 sed ...) is in the sed's environment, not set for its words
+  for (const piece of pieces) {
+    // (an option after export, declare, typeset, readonly or local changes what the name means: declare -n x=y makes x another name, so any option leaves the program unread)
+    if (/^[ \t]*(?:export|declare|typeset|readonly|local)[ \t]+-/.test(piece)) return null;
+    const t = piece.trim().replace(/^(?:export|declare|typeset|readonly|local)[ \t]+/, '');
+    if (!t) continue;
+    const words = t.split(/[ \t]+/);
+    if (words.every((w) => /^[A-Za-z_]\w*=/.test(w))) {
+      for (const w of words) {
+        const eq = w.indexOf('='), value = w.slice(eq + 1);
+        if (SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, eq), value);
+        else vars.delete(w.slice(0, eq)); // set to something built: unknown from here
+      }
+    } else if (!SAFE_BEFORE_SED.test(piece) || /^[ \t]*printf[ \t]+-v/.test(piece)) return null;
+  }
+  return vars;
+}
+function fillSedProgram(token, before) {
+  const vars = plainNamesBefore(before);
+  if (vars === null) return null;
+  let bad = false;
+  const filled = token.replace(SED_NAME, (_all, braced, bare) => {
+    const value = vars.get(braced ?? bare);
+    if (value === undefined || !SED_PLAIN.test(value)) { bad = true; return ''; }
+    return value;
+  });
+  return bad || SED_EXPANDS.test(filled) ? null : filled;
+}
 // GNU sed executes the pattern space for a bare e or an e substitution flag. Input may supply any part of it.
-function sedPayload(script, out, literal = false) { // literal: the program is one single-quoted word, so a $ or backtick in it is text
+function sedPayload(script, out, literal = false, filled = false) { // literal: the program is one single-quoted word, so a $ or backtick in it is text
   if (!script.includes('e')) return true;
-  const command = /^(?:\d+(?:,\d+)?|\$)?[ \t]*!?[ \t]*e[ \t]+([^\r\n]+)$/.exec(script.trim());
+  // (a program the shell filled in is judged as the grammar only: its e command, written out, was never typed by the seat, #7311)
+  const command = filled ? null : /^(?:\d+(?:,\d+)?|\$)?[ \t]*!?[ \t]*e[ \t]+([^\r\n]+)$/.exec(script.trim());
   if (command) { out.push(command[1]); return true; }
-  const whole = /^s([^\\\s\w])\^\.\*\$\1((?:(?!\1)[^&\\\r\n])+)\1e$/.exec(script);
+  const whole = filled ? null : /^s([^\\\s\w])\^\.\*\$\1((?:(?!\1)[^&\\\r\n])+)\1e$/.exec(script);
   if (whole) { out.push(whole[2]); return true; }
   // Only skip a whole ordinary substitution or addressed print. An unplaced e stays unread.
   return /^(?:\d+(?:,\d+)?|\$)?s([^\\\s\w])(?:(?!\1)[^\\\n]|\\[^\n])*\1(?:(?!\1)[^\\\n]|\\[^\n])*\1[0-9gpIiMm]*$/.test(script)
@@ -6499,7 +6703,24 @@ function filterPayloads(command) {
     for (const [program, at] of programs) {
       if (sed && /^\$[dp]$/.test(program) && /^(?:-[a-zA-Z]*e|--expression=)?'\$[dp]'$/.test(raw[i + 1 + at])) continue;
       if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
-      if (sed) { if (!sedPayload(program, out, /^(?:-[a-zA-Z]*e|--expression=)?'[^']*'$/.test(raw?.[i + 1 + at] ?? ''))) return FILTER_UNREAD; continue; }
+      if (sed) {
+        // #7311: the word as typed says whether the shell fills the program in: single-quoted whole, it is text; with an expansion in it, it is read as filled in
+        // from names this line set to plain words, or not at all; with none (an escaped $), it is text too. No word (a nested command): as before
+        const token = raw?.[i + 1 + at];
+        let script = program, literal = token !== undefined && /^(?:-[a-zA-Z]*e|--expression=)?'[^']*'$/.test(token), filled = false;
+        if (token !== undefined && !literal) {
+          if (SED_EXPANDS.test(token)) {
+            // (the text before this sed's own segment: a nested or unplaced command has none, and its program stays unread)
+            const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at));
+            if (filledToken === null) return FILTER_UNREAD;
+            script = unquote(filledToken.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
+            filled = true;
+          }
+          literal = true; // (no expansion is left in it)
+        }
+        if (!sedPayload(script, out, literal, filled)) return FILTER_UNREAD;
+        continue;
+      }
       if (!awkPipePayload(program, out)) return FILTER_UNREAD;
       for (const m of program.matchAll(/\bsystem\b/g)) {
         AWK_LITERAL.lastIndex = m.index + m[0].length;
@@ -10663,6 +10884,8 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   if (gitConfig) return gitConfig;
   const gitSettings = gitEnv(String(command ?? '')) ?? peeledGitEnv(String(command ?? '')); // #5141, and the layers of -c strings
   if (gitSettings) return gitSettings;
+  const lastingRuns = lastingRunsEnv(command, role); // #4948
+  if (lastingRuns) return lastingRuns;
   const trust = squadTrustRun(command);
   if (trust) return trust;
   const pi = piRun(command);
@@ -10744,6 +10967,13 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
 // #7149: checkRole holds a typed command to them, and the text of each script it reads before a run too
 function leadOnlyRules(command, role, shell, psForeachValue = false) {
   if (can(role, 'merge')) return null;
+  // #6980: apt reads hook commands from a config file named by -c, APT_CONFIG, or -o Dir:: (Dir::Etc and any Dir subkey)
+  const aptFromExport = aptConfigFromExport(command);
+  const apt = scanCommands(unbrace(command), APT_NAMES, (w, i) => {
+    const named = aptFromExport || w.slice(0, i).some((x) => /^APT_CONFIG=/i.test(x)) || aptOptionHidesConfig(w, i);
+    return named ? `apt with a config file (-c, --config-file, APT_CONFIG, -o Dir::) can run any command from its hooks, which the guard cannot read: ${LEAD_MERGES}` : null;
+  }, runnerArg);
+  if (apt) return apt;
   const green = mergeGreenRun(command, psForeachValue); // #6681
   if (green) return green;
   const readOnly = readOnlySeat(role);
@@ -11982,8 +12212,19 @@ const dataBodyBlanked = (text) => dataHeredocs(text, undefined, (all, line, id) 
 // #7339: the end line of a heredoc is no command: bash never runs it, so PY (py, the Python launcher) or SCRIPT ended python3 - <<'PY' with a session. Taken
 // out of each heredoc the guard reads as bash does (replaceHeredocs: a quoted delimiter); what follows the end line is still read
 const withoutHeredocEnds = (text, shell) => (shell === 'powershell' || !text.includes('<<') ? text
-  : replaceHeredocs(text, (all, line, id) => (all.startsWith(line) && all.endsWith(id) ? all.slice(0, all.length - id.length) : all)));export function stdinSession(command, shell) {
-  const raw = String(command ?? ''), vars = new Map();
+  : replaceHeredocs(text, (all, line, id) => (all.startsWith(line) && all.endsWith(id) ? all.slice(0, all.length - id.length) : all)));
+// #7175: a terminal $ in a literal JSON file pattern is an anchor. Leave the rest of the Node program in the session scan.
+const FILE_PATTERN_END = /("pattern"[ \t]*:[ \t]*"\^(?:[\w./+*\[\]-]|\\\\\.)+)\$(?="\s*[,}])/g;
+export function stdinSession(command, shell) {
+  let raw = String(command ?? '');
+  const vars = new Map();
+  if (shell === 'bash' && /^[ \t]*node(?:\.exe)?(?=[ \t<])/.test(raw) && raw.includes('"pattern"')) {
+    const script = scriptBody(raw);
+    if (script) {
+      const start = script.header.length + 1;
+      raw = raw.slice(0, start) + script.body.replace(FILE_PATTERN_END, '$1') + raw.slice(start + script.body.length);
+    }
+  }
   const cmd = withoutHeredocEnds(dataHeredocs(raw, shell, (_all, line, id) => `${line}\n${id}`), shell);
   vars.powershell = shell === 'powershell'; // read at depth 0 only: an inner string may be another shell's
   for (const m of cmd.matchAll(VAR_SET)) vars.set(m[1], m[2].replace(/^(['"])([^]*)\1$/, '$2'));
@@ -14289,6 +14530,10 @@ function evaluateOne(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
+          for (const [, value] of lastingRunValues(text)) { // #4948: and the seat's own list, for a value git runs
+            const lastingBranch = protectedPush(value, Array.isArray(protectedBranches) ? protectedBranches : []);
+            if (lastingBranch) return block('dangerous', pushReason(lastingBranch));
+          }
           const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript, freshShell: freshShell === true, psForeachValue });
           if (byRole) return block('role', byRole);
         }
