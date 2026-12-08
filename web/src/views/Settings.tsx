@@ -31,6 +31,16 @@ export function Settings({ route }: { route: Route }) {
 const useSquadPage = (project: string) =>
   useQuery({ queryKey: ['squad-page', project], refetchInterval: 30_000, queryFn: () => rpc<SquadPage>('squad_page', { project }) })
 
+/** A shared project settings link shows other admins the pipeline state. */
+export function ReadOnlyPipeline({ project }: { project: string }) {
+  const projects = useProjects()
+  const p = projects.data?.find(p => p.slug === project)
+  if (!p) return <p>{projects.isLoading ? 'Loading the project…' : 'Project settings are unavailable.'}</p>
+  return <SwitchRow title={`Squad pipeline · ${p.name}`} owner
+    control={<input type="checkbox" aria-label="Squad pipeline" checked={p.pipeline} disabled />}
+    line="Only the board owner can turn the pipeline on or off." />
+}
+
 type Tab = 'squad' | 'switches' | 'supervisor' | 'role-text' | 'github' | 'history'
 const TABS: readonly [Tab, string][] = [['squad', 'Squad'], ['switches', 'Switches'], ['supervisor', 'Supervisor'], ['role-text', 'Role text'], ['github', 'GitHub'], ['history', 'History']]
 
@@ -279,8 +289,7 @@ function Supervisor({ page, squad, edit }: { page: SquadPage; squad: Squad; edit
 // #6644: the levels of cb.project_close_on_merge
 const LEVELS = { off: 'Off', p2: 'P2 and P3 only', all: 'Every priority' } as const
 
-/** The pipeline switch and the reminders stay open to any admin (reminders also on Board and Backlog); automatic backup
- *  and close on merge are Ahmed's. The supervisor switch is part of the squad: on the Squad tab. */
+/** The supervisor switch is part of the squad, on the Squad tab. */
 function Switches({ project, page }: { project: string; page: SquadPage }) {
   const qc = useQueryClient()
   const [busy, setBusy] = useState(false)
@@ -306,9 +315,9 @@ function Switches({ project, page }: { project: string; page: SquadPage }) {
   }
   return (
     <Section id="switches" title="Switches and reminders" who="any"
-      intro="Other admins can also change the pipeline switch and the reminders, from the command line (reminders also on Board and Backlog); this page is only yours. The supervisor switch is on the Squad tab: it is saved with the squad.">
+      intro="Other admins can change reminders on Board and Backlog. The supervisor switch is on the Squad tab.">
       <div className="space-y-3">
-        <SwitchRow title="Squad pipeline" owner={false}
+        <SwitchRow title="Squad pipeline" owner
           control={<input type="checkbox" className="size-4" aria-label="Squad pipeline" checked={page.pipeline} disabled={busy}
             onChange={(e) => run('project_pipeline', { enabled: e.target.checked }, () => (e.target.checked ? 'Squad pipeline on' : 'Squad pipeline off'), 'The pipeline switch did not change. Try again.')} />}
           line="Cards go design, your approval, build, review, merge and check." />

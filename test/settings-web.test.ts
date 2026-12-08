@@ -153,6 +153,10 @@ test('Project settings is owner-only: registered as a screen, hidden from anothe
   const app = readFileSync(join(root, 'web', 'src', 'App.tsx'), 'utf8');
   const screens = app.match(/const SCREENS[^=]*= \{([^}]*)\}/)?.[1] ?? '';
   assert.match(screens, /\bsettings: Settings\b/, 'App.tsx SCREENS has the settings screen');
+  assert.match(app, /ownersOnly && route\.view === 'settings' && route\.project && who\?\.role === 'admin'\s*\? <ReadOnlyPipeline/);
+  const settings = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
+  assert.match(settings, /aria-label="Squad pipeline" checked=\{p\.pipeline\} disabled/);
+  assert.match(settings, /Only the board owner can turn the pipeline on or off/);
 });
 
 test('a stale save shows the server\'s own first sentence and offers a reload; the owner-only refusal shows as is; nothing else does', () => {

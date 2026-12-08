@@ -5219,6 +5219,7 @@ declare a text; p text := cb.read_project(project);
 begin
   perform cb.dashboard_only('Project settings');
   a := cb.set_actor(coalesce(actor, 'ahmed'));
+  if not cb._is_owner(a) then raise exception 'only the owner can change the project pipeline'; end if;
   update cb.projects pr set pipeline = coalesce(enabled, false) where pr.slug = p;
   insert into cb.events (actor, project, kind, summary)
   values (a, p, 'note', format('pipeline %s for %s', case when coalesce(enabled, false) then 'on' else 'off' end, p));
