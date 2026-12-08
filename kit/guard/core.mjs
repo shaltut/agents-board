@@ -8583,7 +8583,8 @@ const aliasMerge = (text) => {
 };
 function mergeGreenRun(command) {
   const text = String(command ?? '');
-  if (aliasMerge(text)) return MERGE_GREEN;
+  // #7266: with message text taken out (an alias word or a seat address's @ there is prose), as a shell makes no alias from it
+  if (aliasMerge(text.includes('cb') ? stripMessages(text) : text)) return MERGE_GREEN;
   return mergeGreenWords(spacedStaticAssign(text), CB_NAMES);
 }
 function mergeGreenWords(command, names) {
