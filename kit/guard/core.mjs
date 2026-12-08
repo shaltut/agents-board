@@ -914,6 +914,7 @@ function substitutionsOf(q) {
 // #6919: the typed line may be PowerShell ('powershell' or 'unknown'); only an explicit PowerShell hook can hide a here-string.
 // a payload fed to another shell and check() or stripMessages() called alone read as before
 let stripShell = null;
+let psToolStrings = false;
 // A PowerShell here-string (pwsh 7.6, by its parser): @' or @" that starts a word (a blank before the @) and ends its line
 // (blanks allowed), up to the first line starting with ' then @ (" then @), at its very start. Where it ends, the
 // position after its @; -1 to read the text as before. Fail closed: the first line that starts, after any blanks, with
@@ -2067,10 +2068,10 @@ function substEnd(t, k, depth) {
   }
   return t.length;
 }
-function dqSubstitutions(raw, value) {
-  return !value.includes("'") || !/\$\(| \$ /.test(value) || !raw.includes('"') ? null : wordSubstitutions(raw);
+function dqSubstitutions(raw, value, ps) {
+  return !value.includes("'") || !/\$\(| \$ /.test(value) || !raw.includes('"') ? null : wordSubstitutions(raw, ps);
 }
-function wordSubstitutions(raw) {
+function wordSubstitutions(raw, ps = false) {
   // one walk over the word's quote state (the part of a word that is a double-quoted string too, a--x="..", "a"'b'"c"): a single-quoted part
   // is skipped whole, a substitution outside it is collected, in a string or not
   const spans = [];
@@ -2083,7 +2084,8 @@ function wordSubstitutions(raw) {
     else if (c === ' ' && raw.startsWith(' $ ', k)) { const e = raw.indexOf(' $ ', k + 3); spans.push(`$(${raw.slice(k + 3, e < 0 ? raw.length : e)})`); if (e < 0) break; k = e + 2; }
     else if (c === '$' && raw[k + 1] === '(') { const e = substEnd(raw, k + 2, 1); spans.push(raw.slice(k, e)); k = e - 1; }
   }
-  return spans.length ? spans.join('\n') : null;
+  // #7403: in a PowerShell string the opening $ is syntax. Recheck each grouped body without treating $ as a command.
+  return spans.length ? (ps ? spans.map(span => span.slice(1)) : spans).join('\n') : null;
 }
 // #7196: word i of a segment is NAME="..." in a statement of assignments alone, no other word of the command text names NAME (the text is
 // message-stripped: --body "$M" is gone from it) and no set -a / allexport exports it, so nothing can run the string's text as code
@@ -2222,7 +2224,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     let isCommand;
     for (const i of quotes) {
       // #7187: the substitutions of a double-quoted word, whatever apostrophes stand around them, are code the shell runs
-      const subs = dqSubstitutions(raw[i], w[i]);
+      const subs = dqSubstitutions(raw[i], w[i], psToolStrings && stripShell === 'powershell' && !scriptText);
       if (subs) {
         const hit = scanCommands(subs, names, fn, quoted, isHit, true, piped[k] || fed || feeds(k));
         if (hit) return hit;
@@ -14269,6 +14271,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
   const ps = req?.tool === 'shell' && req.shell === 'powershell' && req.psTool === true && typeof req.command === 'string';
   const once = (r) => {
     bashOnly = r?.shell === 'bash';
+    psToolStrings = ps;
     nameCache = new Map();
     unquoteCache = new Map();
     stripLong = new Map();
@@ -14279,7 +14282,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
       return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
     } finally {
       lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = scriptGitSegments = scriptParts = null;
-      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; createdIn.clear();
+      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; createdIn.clear();
     }
   };
   const first = once(req);

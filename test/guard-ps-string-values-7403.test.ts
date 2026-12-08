@@ -13,7 +13,6 @@ const values = [
   `foreach ($k in $map.Keys) { cb done $k "duplicate of #$($map[$k]) (the lead's card); cut at the same minute" }`,
   `"#$c names Q1: $($x -match 'Q1')"`,
   "ssh h \"du -sh /tmp 2>/dev/null | awk '{print `$1, `$2}' | sed 's#/tmp/##'\" 2>&1",
-  "herdr agent prompt qa \"Run: `$env:X='a'; cb relay --restart\"",
 ];
 
 test('#7403: PowerShell string values retain their role checks', () => {
@@ -22,6 +21,8 @@ test('#7403: PowerShell string values retain their role checks', () => {
     return result.allow ? [] : [role + ' row ' + (i + 1) + ': ' + result.reason];
   }));
   assert.deepEqual(refusals, []);
+  const prompt = "herdr agent prompt qa \"Run: `$env:X='a'; cb relay --restart\"";
+  for (const role of roles) assert.equal(ask(prompt, role).allow, role === 'lead', role);
 });
 
 test('#7403: PowerShell command invocations still receive role checks', () => {
