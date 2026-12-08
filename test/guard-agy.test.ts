@@ -1,5 +1,5 @@
 // The agy guard shim (#4002 phase 5): hook input in, agy's allow/deny JSON out, failing closed. Pure: no DB, no agy.
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -396,8 +396,18 @@ function gitIn(cwd: string, ...args: string[]) {
   const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd, env, encoding: 'utf8' });
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
 }
+// #7162: each call leaves a repo and two worktrees in the temp folder; they go when the file's tests are done, and a folder that cannot be
+// removed fails the run (it would pile up on a runner, one per call)
+const made: string[] = [];
+after(() => {
+  for (const base of made) {
+    rmSync(base, { recursive: true, force: true });
+    assert.equal(existsSync(base), false, `${base} was not removed`);
+  }
+});
 function repoWithWorktree() {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'agy-wt-')));
+  made.push(base);
   const main = join(base, 'main'), wt = join(base, 'card'), wt2 = join(base, 'card2');
   mkdirSync(main);
   gitIn(main, 'init', '-q');
