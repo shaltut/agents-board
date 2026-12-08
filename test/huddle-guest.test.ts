@@ -38,6 +38,22 @@ test('#6896: one shared line marks each addressed member once, including on reco
   assert.deepEqual(lines.map((l: any) => l.mentions.sort()), [['BL@m', 'IL@m']]);
 });
 
+test('#6896: the full selected member gets the mention, and email stays prose', async () => {
+  const sql = await db(), id = await seats(sql);
+  const names = ['review', 'review+docs@demo'];
+  for (const name of names) await sql`select cb.iam('m', ${name}, ${name}, 'ih', 'builder')`;
+  await sql`select cb.huddle_add(${id}, ${sql.json(names)}, 'IL@m')`;
+  const text = 'Ask (@review+docs@demo), or write help!@example.org.';
+  const [{ ev }] = await sql`select cb.huddle_say(${id}, ${text}, 'IW@m') as ev`;
+  const [event] = await sql`select data from cb.events where id = ${ev}`;
+  assert.deepEqual(event.data.mentions, [names[1]]);
+  for (const name of names) {
+    const [{ i }] = await sql`select cb.inbox('m', ${name}, 0) as i`;
+    assert.equal(i.huddles.find((line: any) => line.summary === text)?.mentioned, name === names[1]);
+  }
+  await refuses(sql`select cb.huddle_say(${id}, '@review+other', 'IW@m')`, /Add this seat/);
+});
+
 test('#6367: the huddle project lead adds a lead of another project as a guest', async () => {
   const sql = await db();
   const id = await seats(sql);

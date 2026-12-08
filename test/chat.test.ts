@@ -1,7 +1,15 @@
 // #6851: the huddle thread as a chat. Pure functions from web/src/lib/chat.ts; no database.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { after, joinPages, mentionAt, newDay, unread } from '../web/src/lib/chat.ts';
+import { after, joinPages, mentionAt, mentionSpans, newDay, unread } from '../web/src/lib/chat.ts';
+
+test('mention picking and highlighting preserve exact names and skip email', () => {
+  const names = ['review', 'review+docs@demo'];
+  assert.equal(mentionAt('help!@example.org', 8, names), null);
+  assert.deepEqual(mentionAt('@review+docs@demo', 8, names), { start: 0, end: 17, query: 'review+' });
+  assert.deepEqual(mentionSpans('(@review+docs@demo), @review+other help!@review', names),
+    [{ start: 1, end: 18 }]);
+});
 
 test('the mention picker replaces the whole name at the caret and ignores email addresses', () => {
   assert.deepEqual(mentionAt('Ask @wo@pc now', 7), { start: 4, end: 10, query: 'wo' });
