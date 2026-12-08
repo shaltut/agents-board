@@ -16,6 +16,8 @@ test('#6731: cb squad trust rebuilt by xargs, parallel, a brace group, a glob, a
     'echo squad trust x | xargs cb', 'echo trust x | xargs cb squad', 'echo trust | xargs -I{} cb squad {} x', 'printf "squad trust" | xargs -n2 cb',
     'echo squad trust y | parallel cb', 'echo trust | parallel cb squad {}', 'echo squad trust | xargs cb --machine pc',
     'cb squad {trust,x}', 'cb {squad,x} trust y', 'cb squad tru{s,}t y', 'cb squad {tr,}ust y',
+    // R1 on PR 682: one brace word spells both names, or holds a name after an escaped blank (bash expands cb {squad,trust} to cb squad trust)
+    'cb {squad,trust}', 'cb {squad\\ trust,x}', 'cb squad{,\\ trust}', 'cb {trust,squad} y', 'cb {x,squad\\ trust}', 'cb {squad,x,trust}', 'cb {a,b} {squad,trust}',
     'cb squad tru?t y', 'cb squad t[r]ust y', 'cb squad tr*st y', 'cb sq?ad trust y', 'cb s*d trust y', 'cb squad *', 'cb squad ?????  y',
     'X=trust; cb squad $X y', 'cb squad "$X" y', 'cb squad ${X} y',
     'alias c=cb\nc squad trust y', "alias c='cb squad'\nc trust y", 'shopt -s expand_aliases\nalias c=cb\nc squad trust y',

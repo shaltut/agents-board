@@ -7984,7 +7984,29 @@ function couldSpell(word, name) {
   return at[name.length] === 1;
 }
 const CB_ALIASED = /(?:^|[\s=:'"\\/])cb(?:\.(?:exe|cmd|ps1|ts|mjs|js))?(?=$|[\s'";])/i;
+// R1 on PR 682: bash expands one brace word into several words (cb {squad,trust} runs cb squad trust), and an alternative may hold an
+// escaped blank (cb {squad\ trust,x}, cb squad{,\ trust}). unbrace reads a group as one filled word, so the two names sat in one position
+// and no pair of positions held them. A brace group (outside quotes, escaped blanks inside) with a comma that holds both names among its
+// alternatives, or a name in an alternative that holds a blank, builds the command: refused. One pass
+const BRACE_RAW = new RegExp(String.raw`${QUOTED}|\{((?:[^\s{}"'\\]|\\.)*)\}`, 'y');
+function braceBuildsTrust(command) {
+  if (!command.includes('{') || !/squad/i.test(command) || !/trust/i.test(command)) return false;
+  let hit = false;
+  replaceQuoted(command, (m, inner) => {
+    if (inner === undefined || !inner.includes(',')) return m;
+    const seen = new Set();
+    for (const alt of inner.split(',')) {
+      const plain = alt.replace(/\\(.)/g, '$1'), words = plain.toLowerCase().split(/\s+/).filter(Boolean);
+      if (/\s/.test(plain) && words.some((x) => x === 'squad' || x === 'trust')) hit = true;
+      for (const x of words) seen.add(x);
+    }
+    if (seen.has('squad') && seen.has('trust')) hit = true;
+    return m;
+  }, BRACE_RAW);
+  return hit;
+}
 function squadTrustRun(command) {
+  if (CB_ALIASED.test(String(command ?? '')) && braceBuildsTrust(String(command ?? ''))) return SQUAD_TRUST;
   const text = unbrace(String(command ?? '').replace(/`(?=\w)/g, ''));
   const run = scanCommands(text, CB_NAMES, (w, i) => {
     const words = w.slice(i + 1), squads = [], trusts = [];
