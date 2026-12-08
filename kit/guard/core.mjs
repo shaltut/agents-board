@@ -6093,48 +6093,22 @@ const SED_NAME = /(?<!\\)\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
 const SED_PLAIN = /^[\w.-]*$/;
 const SED_LITERAL_VALUE = /^(?:[^\s$\x60\\'"();&|<>]*|'[^'$\x60\\]*'|"[^"$\x60\\]*")$/;
 const SAFE_BEFORE_SED = /^[ \t]*(?:cd|echo|printf|cat|ls|pwd|true|head|tail|grep|wc|sort)(?![\w.-])[^$\x60(){}<>\\]*$/;
-// The text cut at its separators (; newline && || | &) that sit outside quotes, as piece, separator, piece ... Null when the shell may read it another way: a
-// backslash, an open quote, or a comment (a separator in a quote or a comment is not one, R2 on #7311).
-function splitOutsideQuotes(text) {
-  const parts = [];
-  let start = 0, quote = '';
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === '\\') return null;
-    if (quote) { if (c === quote) quote = ''; continue; }
-    if (c === "'" || c === '"') { quote = c; continue; }
-    if (c === '#' && (i === 0 || /[\s;&|]/.test(text[i - 1]))) return null;
-    if (c !== ';' && c !== '\n' && c !== '&' && c !== '|') continue;
-    const sep = (c === '&' || c === '|') && text[i + 1] === c ? c + c : c;
-    parts.push(text.slice(start, i), sep);
-    i += sep.length - 1;
-    start = i + 1;
-  }
-  if (quote) return null;
-  parts.push(text.slice(start));
-  return parts;
-}
+// The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
+// the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 function plainNamesBefore(before) {
+  if (/['"|&#\\]/.test(before)) return null;
   const vars = new Map();
-  // pieces and the separators between them, in order: piece, separator, piece ...
-  const parts = splitOutsideQuotes(before);
-  if (parts === null) return null;
-  parts.pop(); // the sed's own statement so far: a prefix assignment (n=5 sed ...) is in the sed's environment, not set for its words
-  for (let at = 0; at < parts.length; at += 2) {
-    const piece = parts[at];
+  const pieces = before.split(/;|\n/);
+  pieces.pop(); // the sed's own statement so far: a prefix assignment (n=5 sed ...) is in the sed's environment, not set for its words
+  for (const piece of pieces) {
     const t = piece.trim().replace(/^(?:export|declare|typeset|readonly|local)[ \t]+(?:-\w+[ \t]+)*/, '');
     if (!t) continue;
     const words = t.split(/[ \t]+/);
     if (words.every((w) => /^[A-Za-z_]\w*=/.test(w))) {
-      // an assignment counts when it runs, in this shell, before the sed: its statement starts the line or follows a ; or a newline, and nothing makes it a
-      // pipeline stage or a background job (| or & after it). Behind && or || it may not run (true || x=5), behind a | or before it, or with an & after it, it runs in a
-      // subshell: the name is unknown from there (R2 on #7311)
-      const left = parts[at - 1], right = parts[at + 1];
-      const runs = (left === undefined || left === ';' || left === '\n') && (right === undefined || right === ';' || right === '\n' || right === '&&' || right === '||');
       for (const w of words) {
         const eq = w.indexOf('='), value = w.slice(eq + 1);
-        if (runs && SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, eq), value.replace(/^(['"])([^]*)\1$/, '$2'));
-        else vars.delete(w.slice(0, eq)); // set to something built, or not for certain: unknown from here
+        if (SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, eq), value);
+        else vars.delete(w.slice(0, eq)); // set to something built: unknown from here
       }
     } else if (!SAFE_BEFORE_SED.test(piece) || /^[ \t]*printf[ \t]+-v/.test(piece)) return null;
   }

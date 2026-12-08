@@ -30,20 +30,20 @@ const REFUSED = [
   // R2 on 11549622: a separator inside quotes, or in a comment, does not end a statement: bash keeps x=1e
   'x=1e; echo "a;x=5;echo"; sed -n " $x" f', "x=1e; echo 'a;x=5'; sed -n \" $x\" f", 'x=1e; echo "a\nx=5\necho"; sed -n " $x" f', 'x=1e; echo hi # a;x=5\nsed -n " $x" f',
   "x='a/e touch z #'; echo \"a;x=5;echo\"; sed -n \"/$x/p\" f", "x='a/e touch z #'; echo 'a;x=5'; sed -n \"/$x/p\" f",
+  // the lead's narrower rule on #7311: a quote, a pipe or an ampersand before the sed leaves its program unread, so these stay refused even when they set only plain words
+  'echo "a;b"; n=5; sed -n "${n}p" f', 'x=5 && sed -n "$x,\\$p" f', 'x=5 || sed -n "$x,\\$p" f', 'y=1; x=5 && sed -n "${x}p" f', "n='5'; sed -n \"${n}p\" f", 'n="5"; sed -n "${n}p" f', 'n=5; cat f | sed -n "${n}p"', 'n=5; echo hi & sed -n "${n}p" f',
   // one name is plain, the other is not
   "a=3; sed -n \"${a},${b}p\" f", "a=3; b='9;e date'; sed -n \"${a},${b}p\" f",
 ];
 // the everyday forms stay: line numbers and a plain word from names the line sets before, and programs with nothing to fill in
 const ALLOWED = [
-  // (a quoted separator in an earlier command that sets nothing)
-  'echo "a;b"; n=5; sed -n "${n}p" f',
-  // (the assignment runs: at the start, after a ; or a newline, with && or || after it)
-  'x=5 && sed -n "$x,\\$p" f', 'x=5 || sed -n "$x,\\$p" f', 'y=1; x=5 && sed -n "${x}p" f', 'n=5\nsed -n "${n}p" f',
+  // (an assignment on its own line)
+  'n=5\nsed -n "${n}p" f',
   // (a word sed earlier on the line, set again to a plain word after it)
-  "echo sed; n=5; sed -n \"${n}p\" f", "ls sed; n=5; sed -n \"${n}p\" f", "cd /tmp/sed; n=5; sed -n \"${n}p\" f", "x='a/e'; echo sed; x=5; sed -n \"${x}p\" f",
+  "echo sed; n=5; sed -n \"${n}p\" f", "ls sed; n=5; sed -n \"${n}p\" f", "cd /tmp/sed; n=5; sed -n \"${n}p\" f", 
   'n=5; sed -n "${n}p" f', 'n=5; sed -n "$n,\\$p" f', 'n=5; sed -n "${n},\\$p" f', 'a=3; b=9; sed -n "${a},${b}p" f', 'a=3 b=9; sed -n "${a},${b}p" f', 'a=3; b=9; sed -n "${a},${b}p" f | head', 'a=3; b=9; sed -n -e "${a}p" -e "${b}p" f',
-  'new=bar; sed "s/old/$new/" f', 'new=bar_1.2; sed "s/old/${new}/g" f', 'new=bar-x; sed -e "s/old/$new/" f', 'n=5 ; sed -n "${n}d" f', 'export n=5; sed -n "${n}p" f', "n='5'; sed -n \"${n}p\" f", 'n="5"; sed -n "${n}p" f', 'cd d; n=5; sed -n "${n}p" f',
-  'sed -n "5,\\$p" f', 'sed -n "/e/,/b/p" f', 'sed "s/old/new/" f', 'sed -n \'/e/,/$x/p\' f', "sed -n '/e/,/$(date)/p' f", "sed 's/a/$x/' f", "sed -n '5p;${x}p' f", 'sed -n 5p f', 'sed -n "5p" f', 'n=5; cat f | sed -n "${n}p"', 'cd d; echo hi; n=5; sed -n "${n}p" f',
+  'new=bar; sed "s/old/$new/" f', 'new=bar_1.2; sed "s/old/${new}/g" f', 'new=bar-x; sed -e "s/old/$new/" f', 'n=5 ; sed -n "${n}d" f', 'export n=5; sed -n "${n}p" f', 'cd d; n=5; sed -n "${n}p" f',
+  'sed -n "5,\\$p" f', 'sed -n "/e/,/b/p" f', 'sed "s/old/new/" f', 'sed -n \'/e/,/$x/p\' f', "sed -n '/e/,/$(date)/p' f", "sed 's/a/$x/' f", "sed -n '5p;${x}p' f", 'sed -n 5p f', 'sed -n "5p" f', 'cd d; echo hi; n=5; sed -n "${n}p" f',
 ];
 
 test('#7311: a sed program the shell fills in with what the guard cannot read is refused, for every role and shell', () => {
