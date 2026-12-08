@@ -6,6 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { machineBudget, sized, withinBudgetOrGrowth } from './guard-timing.ts';
 
 const ask = (script: string, role = 'builder') => (evaluate({ tool: 'shell', command: 'bash x.sh', role, shell: 'bash', protectedBranches: ['main'],
   readScript: () => `${script}\n` } as never) as { allow: boolean }).allow;
@@ -63,4 +64,13 @@ test('#7341: a script named from the home folder after a cd is read from the hom
 test('#7341: a literal that holds a merge is refused, and the lead still may', () => {
   assert.equal(ask(`T="${M.slice(0, 5)}"\n$T ${M.slice(6)}`), false);
   assert.equal(ask(`T="node --test"\n$T a.test.ts`, 'lead'), true);
+});
+
+test('#7341: a script of many sets, uses and blocks is read in linear time', () => {
+  // each unit: a set, a function that runs it, a case with a pattern, a comment with a quote (200 KB against 50 KB)
+  const unit = (k: number) => `V${k}="node --test"\nf${k}() { nice $V${k} "$1" > out.log 2>&1; }\ncase "$x" in a) f${k} t;; esac\n# the lead's ${k}\n`;
+  const script = (kb: number) => { let s = ''; for (let k = 0; s.length < kb * 1000; k++) s += unit(k); return s; };
+  const run = (text: string) => sized((again: number) => evaluate({ tool: 'shell', command: 'bash x.sh' + ' '.repeat(again), role: 'builder', shell: 'bash',
+    protectedBranches: ['main'], readScript: () => text } as never), text);
+  withinBudgetOrGrowth('#7341 script sets and uses', run(script(200)), run(script(50)), machineBudget());
 });
