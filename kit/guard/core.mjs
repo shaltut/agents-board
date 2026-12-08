@@ -8463,10 +8463,10 @@ function fillVars(text) {
   }
   return out;
 }
-// #5171: PowerShell sets a variable as $a = value (a list too: 'x','y', @('x','y')), typed ([string[]]$a), scoped ($script:a),
-// braced (${a}), with += and the like, several at once ($x, $y = ...), or with Set-Variable (set, sv, New-Variable, nv), and
-// reads one case-blind ($A is $a), also by splatting (@a). This view spells those the way #7010 reads bash: a literal value or
-// list is its words (a='x y'), anything else a value read at run time (a=$_), Set-Variable's words and the names of a
+// #5171: PowerShell sets a variable as $a = value, typed ([string[]]$a), scoped ($script:a), braced (${a}), with += and the
+// like, several at once ($x, $y = ...), or with Set-Variable (set, sv, New-Variable, nv), and reads one case-blind ($A is $a),
+// also by splatting (@a). This view spells those the way #7010 reads bash: one quoted string or number that ends the statement
+// is its text (a='x'), anything else (a list too) a value read at run time (a=$_), Set-Variable's words and the names of a
 // several-at-once assignment are all taken as set at run time, which fails closed. Judged beside the plain text, never
 // instead of it, so it only adds refusals; one linear pass per pattern
 const PS_SCOPED = /\$(?:script|global|local|private|using):(?=[A-Za-z_])/gi;
@@ -8475,8 +8475,9 @@ const PS_TYPED = /\[[\w.[\]]{1,64}\][ \t]*(?=\$[A-Za-z_])/g;
 const PS_SPLAT = /(?<![\w@.])@(?=[A-Za-z_]\w*(?![\w.@]))/g;
 // (a quoted string or a number: a bare word on the right of = is a command PowerShell runs, R3 on 14516cf0)
 const PS_ITEM = String.raw`(?:'[^'\n]*'|"[^"$\x60\n]*"|-?\d+(?:\.\d+)?)`;
-// the whole value up to the statement's end, or it is computed: a pipe or a chain goes on with the value (R3)
-const PS_VAR_LIST = new RegExp(String.raw`^(?:@\([ \t]*)?${PS_ITEM}(?:[ \t]*,[ \t]*${PS_ITEM})*(?:[ \t]*\))?(?=[ \t]*(?:[;)}\r\n]|$))`);
+// one item, then the statement ends, or it is computed: a pipe or a chain goes on with the value, and a list (or @(...)) is
+// not read as its words at all (R3 on 75a5f170, the lead's ruling)
+const PS_VAR_LIST = new RegExp(String.raw`${PS_ITEM}(?=[ \t]*(?:[;)}\r\n]|$))`, 'y');
 const PS_SET = /(?<![\w$])\$([A-Za-z_]\w*)((?:[ \t]*,[ \t]*\$[A-Za-z_]\w*)*)[ \t]*([-+*\/%]|\?\?)?=(?![=~])[ \t]*/g;
 const PS_SETVAR = /(?:^|[\s;&|({])(?:set-variable|new-variable|set|sv|nv)(?=[ \t])([^;&|\n]*)/gi;
 function psVarView(text) {
@@ -8490,9 +8491,10 @@ function psVarView(text) {
   PS_SET.lastIndex = 0;
   for (let m; (m = PS_SET.exec(out)); ) {
     const [all, name, more, op] = m;
-    const lit = op || more ? null : PS_VAR_LIST.exec(out.slice(m.index + all.length));
+    PS_VAR_LIST.lastIndex = m.index + all.length;
+    const lit = op || more ? null : PS_VAR_LIST.exec(out);
     if (!lit) { for (const n of (more ? more.match(/[A-Za-z_]\w*/g) : []).concat(name)) names.push(`${n}=$_; `); continue; }
-    view += out.slice(from, m.index) + `${name}='${lit[0].replace(/^@\([ \t]*|[ \t]*\)$/g, '').split(/[ \t]*,[ \t]*/).map((v) => v.replace(/^(['"])([^]*)\1$/, '$2')).join(' ')}'`;
+    view += out.slice(from, m.index) + `${name}='${lit[0].replace(/^(['"])([^]*)\1$/, '$2')}'`;
     from = m.index + all.length + lit[0].length;
     PS_SET.lastIndex = from;
   }
