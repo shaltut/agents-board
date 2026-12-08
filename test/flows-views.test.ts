@@ -96,3 +96,12 @@ test('#7447: a quiet hold at a step under its own key is nudged under the step\'
   const [m] = await sql`select summary from cb.events where task_id = ${id} and kind = 'message' and data ? 'stall'`;
   assert.match(m.summary, /has had no update for 0h 4\dm at Make it\./);
 });
+
+test('#7447: cb tick knows a merge step under its own key, so a merged PR there gets the lead\'s cb pass line', async () => {
+  const { sql } = await setup();
+  const ship = await card(sql, 'ship');
+  const make = await card(sql, 'make');
+  await sql`update cb.tasks set links = ${sql.json({ pr: 'https://github.com/o/r/pull/3' })} where id in (${ship}, ${make})`;
+  const prs = (await sql`select cb.tick('sv') as t`)[0].t.prs;
+  assert.deepEqual(prs.filter((r: any) => [ship, make].includes(Number(r.id))).map((r: any) => [Number(r.id), r.stage_kind]), [[ship, 'merge'], [make, 'change']]);
+});
