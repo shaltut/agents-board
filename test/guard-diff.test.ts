@@ -89,6 +89,41 @@ const stub = (name: string, body: string) => {
   return join(root, name);
 };
 
+test('#7397: transcript comparison keeps shell and cwd, filters by call time, and prints private rows only on request', () => {
+  const home = mkdtempSync(join(tmpdir(), 'guard-transcript-'));
+  const timestamp = new Date().toISOString();
+  const privateText = 'echo synthetic-private-query';
+  const record = (tool: string, cwd: string, time = timestamp) => ({
+    timestamp: time, cwd, message: { content: [{ type: 'tool_use', name: tool, input: { command: privateText } }] },
+  });
+  const save = (subdir: string, rows: unknown[]) => {
+    const dir = join(home, subdir, 'nested');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'sample.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
+  };
+  save('.claude/projects', [record('Bash', home), record('PowerShell', home), record('Bash', join(home, 'other')),
+    record('Bash', join(home, 'old'), '2000-01-01T00:00:00Z'), record('Read', home)]);
+  const call = (name: string, args: object) => ({ timestamp, type: 'response_item',
+    payload: { type: 'function_call', name, arguments: JSON.stringify(args) } });
+  save('.codex/sessions', [{ timestamp: '2000-01-01T00:00:00Z', type: 'session_meta', payload: { cwd: home } },
+    call('exec_command', { cmd: privateText }), call('unrelated', { command: 'ignore' }),
+    call('exec_command', { cmd: 'echo previously blocked' })]);
+  const guard = (name: string, expression: string) => stub(name,
+    'export const scriptReader = () => () => null; export const evaluate = r => ({allow: ' + expression +
+    ', kind: "role", reason: r.command + r.cwd});');
+  const old = guard('typed-old', '!r.command.endsWith("blocked")');
+  const fresh = guard('typed-new', 'r.shell !== "powershell"');
+  const go = (...flags: string[]) => spawnSync(process.execPath, [SCRIPT, '--transcripts', '8', '--base', old,
+    '--head', fresh, '--json', ...flags], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home } });
+  const quiet = go();
+  assert.equal(quiet.status, 1, quiet.stderr);
+  const out = JSON.parse(quiet.stdout);
+  assert.deepEqual([out.same, out.looser, out.stricter, out.errors, out.slow], [2, 1, 1, 0, 0]);
+  assert.deepEqual(out.byReason, { role: 1 });
+  assert.ok(!quiet.stdout.includes(home) && !quiet.stdout.includes(privateText));
+  assert.ok(go('--show-commands').stdout.includes(privateText));
+});
+
 test('#7374: compare whole scripts for five roles without printing their contents', () => {
   const dir = join(root, 'sample scripts');
   mkdirSync(dir);
