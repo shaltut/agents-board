@@ -7885,6 +7885,7 @@ drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
 drop function if exists cb._job_deferred cascade;
 drop function if exists cb._job_place cascade;
+drop function if exists cb._job_shared cascade;
 drop function if exists cb._job_reply cascade;
 drop function if exists cb._lead_by_role cascade;
 drop function if exists cb._is_owner cascade;
@@ -8146,15 +8147,29 @@ create function cb._job_place(j cb.jobs) returns bigint language sql stable as $
   else coalesce(j.pos, j.id) end
 $$;
 
--- What a new job is told about the queue (#4527): how many wait ahead of it in claim order (cb.job_claim: the lowest
--- coalesce(pos, id), then id; #6841 a low job after its project's normal jobs, cb._job_place), and whether its project's jobs are held.
+-- #7147: can another live runner take this work? Busy peers still share work as their slots turn over.
+create function cb._job_shared(j cb.jobs, claimant text) returns boolean language sql stable as $$
+  select j.pin is null and exists (
+    select 1 from cb.runner_recipes o join cb.runners peer on peer.name = o.runner
+    where o.runner <> claimant and o.project = j.project and o.repo = j.repo and o.recipe = j.recipe
+      and cb._runner_live(peer) and cb._recipe_takes(o.params, j.params)
+      and (j.pr is null or 'localmerge' = any(peer.caps))
+      and (not j.fresh or 'fresh' = any(peer.caps))
+      and (j.train is null or 'train' = any(peer.caps))
+      and (j.recipe <> 'review' or 'review' = any(peer.caps))
+      and (not o.db or (peer.docker_down_at is null and peer.db_held_free_mb is null
+                        and coalesce(least(peer.db_lanes, peer.lanes_set), 1) > 0)))
+$$;
+
+-- A pinned job has a known claimant, so its ahead count can use that runner's order.
 create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
   select jsonb_build_object('id', j.id, 'pin', j.pin, 'pr', j.pr, 'train', j.train,
     -- #6388: a job pinned to another runner goes before a pinned job on its own runner, not on this one.
     -- #6841: except a normal job of a low job's project, wherever it is pinned: it is what the low job waits for
     'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued'
                  and (cb._job_place(x), x.low, coalesce(x.pos, x.id), x.id) < (cb._job_place(j), j.low, coalesce(j.pos, j.id), j.id)
-                 and (j.pin is null or x.pin is null or x.pin = j.pin or (j.low and not x.low and x.project = j.project))),
+                 and (j.pin is null or (j.low and not x.low and x.project = j.project)
+                      or ((x.pin is null or x.pin = j.pin) and not cb._job_shared(x, j.pin)))),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
 
@@ -8600,17 +8615,7 @@ begin
     and not exists (select 1 from cb.projects pr where pr.slug = x.project and pr.state <> 'enabled')
     -- #6841: a low job waits while any normal job of its project is queued, even one only another runner can take
     and not cb._job_deferred(x)
-  -- #7147: give this runner's exclusive work first claim on it. Busy peers still share work as their slots turn over.
-  order by (x.pin is null and exists (
-    select 1 from cb.runner_recipes o join cb.runners peer on peer.name = o.runner
-    where o.runner <> job_claim.runner and o.project = x.project and o.repo = x.repo and o.recipe = x.recipe
-      and cb._runner_live(peer) and cb._recipe_takes(o.params, x.params)
-      and (x.pr is null or 'localmerge' = any(peer.caps))
-      and (not x.fresh or 'fresh' = any(peer.caps))
-      and (x.train is null or 'train' = any(peer.caps))
-      and (x.recipe <> 'review' or 'review' = any(peer.caps))
-      and (not o.db or (peer.docker_down_at is null and peer.db_held_free_mb is null and coalesce(least(peer.db_lanes, peer.lanes_set), 1) > 0))
-  )), coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;
+  order by cb._job_shared(x, job_claim.runner), coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;
   if not found then return null; end if;
   update cb.jobs x set state = 'running', runner = job_claim.runner, started_at = now() where x.id = jid returning x.* into j;
   return to_jsonb(j) || jsonb_build_object('db', d);
