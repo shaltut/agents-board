@@ -74,3 +74,13 @@ test('#7341: a script of many sets, uses and blocks is read in linear time', () 
     protectedBranches: ['main'], readScript: () => text } as never), text);
   withinBudgetOrGrowth('#7341 script sets and uses', run(script(200)), run(script(50)), machineBudget());
 });
+
+test('#7341: a long run of option and value pairs is read in linear time', () => {
+  // the walk back to a package runner over -x value pairs: guard-codex's #4865 row has none to find; a runner's own option repeated
+  // has its value filled in at every step
+  for (const [name, pair] of [['-and', ' -and $_'], ['--filter', ' --filter "$1"']]) {
+    const run = (n: number) => { const c = 'x' + pair.repeat(n);
+      return sized((again: number) => evaluate({ tool: 'shell', command: c + ' '.repeat(again), role: 'builder', shell: 'bash', protectedBranches: ['main'] } as never), c); };
+    withinBudgetOrGrowth(`#7341 ${name} pairs`, run(24000), run(6000), machineBudget());
+  }
+});
