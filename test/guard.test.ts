@@ -98,6 +98,23 @@ test('#7049: literal printer output is checked when consumed as program text', (
     'sh -c "$(printf %s pwd)"', "alias show=eval; show 'pwd'"])
     assert.equal(checkText(command).allow, true, command);
 });
+test('#7019: a completed helper does not extend its body to later commands', () => {
+  const allowed = (command: string, freshShell = true) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command, freshShell }).allow;
+  for (const fresh of [true, false]) {
+    assert.equal(allowed('bash -c "ls $HOME"', fresh), fresh);
+    assert.equal(allowed('note() { printf "%s" "$1"; }; note hello; bash -c "ls $HOME"', fresh), fresh);
+  }
+  assert.equal(allowed('note() { printf "%s" "$1"; bash -c "ls $HOME"; }; note hello'), false);
+  assert.equal(allowed('note() { printf "%s" "$1"; }; other() { bash -c "ls $HOME"; }'), false);
+  for (const [body, consumer] of [
+    ['printf -v label %s "$1"', 'sh -c "$label"'],
+    ['label="x$1"', 'sh -c "$label"'],
+    ['printf -v label %s "$1"', 'ssh example.invalid "$label"'],
+  ]) {
+    assert.equal(allowed(`note() { ${body}; }; note hello; ${consumer}`), false, body + ' / ' + consumer);
+  }
+});
+
 // One hook run. The bulk of the rows call runClaudeShim in this process: a real run now starts a judge child process
 // (#5208, core.runGuarded), and thousands of those do not fit the runner's deadline. A copied or other file, and real: true,
 // run for real: exit 0 and JSON on stdout (an empty stdout would be an allow, so JSON.parse failing fails the test).

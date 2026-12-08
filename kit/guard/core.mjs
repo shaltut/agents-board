@@ -8077,7 +8077,8 @@ function remoteScripts(text) {
   return bodies.length && !docs.some(doc => doc.lost) ? [local, ...bodies] : null;
 }
 // Only separate brace functions with a provable closing command boundary. An ambiguous definition keeps the whole-line check.
-function helperParts(text) {
+const PRINT_ARGUMENT = /^\s*(?:echo[ \t]+|printf[ \t]+(?:"%s"|'%s'|%s)[ \t]+)"\$[1-9]"[ \t]*(?:;|\n)\s*$/;
+function helperParts(text, typed = false) {
   const head = /(?:^|[;\n])[ \t]*(?:function[ \t]+[\w.-]+(?:[ \t]*\([ \t]*\))?|[\w.-]+[ \t]*\([ \t]*\))[ \t\n]*\{(?=[ \t\n])/gi;
   const boundary = /[ \t]*(?=[;\n]|$)/y;
   const unclear = (part) => REDEFINES.test(part) || /\([ \t]*\)[ \t]*(?:#|\\)/.test(part);
@@ -8087,6 +8088,8 @@ function helperParts(text) {
     const before = text.slice(at, m.index), end = text.indexOf('}', head.lastIndex);
     if (unclear(before) || end < 0) return null;
     const body = text.slice(head.lastIndex, end);
+    // A typed helper can change its caller's variables. Only a fixed print of an argument proves it cannot.
+    if (typed && !PRINT_ARGUMENT.test(body)) return null;
     // Shell assignments survive the closing brace. Keep a single input check across all such boundaries.
     if (CALLER_BINDING.test(before) || CALLER_BINDING.test(body)) return null;
     boundary.lastIndex = end + 1;
@@ -8139,11 +8142,11 @@ function positionalCode(text, script = false, scope = null, inheritedSource = fa
       if (parts.some(([seg], k) => fed(k) && input.test(seg))) return ARG_CODE;
     }
   }
-  if (definition && script && scope === null) {
-    const parts = helperParts(command);
+  if (definition && (script || bashOnly) && scope === null) {
+    const parts = helperParts(command, !script);
     if (parts) {
       for (const [part, inside] of parts) {
-        const why = positionalCode(part, script, inside);
+        const why = !script && !inside ? positionalCode(part, true) : positionalCode(part, script, inside);
         if (why) return why;
       }
       return null;
