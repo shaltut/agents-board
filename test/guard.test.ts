@@ -15,6 +15,17 @@ import { installGuard, checkWiring, hookPath } from '../kit/guard/install.mjs';
 import { PAIRS, cpuNow, machineBudget, loadReference, loadBudget, bestRun, withinBudget, GROWTH_BOUND, textLength, sized, MIN_STEPS, steps, clockStep, MAX_REPEATS, bestWindow, grownLike, excused, withinBudgetOrGrowth, timeFreshGuard } from './guard-timing.ts';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+test('#7175: a quoted Node config check may read a static path pattern', () => {
+  const command = [
+    "node --input-type=module <<'JS'",
+    "import { checkParams } from './cli/recipes.ts';",
+    'const recipe = ' + JSON.stringify({ params: { files: { pattern: '^scripts/[A-Za-z0-9._/-]+\\.test\\.mjs$', min: 1, max: 20 } } }, null, 2) + ';',
+    "console.log(checkParams(recipe, { files: ['scripts/example.test.mjs'] }));",
+    'JS',
+  ].join('\n');
+  assert.equal(evaluate({ tool: 'shell', role: 'builder', shell: 'bash', stdin: true, command }).allow, true);
+});
+
 test('#7182: a seat with no named shell checks PowerShell reflection too', () => {
   const command = "[string].GetMethod('ToString').Invoke($null, @())";
   assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, false);
