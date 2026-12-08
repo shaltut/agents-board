@@ -289,7 +289,7 @@ export async function tick(project: string, actor: string) {
   // #6688: the lead decides; nothing moves by itself
   for (const t of b.review_stale ?? [])
     add('stuck', actor, `#${t.id} review-stale: ${t.assignee} has posted nothing on it for ${ago(t.last_at)} (${t.status})`,
-      `cb move ${t.id} next ${q(`review-stale: ${t.assignee} quiet ${ago(t.last_at)}, back to the queue`)}`);
+      `cb edit ${t.id} --assignee <name>`); // the lead picks who (cb edit ... --assignee none releases it)
   for (const t of b.blocked) {
     const onQ = t.question && t.question_status === 'open', back = t.question && t.question_status === 'sent_back';
     const reason = t.question ? `on Q${t.question} (${back ? 'sent back, waiting for the rewrite' : t.question_status}${onQ ? `, ${t.question_for}` : ''}): ${cut(t.question_body, 80)}`

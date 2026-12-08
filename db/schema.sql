@@ -3433,7 +3433,7 @@ begin
        -- #4559: quiet since the project was enabled, not since the wrap-up before it was disabled
        and t.assignee not in (select u.name from cb.users u)
        and coalesce(greatest(l.at, (select pr.state_at from cb.projects pr where pr.slug = t.project)), '-infinity') < now() - interval '30 minutes'), '[]'),
-    -- #6688: a reviewer, qa or investigator seat holds a review card (in progress, or in review) and has written nothing on it for 45
+    -- #6688: a reviewer, qa or investigator seat holds a review card or a PR's mirror card (in progress, or in review) and has written nothing on it for 45
     -- minutes: no event of its own on the card (a log, a note, a move) and no verdict row of the card's PR. silent is per seat
     -- (nothing written anywhere); this is per card, so a reviewer busy on another PR still shows here. last_at: its last word on the
     -- card, else when the card came to it (its last move or assignee change, else the card's first event)
@@ -3447,7 +3447,8 @@ begin
           (select max(v.at) from cb.verdicts v where v.actor = t.assignee and v.withdrawn_at is null
               and (v.task_id = t.id or (v.project = t.project and cb._is_pr_link(t.links ->> 'pr', v.repo, v.pr, v.project, t.project))))) as at) l
      where t.status in ('in_progress', 'review') and (p is null or t.project = p) and not off and cb._live(t.project)
-       and cb._is_review(t.labels, t.title) and cb._role(t.assignee) in ('reviewer', 'qa', 'investigator')
+       -- (a PR's mirror card, "GitHub PR #n", is delivered work too: the poller opens it in review for the watch's reviewer)
+       and (cb._is_review(t.labels, t.title) or t.title ~ '^GitHub PR #[0-9]') and cb._role(t.assignee) in ('reviewer', 'qa', 'investigator')
        and t.assignee not in (select u.name from cb.users u)
        and l.at < now() - interval '45 minutes'), '[]'),
     'blocked', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'title', t.title, 'assignee', t.assignee, 'since', coalesce(b.at, t.updated_at),
