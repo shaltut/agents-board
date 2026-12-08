@@ -19,6 +19,9 @@ test('#6731: cb squad trust rebuilt by xargs, parallel, a brace group, a glob, a
     'cb squad tru?t y', 'cb squad t[r]ust y', 'cb squad tr*st y', 'cb sq?ad trust y', 'cb s*d trust y', 'cb squad *', 'cb squad ?????  y',
     'X=trust; cb squad $X y', 'cb squad "$X" y', 'cb squad ${X} y',
     'alias c=cb\nc squad trust y', "alias c='cb squad'\nc trust y", 'shopt -s expand_aliases\nalias c=cb\nc squad trust y',
+    // #7180: the brace alternatives that do spell a word, the alias values that run cb (after a launcher, or after another statement)
+    'cb squad {tr,x}ust y', 'cb squad {trust,lead}', 'cb {sq,x}uad {tr,y}ust', 'cb squad tru{s,}t',
+    "alias x='sudo cb squad'", "alias x='env cb'", "alias x='echo hi; cb'", "alias x='time cb squad'", 'alias x=/usr/bin/cb', "hash -p /usr/bin/cb c",
     'Set-Alias c cb; c squad trust y', 'New-Alias -Name c -Value cb; c squad trust y', 'sal c cb; c squad trust y',
   ];
   const wrong: string[] = [];
@@ -34,6 +37,9 @@ test('#6731: ordinary cb commands, and text that names the words, stay allowed',
     'cb log 1 "squad trust notes"', "cb tell R1@m 'squad trust is Ahmed''s'", 'cb search "squad *"',
     'grep -r "squad trust" docs', 'echo squad trust | cat', 'echo squad trust | wc -w', 'cb next | xargs echo',
     'echo 1 | xargs cb log 1', 'echo x | xargs -I{} cb tell {} hi', 'cb log 5 "hello {a,b} *"', 'ls *.md', 'cb done 5 "ok" --pr https://github.com/o/r/pull/7',
+    // #7180 (R1 on PR 682): a quoted word is literal; a brace group whose alternatives spell neither word; an alias whose text only names cb
+    "cb squad show '*'", 'cb squad show "*"', "cb squad show 'tru?t'", 'cb squad up {lead,b1}', 'cb squad up --machine {pc,mac}', 'cb squad {up,down}',
+    'cb {squad,x} up', 'cb squad up {1..3}', "alias x='echo cb'", 'alias x="echo cb"', "alias x='ls cb'", "alias x='grep cb log'", "alias c='echo hi; ls'",
     'alias ll="ls -l"', 'alias gs="git status"', 'Set-Alias ll Get-ChildItem', 'cb mem add "the squad *" -m "trust"',
   ];
   const wrong: string[] = [];
