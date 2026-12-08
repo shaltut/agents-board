@@ -461,20 +461,24 @@ function fedOf(cmd) { // F5: the whole command's verdict
   const shifts = [];
   return messageFed(stripMessageArgs(text, docs, false, shifts), strippedDocs(docs, shifts));
 }
+// the command with each heredoc body that is message text left out, as stripMessages reads it first (docs: filled as replaceHeredocs fills it)
+function withoutTextDocs(cmd, inner, docs) {
+  // #6657: the command's own first heredoc, when its first line is a whole gh body line (ghBodyDoc)
+  let first = !inner && !scriptText && ghBodyDoc(/^\s*([^\n]*)/.exec(cmd)[1]);
+  const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
+  return replaceHeredocs(cmd, (all, line, id, startsAt) => {
+    const own = first;
+    first = false;
+    return own || drops(all, line, startsAt) ? `${line}\n${id}` : all;
+  }, docs);
+}
 function stripMessagesOnce(cmd, inner) {
   if (fedWhole) return cmd; // F5
   // #6937: after PowerShell's --% the rest of its line is one argument and a quote on it opens nothing: the lines after it run. What the quotes
   // seem to hold is then code, so none of it is dropped (a --% that only stands in a message costs the same, read as written)
   if (STOP_WORD.test(cmd)) return cmd;
   const docs = [];
-  // #6657: the command's own first heredoc, when its first line is a whole gh body line (ghBodyDoc)
-  let first = !inner && !scriptText && ghBodyDoc(/^\s*([^\n]*)/.exec(cmd)[1]);
-  const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
-  const text = replaceHeredocs(cmd, (all, line, id, startsAt) => {
-    const own = first;
-    first = false;
-    return own || drops(all, line, startsAt) ? `${line}\n${id}` : all;
-  }, docs);
+  const text = withoutTextDocs(cmd, inner, docs);
   const shifts = [];
   const out = stripMessageArgs(text, docs, inner, shifts);
   if (out === cmd) return cmd;
@@ -8465,9 +8469,17 @@ const MESSAGE_DOC_MAX = 32768;
 // #6927: and the same for a quoted heredoc outside any substitution that stripMessages drops as text (cat > r.mjs <<'EOF' with
 // `read '$1'` in a JS line): bash expands nothing in it. A body it keeps (bash <<'EOF', cat <<'EOF' | sh) is read as before
 const TEXT_DOC = /<<-?[ \t]*['"]/;
+// #7235: joinLines turns a backtick before a line end into a space, so a message heredoc whose last body line ends in a backtick span
+// (read `x`) swallowed its delimiter line: the heredoc no longer ended, stripMessages kept the body, and the taker walk read it as shell.
+// The body the first reading drops as text is left out before the lines are joined, so a join never crosses its end. Its header is a
+// whole line that ends in neither a backslash nor a backtick (writesText), so what is left joins as before
+const joinedText = (text) => {
+  const joined = joinLines(text);
+  return joined === text || !text.includes('<<') ? joined : joinLines(withoutTextDocs(text, false, []));
+};
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false, judgeOne = seatVarChangeOne) {
-  const outside = cut(command), joined = joinLines(command);
-  const own = judgeOne(command, outside, typed, ps) ?? (joined === command ? null : judgeOne(joined, joinLines(outside), typed, ps));
+  const outside = cut(command), joined = joinedText(command);
+  const own = judgeOne(command, outside, typed, ps) ?? (joined === command ? null : judgeOne(joined, joinedText(outside), typed, ps));
   // #6937: after PowerShell's --% a quote opens nothing, so each later line of the text stands as a statement of its own: read line by line
   if (!own && typeof command === 'string' && /[\r\n]/.test(command) && STOP_WORD.test(command)) {
     for (const line of command.split(/\r\n|[\r\n]/)) {
