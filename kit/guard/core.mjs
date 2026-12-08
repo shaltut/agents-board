@@ -2740,7 +2740,8 @@ function lastingRunValues(command) {
   const text = unhide(stripMessages(raw));
   const seen = new Map();
   const add = (name, value) => {
-    const v = runValue(value);
+    // Bound the downstream command scan even when adjacent quoted fragments form one enormous word.
+    const v = value.length > MAX_QUOTED_VALUE ? '$UNREAD_GIT_SETTER_VALUE' : runValue(value);
     if (v && !(/PAGER$/i.test(name) && PAGER_OK.test(v))) seen.set(`${name.toUpperCase()}\n${v}`, [name.toUpperCase(), v]);
   };
   for (const m of text.matchAll(RUN_ANY)) add(m[1], m[2]);
