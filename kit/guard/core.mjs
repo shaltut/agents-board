@@ -7962,12 +7962,47 @@ const SQUAD_TRUST = 'cb squad trust writes the agents\' own config files to mark
 // Fail closed (review 89 M1): cb takes its options anywhere (cb squad --machine pc trust x, cb --tag squad squad trust x),
 // so any cb command holding both words is blocked, in any case. A PowerShell backtick escape inside a word (squa`d) is
 // dropped first, as pwsh does.
+// #6731: the shell can also build the two words: a brace group or a glob that can spell one (cb squad {trust,x}, cb squad tru?t), a word
+// it fills in right after squad (cb squad $X), words xargs or parallel add from stdin (echo squad trust | xargs cb: the command is left
+// open unless its own first word is a plain subcommand other than squad), and a name made an alias of cb. As the merge rules close them.
+// couldSpell: can the word, read as a glob, be name? * is any run, ? and [..] one letter, a brace group (read as $BRACE_GROUP, unbrace) any
+// run too; one pass over the word per name (a table of the name's few letters, no backtracking)
+function couldSpell(word, name) {
+  const x = word.toLowerCase();
+  if (x === name) return true;
+  if (!/[*?[]|\$BRACE_GROUP/i.test(x)) return false;
+  let at = new Uint8Array(name.length + 1);
+  at[0] = 1;
+  for (let k = 0; k < x.length; k++) {
+    const c = x[k], to = new Uint8Array(name.length + 1);
+    let one = c === '?', run = c === '*';
+    if (c === '$' && x.startsWith('$brace_group', k)) { run = true; k += 11; } else if (c === '[') { const e = x.indexOf(']', k + 2); if (e > 0) { one = true; k = e; } }
+    if (run) { to[0] = at[0]; for (let j = 1; j <= name.length; j++) to[j] = at[j] | to[j - 1]; }
+    else for (let j = 0; j < name.length; j++) if (at[j] && (one || name[j] === c)) to[j + 1] = 1;
+    at = to;
+  }
+  return at[name.length] === 1;
+}
+const CB_ALIASED = /(?:^|[\s=:'"\\/])cb(?:\.(?:exe|cmd|ps1|ts|mjs|js))?(?=$|[\s'";])/i;
 function squadTrustRun(command) {
-  return scanCommands(String(command ?? '').replace(/`(?=\w)/g, ''), CB_NAMES, (w, i) => {
-    let squad = false, trust = false;
-    for (let j = i + 1; j < w.length; j++) { const x = w[j].toLowerCase(); squad ||= x === 'squad'; trust ||= x === 'trust'; }
-    return squad && trust ? SQUAD_TRUST : null;
+  const text = unbrace(String(command ?? '').replace(/`(?=\w)/g, ''));
+  const run = scanCommands(text, CB_NAMES, (w, i) => {
+    const words = w.slice(i + 1), squads = [], trusts = [];
+    words.forEach((x, j) => { if (couldSpell(x, 'squad')) squads.push(j); if (couldSpell(x, 'trust')) trusts.push(j); });
+    if (squads.some((j) => trusts.some((k) => k !== j))) return SQUAD_TRUST;
+    // the word right after a literal squad is the subcommand: one the shell fills in can be trust
+    if (words.some((x, j) => x.toLowerCase() === 'squad' && /^\$/.test(words[j + 1] ?? ''))) return SQUAD_TRUST;
+    if (w.slice(0, i).some((x) => ARG_FEEDERS.has(cmdName(x).toLowerCase())) && !/^(?!squad$)[a-z][\w-]*$/i.test(words[0] ?? '')) {
+      return `${SQUAD_TRUST}. cb run by xargs or parallel takes more words from stdin, which can be squad trust: write cb's own subcommand out`;
+    }
+    return null;
   }, runnerArg);
+  if (run) return run;
+  // an alias or a hash table entry for cb runs it under another name, past this rule
+  return scanCommands(text, ALIAS_MAKERS, (w, i) => {
+    const args = w.slice(i + 1, i + 1 + ARGS);
+    return args.some((x, k) => w.names[i + 1 + k] === 'cb' || CB_ALIASED.test(x)) ? `${SQUAD_TRUST}. ${w[i].slice(0, 20)} makes an alias for cb, which runs it under another name past the squad trust rule: run cb by its own name` : null;
+  }, runnerArg, aliasMaker);
 }
 
 // #4964: the board's Pi extension is loaded only by the command line cb squad up starts a seat with, so a Pi a seat starts
