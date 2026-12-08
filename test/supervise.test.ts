@@ -1309,6 +1309,28 @@ test('#7332: seats that cannot be checked on one machine are one line per outage
   assert.equal(lines(await tick(d)).length, 1, 'a new outage is a new line');
 });
 
+// R4 on PR 785: seats that start failing one after another during one outage are the same outage: one line, not one per newcomer
+test('#7332: staggered failures on one machine are one outage; a tick where all read ends it, and a later failure is a new one', async () => {
+  const { sql, sup } = await stopSetup();
+  await session(sql, 'sv-B2@macbook', 'builder'); await card(sql, { assignee: 'sv-B2@macbook', status: 'in_progress' });
+  const bad = new Set<string>();
+  const h = fakeHerdr({ read: (pane) => (bad.has(pane) ? { status: 1, stdout: '', stderr: 'Connection timed out' } : { status: 0, stdout: '> ', stderr: '' }) });
+  h.live.set('orch-macbook', 'w1:p1'); h.live.set('sv-b1-macbook', 'w1:p9'); h.live.set('sv-b2-macbook', 'w1:p10');
+  const d = deps(sup, h.run);
+  const lines = (out: string[]) => out.filter((l) => /not checked for a quota stop|cannot check|checked for a quota stop again/.test(l));
+  bad.add('w1:p9');
+  assert.equal(lines(await tick(d)).length, 1, 'B1 fails, B2 reads: the outage is told');
+  bad.add('w1:p10');
+  assert.deepEqual(lines(await tick(d)), [], 'B1 still fails and B2 now fails too: the same outage, nothing new');
+  bad.clear();
+  assert.deepEqual(lines(await tick(d)), ['macbook: seats checked for a quota stop again']);
+  assert.deepEqual(lines(await tick(d)), []);
+  bad.add('w1:p10');
+  const again = lines(await tick(d));
+  assert.equal(again.length, 1, 'a failure after a full recovery is a new outage');
+  assert.match(again[0]!, /sv-B2@macbook/);
+});
+
 test('#7332: more than three seats on a machine are counted, not listed', async () => {
   const { sql, sup } = await stopSetup();
   for (const n of ['B2', 'B3', 'B4', 'B5']) { await session(sql, `sv-${n}@macbook`, 'builder'); await card(sql, { assignee: `sv-${n}@macbook`, status: 'in_progress' }); }

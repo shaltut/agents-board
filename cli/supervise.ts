@@ -342,6 +342,7 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
     }
   }
   for (const [where, u] of unread) {
+    if (d.memory.unreadTold.has(`machine ${where}`)) continue; // seats that start failing during an outage told already are part of it
     d.memory.unreadTold.add(`machine ${where}`);
     out.push(`${where}: ${u.seats.length <= 3 ? u.seats.join(', ') : `${u.seats.length} seats`} not checked for a quota stop (${u.why}); trying again next tick`);
   }
