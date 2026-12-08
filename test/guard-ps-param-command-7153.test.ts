@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { evaluate, ROLES } from '../kit/guard/core.mjs';
 
 test('#7153: PowerShell checks an expanded program name after its call operator', () => {
@@ -9,4 +10,10 @@ test('#7153: PowerShell checks an expanded program name after its call operator'
     assert.equal(ask("$tail='put'; & Write-Output prefix$tail").allow, true, role);
     assert.equal(ask("Write-Output 'Write-Out$tail'").allow, true, role);
   }
+});
+
+test('#7153: Windows PowerShell expands the harmless command name in both positions', { skip: process.platform !== 'win32' }, () => {
+  const command = "$ErrorActionPreference='Stop'; $tail='put'; & Write-Out$tail first; Write-Out$tail second";
+  const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8' });
+  assert.deepEqual(output.trim().split(/\r?\n/), ['first', 'second']);
 });
