@@ -11,6 +11,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { machineBudget, sized, withinBudgetOrGrowth } from './guard-timing.ts';
 
 const ask = (body: string, role: string, command = 'bash x.sh', shell = 'bash') => (evaluate({ tool: 'shell', command, role, shell, freshShell: true,
   protectedBranches: ['main'], cwd: '/w/p', readScript: () => body } as never) as { allow: boolean }).allow;
@@ -59,6 +60,17 @@ test('#7357: a script that merges, or hands cb a subcommand it cannot read, stay
   const open: string[] = [];
   for (const body of HELD) for (const role of ROLES) for (const command of ['bash x.sh', './x.sh']) if (ask(body, role, command)) open.push(`${role} ${command}: ${body}`);
   assert.deepEqual(open, []);
+});
+
+test('#7357: a script of many wrapper calls, or one long wrapper line, is read in linear time', () => {
+  // eight wrappers and a call of each per line (200 KB against 50 KB); and one wrapper whose body is one long line of statements
+  const defs = Array.from({ length: 8 }, (_, k) => `q${k}() { cb "$@" 2>&1 | head -1; }\n`).join('');
+  const calls = (kb: number) => { let s = defs; for (let k = 0; s.length < kb * 1000; k++) s += `x=$(q${k % 8} run test --sha a${k} --card ${k})\n`; return s; };
+  const line = (kb: number) => `q() { ${'true; '.repeat(kb * 200)}cb "$@"; }\nq jobs\n`;
+  const run = (text: string) => sized((again: number) => evaluate({ tool: 'shell', command: 'bash x.sh' + ' '.repeat(again), role: 'builder', shell: 'bash',
+    protectedBranches: ['main'], readScript: () => text } as never), text);
+  withinBudgetOrGrowth('#7357 many wrapper calls', run(calls(200)), run(calls(50)), machineBudget());
+  withinBudgetOrGrowth('#7357 one long wrapper line', run(line(200)), run(line(50)), machineBudget());
 });
 
 test('#7357: a PowerShell script is still read as PowerShell reads \\" (no escape), under a bash hook too', () => {
