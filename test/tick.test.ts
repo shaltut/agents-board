@@ -45,8 +45,8 @@ test('tick: nothing due prints nothing', async () => {
 test('tick: answers not acted on name who acts, with one command', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  await sql`select cb.iam('macbook', 'w3:p1', 'W3@macbook', 'demo')`;
-  await sql`select cb.ask(project => 'demo', body => 'Which DB?', reply_to => ${sql.json({ machine: 'macbook', pane: 'w3:p1' })}, actor => 'orch@test')`;
+  await sql`select cb.iam('mac1', 'w3:p1', 'W3@mac1', 'demo')`;
+  await sql`select cb.ask(project => 'demo', body => 'Which DB?', reply_to => ${sql.json({ machine: 'mac1', pane: 'w3:p1' })}, actor => 'orch@test')`;
   await sql`select cb.ask(project => 'demo', body => 'Ship it?', options => '["Yes","No"]', actor => 'orch@test')`;
   await sql`select cb.answer('1', 'Use the it''s-fine DB')`;
   await sql`select cb.answer('2', 'Yes')`;
@@ -54,7 +54,7 @@ test('tick: answers not acted on name who acts, with one command', async () => {
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /^ANSWERS NOT ACTED ON/);
   // addressed to W3's pane: W3 acts; the answer travels in a single-quoted arg (no shell expansion)
-  assert.match(r.out, /Q1 answered \S+ ago, W3@macbook acts → cb tell W3@macbook 'Q1: Use the it''s-fine DB' && cb delivered 1 W3@macbook/);
+  assert.match(r.out, /Q1 answered \S+ ago, W3@mac1 acts → cb tell W3@mac1 'Q1: Use the it''s-fine DB' && cb delivered 1 W3@mac1/);
   assert.match(r.out, /asked: Which DB\?/);
   // the orchestrator's own question: it acts, then marks it delivered
   assert.match(r.out, /Q2 answered \S+ ago, orch@test acts → cb delivered 2\n\s+asked: Ship it\? · answer: Yes/);
@@ -114,29 +114,29 @@ test('tick: a task held on a sent-back question waits for the rewrite, not "what
 test('tick: idle live sessions get the unassigned Next task matching their tags', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  await sql`select cb.iam('macbook', 'p1', 'W5@macbook', 'demo')`;
-  await sql`select cb.iam('macbook', 'p2', 'W6@macbook', 'demo')`;
-  await sql`select cb.iam('macbook', 'p3', 'W7@macbook', 'demo')`;
-  await sql`select cb.iam('shaltoot', 'p0', 'orch@test', 'demo')`;
-  await sql`select cb.task_add(project => 'demo', title => 'old ocr', status => 'done', labels => '["ocr"]', assignee => 'W5@macbook')`;
-  await sql`select cb.task_add(project => 'demo', title => 'busy', status => 'in_progress', assignee => 'W7@macbook')`;
+  await sql`select cb.iam('mac1', 'p1', 'W5@mac1', 'demo')`;
+  await sql`select cb.iam('mac1', 'p2', 'W6@mac1', 'demo')`;
+  await sql`select cb.iam('mac1', 'p3', 'W7@mac1', 'demo')`;
+  await sql`select cb.iam('pc1', 'p0', 'orch@test', 'demo')`;
+  await sql`select cb.task_add(project => 'demo', title => 'old ocr', status => 'done', labels => '["ocr"]', assignee => 'W5@mac1')`;
+  await sql`select cb.task_add(project => 'demo', title => 'busy', status => 'in_progress', assignee => 'W7@mac1')`;
   await sql`select cb.task_add(project => 'demo', title => 'money first', status => 'next', labels => '["money"]')`;
   await sql`select cb.task_add(project => 'demo', title => 'ocr second', status => 'next', labels => '["ocr"]')`;
   const r = cb(['tick', 'demo']);
   assert.match(r.out, /IDLE\n/);
-  assert.match(r.out, /W5@macbook idle → cb tell W5@macbook 'take #4 ocr second'/);
-  assert.match(r.out, /W6@macbook idle → cb tell W6@macbook 'take #3 money first'/);
-  assert.doesNotMatch(r.out, /W7@macbook idle|orch@test idle/);
+  assert.match(r.out, /W5@mac1 idle → cb tell W5@mac1 'take #4 ocr second'/);
+  assert.match(r.out, /W6@mac1 idle → cb tell W6@mac1 'take #3 money first'/);
+  assert.doesNotMatch(r.out, /W7@mac1 idle|orch@test idle/);
   // more idle sessions than free tasks: the rest share one line asking for work
-  await sql`select cb.iam('macbook', 'p4', 'W8@macbook', 'demo')`;
-  await sql`select cb.iam('macbook', 'p5', 'W9@macbook', 'demo')`;
-  assert.match(cb(['tick', 'demo']).out, /\n\s+W8@macbook, W9@macbook idle, nothing unassigned in Next → cb add demo '<title>' -s next$/);
+  await sql`select cb.iam('mac1', 'p4', 'W8@mac1', 'demo')`;
+  await sql`select cb.iam('mac1', 'p5', 'W9@mac1', 'demo')`;
+  assert.match(cb(['tick', 'demo']).out, /\n\s+W8@mac1, W9@mac1 idle, nothing unassigned in Next → cb add demo '<title>' -s next$/);
 });
 
 test('tick: quiet huddles and held locks', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  await sql`select cb.iam('macbook', 'p1', 'W1@m', 'demo')`;
+  await sql`select cb.iam('mac1', 'p1', 'W1@m', 'demo')`;
   await sql`select cb.huddle_open(topic => 'Date parsing', members => '["W1@m"]', actor => 'orch@test', project => 'demo')`;
   await sql`select cb.huddle_open(topic => 'fresh talk', actor => 'orch@test', project => 'demo')`;
   await ago(sql, sql`(data ->> 'huddle')::int = 1`, '25 minutes');
@@ -499,7 +499,7 @@ test('tick: a short or non-hex reviewed commit never matches the head; a garbage
 
 test('q quotes for bash and PowerShell: safe words bare, the rest single-quoted with every quote doubled', async () => {
   const { q } = await import('../cli/tick.ts');
-  assert.equal(q('W3@macbook'), 'W3@macbook');
+  assert.equal(q('W3@mac1'), 'W3@mac1');
   assert.equal(q('pr=https://github.com/acme/app/pull/1'), 'pr=https://github.com/acme/app/pull/1');
   assert.equal(q("it's"), "'it''s'");
   assert.equal(q('’; calc; ’'), "'''; calc; '''");

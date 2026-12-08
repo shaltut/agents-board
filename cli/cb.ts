@@ -683,7 +683,7 @@ async function run(): Promise<unknown> {
     case 'huddle': {
       const sub = args[0];
       if (sub === 'open') {
-        need(2, 'huddle open "<topic>" <session>... [-t task]   e.g. cb huddle open "Date parsing" W3@macbook -t 59');
+        need(2, 'huddle open "<topic>" <session>... [-t task]   e.g. cb huddle open "Date parsing" W3@mac1 -t 59');
         if (o.task) await guard(o.task);
         const id = await call('huddle_open', { topic: args[1], members: args.slice(2), task: o.task ?? null, actor });
         return { out: `huddle #${id} open with ${args.slice(2).join(', ') || 'nobody yet'}; talk with: cb huddle say ${id} "..."`,
@@ -716,7 +716,7 @@ async function run(): Promise<unknown> {
       throw new Error(`unknown huddle command "${sub}": use open, say, add, close or show, e.g. cb huddle say ${id} "..." (cb help huddle)`);
     }
     case 'tell': {
-      need(2, 'tell <session> "<message>"   e.g. cb tell W2@macbook "take #19 next"');
+      need(2, 'tell <session> "<message>"   e.g. cb tell W2@mac1 "take #19 next"');
       // the project fence is cb.tell's (#6178): the board refuses, with the words that tell you what to do
       const id = await call('tell', { to_actor: args[0], message: args.slice(1).join(' '), actor });
       // relay not live: a session still writing to the board only lost its relay (#4341); say which, and that it waits.
@@ -765,7 +765,7 @@ async function run(): Promise<unknown> {
       return { out: hosts.map(hostDetail).join('\n') || 'no host readings yet: each relay sends one every 5 minutes', json: hosts };
     }
     case 'session': {
-      need(1, 'session <name>   e.g. cb session W6@macbook');
+      need(1, 'session <name>   e.g. cb session W6@mac1');
       const who = args[0];
       const tasks: any[] = await call('session_tasks', { who });
       const qs: any[] = await call('session_questions', { who });
@@ -808,7 +808,7 @@ async function run(): Promise<unknown> {
       return { out: `${here.note}relay on for ${here.pane}@${machine()}${already}: answers and changes to your tasks now arrive in this session`, json: { machine: machine(), pane: here.pane, agent, relay: 'on' } };
     }
     case 'iam': {
-      need(1, 'iam <name> [project] [--role <role>] [--area <area>] [--model <model>] [--effort <effort>] [--repo <repo>] [--agent <agent>] [--takeover]   e.g. cb iam W1@macbook iris --role builder');
+      need(1, 'iam <name> [project] [--role <role>] [--area <area>] [--model <model>] [--effort <effort>] [--repo <repo>] [--agent <agent>] [--takeover]   e.g. cb iam W1@mac1 iris --role builder');
       if (!pane) throw new Error('cb iam needs a herdr pane ($HERDR_PANE_ID); use --as <name> on each command instead');
       // #6817: the command guard reads the pane's role from CB_ROLE, set when the seat started: a board role that differs would
       // pass the board's role checks (cb verdict GO) while the guard still gives the pane its old rights. No --role binds CB_ROLE

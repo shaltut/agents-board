@@ -375,9 +375,9 @@ test('readStatus: idle and done are safe to close; the rest are not', async () =
 test('close: sends /exit through herdr; sent on exit 0, failed otherwise', async () => {
   const calls: any[] = [];
   const ok = (m: string | null, a: string[], t?: number) => { calls.push([m, a, t]); return { status: 0 }; };
-  const s = seatOf('p1', { herdr: 'macbook', herdrName: 'demo-b1' });
+  const s = seatOf('p1', { herdr: 'mac1', herdrName: 'demo-b1' });
   assert.equal(await claudeAdapter.close(s, ok), 'sent');
-  assert.deepEqual(calls[0].slice(0, 2), ['macbook', ['agent', 'prompt', 'demo-b1', '/exit']]);
+  assert.deepEqual(calls[0].slice(0, 2), ['mac1', ['agent', 'prompt', 'demo-b1', '/exit']]);
   assert.equal(await claudeAdapter.close(s, () => ({ status: 1 })), 'failed');
   assert.equal(await claudeAdapter.close(s, () => ({ status: null, error: new Error('x') })), 'failed');
   assert.equal(await claudeAdapter.close(seatOf('p1'), ok), 'failed'); // no herdr name: nothing to address

@@ -39,7 +39,7 @@ export function connect(url: string = databaseUrl(), o: { app?: string; max?: nu
 
 export const sql = connect();
 
-/** This machine's name on the board (reply_to, sessions): $CB_MACHINE or .env CB_MACHINE (e.g. "macbook", the herdr label), else the hostname. */
+/** This machine's name on the board (reply_to, sessions): $CB_MACHINE or .env CB_MACHINE (e.g. "mac1", the herdr label), else the hostname. */
 export function machine(): string {
   return (process.env.CB_MACHINE || dotenv('CB_MACHINE') || hostname()).toLowerCase();
 }

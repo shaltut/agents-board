@@ -60,11 +60,11 @@ test('the owner is not one of "the people": not in pickers, not assignable, cb a
   await owner(sql);
   await sql`select cb.user_add('cai', 'Cai')`;
   await onProject(sql, 'cai', 'iris');
-  const [{ id }] = await sql`select cb.ask(project => 'iris', body => 'Scope?', to_user => 'cai', actor => 'orch@shaltoot') as id`;
+  const [{ id }] = await sql`select cb.ask(project => 'iris', body => 'Scope?', to_user => 'cai', actor => 'orch@pc1') as id`;
   await sql`select cb.question_assign(${String(id)}, 'ahmed')`;
   assert.equal((await sql`select assigned_to from cb.questions where id = ${id}`)[0].assigned_to, null, 'ahmed = back to Ahmed');
   // a task can still be left with ahmed (on no project): the owner is exempt from the project check
-  const [{ t }] = await sql`select cb.task_add(project => 'iris', title => 'x', assignee => 'ahmed', actor => 'orch@shaltoot') as t`;
+  const [{ t }] = await sql`select cb.task_add(project => 'iris', title => 'x', assignee => 'ahmed', actor => 'orch@pc1') as t`;
   assert.ok(t);
   await owner(sql).catch(() => {}); // idempotent re-add does not throw on the second run of setup
   const users = await (await web('/api/users', { cookie: await adminCookie() })).json();

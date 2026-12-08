@@ -12,7 +12,7 @@ await sql`delete from cb.projects where slug like 'demo-%'`;
 if (process.argv.includes('--remove')) { console.log('demo data removed'); await sql.end(); process.exit(0); }
 
 const firstEvent = (await sql`select coalesce(max(id), 0) as id from cb.events`)[0].id;
-const W1 = 'W1@macbook', W2 = 'W2@macbook', OR = 'orch@shaltoot', V = 'scraper@vps2';
+const W1 = 'W1@mac1', W2 = 'W2@mac1', OR = 'orch@pc1', V = 'scraper@vps2';
 const add = (project: string, title: string, o: Record<string, unknown> = {}) =>
   callFn('task_add', { project, title, actor: OR, ...o }) as Promise<number>;
 
@@ -47,7 +47,7 @@ await callFn('ask', { project: api, actor: W1, task_id: String(t[2]), blocking: 
   context: 'Rotating now means the report job fails until someone updates its secret.\n\n- Job: `nightly-claims-report`\n- Owner: data team',
   options: [{ label: 'Rotate now (Recommended)', description: 'Credential was in a committed .env. I update the report job secret right after.' },
             { label: 'Wait until Friday', description: 'Keeps tonight\'s report. The leaked password stays valid 3 more days.' }],
-  reply_to: { machine: 'macbook', pane: 'w1' } });
+  reply_to: { machine: 'mac1', pane: 'w1' } });
 await callFn('ask', { project: ml, actor: V, task_id: String(t[13]), blocking: true,
   body: 'Retrain on all 2026 data, or exclude March (the labelling vendor changed)?',
   options: [{ label: 'All of 2026', description: 'More data; March labels are noisier.' },

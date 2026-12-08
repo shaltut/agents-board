@@ -24,11 +24,11 @@ function cb(args: string[], env: Record<string, string> = {}) {
 }
 
 const SQUAD = {
-  machines: { macbook: { herdr: 'macbook', repo: '/Users/me/Work/x', board: '/Users/me/Work/claude-board' }, shaltoot: { herdr: null, repo: 'C:/work/x', board: 'C:/work/claude-board' } },
-  roles: { lead: { count: 1, model: 'opus', machine: 'shaltoot' }, builder: { count: 3, model: 'sonnet', machine: 'macbook' }, reviewer: { count: 1, model: 'opus', machine: 'macbook' } },
+  machines: { mac1: { herdr: 'macbook', repo: '/Users/me/Work/x', board: '/Users/me/Work/claude-board' }, pc1: { herdr: null, repo: 'C:/work/x', board: 'C:/work/claude-board' } },
+  roles: { lead: { count: 1, model: 'opus', machine: 'pc1' }, builder: { count: 3, model: 'sonnet', machine: 'mac1' }, reviewer: { count: 1, model: 'opus', machine: 'mac1' } },
   areas: [],
 };
-const MORE = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 4, model: 'sonnet', machine: 'macbook' } } };
+const MORE = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 4, model: 'sonnet', machine: 'mac1' } } };
 const events = async (sql: any) => (await sql`select data from cb.events where summary = 'squad updated' order by id`).map((e: any) => e.data);
 const version = async (sql: any) => (await sql`select squad_version as v from cb.projects where slug = 'demo'`)[0].v;
 
@@ -38,11 +38,11 @@ test('the save gate and the launch gate name the same main agents: cb._agents_ma
   assert.deepEqual([...a].sort(), [...INSTALLED].sort());
   assert.deepEqual([...a].sort(), ['agy', 'claude', 'codex', 'cursor', 'opencode', 'opencode2', 'pi']);
   // any project saves a role and seats of each agent
-  const six = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 7, machine: 'macbook', model: 'sonnet', seats: {
+  const six = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 7, machine: 'mac1', model: 'sonnet', seats: {
     '2': { agent: 'codex', model: 'gpt-6.1-sol' }, '3': { agent: 'agy', model: 'gemini-4-neon-xhigh' },
     '4': { agent: 'opencode', model: 'anthropic/claude-opus-5-5' }, '5': { agent: 'opencode2', model: 'anthropic/claude-opus-5-5' },
     '6': { agent: 'pi', model: 'anthropic/claude-sonnet-4-5', effort: 'high' }, '7': { agent: 'cursor', model: 'grok-4.7', effort: 'none' } } },
-    reviewer: { count: 1, machine: 'macbook', agent: 'opencode2', model: 'anthropic/claude-opus-5-5' } } };
+    reviewer: { count: 1, machine: 'mac1', agent: 'opencode2', model: 'anthropic/claude-opus-5-5' } } };
   await sql`select cb.ensure_project('demo')`;
   const [{ s }] = await sql`select cb.squad_set('demo', ${sql.json(six)}, 'ahmed') as s`;
   assert.deepEqual(Object.values(s.roles.builder.seats).map((x: any) => x.agent), ['codex', 'agy', 'opencode', 'opencode2', 'pi', 'cursor']);
@@ -92,13 +92,13 @@ test('a full squad (repos, areas, seats, fallback, protected, workspace) read ba
   const sql = await db();
   await sql`select cb.ensure_project('zed')`;
   const full = {
-    machines: { shaltoot: { herdr: null, board: 'C:/work/claude-board' }, macbook: { herdr: 'macbook', board: '/Users/me/Work/claude-board', workspace: 'Zed Squad' } },
-    repos: { api: { home: true, paths: { shaltoot: 'C:/work/zed/api', macbook: '/Users/me/Work/zed/api' } },
-             dashboard: { paths: { shaltoot: 'C:/work/zed/dashboard', macbook: '/Users/me/Work/zed/dashboard' } } },
+    machines: { pc1: { herdr: null, board: 'C:/work/claude-board' }, mac1: { herdr: 'macbook', board: '/Users/me/Work/claude-board', workspace: 'Zed Squad' } },
+    repos: { api: { home: true, paths: { pc1: 'C:/work/zed/api', mac1: '/Users/me/Work/zed/api' } },
+             dashboard: { paths: { pc1: 'C:/work/zed/dashboard', mac1: '/Users/me/Work/zed/dashboard' } } },
     areas: [{ name: 'api', repo: 'api' }, { name: 'dashboard', repo: 'dashboard' }],
-    roles: { lead: { count: 1, machine: 'shaltoot' }, owner: { machine: 'shaltoot' },
-             builder: { count: { api: 2, dashboard: 1 }, machine: 'macbook', fallback: [{ agent: 'codex', model: 'gpt-6.1-sol' }], seats: { 'api:2': { model: 'opus' } } },
-             reviewer: { count: { api: 1, dashboard: 1 }, machine: 'macbook' } },
+    roles: { lead: { count: 1, machine: 'pc1' }, owner: { machine: 'pc1' },
+             builder: { count: { api: 2, dashboard: 1 }, machine: 'mac1', fallback: [{ agent: 'codex', model: 'gpt-6.1-sol' }], seats: { 'api:2': { model: 'opus' } } },
+             reviewer: { count: { api: 1, dashboard: 1 }, machine: 'mac1' } },
     supervise: true, protected: ['main', 'releases/*'],
   };
   await sql`select cb.squad_set('zed', ${sql.json(full)}, 'ahmed')`;
@@ -124,7 +124,7 @@ test('cb squad show --json carries the version and cb squad set takes it back as
     assert.equal(first.out, 'squad saved for demo (version 1)\n⚠ builder: 3 of 3 seats run on claude with no fallback off it, so one claude quota stops 3 builders at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.');
     const shown = JSON.parse(cb(['squad', 'show', 'demo', '--json']).out);
     assert.equal(shown.version, 1);
-    assert.match(cb(['squad', 'show', 'demo']).out, /^lead {2}1 × opus on shaltoot$/m, 'the text view prints no version line');
+    assert.match(cb(['squad', 'show', 'demo']).out, /^lead {2}1 × opus on pc1$/m, 'the text view prints no version line');
 
     // the shown copy back unchanged: nothing written
     const same = cb(['squad', 'set', 'demo', '-f', file('b.json', shown)]);
@@ -160,7 +160,7 @@ test('squad_options: the agents (main or backup only), the limits and the names 
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.squad_set('demo', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles,
-    builder: { count: 2, machine: 'macbook', fallback: [{ agent: 'codex', model: 'gpt-6.1-sol' }], seats: { '2': { model: 'opus' } } } } })}, 'ahmed')`;
+    builder: { count: 2, machine: 'mac1', fallback: [{ agent: 'codex', model: 'gpt-6.1-sol' }], seats: { '2': { model: 'opus' } } } } })}, 'ahmed')`;
   const [{ o }] = await sql`select cb.squad_options() as o`;
   assert.deepEqual(o.agents, [{ agent: 'claude', main: true }, { agent: 'codex', main: true }, { agent: 'opencode', main: true }, { agent: 'opencode2', main: true }, { agent: 'agy', main: true }, { agent: 'pi', main: true }, { agent: 'cursor', main: true }]);
   assert.deepEqual(o.claude_models, ['opus', 'sonnet', 'haiku', 'fable']);
@@ -169,8 +169,8 @@ test('squad_options: the agents (main or backup only), the limits and the names 
   assert.equal(o.default_models.lead, 'opus');
   assert.deepEqual(o.limits, { count_min: 1, count_max: 8, lead_count: 1, macbook_seats: 8, fallbacks: 5, session_name: 32, protected: 30, protected_length: 100, workspace_length: 64 });
   assert.deepEqual(o.models_used, { claude: ['opus', 'sonnet'], codex: ['gpt-6.1-sol'] });
-  assert.deepEqual(o.machines_used.map((m: any) => m.key).sort(), ['macbook', 'shaltoot']);
-  assert.ok(new RegExp(o.patterns.slug).test('macbook') && !new RegExp(o.patterns.slug).test('Mac_Book'));
+  assert.deepEqual(o.machines_used.map((m: any) => m.key).sort(), ['mac1', 'pc1']);
+  assert.ok(new RegExp(o.patterns.slug).test('mac1') && !new RegExp(o.patterns.slug).test('Mac_Book'));
 });
 
 test('a model that is two known names joined is refused on save, so a CLI save cannot store one (#4717)', async () => {
@@ -178,32 +178,32 @@ test('a model that is two known names joined is refused on save, so a CLI save c
   await sql`select cb.ensure_project('demo')`;
   // two agy names used in one squad, so both are known for agy
   await sql`select cb.squad_set('demo', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles,
-    builder: { count: 2, machine: 'macbook', agent: 'agy', model: 'gemini-4-neon-high', seats: { '2': { model: 'gemini-4-neon-xhigh' } } } } })}, 'ahmed')`;
+    builder: { count: 2, machine: 'mac1', agent: 'agy', model: 'gemini-4-neon-high', seats: { '2': { model: 'gemini-4-neon-xhigh' } } } } })}, 'ahmed')`;
   const [{ o }] = await sql`select cb.squad_options() as o`;
   assert.deepEqual(o.models_used.agy, ['gemini-4-neon-high', 'gemini-4-neon-xhigh']);
   // the picker slip, saved from the CLI: refused, naming both halves
   await sql`select cb.ensure_project('other')`;
   const joined = 'gemini-4-neon-highgemini-4-neon-xhigh';
   await assert.rejects(sql`select cb.squad_set('other', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles,
-    builder: { count: 1, machine: 'macbook', agent: 'agy', model: joined } } })}, 'ahmed')`, /two model names joined/);
+    builder: { count: 1, machine: 'mac1', agent: 'agy', model: joined } } })}, 'ahmed')`, /two model names joined/);
   // and the same name twice, which the page refuses too
   await assert.rejects(sql`select cb.squad_set('other', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles,
-    builder: { count: 1, machine: 'macbook', agent: 'agy', model: 'gemini-4-neon-highgemini-4-neon-high' } } })}, 'ahmed')`, /two model names joined/);
+    builder: { count: 1, machine: 'mac1', agent: 'agy', model: 'gemini-4-neon-highgemini-4-neon-high' } } })}, 'ahmed')`, /two model names joined/);
   // a single known name still saves
   await sql`select cb.squad_set('other', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles,
-    builder: { count: 1, machine: 'macbook', agent: 'agy', model: 'gemini-4-neon-xhigh' } } })}, 'ahmed')`;
+    builder: { count: 1, machine: 'mac1', agent: 'agy', model: 'gemini-4-neon-xhigh' } } })}, 'ahmed')`;
 });
 
 test('squad_page: the squad and its version, live seats against what they should run, history newest first, reminders', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.squad_set('demo', ${sql.json(SQUAD)}, 'ahmed')`;
-  await sql`select cb.squad_set('demo', ${sql.json({ ...SQUAD, supervise: true, roles: { ...SQUAD.roles, builder: { count: 3, model: 'sonnet', machine: 'macbook', seats: { '2': { model: 'opus' } } } } })}, 'ahmed')`;
+  await sql`select cb.squad_set('demo', ${sql.json({ ...SQUAD, supervise: true, roles: { ...SQUAD.roles, builder: { count: 3, model: 'sonnet', machine: 'mac1', seats: { '2': { model: 'opus' } } } } })}, 'ahmed')`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role, model, agent, last_seen) values
-    ('pc', 'p1', 'orch@shaltoot', 'demo', 'lead', 'opus', 'claude', now()),
-    ('mac', 'p2', 'demo-B1@macbook', 'demo', 'builder', 'sonnet', 'claude', now()),
-    ('mac', 'p3', 'demo-B2@macbook', 'demo', 'builder', 'sonnet', 'claude', now()),
-    ('mac', 'p4', 'demo-B3@macbook', 'demo', 'builder', 'sonnet', 'claude', now() - interval '5 minutes')`;
+    ('pc', 'p1', 'orch@pc1', 'demo', 'lead', 'opus', 'claude', now()),
+    ('mac', 'p2', 'demo-B1@mac1', 'demo', 'builder', 'sonnet', 'claude', now()),
+    ('mac', 'p3', 'demo-B2@mac1', 'demo', 'builder', 'sonnet', 'claude', now()),
+    ('mac', 'p4', 'demo-B3@mac1', 'demo', 'builder', 'sonnet', 'claude', now() - interval '5 minutes')`;
   const t1 = Number((await sql`select cb.task_add(project => 'demo', title => 'one', actor => 'W1@pc') as id`)[0].id);
   await sql`select cb.task_add(project => 'demo', title => 'two', actor => 'W1@pc')`;
   await sql`select cb.task_ping_set(${String(t1)}, true, 'ahmed')`;
@@ -215,9 +215,9 @@ test('squad_page: the squad and its version, live seats against what they should
   assert.equal(p.supervise, true);
   // B3 was last seen 5 minutes ago: not running now
   assert.deepEqual(p.seats.map((s: any) => [s.actor, s.agent, s.model, s.want_agent, s.want_model, s.same, s.in_squad]), [
-    ['demo-B1@macbook', 'claude', 'sonnet', 'claude', 'sonnet', true, true],
-    ['demo-B2@macbook', 'claude', 'sonnet', 'claude', 'opus', false, true],
-    ['orch@shaltoot', 'claude', 'opus', 'claude', 'opus', true, true],
+    ['demo-B1@mac1', 'claude', 'sonnet', 'claude', 'sonnet', true, true],
+    ['demo-B2@mac1', 'claude', 'sonnet', 'claude', 'opus', false, true],
+    ['orch@pc1', 'claude', 'opus', 'claude', 'opus', true, true],
   ]);
   assert.deepEqual(p.history.map((h: any) => [h.version, h.via, h.actor]), [[2, 'page', 'ahmed'], [1, 'page', 'ahmed']]);
   assert.equal(p.history[1].squad.roles.builder.seats, undefined);

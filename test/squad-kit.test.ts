@@ -121,8 +121,8 @@ test('cb resume ends with the role line in a pipeline project', async () => {
 });
 
 const SQUAD = {
-  machines: { macbook: { herdr: 'macbook', repo: '/Users/me/Work/x', board: '/Users/me/Work/claude-board' }, shaltoot: { herdr: null, repo: 'C:/work/x', board: 'C:/work/claude-board' } },
-  roles: { lead: { count: 1, model: 'opus', machine: 'shaltoot' }, builder: { count: 3, model: 'sonnet', machine: 'macbook' }, owner: { model: 'opus', machine: 'macbook' } },
+  machines: { mac1: { herdr: 'macbook', repo: '/Users/me/Work/x', board: '/Users/me/Work/claude-board' }, pc1: { herdr: null, repo: 'C:/work/x', board: 'C:/work/claude-board' } },
+  roles: { lead: { count: 1, model: 'opus', machine: 'pc1' }, builder: { count: 3, model: 'sonnet', machine: 'mac1' }, owner: { model: 'opus', machine: 'mac1' } },
   areas: ['claims', 'preauth'],
 };
 const mod = (f: (s: any) => void) => { const s = structuredClone(SQUAD); f(s); return s; };
@@ -140,45 +140,45 @@ test('squad_set refuses each invalid squad with the field named', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
   const bad: [any, RegExp][] = [
-    [mod((s) => { s.roles.wizard = { count: 1, machine: 'macbook' }; }), /unknown role wizard/],
+    [mod((s) => { s.roles.wizard = { count: 1, machine: 'mac1' }; }), /unknown role wizard/],
     [mod((s) => { s.roles.builder.count = 0; }), /builder count must be/],
     [mod((s) => { s.roles.builder.count = 9; }), /builder count must be/],
     [mod((s) => { s.roles.builder.count = 99999999999; }), /builder count must be/],
     [mod((s) => { s.roles.lead.count = 2; }), /lead count must be 1/],
     [mod((s) => { s.roles.builder.model = 'gpt'; }), /builder model must be/],
     [mod((s) => { s.roles.builder.machine = 'nowhere'; }), /builder machine is not in machines/],
-    [mod((s) => { delete s.machines.macbook.repo; }), /machine macbook needs a repo/],
-    [mod((s) => { delete s.machines.macbook.board; }), /machine macbook needs a board/],
+    [mod((s) => { delete s.machines.mac1.repo; }), /machine mac1 needs a repo/],
+    [mod((s) => { delete s.machines.mac1.board; }), /machine mac1 needs a board/],
     [mod((s) => { s.areas = []; }), /owner needs areas/],
     [mod((s) => { delete s.roles.owner; }), /areas need an owner role/],
     [mod((s) => { s.areas = ['Bad Area']; }), /area "Bad Area" must be a slug/],
     [mod((s) => { s.areas = [null]; }), /area null must be a slug/],
     [mod((s) => { s.areas = ['claims', 'claims']; }), /area claims is listed twice/],
-    [mod((s) => { s.roles.builder.count = 8; s.roles.reviewer = { count: 3, machine: 'macbook' }; }), /macbook would run 13 sessions; the cap is 12/],
+    [mod((s) => { s.roles.builder.count = 8; s.roles.reviewer = { count: 3, machine: 'mac1' }; }), /mac1 would run 13 sessions; the cap is 12/],
     [mod((s) => { s.extra = 1; }), /unknown key: only machines, roles, areas and supervise .*protected/],
     [mod((s) => { s.workspace_prefix = '--focus'; }), /workspace_prefix must be a slug/],
     [mod((s) => { s.workspace_prefix = null; }), /workspace_prefix must be a slug/],
     [mod((s) => { s.roles.builder.extra = 1; }), /role builder has an unknown key/],
-    [mod((s) => { s.machines.macbook.extra = 1; }), /machine macbook has an unknown key/],
+    [mod((s) => { s.machines.mac1.extra = 1; }), /machine mac1 has an unknown key/],
     [mod((s) => { s.roles.owner.count = 2; }), /owner takes no count/],
-    [mod((s) => { s.machines.macbook.herdr = 5; }), /herdr must be a text or null/],
-    [mod((s) => { delete s.machines.macbook.herdr; }), /machine macbook needs a herdr key/],
-    [mod((s) => { s.machines.Mac_Book = s.machines.macbook; delete s.machines.macbook; s.roles.builder.machine = 'Mac_Book'; s.roles.owner.machine = 'Mac_Book'; }), /machine Mac_Book must be a slug/],
-    [mod((s) => { s.machines.macbook.repo = '~/Work/x'; }), /machine macbook repo must be an absolute path/],
-    [mod((s) => { s.machines.macbook.board = '~/Work/claude-board'; }), /machine macbook board must be an absolute path/],
-    [mod((s) => { s.machines.macbook.repo = 'Work/x'; }), /machine macbook repo must be an absolute path/],
-    [mod((s) => { s.machines.macbook.repo = '/Users/me/my work'; }), /machine macbook repo must be an absolute path/],
-    [mod((s) => { s.machines.macbook.repo = '/x; rm -rf y'; }), /machine macbook repo must be an absolute path/],
-    [mod((s) => { s.machines.macbook.board = '/x\ny'; }), /machine macbook board must be an absolute path/],
-    [mod((s) => { s.machines.macbook.workspace = 5; }), /machine macbook workspace must be a herdr workspace label/],
-    [mod((s) => { s.machines.macbook.workspace = ''; }), /machine macbook workspace must be a herdr workspace label/],
-    [mod((s) => { s.machines.macbook.workspace = 'x'.repeat(65); }), /machine macbook workspace must be a herdr workspace label/],
-    [mod((s) => { s.machines.macbook.workspace = 'a\nb'; }), /machine macbook workspace must be a herdr workspace label/],
-    [mod((s) => { s.machines.macbook.workspace = '   '; }), /machine macbook workspace must be a herdr workspace label/],
-    [mod((s) => { s.machines.macbook.workspace = 'Iris Squad '; }), /machine macbook workspace must be a herdr workspace label/],
-    [mod((s) => { s.machines.macbook.workspace = '--focus'; }), /machine macbook workspace must be a herdr workspace label/],
+    [mod((s) => { s.machines.mac1.herdr = 5; }), /herdr must be a text or null/],
+    [mod((s) => { delete s.machines.mac1.herdr; }), /machine mac1 needs a herdr key/],
+    [mod((s) => { s.machines.Mac_Book = s.machines.mac1; delete s.machines.mac1; s.roles.builder.machine = 'Mac_Book'; s.roles.owner.machine = 'Mac_Book'; }), /machine Mac_Book must be a slug/],
+    [mod((s) => { s.machines.mac1.repo = '~/Work/x'; }), /machine mac1 repo must be an absolute path/],
+    [mod((s) => { s.machines.mac1.board = '~/Work/claude-board'; }), /machine mac1 board must be an absolute path/],
+    [mod((s) => { s.machines.mac1.repo = 'Work/x'; }), /machine mac1 repo must be an absolute path/],
+    [mod((s) => { s.machines.mac1.repo = '/Users/me/my work'; }), /machine mac1 repo must be an absolute path/],
+    [mod((s) => { s.machines.mac1.repo = '/x; rm -rf y'; }), /machine mac1 repo must be an absolute path/],
+    [mod((s) => { s.machines.mac1.board = '/x\ny'; }), /machine mac1 board must be an absolute path/],
+    [mod((s) => { s.machines.mac1.workspace = 5; }), /machine mac1 workspace must be a herdr workspace label/],
+    [mod((s) => { s.machines.mac1.workspace = ''; }), /machine mac1 workspace must be a herdr workspace label/],
+    [mod((s) => { s.machines.mac1.workspace = 'x'.repeat(65); }), /machine mac1 workspace must be a herdr workspace label/],
+    [mod((s) => { s.machines.mac1.workspace = 'a\nb'; }), /machine mac1 workspace must be a herdr workspace label/],
+    [mod((s) => { s.machines.mac1.workspace = '   '; }), /machine mac1 workspace must be a herdr workspace label/],
+    [mod((s) => { s.machines.mac1.workspace = 'Iris Squad '; }), /machine mac1 workspace must be a herdr workspace label/],
+    [mod((s) => { s.machines.mac1.workspace = '--focus'; }), /machine mac1 workspace must be a herdr workspace label/],
     // the Mac cap counts by the herdr label, whatever the machine key
-    [mod((s) => { s.machines.mac = { ...s.machines.macbook }; s.roles.builder.machine = 'mac'; s.roles.builder.count = 8; s.roles.owner.machine = 'mac'; s.roles.reviewer = { count: 3, machine: 'macbook' }; }), /macbook would run 13 sessions; the cap is 12/],
+    [mod((s) => { s.machines.mac = { ...s.machines.mac1 }; s.roles.builder.machine = 'mac'; s.roles.builder.count = 8; s.roles.owner.machine = 'mac'; s.roles.reviewer = { count: 3, machine: 'mac1' }; }), /mac1 would run 13 sessions; the cap is 12/],
     [[1, 2] as any, /squad needs machines and roles objects/],
   ];
   await assert.rejects(() => sql`select cb.squad_set('', ${sql.json(SQUAD)}, 'ahmed')`, /project is required|unknown project/);
@@ -189,11 +189,11 @@ test('squad_set refuses each invalid squad with the field named', async () => {
 test('#5212: squad_set accepts twelve Mac sessions, then refuses thirteen with the cap named', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  const s = mod((x) => { x.roles.builder.count = 8; x.roles.reviewer = { count: 2, machine: 'macbook' }; });
+  const s = mod((x) => { x.roles.builder.count = 8; x.roles.reviewer = { count: 2, machine: 'mac1' }; });
   await sql`select cb.squad_set('demo', ${sql.json(s)}, 'ahmed')`;
   assert.equal((await sql`select cb.squad_get('demo') as s`)[0].s.roles.builder.count, 8);
   s.roles.reviewer.count = 3;
-  await assert.rejects(() => sql`select cb.squad_set('demo', ${sql.json(s)}, 'ahmed')`, /macbook would run 13 sessions; the cap is 12/);
+  await assert.rejects(() => sql`select cb.squad_set('demo', ${sql.json(s)}, 'ahmed')`, /mac1 would run 13 sessions; the cap is 12/);
 });
 
 test('#5212: the SQL Mac cap and its refusal text agree with the shared TS constant', async () => {
@@ -213,10 +213,10 @@ test('#5212: the cap module used by squad up ships in a worker release', () => {
 test('squad_set round-trips the optional workspace prefix and legacy machine label', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  const s = mod((x) => { x.machines.macbook.workspace = 'Iris Squad'; x.workspace_prefix = 'board'; });
+  const s = mod((x) => { x.machines.mac1.workspace = 'Iris Squad'; x.workspace_prefix = 'board'; });
   await sql`select cb.squad_set('demo', ${sql.json(s)}, 'ahmed')`;
   const saved = (await sql`select cb.squad_get('demo') as s`)[0].s;
-  assert.equal(saved.machines.macbook.workspace, 'Iris Squad');
+  assert.equal(saved.machines.mac1.workspace, 'Iris Squad');
   assert.equal(saved.workspace_prefix, 'board');
   await sql`select cb.squad_set('demo', ${sql.json(SQUAD)}, 'ahmed')`;
   assert.ok(!('workspace_prefix' in (await sql`select cb.squad_get('demo') as s`)[0].s));
@@ -278,7 +278,7 @@ test('squad_set refuses a protected entry the push hook can never match: refs/, 
 test('squad_set accepts absolute paths on both OS shapes', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  const s = mod((x) => { x.machines.shaltoot.repo = 'C:/Work/x'; x.machines.shaltoot.board = 'C:/work/claude-board'; });
+  const s = mod((x) => { x.machines.pc1.repo = 'C:/Work/x'; x.machines.pc1.board = 'C:/work/claude-board'; });
   await sql`select cb.squad_set('demo', ${sql.json(s)}, 'ahmed')`;
 });
 
@@ -297,7 +297,7 @@ test('squad_set: only the dashboard or a lead; role-less and unknown callers are
 test('squad_set saves complete: areas [] and models filled; show prints', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  const s = { machines: SQUAD.machines, roles: { lead: { count: 1, machine: 'shaltoot' }, builder: { count: 2, machine: 'macbook' }, reviewer: { count: 1, machine: 'macbook' } } };
+  const s = { machines: SQUAD.machines, roles: { lead: { count: 1, machine: 'pc1' }, builder: { count: 2, machine: 'mac1' }, reviewer: { count: 1, machine: 'mac1' } } };
   const saved = (await sql`select cb.squad_set('demo', ${sql.json(s as any)}, 'ahmed') as s`)[0].s;
   assert.deepEqual(saved.areas, []);
   assert.equal(saved.roles.lead.model, 'opus');
@@ -306,7 +306,7 @@ test('squad_set saves complete: areas [] and models filled; show prints', async 
   assert.deepEqual((await sql`select data from cb.events where summary = 'squad updated'`)[0].data, { squad: saved, version: 1, via: 'page' });
   const show = cb(['squad', 'show', 'demo']);
   assert.equal(show.code, 0, show.err);
-  assert.equal(show.out, 'lead  1 × opus on shaltoot\nbuilder  2 × sonnet on macbook\nreviewer  1 × opus on macbook\nareas: none\n⚠ builder: 2 of 2 seats run on claude with no fallback off it, so one claude quota stops 2 builders at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.'); // #6701
+  assert.equal(show.out, 'lead  1 × opus on pc1\nbuilder  2 × sonnet on mac1\nreviewer  1 × opus on mac1\nareas: none\n⚠ builder: 2 of 2 seats run on claude with no fallback off it, so one claude quota stops 2 builders at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.'); // #6701
 });
 
 test('cb squad set reads stdin', async () => {
@@ -329,7 +329,7 @@ test('cb squad set / show', async () => {
     assert.equal(set.code, 0, set.err);
     const show = cb(['squad', 'show', 'demo']);
     assert.equal(show.code, 0, show.err);
-    assert.match(show.out, /builder {2}3 × sonnet on macbook/);
+    assert.match(show.out, /builder {2}3 × sonnet on mac1/);
     assert.match(show.out, /areas: claims, preauth/);
     assert.deepEqual(JSON.parse(cb(['squad', 'show', 'demo', '--json']).out), { ...SQUAD, version: 1 }); // #4332: the version set takes back
   } finally { rmSync(dir, { recursive: true }); }
@@ -338,16 +338,16 @@ test('cb squad set / show', async () => {
 test('cb squad show prints Claude roles unchanged and prints seats and fallback when configured (#4002)', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  const s = { machines: SQUAD.machines, roles: { lead: { count: 1, machine: 'shaltoot' },
-    builder: { count: 2, machine: 'macbook', fallback: [{ agent: 'codex', model: 'gpt-6.1-sol' }], seats: { '2': { model: 'opus' } } },
-    reviewer: { count: 1, machine: 'macbook', seats: { '1': { fallback: [{ agent: 'opencode', model: 'anthropic/claude-opus-5-5' }] } } } } };
+  const s = { machines: SQUAD.machines, roles: { lead: { count: 1, machine: 'pc1' },
+    builder: { count: 2, machine: 'mac1', fallback: [{ agent: 'codex', model: 'gpt-6.1-sol' }], seats: { '2': { model: 'opus' } } },
+    reviewer: { count: 1, machine: 'mac1', seats: { '1': { fallback: [{ agent: 'opencode', model: 'anthropic/claude-opus-5-5' }] } } } } };
   await sql`select cb.squad_set('demo', ${sql.json(s as any)}, 'ahmed')`;
   const show = cb(['squad', 'show', 'demo']);
   assert.equal(show.code, 0, show.err);
-  assert.equal(show.out, ['lead  1 × opus on shaltoot',
-    'builder  2 × sonnet on macbook; fallback gpt-6.1-sol (codex)',
+  assert.equal(show.out, ['lead  1 × opus on pc1',
+    'builder  2 × sonnet on mac1; fallback gpt-6.1-sol (codex)',
     '  seat 2: opus',
-    'reviewer  1 × opus on macbook',
+    'reviewer  1 × opus on mac1',
     '  seat 1: opus; fallback anthropic/claude-opus-5-5 (opencode)',
     'areas: none',
     // #6701 (rv463 S1): automatic backup is off by default, so the codex fallback is no way out yet
@@ -431,9 +431,9 @@ test('squad_set validates agent gate, per-agent models in fallback, and seats (#
     s.roles.owner.seats = { claims: { model: 'sonnet' } };
     s.roles.lead.seats = { '1': { agent: 'claude', fallback: [{ agent: 'claude', model: 'sonnet' }] } };
   }));
-  assert.deepEqual(saved.roles.builder, { count: 3, model: 'sonnet', machine: 'macbook', fallback, seats: { '2': seat2 } });
-  assert.deepEqual(saved.roles.owner, { model: 'opus', machine: 'macbook', seats: { claims: { model: 'sonnet' } } });
-  assert.deepEqual(saved.roles.lead, { count: 1, model: 'opus', machine: 'shaltoot', seats: { '1': { fallback: [{ agent: 'claude', model: 'sonnet' }] } } });
+  assert.deepEqual(saved.roles.builder, { count: 3, model: 'sonnet', machine: 'mac1', fallback, seats: { '2': seat2 } });
+  assert.deepEqual(saved.roles.owner, { model: 'opus', machine: 'mac1', seats: { claims: { model: 'sonnet' } } });
+  assert.deepEqual(saved.roles.lead, { count: 1, model: 'opus', machine: 'pc1', seats: { '1': { fallback: [{ agent: 'claude', model: 'sonnet' }] } } });
   assert.deepEqual((await sql`select cb.squad_get('demo') as s`)[0].s, saved);
   assert.deepEqual(await set(saved), saved, 'a saved squad saves again unchanged');
 
@@ -466,7 +466,7 @@ test('squad_set validates agent gate, per-agent models in fallback, and seats (#
     [mod((s) => { s.roles.builder.seats = { '01': { model: 'opus' } }; }), /: builder seat 01 is not one of its seats: 1, 2, 3$/],
     [mod((s) => { s.roles.builder.seats = { '1': {} }; }), /: builder seat 1 is empty: give agent, model, effort or fallback$/],
     [mod((s) => { s.roles.builder.seats = { '1': 'opus' }; }), /: builder seat 1 must be an object: \{"agent", "model", "effort", "fallback"\}$/],
-    [mod((s) => { s.roles.builder.seats = { '1': { machine: 'shaltoot' } }; }), /: builder seat 1 has an unknown key: only agent, model, effort and fallback$/],
+    [mod((s) => { s.roles.builder.seats = { '1': { machine: 'pc1' } }; }), /: builder seat 1 has an unknown key: only agent, model, effort and fallback$/],
     [mod((s) => { s.roles.builder.seats = { '1': { model: 'gpt' } }; }), /: builder seat 1 model must be opus, sonnet, haiku or fable$/],
     [mod((s) => { s.roles.owner.seats = { other: { model: 'sonnet' } }; }), /: owner seat other is not one of its seats: claims, preauth$/],
     [mod((s) => { s.roles.lead.seats = { '2': { model: 'sonnet' } }; }), /: lead seat 2 is not one of its seats: 1$/],
@@ -652,7 +652,7 @@ test('#6701: cb squad show and set warn for a library role whose seats all spend
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.role_set('security', '{review}'::text[], 'project', 'S', 'opus', null, 'ahmed')`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p2','orch@pc','demo',null)`;
-  const squad = mod((s) => { s.roles.security = { count: 3, agent: 'agy', model: 'gemini-x', machine: 'shaltoot' }; });
+  const squad = mod((s) => { s.roles.security = { count: 3, agent: 'agy', model: 'gemini-x', machine: 'pc1' }; });
   const warn = /⚠ security: 3 of 3 seats run on agy with no fallback off it, so one agy quota stops 3 security seats at once\./;
   const set = runCb(['squad', 'set', 'demo', '-f', '-'], { CB_ACTOR: 'orch@pc' }, JSON.stringify(squad));
   assert.equal(set.code, 0, set.err);

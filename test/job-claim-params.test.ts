@@ -179,7 +179,7 @@ test('a pattern the board cannot read, a value that is no string and a runner th
   }
 });
 
-// #6208 (lead): runners still on min and max only code (the dev-vps runner, the Mac) keep saying hello and claiming while another
+// #6208 (lead): runners still on min and max only code (the vps1 runner, the Mac) keep saying hello and claiming while another
 // runner already publishes patterns: a recipe row with no pattern counts as any value, beside one that has one.
 test('a runner still on min/max-only code takes any value beside a runner that publishes patterns, through hello, queue and claim', async () => {
   const sql = await freshDb(); clients.push(sql);

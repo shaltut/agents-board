@@ -32,7 +32,7 @@ export const day = (iso: string) => {
   return d.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' })
 }
 
-/** "W2@macbook" → { who: "W2", where: "macbook" } */
+/** "W2@mac1" → { who: "W2", where: "mac1" } */
 export function splitActor(a: string) {
   const i = a.indexOf('@')
   return i > 0 ? { who: a.slice(0, i), where: a.slice(i + 1) } : { who: a, where: '' }

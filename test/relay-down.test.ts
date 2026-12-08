@@ -97,7 +97,7 @@ test('cb sessions says relay refused and why', async () => {
 test('cb iam with CB_AGENT holding no agent kind binds, and warns that the relay will not start, with the fix and never the name', async () => {
   const sql = await db();
   const pane = paneOf('iam-env');
-  const r = runCb(['iam', 'W6@testbox', 'demo'], { HERDR_PANE_ID: pane, CB_MACHINE: M, CB_AGENT: 'BLEAD@dev-vps' });
+  const r = runCb(['iam', 'W6@testbox', 'demo'], { HERDR_PANE_ID: pane, CB_MACHINE: M, CB_AGENT: 'BLEAD@vps1' });
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /^warning: CB_AGENT holds a seat name \(it has an @\), not an agent kind \(claude, codex/);
   assert.match(r.out, /unset CB_AGENT in that seat's shell, or run cb relay --agent <kind>; until then this seat's relay does not start/);

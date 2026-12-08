@@ -11,7 +11,7 @@ await sql`delete from cb.huddles`.catch(() => {});
 await sql`truncate cb.epics restart identity cascade`.catch(() => {});
 await sql`delete from cb.projects`;
 
-const W1 = 'W1@macbook', W2 = 'W2@macbook', W3 = 'W3@macbook', R1 = 'R1@macbook', OR = 'orch@shaltoot', V = 'fetch@vps2';
+const W1 = 'W1@mac1', W2 = 'W2@mac1', W3 = 'W3@mac1', R1 = 'R1@mac1', OR = 'orch@pc1', V = 'fetch@vps2';
 const core = 'claims-core', portal = 'reviewer-portal', ml = 'fraud-ml', board = 'claude-board';
 const add = (project: string, title: string, o: Record<string, unknown> = {}) =>
   callFn('task_add', { project, title, actor: OR, ...o }) as Promise<number>;
@@ -91,7 +91,7 @@ await ask({ project: core, actor: W1, task_id: String(T.rotate), blocking: true,
   context: 'Rotating now means the report job fails until someone updates its secret.\n\n- Job: `nightly-claims-report`\n- Owner: data team\n- Last rotation: 14 months ago',
   options: [{ label: 'Rotate now (Recommended)', description: 'The credential was in a committed .env. I update the report job\'s secret right after.' },
             { label: 'Wait until Friday', description: 'Keeps tonight\'s report. The leaked password stays valid three more days.' }],
-  reply_to: { machine: 'macbook', pane: 'w1' } });
+  reply_to: { machine: 'mac1', pane: 'w1' } });
 await ask({ project: ml, actor: V, task_id: String(T.retrain), blocking: true,
   body: 'Retrain on all of 2026, or exclude March? The labelling vendor changed that month.',
   options: [{ label: 'All of 2026', description: 'More data; March labels are noisier.' },

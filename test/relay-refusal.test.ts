@@ -138,15 +138,15 @@ test('a relay that refuses its agent tells the bound seat\'s project lead once a
 const KINDS = 'claude, codex, opencode, opencode2, agy, pi, cursor';
 
 test('refusalWords (#6212): an unknown name says whether --agent or the env gave it, the kinds, the fix, and that an @ is a seat name; the name is never echoed', () => {
-  assert.equal(refusalWords('BLEAD@dev-vps', { source: 'CB_AGENT' }),
+  assert.equal(refusalWords('BLEAD@vps1', { source: 'CB_AGENT' }),
     `CB_AGENT holds a seat name (it has an @), not an agent kind (${KINDS}); unset CB_AGENT in that seat's shell, or run cb relay --agent <kind>`);
   assert.equal(refusalWords('nope', { source: 'CB_AGENT' }),
     `CB_AGENT names no agent kind the board knows (${KINDS}); unset CB_AGENT in that seat's shell, or run cb relay --agent <kind>`);
-  assert.equal(refusalWords('BLEAD@dev-vps', { source: '--agent' }),
+  assert.equal(refusalWords('BLEAD@vps1', { source: '--agent' }),
     `--agent holds a seat name (it has an @), not an agent kind (${KINDS}); run cb relay --agent <kind>`);
   assert.equal(refusalWords("it's; rm -rf ~", { source: '--agent' }), `--agent names no agent kind the board knows (${KINDS}); run cb relay --agent <kind>`);
   // no source (the pane's binding, or a caller that does not know): the old words
-  assert.equal(refusalWords('BLEAD@dev-vps'), 'the pane names an agent the board does not know');
+  assert.equal(refusalWords('BLEAD@vps1'), 'the pane names an agent the board does not know');
   // a known kind keeps its own reasons whatever the source
   assert.equal(refusalWords('codex', { env: {}, source: 'CB_AGENT' }), GATE_WORDS);
   // a source that is neither known one is no source: its text never reaches the words
@@ -184,7 +184,7 @@ test('a relay started with the env holding a seat name tells the project the env
     await sql`select cb.iam('pc', 'w9:p1', 'orch', 'demo', 'lead')`;
     await sql`select cb.iam(${M}, ${pane}, 'W8@testbox', 'demo', 'lead')`;
     // the SessionStart hook shape: no --agent, the env says it
-    const r = spawnSync('node', ['cli/relay.ts', '--pane', pane], { encoding: 'utf8', timeout: 20_000, env: envFor(pane, { CB_AGENT: 'Z9LEAD@dev-vps' }) });
+    const r = spawnSync('node', ['cli/relay.ts', '--pane', pane], { encoding: 'utf8', timeout: 20_000, env: envFor(pane, { CB_AGENT: 'Z9LEAD@vps1' }) });
     assert.equal(r.status, 0, r.stderr);
     assert.match(await outcome(pane), /told orch$/);
     const [m] = await messages(sql);
@@ -205,7 +205,7 @@ test('a refused start while a live relay already serves the pane tells nobody an
     await sql`select cb.iam('pc', 'w9:p1', 'orch', 'demo', 'lead')`;
     await sql`select cb.iam(${M}, ${pane}, 'W9@testbox', 'demo', 'lead')`;
     fs.writeFileSync(lock, String(process.pid)); // a relay that holds the seat: its pid answers and the lock is fresh
-    assert.equal(relay(pane, 'BLEAD@dev-vps').status, 1);
+    assert.equal(relay(pane, 'BLEAD@vps1').status, 1);
     assert.match(await outcome(pane), new RegExp(`nobody told: a relay already serves this pane \\(pid ${process.pid}\\)`));
     assert.equal((await messages(sql)).length, 0);
     assert.equal(fs.existsSync(memoOf(pane)), false, "no memo: the seat's next real refusal is still news");
@@ -214,7 +214,7 @@ test('a refused start while a live relay already serves the pane tells nobody an
     const old = new Date(Date.now() - 60_000);
     fs.utimesSync(lock, old, old);
     // (the hook's shape, no --agent: it starts its child with a plain spawn, which a test run inside a job object can do)
-    assert.equal(spawnSync('node', ['cli/relay.ts', '--pane', pane], { encoding: 'utf8', timeout: 20_000, env: envFor(pane, { CB_AGENT: 'BLEAD@dev-vps' }) }).status, 0);
+    assert.equal(spawnSync('node', ['cli/relay.ts', '--pane', pane], { encoding: 'utf8', timeout: 20_000, env: envFor(pane, { CB_AGENT: 'BLEAD@vps1' }) }).status, 0);
     assert.match(await outcome(pane, 2), /told orch$/);
     assert.equal((await messages(sql)).length, 1);
   } finally { rmSeat(pane); }
@@ -235,7 +235,7 @@ test('a refused relay marks its seat: not live, relay_down holds the refusal; a 
     }
     const seat = async (who: string) => (await sql`select cb.sessions_overview('demo') as o`)[0].o.find((r: any) => r.actor === who);
     assert.equal((await seat('W4@testbox')).live, true);
-    const r = spawnSync('node', ['cli/relay.ts', '--pane', pane], { encoding: 'utf8', timeout: 20_000, env: envFor(pane, { CB_AGENT: 'BLEAD@dev-vps' }) });
+    const r = spawnSync('node', ['cli/relay.ts', '--pane', pane], { encoding: 'utf8', timeout: 20_000, env: envFor(pane, { CB_AGENT: 'BLEAD@vps1' }) });
     assert.equal(r.status, 0, r.stderr);
     await outcome(pane);
     const s = await seat('W4@testbox');
@@ -244,7 +244,7 @@ test('a refused relay marks its seat: not live, relay_down holds the refusal; a 
     assert.doesNotMatch(s.relay_down, /BLEAD/);
     // a refused start while a live relay holds the pane: the seat is served, so it stays live
     fs.writeFileSync(lock, String(process.pid));
-    assert.equal(relay(served, 'BLEAD@dev-vps').status, 1);
+    assert.equal(relay(served, 'BLEAD@vps1').status, 1);
     await outcome(served);
     const t = await seat('W2@testbox');
     assert.equal(t.live, true);

@@ -13,18 +13,18 @@ function cb(args: string[], env: Record<string, string> = {}) {
 }
 
 const ZED: any = {
-  machines: { shaltoot: { herdr: null, board: 'C:/work/claude-board' }, macbook: { herdr: 'macbook', board: '/Users/me/Work/claude-board' } },
+  machines: { pc1: { herdr: null, board: 'C:/work/claude-board' }, mac1: { herdr: 'macbook', board: '/Users/me/Work/claude-board' } },
   repos: {
-    api: { home: true, paths: { shaltoot: 'C:/work/ZED/api', macbook: '/Users/me/Work/ZED/api' } },
-    dashboard: { paths: { shaltoot: 'C:/work/ZED/dashboard', macbook: '/Users/me/Work/ZED/dashboard' } },
+    api: { home: true, paths: { pc1: 'C:/work/ZED/api', mac1: '/Users/me/Work/ZED/api' } },
+    dashboard: { paths: { pc1: 'C:/work/ZED/dashboard', mac1: '/Users/me/Work/ZED/dashboard' } },
   },
   areas: [{ name: 'api', repo: 'api' }, { name: 'dashboard', repo: 'dashboard' }],
   roles: {
-    lead: { count: 1, machine: 'shaltoot' },
-    owner: { machine: 'shaltoot' },
-    builder: { count: { api: 2, dashboard: 1 }, model: 'sonnet', machine: 'macbook' },
-    reviewer: { count: { api: 1, dashboard: 1 }, machine: 'macbook' },
-    qa: { count: 1, machine: 'macbook' },
+    lead: { count: 1, machine: 'pc1' },
+    owner: { machine: 'pc1' },
+    builder: { count: { api: 2, dashboard: 1 }, model: 'sonnet', machine: 'mac1' },
+    reviewer: { count: { api: 1, dashboard: 1 }, machine: 'mac1' },
+    qa: { count: 1, machine: 'mac1' },
   },
 };
 const mod = (f: (s: any) => void) => { const s = structuredClone(ZED); f(s); return s; };
@@ -49,16 +49,16 @@ test('squad_set without repos returns exactly today\'s shape', async () => {
   await sql`select cb.ensure_project('iris')`;
   const draft = {
     supervise: true,
-    machines: { shaltoot: { herdr: null, repo: 'C:/work/acme/widgets', board: 'C:/work/claude-board' },
-                macbook: { herdr: 'macbook', repo: '/Users/me/work/acme/widgets', board: '/Users/me/work/claude-board' } },
-    roles: { lead: { count: 1, model: 'opus', machine: 'shaltoot' }, architect: { count: 1, model: 'opus', machine: 'shaltoot' },
-             owner: { model: 'opus', machine: 'shaltoot' }, builder: { count: 3, model: 'sonnet', machine: 'macbook' },
-             reviewer: { count: 2, model: 'opus', machine: 'macbook' }, qa: { count: 1, model: 'sonnet', machine: 'macbook' },
-             investigator: { count: 1, model: 'opus', machine: 'macbook' } },
+    machines: { pc1: { herdr: null, repo: 'C:/work/acme/widgets', board: 'C:/work/claude-board' },
+                mac1: { herdr: 'macbook', repo: '/Users/me/work/acme/widgets', board: '/Users/me/work/claude-board' } },
+    roles: { lead: { count: 1, model: 'opus', machine: 'pc1' }, architect: { count: 1, model: 'opus', machine: 'pc1' },
+             owner: { model: 'opus', machine: 'pc1' }, builder: { count: 3, model: 'sonnet', machine: 'mac1' },
+             reviewer: { count: 2, model: 'opus', machine: 'mac1' }, qa: { count: 1, model: 'sonnet', machine: 'mac1' },
+             investigator: { count: 1, model: 'opus', machine: 'mac1' } },
     areas: ['claims', 'preauth', 'fwa', 'kb', 'platform'],
   };
   // captured from squad_set on the base commit (22aef07)
-  const base = {"areas":["claims","preauth","fwa","kb","platform"],"roles":{"qa":{"count":1,"model":"sonnet","machine":"macbook"},"lead":{"count":1,"model":"opus","machine":"shaltoot"},"owner":{"model":"opus","machine":"shaltoot"},"builder":{"count":3,"model":"sonnet","machine":"macbook"},"reviewer":{"count":2,"model":"opus","machine":"macbook"},"architect":{"count":1,"model":"opus","machine":"shaltoot"},"investigator":{"count":1,"model":"opus","machine":"macbook"}},"machines":{"macbook":{"repo":"/Users/me/work/acme/widgets","board":"/Users/me/work/claude-board","herdr":"macbook"},"shaltoot":{"repo":"C:/work/acme/widgets","board":"C:/work/claude-board","herdr":null}},"supervise":true};
+  const base = {"areas":["claims","preauth","fwa","kb","platform"],"roles":{"qa":{"count":1,"model":"sonnet","machine":"mac1"},"lead":{"count":1,"model":"opus","machine":"pc1"},"owner":{"model":"opus","machine":"pc1"},"builder":{"count":3,"model":"sonnet","machine":"mac1"},"reviewer":{"count":2,"model":"opus","machine":"mac1"},"architect":{"count":1,"model":"opus","machine":"pc1"},"investigator":{"count":1,"model":"opus","machine":"mac1"}},"machines":{"mac1":{"repo":"/Users/me/work/acme/widgets","board":"/Users/me/work/claude-board","herdr":"macbook"},"pc1":{"repo":"C:/work/acme/widgets","board":"C:/work/claude-board","herdr":null}},"supervise":true};
   assert.deepEqual((await sql`select cb.squad_set('iris', ${sql.json(draft)}, 'ahmed') as s`)[0].s, base);
   assert.deepEqual((await sql`select cb._repos_of('iris') as r`)[0].r, ['main']);
   assert.equal((await sql`select cb._home_repo('iris') as r`)[0].r, 'main');
@@ -70,8 +70,8 @@ test('squad_set with repos', async () => {
   const s = (await sql`select cb.squad_get('zed') as s`)[0].s;
   assert.equal(s.repos.api.home, true);
   assert.equal(s.repos.dashboard.home, false);
-  assert.deepEqual(s.machines.macbook, { herdr: 'macbook', board: '/Users/me/Work/claude-board' });
-  assert.deepEqual(s.roles.builder, { count: { api: 2, dashboard: 1 }, model: 'sonnet', machine: 'macbook' });
+  assert.deepEqual(s.machines.mac1, { herdr: 'macbook', board: '/Users/me/Work/claude-board' });
+  assert.deepEqual(s.roles.builder, { count: { api: 2, dashboard: 1 }, model: 'sonnet', machine: 'mac1' });
   assert.equal(s.roles.reviewer.model, 'opus');
   assert.deepEqual(s.areas, ZED.areas);
   assert.deepEqual((await sql`select cb._repos_of('zed') as r`)[0].r, ['api', 'dashboard']);
@@ -89,18 +89,18 @@ test('squad_set with repos', async () => {
 test('squad_set refuses each invalid repos squad with the field named', async () => {
   const sql = await setup();
   const bad: [any, RegExp][] = [
-    [mod((s) => { s.machines.shaltoot.repo = 'C:/work/ZED/api'; }), /machine shaltoot repo: with repos, each repo lists its own paths/],
+    [mod((s) => { s.machines.pc1.repo = 'C:/work/ZED/api'; }), /machine pc1 repo: with repos, each repo lists its own paths/],
     [mod((s) => { s.repos.dashboard.home = true; }), /exactly one repo is home/],
     [mod((s) => { delete s.repos.api.home; }), /exactly one repo is home/],
-    [mod((s) => { s.repos.api.paths.macbook = 'Work/ZED/api'; }), /repo api path on macbook must be an absolute path/],
-    [mod((s) => { delete s.repos.dashboard.paths.macbook; }), /repo dashboard has no path on macbook/],
+    [mod((s) => { s.repos.api.paths.mac1 = 'Work/ZED/api'; }), /repo api path on mac1 must be an absolute path/],
+    [mod((s) => { delete s.repos.dashboard.paths.mac1; }), /repo dashboard has no path on mac1/],
     [mod((s) => { s.areas[1].repo = 'web'; }), /area dashboard names repo web, which is not in repos/],
     [mod((s) => { s.areas[0] = 'api'; }), /with repos, each area is \{"name", "repo"\}/],
     [mod((s) => { s.roles.builder.count = 3; }), /builder count must be a count per repo/],
-    [mod((s) => { s.repos.bot = { paths: { macbook: '/Users/me/Work/ZED/bot' } }; s.roles.builder.count.bot = 1; }), /repo bot has builders but no reviewers/],
-    [mod((s) => { s.roles.builder.count.api = 8; s.roles.reviewer.count.api = 2; }), /macbook would run 13 sessions; the cap is 12/],
-    [mod((s) => { s.repos.Web = { paths: { macbook: '/Users/me/Work/ZED/web' } }; }), /repo Web must be a slug/],
-    [mod((s) => { s.repos = null; s.machines.macbook.repo = '/Users/me/Work/ZED/api'; }), /repos must be an object/],
+    [mod((s) => { s.repos.bot = { paths: { mac1: '/Users/me/Work/ZED/bot' } }; s.roles.builder.count.bot = 1; }), /repo bot has builders but no reviewers/],
+    [mod((s) => { s.roles.builder.count.api = 8; s.roles.reviewer.count.api = 2; }), /mac1 would run 13 sessions; the cap is 12/],
+    [mod((s) => { s.repos.Web = { paths: { mac1: '/Users/me/Work/ZED/web' } }; }), /repo Web must be a slug/],
+    [mod((s) => { s.repos = null; s.machines.mac1.repo = '/Users/me/Work/ZED/api'; }), /repos must be an object/],
     [mod((s) => { s.repos.api.paths.nowhere = '/x'; }), /repo api path on nowhere: nowhere is not in machines/],
     // vps runs one role only, so the refusal is that role's: an owner needs its areas' repos, a project-wide role the home repo
     [mod((s) => { s.machines.vps = { herdr: 'vps2', board: '/b' }; s.repos.api.paths.vps = '/w/api'; s.roles.owner.machine = 'vps'; }), /repo dashboard has no path on vps/],
@@ -115,7 +115,7 @@ test('squad_set validates multi-repo seat keys (#4002)', async () => {
   const sql = await setup();
   const seats = { 'api:2': { model: 'opus', fallback: [{ agent: 'codex', model: 'gpt-6.1-sol' }] } };
   const saved = (await sql`select cb.squad_set('zed', ${sql.json(mod((x) => { x.roles.builder.seats = seats; }))}, 'ahmed') as s`)[0].s;
-  assert.deepEqual(saved.roles.builder, { count: { api: 2, dashboard: 1 }, model: 'sonnet', machine: 'macbook', seats });
+  assert.deepEqual(saved.roles.builder, { count: { api: 2, dashboard: 1 }, model: 'sonnet', machine: 'mac1', seats });
   for (const k of ['api:3', 'web:1', '1', 'api'])
     await assert.rejects(() => sql`select cb.squad_set('zed', ${sql.json(mod((x) => { x.roles.builder.seats = { [k]: { model: 'opus' } }; }))}, 'ahmed')`,
       new RegExp(`: builder seat ${k} is not one of its seats: api:1, api:2, dashboard:1$`), k);
@@ -197,8 +197,8 @@ test('squad_set refuses to drop or rename a repo that open work names', async ()
     s.areas = [{ name: 'api', repo: 'api' }, { name: 'web', repo: 'web' }];
     s.roles.builder.count = { api: 2, web: 1 }; s.roles.reviewer.count = { api: 1, web: 1 };
   });
-  const flat = { machines: { shaltoot: { herdr: null, repo: 'C:/work/ZED/api', board: 'C:/work/claude-board' } },
-    roles: { lead: { count: 1, machine: 'shaltoot' } } };
+  const flat = { machines: { pc1: { herdr: null, repo: 'C:/work/ZED/api', board: 'C:/work/claude-board' } },
+    roles: { lead: { count: 1, machine: 'pc1' } } };
   const set = (sq: any) => sql`select cb.squad_set('zed', ${sql.json(sq)}, 'ahmed')`;
   const ids: number[] = [];
   for (let i = 0; i < 6; i++) {
@@ -308,7 +308,7 @@ test('CLI: squad show, edit --repo, add --repo, stage --repo', async () => {
   const sql = await setup();
   const show = cb(['squad', 'show', 'zed']);
   assert.equal(show.code, 0, show.err);
-  assert.ok(show.out.includes('builder  api 2, dashboard 1 × sonnet on macbook'), show.out);
+  assert.ok(show.out.includes('builder  api 2, dashboard 1 × sonnet on mac1'), show.out);
   assert.ok(show.out.includes('repos: api (home), dashboard'), show.out);
   assert.ok(show.out.includes('areas: api, dashboard'), show.out);
   const id = await add(sql, 'zed');
@@ -345,41 +345,41 @@ test('squad_set refuses a session name over herdr\'s 32 characters', async () =>
   const set = (s: any) => sql`select cb.squad_set('claude-board', ${sql.json(s)}, 'ahmed')`;
   // #3779: the fix named is the one for that name: <p>-orch@<m> has no repo or area in it
   const msg = (n: string, keys = 'project, repo or machine') => new RegExp(`session name ${n} is over herdr's 32 characters: use a shorter ${keys} key`);
-  // claude-board-dashboard-b1-macbook is 33
-  await assert.rejects(set(mod((s) => { s.areas[1].name = 'dash'; })), msg('claude-board-dashboard-B1@macbook'));
+  // claude-board-dashboard-b1-mac1 is 33
+  await assert.rejects(set(mod((s) => { s.areas[1].name = 'dash'; })), msg('claude-board-dashboard-B1@mac1'));
   // the home repo's names carry no repo; an owner's carries its area; the lead is orch@<machine>
   const short = mod((s) => { s.repos.dash = s.repos.dashboard; delete s.repos.dashboard; s.areas[1] = { name: 'dash', repo: 'dash' };
     s.roles.builder.count = { api: 2, dash: 1 }; s.roles.reviewer.count = { api: 1, dash: 1 }; });
-  await set(short); // claude-board-dash-B1@macbook, claude-board-O-dash@shaltoot: 28 each
+  await set(short); // claude-board-dash-B1@mac1, claude-board-O-dash@pc1: 28 each
   const from = (f: (s: any) => void) => { const s = structuredClone(short); f(s); return s; };
-  await assert.rejects(set(from((s) => { s.areas[1].name = 'dashboard'; })), msg('claude-board-O-dashboard@shaltoot', 'project, area or machine'));
+  await assert.rejects(set(from((s) => { s.areas[1].name = 'dashboard'; })), msg('claude-board-O-dashboard@pc1', 'project, area or machine'));
   const far = 'a-machine-key-of-31-characters-x';
-  await assert.rejects(set(from((s) => { s.machines[far] = s.machines.shaltoot; delete s.machines.shaltoot;
-    for (const r of Object.values<any>(s.repos)) { r.paths[far] = r.paths.shaltoot; delete r.paths.shaltoot; }
-    s.roles.lead.machine = far; s.roles.owner.machine = 'macbook'; })), msg(`orch@${far}`, 'machine'));
+  await assert.rejects(set(from((s) => { s.machines[far] = s.machines.pc1; delete s.machines.pc1;
+    for (const r of Object.values<any>(s.repos)) { r.paths[far] = r.paths.pc1; delete r.paths.pc1; }
+    s.roles.lead.machine = far; s.roles.owner.machine = 'mac1'; })), msg(`orch@${far}`, 'machine'));
   // the lead starts as <project>-orch@<machine> when orch@<machine> leads another project (#3746): that name must fit too
   const mid = 'lead-machine-15'; // orch@lead-machine-15 is 20, claude-board-orch@lead-machine-15 is 33
-  await assert.rejects(set(from((s) => { s.machines[mid] = s.machines.shaltoot; delete s.machines.shaltoot;
-    for (const r of Object.values<any>(s.repos)) { r.paths[mid] = r.paths.shaltoot; delete r.paths.shaltoot; }
-    s.roles.lead.machine = mid; s.roles.owner.machine = 'macbook'; })), msg(`claude-board-orch@${mid}`, 'project or machine'));
+  await assert.rejects(set(from((s) => { s.machines[mid] = s.machines.pc1; delete s.machines.pc1;
+    for (const r of Object.values<any>(s.repos)) { r.paths[mid] = r.paths.pc1; delete r.paths.pc1; }
+    s.roles.lead.machine = mid; s.roles.owner.machine = 'mac1'; })), msg(`claude-board-orch@${mid}`, 'project or machine'));
   // no repos: <project>-<letter><count>@<machine>
-  const flat = { machines: { macbook: { herdr: 'macbook', repo: '/r', board: '/b' } }, roles: { builder: { count: 1, machine: 'macbook' } } };
+  const flat = { machines: { mac1: { herdr: 'macbook', repo: '/r', board: '/b' } }, roles: { builder: { count: 1, machine: 'mac1' } } };
   await sql`select cb.ensure_project('a-long-project-name-here')`;
-  await assert.rejects(sql`select cb.squad_set('a-long-project-name-here', ${sql.json(flat)}, 'ahmed')`, msg('a-long-project-name-here-B1@macbook', 'project or machine'));
+  await assert.rejects(sql`select cb.squad_set('a-long-project-name-here', ${sql.json(flat)}, 'ahmed')`, msg('a-long-project-name-here-B1@mac1', 'project or machine'));
 });
 
 test('squad_set name check: project-wide roles carry no repo in their name', async () => {
   const sql = await freshDb(); clients.push(sql);
-  const p = 'a-nineteen-char-prj'; // <p>-Q1@macbook is 30; a wrong main- infix would make it 35
+  const p = 'a-nineteen-char-prj'; // <p>-Q1@mac1 is 30; a wrong main- infix would make it 35
   await sql`select cb.ensure_project(${p})`;
-  const paths = (r: string) => ({ macbook: `/Users/me/Work/${r}`, pc: `C:/work/${r}` });
-  const sq = { machines: { macbook: { herdr: 'macbook', board: '/b' }, pc: { herdr: null, board: 'C:/b' } },
+  const paths = (r: string) => ({ mac1: `/Users/me/Work/${r}`, pc: `C:/work/${r}` });
+  const sq = { machines: { mac1: { herdr: 'macbook', board: '/b' }, pc: { herdr: null, board: 'C:/b' } },
     repos: { api: { home: true, paths: paths('api') }, x: { paths: paths('x') } },
     areas: [{ name: 'a', repo: 'api' }, { name: 'x', repo: 'x' }],
     roles: { lead: { count: 1, machine: 'pc' }, owner: { machine: 'pc' }, architect: { count: 1, machine: 'pc' }, investigator: { count: 1, machine: 'pc' },
-             builder: { count: { api: 1, x: 1 }, machine: 'macbook' }, reviewer: { count: { api: 1, x: 1 }, machine: 'macbook' },
-             qa: { count: 1, machine: 'macbook' } } };
-  // longest real names: <p>-x-B1@macbook and <p>-x-R1@macbook, 32 each
+             builder: { count: { api: 1, x: 1 }, machine: 'mac1' }, reviewer: { count: { api: 1, x: 1 }, machine: 'mac1' },
+             qa: { count: 1, machine: 'mac1' } } };
+  // longest real names: <p>-x-B1@mac1 and <p>-x-R1@mac1, 32 each
   const s = (await sql`select cb.squad_set(${p}, ${sql.json(sq)}, 'ahmed') as s`)[0].s;
   assert.equal(s.roles.qa.count, 1);
 });
@@ -389,10 +389,10 @@ test('squad_set name check: project-wide roles carry no repo in their name', asy
 test('squad up on real session rows: a quiet lead-role session is named, no other lead is started', async () => {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('zed')`;
-  await sql`select cb.iam('shaltoot', 'p1', 'QO@shaltoot', 'zed', 'lead')`;
-  await sql`update cb.sessions set last_seen = now() - interval '10 minutes' where actor = 'QO@shaltoot'`;
+  await sql`select cb.iam('pc1', 'p1', 'QO@pc1', 'zed', 'lead')`;
+  await sql`update cb.sessions set last_seen = now() - interval '10 minutes' where actor = 'QO@pc1'`;
   const rows = await callFn('sessions_overview', { project: null }, sql) as any[];
-  const qo = rows.find((r) => r.actor === 'QO@shaltoot');
+  const qo = rows.find((r) => r.actor === 'QO@pc1');
   assert.equal(qo.live, false);
   assert.equal(qo.project, 'zed');
   assert.equal(qo.role, 'lead');
@@ -400,6 +400,6 @@ test('squad up on real session rows: a quiet lead-role session is named, no othe
   const run = (_m: string | null, args: string[]) => (args[1] === 'get'
     ? { status: 1, stdout: '', stderr: '{"error":{"code":"agent_not_found"}}' } : { status: 0, stdout: '{"agents":[]}', stderr: '' });
   const out = await squadUp('zed', true, async (fn, a) => (fn === 'squad_get' ? ZED : callFn(fn, a, sql)), run);
-  assert.match(out, /^skip lead: QO@shaltoot leads zed but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write' --env 'CB_AGENT=claude', or cb iam <name> zed --role lead$/m);
+  assert.match(out, /^skip lead: QO@pc1 leads zed but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write' --env 'CB_AGENT=claude', or cb iam <name> zed --role lead$/m);
   assert.doesNotMatch(out, /start \S*orch/);
 });

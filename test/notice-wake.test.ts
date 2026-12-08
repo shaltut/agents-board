@@ -95,11 +95,11 @@ test('noticeForProject skips only mismatched project payloads and always fails o
   assert.equal(noticeForProject('events:claude-board', 'claude-board'), true);
   assert.equal(noticeForProject('tasks:claude-board', 'claude-board'), true);
   assert.equal(noticeForProject('memories:claude-board', 'claude-board'), true);
-  assert.equal(noticeForProject('events:ihop-squad', 'claude-board'), false);
-  assert.equal(noticeForProject('tasks:ihop-squad', 'claude-board'), false);
+  assert.equal(noticeForProject('events:demo-app', 'claude-board'), false);
+  assert.equal(noticeForProject('tasks:demo-app', 'claude-board'), false);
   // unbound / unknown / invalidated binding: NEVER skips
   for (const proj of [null, undefined, '']) {
-    assert.equal(noticeForProject('events:ihop-squad', proj), true, `myProject=${String(proj)}`);
+    assert.equal(noticeForProject('events:demo-app', proj), true, `myProject=${String(proj)}`);
   }
   // untargeted bare table, wildcard, empty or malformed/unknown-table colon payload: NEVER skips
   for (const payload of [
@@ -114,7 +114,7 @@ test('noticeForProject skips only mismatched project payloads and always fails o
 
 test('tableOf strips :project only on recognized scoped payloads so web SSE and Telegram stay safe (#3219)', () => {
   assert.equal(tableOf('events:claude-board'), 'events');
-  assert.equal(tableOf('tasks:ihop-squad'), 'tasks');
+  assert.equal(tableOf('tasks:demo-app'), 'tasks');
   assert.equal(tableOf('memories:my_proj.v2'), 'memories');
   assert.equal(tableOf('questions'), 'questions');
   assert.equal(tableOf('listen'), 'listen');

@@ -10919,8 +10919,8 @@ end $$;
 -- to cb.github_pr_merged; the rules are here. Own means the PR's branch or a line of its body names the card; a PR
 -- that only mentions a card (its title, a "card N" line, a #N in a sentence) never closes it (the #6566 slip).
 -- merge_close is the project's level: off (nothing closes), p2 (P2 and P3 cards close; a P0 or P1 behaviour change needs
--- a dev proof first, iHop's rule from Ahmed's huddle: the default) or all. merge_close_tags: card tags that let a P0/P1
--- card through at p2 (iHop: test-only and main-red fixes need no dev proof). merge_close_since: merges before it never
+-- a dev proof first, the rule for this project: the default) or all. merge_close_tags: card tags that let a P0/P1
+-- card through at p2 (demo-app: test-only and main-red fixes need no dev proof). merge_close_since: merges before it never
 -- close anything, so the watch catching up from an old checkpoint (6 h a poll) does not replay days of merges; it is
 -- the column's own creation for every project, and moves to now() when the level goes from off to on.
 alter table cb.projects add column if not exists merge_close text not null default 'p2';

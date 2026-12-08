@@ -94,7 +94,7 @@ test('checkParams refuses flag- and path-shaped values and the pattern', () => {
   assert.equal(checkParams(test_, { app: ['claims-api'] }), 'error: bad parameter files: needs at least 1');
 });
 
-// #6208: iHop builders guessed wrong four times in 30 minutes from "bad parameter ws: claims-api": the words now say what the
+// #6208: demo-app builders guessed wrong four times in 30 minutes from "bad parameter ws: claims-api": the words now say what the
 // recipe expects, and the same ones come from the board at submit time
 test('checkParams names the pattern a value does not match, and the plain-path rule a value breaks', () => {
   const r = example().projects.iris!.repos.main!.recipes.check!;
@@ -269,7 +269,7 @@ test('dbLanes above 1: a second DB recipe may write its own laneEnv values when 
   };
   assert.ok(loadConfig(two(dbEnv)), 'the same values, as before');
   assert.ok(loadConfig(two({ ...dbEnv, DB_SSL_DISABLE: 'false' })), 'a value outside laneEnv may differ');
-  const own = { TEST_STACK_PROJECT: 'ihop-itest2-{lane}', TEST_STACK_PG_PORT: '{lane+30000}' };
+  const own = { TEST_STACK_PROJECT: 'demo-app-itest2-{lane}', TEST_STACK_PG_PORT: '{lane+30000}' };
   const cfg = loadConfig(two(own));
   assert.deepEqual([1, 2].map((l) => jobEnv({}, cfg, cfg.projects.p!.repos.main!.recipes.r2!, l).TEST_STACK_PG_PORT), ['30001', '30002']);
   // lane 2 of r2 is lane 1 of r: two jobs at once would share a port
@@ -279,7 +279,7 @@ test('dbLanes above 1: a second DB recipe may write its own laneEnv values when 
   assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PROJECT: 'cb-runner-it-{lane+1}' })),
     /projects.p.recipes.r2.env.TEST_STACK_PROJECT: lane 1 is "cb-runner-it-2", as lane 2 is in projects.p.recipes.r: two lanes would share a test stack/);
   // the other recipe's own {lane} rule still holds
-  assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PROJECT: 'ihop-itest2' })), /recipes.r2.env.TEST_STACK_PROJECT: needs {lane}/);
+  assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PROJECT: 'demo-app-itest2' })), /recipes.r2.env.TEST_STACK_PROJECT: needs {lane}/);
   // R1 on PR 497: another stack name on the same port of the same lane is two compose stacks up at once on one port (a template
   // lane stays up while a job holds the lane); the same name and port is one stack and stays legal (checked at the top)
   assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PG_PORT: '5544{lane}' })),
@@ -290,7 +290,7 @@ test('dbLanes above 1: a second DB recipe may write its own laneEnv values when 
 });
 test('#6883: a lane any DB recipe cannot bind (a Windows excluded port range) is set aside, whichever recipe it is', () => {
   const raw = JSON.parse(cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(2)));
-  raw.projects.p.recipes.r2 = { steps: [['b']], timeout: 10, db: true, env: { TEST_STACK_PROJECT: 'ihop-itest2-{lane}', TEST_STACK_PG_PORT: '{lane+30000}' } };
+  raw.projects.p.recipes.r2 = { steps: [['b']], timeout: 10, db: true, env: { TEST_STACK_PROJECT: 'demo-app-itest2-{lane}', TEST_STACK_PG_PORT: '{lane+30000}' } };
   const cfg = loadConfig(JSON.stringify(raw));
   const netsh = 'Protocol tcp Port Exclusion Ranges\r\n\r\nStart Port    End Port\r\n----------    --------\r\n     30002       30002\r\n';
   assert.deepEqual(excludedLanes(cfg, netsh), [{ lane: 2, port: 30002, range: '30002-30002' }]);

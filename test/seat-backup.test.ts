@@ -11,19 +11,19 @@ const conn = (name: string) => { const c = postgres(TEST_URL, { onnotice: () => 
 
 const BACKUPS = [{ agent: 'claude', model: 'haiku' }, { agent: 'claude', model: 'opus' }];
 const SQUAD = {
-  machines: { macbook: { herdr: 'macbook', repo: '/Users/me/Work/x', board: '/Users/me/Work/claude-board' } },
-  roles: { lead: { count: 1, model: 'opus', machine: 'macbook' }, builder: { count: 2, model: 'sonnet', machine: 'macbook', fallback: BACKUPS } },
+  machines: { mac1: { herdr: 'mac1', repo: '/Users/me/Work/x', board: '/Users/me/Work/claude-board' } },
+  roles: { lead: { count: 1, model: 'opus', machine: 'mac1' }, builder: { count: 2, model: 'sonnet', machine: 'mac1', fallback: BACKUPS } },
   areas: [], supervise: true,
 };
-const B1 = 'sv-B1@macbook';
+const B1 = 'sv-B1@mac1';
 
 async function setup() {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('sv')`;
   await sql`select cb.project_pipeline('sv', true, 'ahmed')`;
   await sql`select cb.squad_set('sv', ${sql.json(SQUAD)}, 'ahmed')`;
-  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('macbook','p0','orch@macbook','sv','lead'),
-    ('macbook','p1',${B1},'sv','builder'), ('macbook','p2','sv-B2@macbook','sv','builder')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac1','p0','orch@mac1','sv','lead'),
+    ('mac1','p1',${B1},'sv','builder'), ('mac1','p2','sv-B2@mac1','sv','builder')`;
   return { sql, sup: conn('cb-supervisor/test'), seat: conn('cb-test/session') };
 }
 const state = async (sup: any) => (await sup`select cb.supervise_state('sv') as r`)[0].r;
@@ -40,7 +40,7 @@ test('a due quota return is claimed once, resumes its original pane, and recheck
   await sup`select cb.supervise_log('sv', 'quota', ${B1}, 'quota', 3600)`;
   await switchTo(sup, 1);
   assert.ok((await of(sup)).backup.reset_at, 'the primary quota reset survives the move');
-  await sql`select cb.iam('macbook', 'p1', ${B1}, 'sv', 'builder', model => 'haiku')`;
+  await sql`select cb.iam('mac1', 'p1', ${B1}, 'sv', 'builder', model => 'haiku')`;
   const setAge = async (hours: number) => (await sql`update cb.seat_backups set reset_at = now() - ${hours} * interval '1 hour'
     where project = 'sv' and actor = ${B1} returning reset_at::text as at`)[0].at;
   let at = await setAge(-1);
@@ -68,7 +68,7 @@ test('the automatic backup switch is off until Ahmed turns it on from the dashbo
   const { sql, sup, seat } = await setup();
   assert.equal((await state(sup)).auto_backup, false);
   for (const c of [seat, sup]) {
-    await assert.rejects(c`select cb.project_auto_backup('sv', true, 'orch@macbook')`, /only Ahmed can do this/);
+    await assert.rejects(c`select cb.project_auto_backup('sv', true, 'orch@mac1')`, /only Ahmed can do this/);
     await assert.rejects(c`select cb.project_auto_backup('sv', true)`, /only Ahmed can do this/);
   }
   await assert.rejects(sql`select cb.project_auto_backup('sv', true, 'cai')`, /only Ahmed/);
@@ -86,15 +86,15 @@ test("seat_switch records the squad's n-th backup: supervisor only, only while o
   await on(sql);
   await assert.rejects(switchTo(sup, 3), /no backup 3/);
   await assert.rejects(switchTo(sup, 0), /no backup 0/);
-  await assert.rejects(switchTo(sup, 1, 'orch@macbook'), /the lead is never switched/);
+  await assert.rejects(switchTo(sup, 1, 'orch@mac1'), /the lead is never switched/);
   assert.equal(await backups(sql), 0);
   assert.deepEqual(await switchTo(sup, 1), { n: 1, agent: 'claude', model: 'haiku' });
   assert.deepEqual((await of(sup)).backup, { n: 1, agent: 'claude', model: 'haiku' });
-  assert.equal((await of(sup, 'sv-B2@macbook')).backup, null);
+  assert.equal((await of(sup, 'sv-B2@mac1')).backup, null);
   // what the seat should run is its backup now: the settings page and the digest do not call it wrong
   const want = async (a: string) => (await sql`select cb._seat_want('sv', ${a}, 'builder', null, null) ->> 'model' as m, cb._expected_model('sv', ${a}, 'builder', null, null, 'claude') as e`)[0];
   assert.deepEqual({ ...(await want(B1)) }, { m: 'haiku', e: 'haiku' });
-  assert.deepEqual({ ...(await want('sv-B2@macbook')) }, { m: 'sonnet', e: 'sonnet' });
+  assert.deepEqual({ ...(await want('sv-B2@mac1')) }, { m: 'sonnet', e: 'sonnet' });
   assert.deepEqual(await switchTo(sup, 2), { n: 2, agent: 'claude', model: 'opus' });
   assert.equal(await backups(sql), 1);
 });
@@ -109,10 +109,10 @@ test("a backup ends with a changed squad, with the lead's or Ahmed's command, an
   assert.equal(await backups(sql), 0);
 
   await switchTo(sup, 1);
-  await assert.rejects(seat`select cb.seat_backup_clear('sv', ${B1}, 'sv-B2@macbook')`, /only the project's lead or Ahmed/);
+  await assert.rejects(seat`select cb.seat_backup_clear('sv', ${B1}, 'sv-B2@mac1')`, /only the project's lead or Ahmed/);
   assert.equal(await backups(sql), 1);
-  assert.equal((await seat`select cb.seat_backup_clear('sv', ${B1}, 'orch@macbook') as r`)[0].r, true);
-  assert.equal((await seat`select cb.seat_backup_clear('sv', ${B1}, 'orch@macbook') as r`)[0].r, false);
+  assert.equal((await seat`select cb.seat_backup_clear('sv', ${B1}, 'orch@mac1') as r`)[0].r, true);
+  assert.equal((await seat`select cb.seat_backup_clear('sv', ${B1}, 'orch@mac1') as r`)[0].r, false);
   await switchTo(sup, 1);
   assert.equal((await sql`select cb.seat_backup_clear('sv', ${B1}, 'ahmed') as r`)[0].r, true);
 
@@ -222,8 +222,8 @@ test('no_backup_told stands like quota_told; a switch and a missing backup have 
   assert.equal((await of(sup)).no_backup_told, true);
   await sql`insert into cb.events (actor, project, kind, summary) values (${B1}, 'sv', 'note', 'working again')`;
   assert.equal((await of(sup)).no_backup_told, false);
-  await sup`select cb.supervise_log('sv', 'switch', 'sv-B2@macbook', 'sonnet to haiku')`;
+  await sup`select cb.supervise_log('sv', 'switch', 'sv-B2@mac1', 'sonnet to haiku')`;
   const d = (await sql`select cb.digest('sv', now() - interval '1 hour') as r`)[0].r;
   assert.ok(d.includes(`${B1} has no backup that can start: herdr pane p1`), JSON.stringify(d));
-  assert.ok(d.includes('sv-B2@macbook switched to a backup: sonnet to haiku'), JSON.stringify(d));
+  assert.ok(d.includes('sv-B2@mac1 switched to a backup: sonnet to haiku'), JSON.stringify(d));
 });

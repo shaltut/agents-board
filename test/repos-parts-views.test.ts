@@ -15,18 +15,18 @@ function cb(args: string[], actor: string) {
 }
 
 const ZED: any = {
-  machines: { shaltoot: { herdr: null, board: 'C:/work/claude-board' }, macbook: { herdr: 'macbook', board: '/Users/me/Work/claude-board' } },
+  machines: { pc1: { herdr: null, board: 'C:/work/claude-board' }, mac1: { herdr: 'macbook', board: '/Users/me/Work/claude-board' } },
   repos: {
-    api: { home: true, paths: { shaltoot: 'C:/work/ZED/api', macbook: '/Users/me/Work/ZED/api' } },
-    dashboard: { paths: { shaltoot: 'C:/work/ZED/dashboard', macbook: '/Users/me/Work/ZED/dashboard' } },
+    api: { home: true, paths: { pc1: 'C:/work/ZED/api', mac1: '/Users/me/Work/ZED/api' } },
+    dashboard: { paths: { pc1: 'C:/work/ZED/dashboard', mac1: '/Users/me/Work/ZED/dashboard' } },
   },
   areas: [{ name: 'api', repo: 'api' }, { name: 'dashboard', repo: 'dashboard' }],
   roles: {
-    lead: { count: 1, machine: 'shaltoot' },
-    owner: { machine: 'shaltoot' },
-    builder: { count: { api: 2, dashboard: 1 }, model: 'sonnet', machine: 'macbook' },
-    reviewer: { count: { api: 1, dashboard: 1 }, machine: 'macbook' },
-    qa: { count: 1, machine: 'macbook' },
+    lead: { count: 1, machine: 'pc1' },
+    owner: { machine: 'pc1' },
+    builder: { count: { api: 2, dashboard: 1 }, model: 'sonnet', machine: 'mac1' },
+    reviewer: { count: { api: 1, dashboard: 1 }, machine: 'mac1' },
+    qa: { count: 1, machine: 'mac1' },
   },
 };
 const API = 'https://github.com/o/api/pull/12';

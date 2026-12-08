@@ -107,8 +107,8 @@ test('buildLaunch: an empty model leaves -m out (Codex uses its own default); Cl
 
 test('deliver: herdr agent prompt on the seat machine with the text, 15 s cap; the text is never in an error', async () => {
   const { calls, run } = recorder();
-  await createCodexAdapter(run).deliver(seat({ herdr: 'macbook' }), 'line one\nline two');
-  assert.deepEqual(calls, [['macbook', ['agent', 'prompt', 'demo-b1-m', 'line one\nline two'], 15_000]]);
+  await createCodexAdapter(run).deliver(seat({ herdr: 'mac1' }), 'line one\nline two');
+  assert.deepEqual(calls, [['mac1', ['agent', 'prompt', 'demo-b1-m', 'line one\nline two'], 15_000]]);
   const fail = recorder({ status: 1, stderr: 'agent_blocked: a dialog is open' });
   await assert.rejects(createCodexAdapter(fail.run).deliver(seat(), 'SECRET-BODY'), (e: Error) => /agent_blocked/.test(e.message) && !/SECRET-BODY/.test(e.message));
   const boom = recorder({ status: null, error: new Error('spawn herdr ENOENT') });
@@ -201,8 +201,8 @@ test('#5008: readStatus recognises Codex provider refusal from captured screen t
 
 test('close: /exit through herdr agent prompt; failed without a name or on a non-zero exit', async () => {
   const { calls, run } = recorder();
-  assert.equal(await codexAdapter.close(seat({ herdr: 'macbook' }), run), 'sent');
-  assert.deepEqual(calls, [['macbook', ['agent', 'prompt', 'demo-b1-m', '/exit'], 30_000]]);
+  assert.equal(await codexAdapter.close(seat({ herdr: 'mac1' }), run), 'sent');
+  assert.deepEqual(calls, [['mac1', ['agent', 'prompt', 'demo-b1-m', '/exit'], 30_000]]);
   assert.equal(await codexAdapter.close(seat({ herdrName: undefined }), run), 'failed');
   assert.equal(await codexAdapter.close(seat(), recorder({ status: 1 }).run), 'failed');
   assert.equal(await codexAdapter.close(seat(), recorder({ status: null, error: new Error('x') }).run), 'failed');

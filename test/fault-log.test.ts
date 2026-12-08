@@ -79,8 +79,8 @@ test('mask: URLs, emails, session names, paths, dotted hosts, echoed lists and u
   const cases: [string, string][] = [
     ['cannot reach https://board.example.com/release.json for ahmed@example.com at /home/ubuntu/work/board/.env', 'cannot reach ‹v› for ‹v› at ‹v›'],
     ['file:///C:/Users/x_/board/cli/cb.ts failed', '‹v› failed'],
-    ['board-macbook-pro.tail12.ts.net refused', '‹v› refused'],
-    ['SQUAD@macbook holds it', '‹v› holds it'],
+    ['board-mac1-pro.tail12.ts.net refused', '‹v› refused'],
+    ['SQUAD@mac1 holds it', '‹v› holds it'],
     ['title "patient member refused because', 'title "‹v›'],
     ['title \u201cpatient member claim\u201d is long', 'title "‹v›" is long'],
     ['unknown project "iris"; known: iris, board, show', 'unknown project "‹v›"; known: ‹v›'],
@@ -100,7 +100,7 @@ test('mask: URLs, emails, session names, paths, dotted hosts, echoed lists and u
 // #4535 review M2: every writer is masked by buildLine, and every line read back is re-checked
 test('buildLine masks whatever a writer sent; readFaults re-checks every field of a line read back', () => {
   const dir = temp(), env = { CB_FAULTS_HOME: dir } as any;
-  writeFault({ src: 'relay', kind: 'db', code: '40P01', msg: 'lost https://h.example/x for SQUAD@macbook', exit: 1 }, env);
+  writeFault({ src: 'relay', kind: 'db', code: '40P01', msg: 'lost https://h.example/x for SQUAD@mac1', exit: 1 }, env);
   const day = new Date().toISOString().slice(0, 10);
   writeFileSync(join(dir, `${day}.jsonl`), JSON.stringify({ v: 1, at: new Date().toISOString(), src: 'cb', cmd: 'Bad Cmd!', sub: 'x y', code: 'lower',
     kind: 'weird', release: 'not-a-sha', msg: 'see /home/someone/secret and "a title"', tmpl: 'ft-000000000000' }) + '\n', { flag: 'a' });

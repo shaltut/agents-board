@@ -155,7 +155,7 @@ const killBlocked = [
   'Get-Process node -ErrorAction SilentlyContinue | Stop-Process -Force',
   "pwsh -c 'Get-Process node | Stop-Process'",
   'cmd /c "taskkill /F /IM node.exe"',
-  "ssh macbook 'pkill node'",
+  "ssh mac1 'pkill node'",
   'cd x && Get-Process node | Stop-Process',
   // Get-Process (or a by-name lookup) feeding a stop: a filter on the name, or on anything but the PID, still kills them all
   'gps node* | spps',
@@ -257,7 +257,7 @@ const killBlocked = [
   'herdr agent prompt w1 "!pkill node"',
   'pkill -f mock_gw.js',
   "pkill -f 'node scripts/mock_gw.js'",
-  'ssh macbook pkill -f claude',
+  'ssh mac1 pkill -f claude',
   'kill $(pgrep node)',
   'kill $(pgrep -f mock_gw.js)',
   'pgrep node | xargs kill -9',
@@ -434,8 +434,8 @@ const killPassed = [
   'cb tell orch "never run taskkill /IM node.exe or Get-Process node | Stop-Process"',
   'git commit -m "block killall and pkill node"',
   'git commit -m "$(cat <<\'EOF\'\nfix: Get-Process node | Stop-Process killed the runner\nEOF\n)"',
-  'herdr agent prompt orch-shaltoot "never run Get-Process node | Stop-Process"',
-  'herdr --machine macbook agent prompt w1 "do not pkill node"',
+  'herdr agent prompt orch-pc1 "never run Get-Process node | Stop-Process"',
+  'herdr --machine mac1 agent prompt w1 "do not pkill node"',
   // #3883: a here-string of PIDs that are not a by-name lookup; a lookup after another branch of an if
   'while read p; do kill $p; done <<< "$(cat /tmp/mock.pids)"',
   'while read p; do kill $p; done <<< "$(pgrep -P $$)"',

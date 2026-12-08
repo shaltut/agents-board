@@ -74,7 +74,7 @@ test('a project with no squad still has its rules; an unknown project is refused
 
 // ---------------- #6857 slice 2: the supervisor's live view, one row per project, and the pause switch
 const VIEW = { paused: false, groups: [{ role: 'builder', repo: 'main', waiting: 2, live: 1, idle: 0, seats: 2 }],
-  did: ['started sv-B2@macbook'], why: [{ what: 'start', group: 'builder/main', why: '1 card waits beyond the 2 seats the squad allows' }] };
+  did: ['started sv-B2@mac1'], why: [{ what: 'start', group: 'builder/main', why: '1 card waits beyond the 2 seats the squad allows' }] };
 const viewSet = (c: any, view: unknown, project = 'sv') => c`select cb.supervise_view_set(${project}, ${JSON.stringify(view)}::text::jsonb) as r`;
 const viewOf = async (c: any) => (await c`select cb.supervisor_view_of('sv') as r`)[0].r;
 

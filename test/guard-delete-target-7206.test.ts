@@ -12,7 +12,7 @@ const allowed = (command: string, role: string, shell?: string) => evaluate({ to
 
 const REFUSED = [
   // a glob, a bare variable or a bare substitution after a change of folder to a root or the temp root (or to a place the guard cannot read)
-  'cd /tmp && rm -rf *', 'cd /tmp; rm -rf ./*', 'cd / && rm -rf *', 'cd ~ && rm -rf *', 'cd $TMPDIR && rm -rf *', 'cd /var/tmp && rm -rf *', 'pushd /tmp && rm -rf *', 'cd /tmp/.. && rm -rf *', 'cd /tmp/ihop_x/../.. && rm -rf *',
+  'cd /tmp && rm -rf *', 'cd /tmp; rm -rf ./*', 'cd / && rm -rf *', 'cd ~ && rm -rf *', 'cd $TMPDIR && rm -rf *', 'cd /var/tmp && rm -rf *', 'pushd /tmp && rm -rf *', 'cd /tmp/.. && rm -rf *', 'cd /tmp/demo-app_x/../.. && rm -rf *',
   'cd "$d" && rm -rf *', 'cd $(mktemp -d)/.. && rm -rf *', 'cd /tmp && rm -rf .* *', 'cd /tmp && rm -rf "*"', 'cd /tmp && ls && rm -rf *', 'Set-Location /tmp; Remove-Item -Recurse -Force *', 'cd C:\\ ; Remove-Item -Recurse -Force *',
   'cd /tmp && rm -rf $x', 'cd /tmp && rm -rf "$x"', 'cd $TMPDIR && rm -rf "$d"', 'cd / && rm -rf ${x}', 'cd /tmp && rm -rf $(ls)', 'cd /tmp && Remove-Item -Recurse -Force $x',
   // R2 at 29ef825f: a bare cd goes home, a group, and the glob spellings that start with ? [ or a brace (every entry, hidden ones too)
@@ -36,15 +36,15 @@ const REFUSED = [
 ];
 const ALLOWED = [
   // a folder change and a glob that are literal and below the temp root, or not a root at all
-  'cd build && rm -rf *', 'cd /tmp/ihop_x && rm -rf *', 'cd /tmp/ihop_x; rm -rf ./*', 'cd dist && rm -rf ./*', 'cd ~/w/app && rm -rf *', 'Set-Location build; Remove-Item -Recurse -Force *', 'rm -rf *', 'rm -rf ./*', 'cd /tmp/a/b && rm -rf *',
-  'cd /tmp/ihop_x/.. && rm -rf ihop_x', 'cd /tmp && rm -rf ihop_x', 'cd /tmp && rm -rf ihop_*', 'cd build && rm -rf "$x"',
+  'cd build && rm -rf *', 'cd /tmp/demo-app_x && rm -rf *', 'cd /tmp/demo-app_x; rm -rf ./*', 'cd dist && rm -rf ./*', 'cd ~/w/app && rm -rf *', 'Set-Location build; Remove-Item -Recurse -Force *', 'rm -rf *', 'rm -rf ./*', 'cd /tmp/a/b && rm -rf *',
+  'cd /tmp/demo-app_x/.. && rm -rf demo-app_x', 'cd /tmp && rm -rf demo-app_x', 'cd /tmp && rm -rf demo-app_*', 'cd build && rm -rf "$x"',
   // literal names, an anchored target, a variable's or substitution's literal child, a bare quoted variable (empty is a no-op), a loop variable, $(mktemp -d)
-  'rm -rf /tmp/ihop_*', 'rm -rf build/$x', 'rm -rf "build/$x"', 'rm -rf "$TMPDIR/x"', 'rm -rf $TMPDIR/ihop_*', 'rm -rf $HOME/x', 'rm -rf "$PWD/build"', 'Remove-Item -Recurse -Force $env:TEMP\\ihop_x',
-  'rm -rf $HOME/work/../tmp-build', 'rm -rf "$dir/a/../b"', 'rm -rf "$dir/build"', 'rm -rf "${dir}/ihop_x"', 'rm -rf "$CB_TEST_DIR/x"', 'rm -rf $WT/.cache/y', 'Remove-Item -Recurse -Force "$dir\\build"', 'rm -rf "$(git rev-parse --show-toplevel)/build"', 'rm -rf $(git rev-parse --show-toplevel)/dist',
-  'rm -rf "$x"', 'rm -rf $x', 'rm -rf ${x}', 'rm -rf "$WORKTREE"', 'rm -rf $(mktemp -d)', 'rm -rf "$(mktemp -d)"', 'Remove-Item -Recurse -Force $x', 'for t in a b; do rm -rf "$t"; done', 'for t in /tmp/ihop_*; do rm -rf "$t"; done', 'for d in *; do rm -rf "$d"; done', 'for d in $(ls); do rm -rf $d; done', 'for d in a b; do rm -rf ${d}; done', 'Get-ChildItem | ForEach-Object { Remove-Item -Recurse -Force $_ }',
-  't=build; rm -rf $t', 't=/tmp/ihop_a; rm -rf $t/*', 'd=/tmp/ihop_a; cd $d && rm -rf *', 't=build; rm -rf "$t"/*', 't=$(echo /tmp/ihop_a); rm -rf $t', 'read t; rm -rf $t',
+  'rm -rf /tmp/demo-app_*', 'rm -rf build/$x', 'rm -rf "build/$x"', 'rm -rf "$TMPDIR/x"', 'rm -rf $TMPDIR/demo-app_*', 'rm -rf $HOME/x', 'rm -rf "$PWD/build"', 'Remove-Item -Recurse -Force $env:TEMP\\demo-app_x',
+  'rm -rf $HOME/work/../tmp-build', 'rm -rf "$dir/a/../b"', 'rm -rf "$dir/build"', 'rm -rf "${dir}/demo-app_x"', 'rm -rf "$CB_TEST_DIR/x"', 'rm -rf $WT/.cache/y', 'Remove-Item -Recurse -Force "$dir\\build"', 'rm -rf "$(git rev-parse --show-toplevel)/build"', 'rm -rf $(git rev-parse --show-toplevel)/dist',
+  'rm -rf "$x"', 'rm -rf $x', 'rm -rf ${x}', 'rm -rf "$WORKTREE"', 'rm -rf $(mktemp -d)', 'rm -rf "$(mktemp -d)"', 'Remove-Item -Recurse -Force $x', 'for t in a b; do rm -rf "$t"; done', 'for t in /tmp/demo-app_*; do rm -rf "$t"; done', 'for d in *; do rm -rf "$d"; done', 'for d in $(ls); do rm -rf $d; done', 'for d in a b; do rm -rf ${d}; done', 'Get-ChildItem | ForEach-Object { Remove-Item -Recurse -Force $_ }',
+  't=build; rm -rf $t', 't=/tmp/demo-app_a; rm -rf $t/*', 'd=/tmp/demo-app_a; cd $d && rm -rf *', 't=build; rm -rf "$t"/*', 't=$(echo /tmp/demo-app_a); rm -rf $t', 'read t; rm -rf $t',
   // not recursive, not a delete, a find with its own rule, or a find with a literal start that is no root feeding xargs
-  'rm -f $t', 'rm $(ls /tmp/x)', 'xargs rm -f', 'echo x | xargs echo', 'ls | xargs ls', 'find . -name x -exec rm -rf {} +', 'find . -name tmp -exec rm -rf {} \;', "find . -name tmp -exec rm -rf '{}' \;", 'find . -name tmp -exec rm -r {} \;', 'find . -type d -name node_modules -prune -exec rm -rf {} +', 'find build -name x -execdir rm -rf {} \;', "find /tmp -maxdepth 1 -name 'ihop_*' -exec rm -rf {} +", 'ls $(echo /tmp)', 'cat $t', 'cd /tmp && ls *',
+  'rm -f $t', 'rm $(ls /tmp/x)', 'xargs rm -f', 'echo x | xargs echo', 'ls | xargs ls', 'find . -name x -exec rm -rf {} +', 'find . -name tmp -exec rm -rf {} \;', "find . -name tmp -exec rm -rf '{}' \;", 'find . -name tmp -exec rm -r {} \;', 'find . -type d -name node_modules -prune -exec rm -rf {} +', 'find build -name x -execdir rm -rf {} \;', "find /tmp -maxdepth 1 -name 'demo-app_*' -exec rm -rf {} +", 'ls $(echo /tmp)', 'cat $t', 'cd /tmp && ls *',
   'cd /tmp && rm *.log', 'Get-ChildItem $env:TEMP | Select-Object -First 3', 'Get-ChildItem | Remove-Item', 'cb log 7206 "rm -rf $t in a message"', 'find . -name x -print0 | xargs -0 rm -rf', 'find build -type d -name tmp | xargs rm -rf',
   'find ~/w/app -name node_modules -prune -print0 | xargs -0 rm -rf', 'find ./out -mindepth 1 | xargs rm -rf',
 ];

@@ -11,7 +11,7 @@ async function blockedTask(sql: any) {
   await sql`select cb.task_add(project => 'demo', title => 'T1', status => 'in_progress')`;
   const [{ q }] = await sql`
     select cb.ask(project => 'demo', body => 'Rotate?', options => ${sql.json(['now', 'friday'])}, blocking => true,
-                  task_id => '1', reply_to => ${sql.json({ machine: 'shaltoot', pane: 'p3' })}, actor => 'W1') as q`;
+                  task_id => '1', reply_to => ${sql.json({ machine: 'pc1', pane: 'p3' })}, actor => 'W1') as q`;
   return Number(q);
 }
 

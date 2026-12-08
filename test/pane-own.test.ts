@@ -119,7 +119,7 @@ test('when herdr cannot tell (not answering, no identity, a pane it no longer li
   assert.deepEqual(ownPane({ pane: 'w5:p9', kind: 'claude', self, run: herdr([claude('w5:p5', S2, [42])], { infoFails: true }).run }), { pane: 'w5:p9' });
 });
 
-// #6777: B3@dev-vps's Claude held w5:p7, a pane herdr no longer listed; cb start, cb relay and cb iam bound it there, as the
+// #6777: B3@vps1's Claude held w5:p7, a pane herdr no longer listed; cb start, cb relay and cb iam bound it there, as the
 // moved-pane rules that would find it again are for agents herdr reaches by name (not Claude)
 test('an env pane herdr no longer lists: the pane that runs this agent process, marked stale (its row is not moved)', () => {
   const pid = `w7:p${process.pid}`;

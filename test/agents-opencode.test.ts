@@ -261,8 +261,8 @@ test('readStatus: herdr states; safeToClose only idle or done', async () => {
 test('close: herdr agent prompt /exit through the Runner', async () => {
   const seen: any[] = [];
   const ok: any = (m: string | null, a: string[], t?: number) => { seen.push([m, a, t]); return { status: 0 }; };
-  assert.equal(await opencodeAdapter.close(seat('p', { herdrName: 'demo-b1-m', herdr: 'macbook' }), ok), 'sent');
-  assert.deepEqual(seen[0], ['macbook', ['agent', 'prompt', 'demo-b1-m', '/exit'], 30_000]);
+  assert.equal(await opencodeAdapter.close(seat('p', { herdrName: 'demo-b1-m', herdr: 'mac1' }), ok), 'sent');
+  assert.deepEqual(seen[0], ['mac1', ['agent', 'prompt', 'demo-b1-m', '/exit'], 30_000]);
   assert.equal(await opencodeAdapter.close(seat('p'), ok), 'failed');
   assert.equal(await opencodeAdapter.close(seat('p', { herdrName: 'x' }), (() => ({ status: 1 })) as any), 'failed');
   assert.equal(await opencodeAdapter.close(seat('p', { herdrName: 'x' }), (() => ({ status: 0, error: new Error('x') })) as any), 'failed');
