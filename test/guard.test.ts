@@ -2129,7 +2129,8 @@ test('#5227: the growth check passes linear work and fails quadratic work, and a
   assert.ok(bad.ratio > GROWTH_BOUND && !bad.fine, `quadratic growth must fail (ratio ${bad.ratio.toFixed(1)})`);
   // both linear proof rows are the median of PAIRS pairs, as the real rows are: one pair read 5.40 (the bound is 5) when its
   // full run met a load the windows did not see, 2 times in 325
-  const good = grownLike(text(spend(1792), 8000), text(spend(448), 2000), coarse, PAIRS);
+  const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 100000; i++) x += (i ^ n) & 1; return x; };
+  const good = grownLike(text(linear(8000), 8000), text(linear(2000), 2000), cpuNow, PAIRS);
   assert.ok(good.measurable, `the smaller linear run took ${Math.round(good.small)} ms: under ${MIN_STEPS} steps of the CPU clock, so the proof is not measurable here`);
   assert.ok(good.fine, `linear growth must pass (ratio ${good.ratio.toFixed(1)})`);
   // the length rule, on cheap work (it is read off the registered text, so the clock does not matter)
