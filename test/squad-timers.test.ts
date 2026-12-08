@@ -223,6 +223,31 @@ test('digests go every 15 minutes, at once on a P0, and never empty', async () =
   assert.equal(at, true, 'and the time is still recorded');
 });
 
+test('#6986: each parked card gets one morning digest line with its current wait', async () => {
+  const { sql } = await setup();
+  for (let i = 0; i < 7; i++) {
+    const [{ id }] = await sql`select cb.task_add(project => 'demo', title => ${'Parked ' + i}, actor => 'orch@pc') as id`;
+    await sql`select cb.task_move(${String(id)}, 'blocked', ${'Waiting for decision ' + i}, 'orch@pc')`;
+  }
+  await sql`select cb.task_move('1', 'blocked', 'Held by B1', 'orch@pc')`;
+  await sql`select cb.task_move('2', 'blocked', 'Revised wait', 'orch@pc')`;
+  const lines = async (last: string | null, utc: string) =>
+    (await sql`select cb._parked_digest('demo', ${last}::date, ${utc}::timestamp) as lines`)[0].lines;
+  assert.equal(await lines(null, '2026-12-08 07:59'), null);
+  const morning = await lines(null, '2026-12-08 08:00');
+  assert.equal(morning.split('\n').length, 7);
+  assert.match(morning, /#2 .*Revised wait/);
+  assert.doesNotMatch(morning, /Held by B1|Waiting for decision 0/);
+  assert.equal(await lines('2026-12-08', '2026-12-08 12:00'), null);
+  assert.equal(await lines('2026-12-08', '2026-12-09 08:00'), morning);
+  await sql`select cb.digests_due()`;
+  await sql`update cb.settings set value = value || jsonb_build_object('at', now() - interval '16 minutes') where key = 'digest:demo'`;
+  await sql`select cb.digests_due()`;
+  const [{ count, due }] = await sql`select count(*) filter (where summary like '%Revised wait%')::int as count,
+    (now() at time zone 'UTC')::time >= time '08:00' as due from cb.events where data ? 'digest' and data ->> 'to' = 'orch@pc'`;
+  assert.equal(count, due ? 1 : 0);
+});
+
 test('no project sends the lead per-event answer copies; pipeline projects also skip the other copies (#5935)', async () => {
   const { sql, age } = await setup();
   await sql`select cb.ensure_project('old')`;
