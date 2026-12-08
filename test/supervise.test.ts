@@ -696,7 +696,7 @@ test('a launch whose prompt lists repo folders: the lead is told the command is 
   const out = await tick(deps(sup, h.run));
   const t = await tells(sql);
   assert.equal(t.length, 1, out.join('\n'));
-  assert.match(t[0].summary, /^supervisor: rq-Q1@mac1 waits on a startup dialog in herdr pane p\d+ on mac1\. Answer it there, then run the prompt command the supervisor printed in the PC log\.$/);
+  assert.match(t[0].summary, /^supervisor: rq-Q1@mac1 waits on a startup dialog in herdr pane p\d+ on macbook\. Answer it there, then run the prompt command the supervisor printed in the PC log\.$/);
   assert.ok(!/\/Users\//.test(t[0].summary));
   // the full command, repo folders included, is in the PC log
   assert.ok(out.some((l) => l.includes('herdr --machine macbook agent prompt rq-q1-mac1 "cb iam rq-Q1@mac1 rq --role qa') && l.includes('Repos: api /Users/me/Work/rq/api, web /Users/me/Work/rq/web')), out.join('\n'));
@@ -808,7 +808,7 @@ test("#4787: an idle seat showing its CLI's limit message tells the lead once pe
   const told = await tells(sql);
   assert.equal(told.length, 1, out.join('\n'));
   assert.match(told[0].summary, /sv-B1@mac1 looks stopped by its model's quota/);
-  assert.match(told[0].summary, /herdr pane w1:p9 on mac1/);
+  assert.match(told[0].summary, /herdr pane w1:p9 on macbook/);
   assert.match(told[0].summary, /holds 1 card/);
   assert.ok(!told[0].summary.includes('reset at 5pm'), 'no pane text on the board');
   assert.deepEqual((await events(sql, 'quota')).map((e: any) => [e.data.session, e.data.note, e.project]), [['sv-B1@mac1', 'herdr pane w1:p9', 'sv']]);
@@ -918,11 +918,11 @@ test('#6689: a squad seat started by hand under a short herdr name is found by i
   await session(sql, 'sv-B1@mac1', 'builder', { agent: 'agy' });
   await sql`update cb.sessions set pane = 'w5:p9' where actor = 'sv-B1@mac1'`;
   await card(sql, { assignee: 'sv-B1@mac1', status: 'in_progress' });
-  const h = handHerdr({ mac1: [{ name: 'orch-mac1', pane_id: 'orch@mac1', agent: 'claude', agent_status: 'idle' },
-    { name: 'b1', pane_id: 'w5:p9', agent: 'agy', agent_status: 'done' }] }, ['mac1/w5:p9']);
+  const h = handHerdr({ macbook: [{ name: 'orch-mac1', pane_id: 'orch@mac1', agent: 'claude', agent_status: 'idle' },
+    { name: 'b1', pane_id: 'w5:p9', agent: 'agy', agent_status: 'done' }] }, ['macbook/w5:p9']);
   const out = await agyTick(deps(sup, h.run));
   const [told] = await tells(sql);
-  assert.match(told?.summary ?? '', /sv-B1@mac1 looks stopped by its model's quota: herdr pane w5:p9 on mac1/, out.join('\n'));
+  assert.match(told?.summary ?? '', /sv-B1@mac1 looks stopped by its model's quota: herdr pane w5:p9 on macbook/, out.join('\n'));
   const [ev] = await events(sql, 'quota');
   assert.equal(ev?.data.session, 'sv-B1@mac1');
   const left = (Date.parse(ev.data.until) - Date.now()) / 1000;
@@ -932,7 +932,7 @@ test('#6689: a squad seat started by hand under a short herdr name is found by i
 test('#6689: a live seat bound to the project on a machine the squad file does not name is read on that herdr: told, and shown in cb sessions', async () => {
   const { sql, sup } = await handSetup();
   await handSession(sql, 'R5@devbox', 'devbox', 'w5:p1N');
-  const h = handHerdr({ mac1: [{ name: 'orch-mac1', pane_id: 'orch@mac1', agent: 'claude', agent_status: 'idle' }],
+  const h = handHerdr({ macbook: [{ name: 'orch-mac1', pane_id: 'orch@mac1', agent: 'claude', agent_status: 'idle' }],
     devbox: [{ name: 'r5', pane_id: 'w5:p1N', agent: 'agy', agent_status: 'done' }] }, ['devbox/w5:p1N']);
   const out = await agyTick(deps(sup, h.run));
   assert.ok(paneReads(h.calls).some((c) => c.m === 'devbox' && c.args[2] === 'w5:p1N'), out.join('\n'));
@@ -948,7 +948,7 @@ test('#6689: a seat on an unnamed machine is read only while live, and never thr
   const { sql, sup } = await handSetup();
   await handSession(sql, 'R6@devbox', 'devbox', 'w5:p2', { live: false });
   await handSession(sql, 'R7@devbox', 'devbox', 'w5:p3');
-  const h = handHerdr({ mac1: [{ name: 'orch-mac1', pane_id: 'orch@mac1', agent: 'claude', agent_status: 'idle' }],
+  const h = handHerdr({ macbook: [{ name: 'orch-mac1', pane_id: 'orch@mac1', agent: 'claude', agent_status: 'idle' }],
     devbox: [{ name: 'r6', pane_id: 'w5:p2', agent: 'agy', agent_status: 'done' }, { name: 'x7', pane_id: 'w5:p3', agent: 'claude', agent_status: 'done' }] },
   ['devbox/w5:p2', 'devbox/w5:p3']);
   const out = await agyTick(deps(sup, h.run));
@@ -960,8 +960,8 @@ test("#6689: a squad seat that is not live is never matched by its old pane: ano
   const { sql, sup } = await handSetup();
   await session(sql, 'sv-B1@mac1', 'builder', { agent: 'agy', live: false });
   await sql`update cb.sessions set pane = 'w5:p9' where actor = 'sv-B1@mac1'`;
-  const h = handHerdr({ mac1: [{ name: 'orch-mac1', pane_id: 'orch@mac1', agent: 'claude', agent_status: 'idle' },
-    { name: 'someone-else', pane_id: 'w5:p9', agent: 'agy', agent_status: 'done' }] }, ['mac1/w5:p9']);
+  const h = handHerdr({ macbook: [{ name: 'orch-mac1', pane_id: 'orch@mac1', agent: 'claude', agent_status: 'idle' },
+    { name: 'someone-else', pane_id: 'w5:p9', agent: 'agy', agent_status: 'done' }] }, ['macbook/w5:p9']);
   const out = await agyTick(deps(sup, h.run));
   assert.deepEqual(paneReads(h.calls).filter((c) => c.args[2] === 'w5:p9'), [], out.join('\n'));
   assert.equal((await events(sql, 'quota')).length, 0);
@@ -986,7 +986,7 @@ test('#6689 review: a seat on a machine no squad file names, seen stopped at two
   await session(sql, 'orch@mac1', 'lead');
   await handSession(sql, 'R5@devbox', 'devbox', 'w5:p1N');
   await card(sql, { assignee: 'R5@devbox', status: 'in_progress' });
-  const h = handHerdr({ mac1: [{ name: 'orch-mac1', pane_id: 'orch@mac1', agent: 'claude', agent_status: 'idle' }],
+  const h = handHerdr({ macbook: [{ name: 'orch-mac1', pane_id: 'orch@mac1', agent: 'claude', agent_status: 'idle' }],
     devbox: [{ name: 'r5', pane_id: 'w5:p1N', agent: 'agy', agent_status: 'done' }] }, ['devbox/w5:p1N']);
   const d = deps(sup, h.run);
   const first = await agyTick(d);
@@ -1355,7 +1355,7 @@ test('#4787: a pane that cannot be read is said once, until it reads again', asy
   const h = fakeHerdr({ read: () => (broken ? { status: 1, stdout: '', stderr: 'no such pane' } : { status: 0, stdout: '> ', stderr: '' }) });
   h.live.set('sv-b1-mac1', 'w1:p9');
   const d = deps(sup, h.run);
-  const said = (out: string[]) => out.filter((l) => l.startsWith('mac1: sv-B1@mac1 not checked for a quota stop')).length;
+  const said = (out: string[]) => out.filter((l) => l.startsWith('macbook: sv-B1@mac1 not checked for a quota stop')).length;
   assert.equal(said(await tick(d)), 1);
   assert.equal(said(await tick(d)), 0);
   broken = false;
@@ -1381,10 +1381,10 @@ test('#7332: seats that cannot be checked on one unreachable machine are one lin
   const first = unreadLines(await tick(d));
   assert.equal(first.length, 1, first.join('\n'));
   for (const seat of ['sv-B1@mac1', 'sv-B2@mac1', 'sv-B3@mac1']) assert.ok(first[0]!.includes(seat), first[0]);
-  assert.match(first[0]!, /^mac1: .* not checked for a quota stop \(.+\); trying again next tick$/);
+  assert.match(first[0]!, /^macbook: .* not checked for a quota stop \(.+\); trying again next tick$/);
   assert.deepEqual(unreadLines(await tick(d)), [], 'unreadLines once per outage');
   bad.clear();
-  assert.deepEqual(unreadLines(await tick(d)), ['mac1: seats checked for a quota stop again']);
+  assert.deepEqual(unreadLines(await tick(d)), ['macbook: seats checked for a quota stop again']);
   assert.deepEqual(unreadLines(await tick(d)), []);
   for (const p of ['w1:p9', 'w1:p10', 'w1:p11']) bad.add(p);
   assert.equal(unreadLines(await tick(d)).length, 1, 'a second outage is a new line');
@@ -1396,7 +1396,7 @@ test('#7332: more than three seats on a machine are counted, not listed', async 
   const h = fakeHerdr({ read: () => ({ status: 1, stdout: '', stderr: 'Connection timed out' }) });
   [1, 2, 3, 4, 5].forEach((n) => h.live.set(`sv-b${n}-mac1`, `w1:p${n + 8}`));
   const out = await tick(deps(sup, h.run));
-  assert.deepEqual(unreadLines(out), ['mac1: 5 seats not checked for a quota stop (Connection timed out); trying again next tick']);
+  assert.deepEqual(unreadLines(out), ['macbook: 5 seats not checked for a quota stop (Connection timed out); trying again next tick']);
 });
 
 test('#7332: one seat that cannot be read while another on its machine can is said for its seat, once; when none can be read it is one machine line; any seat reading ends it', async () => {
@@ -1415,7 +1415,7 @@ test('#7332: one seat that cannot be read while another on its machine can is sa
   assert.match(down[0]!, /sv-B1@mac1, sv-B2@mac1|sv-B2@mac1, sv-B1@mac1/);
   assert.deepEqual(unreadLines(await tick(d)), [], 'still down: nothing new');
   bad.delete('w1:p10');
-  assert.deepEqual(unreadLines(await tick(d)), ['mac1: seats checked for a quota stop again'], 'one seat reads: back, although B1 still fails');
+  assert.deepEqual(unreadLines(await tick(d)), ['macbook: seats checked for a quota stop again'], 'one seat reads: back, although B1 still fails');
   assert.deepEqual(unreadLines(await tick(d)), [], 'B1 was said already');
 });
 
@@ -1435,7 +1435,7 @@ test('#7332: a seat of one project that cannot be read and a seat of another tha
   assert.equal(down.length, 1, down.join('\n'));
   assert.deepEqual(unreadLines(await tick(d)), []);
   bad.delete('w1:p9');
-  assert.deepEqual(unreadLines(await tick(d)), ['mac1: seats checked for a quota stop again', 'cannot check two-B1@mac1 for a quota stop: Connection timed out w1:p12'], 'sv reads: back; two still fails, alone: said for its seat');
+  assert.deepEqual(unreadLines(await tick(d)), ['macbook: seats checked for a quota stop again', 'cannot check two-B1@mac1 for a quota stop: Connection timed out w1:p12'], 'sv reads: back; two still fails, alone: said for its seat');
 });
 
 // R4 on PR 785: a seat whose screen was read but whose board write failed is no unreachable machine, and its error is still said
@@ -1449,7 +1449,7 @@ test('#7332: a board write that fails after a good read is said for its seat, on
     const d = deps(sup, h.run);
     const first = await tick(d);
     assert.equal(first.filter((l) => /^cannot check sv-B1@mac1 for a quota stop: .*board write refused/.test(l)).length, 1, first.join('\n'));
-    assert.deepEqual(first.filter((l) => /^mac1: /.test(l)), [], 'the machine answered');
+    assert.deepEqual(first.filter((l) => /^macbook: /.test(l)), [], 'the machine answered');
     assert.equal((await tick(d)).filter((l) => /cannot check sv-B1@mac1/.test(l)).length, 0, 'said once while it lasts');
   } finally {
     await sql`drop trigger refuse_quota on cb.events`;
