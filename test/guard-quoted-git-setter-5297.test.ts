@@ -40,7 +40,10 @@ test('#5297: ordinary quoted values stay allowed', () => {
   for (const c of [`export GIT_EDITOR="code --wait"; git commit`, `export GIT_PAGER='less -R'; git log`, `env "GIT_EDITOR=code --wait" git commit`,
     `export "GIT_EDITOR=code \\"--wait\\""; git commit`, `export GIT_EDITOR="code \\"--wait\\""; git commit`, `export 'GIT_EDITOR=vim '"-n"; git commit`, `declare -x "GIT_SSH_COMMAND=ssh -i k"; git fetch`,
     `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor GIT_CONFIG_VALUE_0='code --wait'; git commit`,
-    `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name 'GIT_CONFIG_VALUE_0=A B'; git commit`]) if (!ask(c, 'builder')) shut.push(c);
+    `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name 'GIT_CONFIG_VALUE_0=A B'; git commit`,
+    // a whole-quoted word only written to a file (refused at a2e2425c: the NAME= reading took its closing quote as an opener)
+    `echo 'GIT_EDITOR=vim' >> notes.md`, `echo "GIT_PAGER=less" > notes.md`, `export "GIT_EDITOR"="code --wait"; git commit`,
+  ]) if (!ask(c, 'builder')) shut.push(c);
   assert.deepEqual(shut, []);
 });
 
