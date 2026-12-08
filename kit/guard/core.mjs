@@ -11177,6 +11177,20 @@ function runnerOperands(words) {
 const NO_WRITE = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'cut', 'ls', 'stat', 'file', 'chmod', 'chown', 'test', '[', '[[', 'diff', 'cmp', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'realpath', 'readlink', 'dirname', 'basename', 'less', 'more', 'nl', 'od', 'xxd', 'cd', 'pwd', 'echo', 'printf', 'true', 'false']);
 // a stage whose program is known to write only the files stageWrites names (a copy's source is read, git diff reads): it mentions no other name
 const GIT_NO_WRITE = new Set(['diff', 'log', 'show', 'status', 'blame', 'grep', 'ls-files', 'rev-parse', 'cat-file', 'add', 'fetch', 'remote', 'tag', 'branch', 'shortlog', 'describe']);
+// the stages that run no file the command did not name: the plain readers and writers, git add/diff/status/log/show, gh pr comment/view, cb tell/log/note.
+// Anything else (a test runner, a build tool, a package manager, a git commit with its hooks, a shell) may load a file written earlier (#7209)
+const PLAIN_PROGRAMS = new Set([...NO_WRITE, 'tee', 'cp', 'mv', 'ln', 'rm', 'mkdir', 'touch']);
+const plainStage = (st) => {
+  const w = stageWrites(wordsOf(st));
+  const sub = w.args.find((a) => !a.startsWith('-')) ?? '';
+  if (w.cmd === 'git') return /^(?:add|diff|status|log|show)$/.test(sub);
+  if (w.cmd === 'gh') return sub === 'pr' && /^(?:comment|view)$/.test(w.args.filter((a) => !a.startsWith('-'))[1] ?? '');
+  if (w.cmd === 'cb') return /^(?:tell|log|note)$/.test(sub);
+  return PLAIN_PROGRAMS.has(w.cmd);
+};
+// a command substitution or process substitution outside single quotes may run anything; a subshell, group, loop or if starts with a word not in the list
+const plainStatement = (s) => !/\$\(|\x60|<\(|>\(/.test(s.replace(/'[^']*'/g, "''")) && cutAt(s, '|').every((st) => plainStage(st) || !st.trim());
+const LOADER_LANGS = ['shell', 'python3', 'ruby', 'node', 'perl', 'php', 'lua'];
 const KNOWN_STAGE = new Set([...NO_WRITE, 'jq', 'cp', 'mv', 'ln', 'install', 'ginstall', 'rsync', 'tee']);
 const knownStage = (w) => KNOWN_STAGE.has(w.cmd) || (w.cmd === 'git' && GIT_NO_WRITE.has(w.args.find((a) => !a.startsWith('-')) ?? ''));
 // what a statement writes and whether the guard reads the text it writes whole: a first stage that is cat (no operands) or tee, for a heredoc,
@@ -11199,35 +11213,39 @@ function writtenBodies(command) {
   const none = { bodies: [], unread: [] };
   // a command with no writer and no runner in it writes and runs nothing
   if (!/>|\btee\b|\b(?:cp|mv|ln|install|ginstall|rsync|dd|curl|wget|sed)\b|(?:^|\s)(?:-o|--out\w*)(?=[\s=])/.test(command) && !RUN_WORD.test(command)) return none;
-  const docs = [];
+  const docs = [], ids = new Set(); // ids: the end words, left as lines of their own in `outside`
   const outside = replaceHeredocs(command, (all, line, id) => {
     const nl = all.indexOf('\n'), last = all.lastIndexOf('\n');
     docs.push({ line, body: last > nl ? all.slice(nl + 1, last) : '' });
+    ids.add(id);
     return `${line}\n${id}`;
   });
   const written = new Map(); // base name of the file -> { bodies, unread }
   let wild = false; // a file written under a name the shell fills in
-  const note = (file) => {
+  const statements = cutAt(outside, ';&\n');
+  const note = (file, at) => {
     if (COMPUTED.test(file)) wild = true;
     const key = baseName(file);
-    if (!written.has(key)) written.set(key, { bodies: new Set(), unread: false });
-    return written.get(key);
+    if (!written.has(key)) written.set(key, { bodies: new Set(), unread: false, at });
+    const e = written.get(key);
+    e.at = Math.min(e.at, at); // the first statement that writes it
+    return e;
   };
   const headers = new Set();
   for (const d of docs) {
     for (const s of cutAt(d.line, ';&\n')) {
       if (!s.includes('<<')) continue;
       headers.add(s);
+      const at = Math.max(0, statements.indexOf(s));
       const w = statementWrites(s, true);
-      for (const f of w.files) { const e = note(f); if (w.texts) e.bodies.add(d.body); else e.unread = true; }
+      for (const f of w.files) { const e = note(f, at); if (w.texts) e.bodies.add(d.body); else e.unread = true; }
     }
   }
-  const statements = cutAt(outside, ';&\n');
-  for (const s of statements) {
-    if (headers.has(s)) continue;
+  statements.forEach((s, at) => {
+    if (headers.has(s)) return;
     const w = statementWrites(s, false);
-    for (const f of w.files) { const e = note(f); if (w.texts) for (const t of w.texts) e.bodies.add(t); else e.unread = true; }
-  }
+    for (const f of w.files) { const e = note(f, at); if (w.texts) for (const t of w.texts) e.bodies.add(t); else e.unread = true; }
+  });
   // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
   // statement mentions). A computed operand (a $, a backtick, a glob, a brace) may name any file written, so each one is run; a literal
   // operand an earlier statement that can change a file mentions is a file written a way the guard cannot read
@@ -11276,6 +11294,14 @@ function writtenBodies(command) {
     }
   }
   if (computedRun) for (const key of written.keys()) { runs.add(key); for (const l of allLangs) langsOf(key).add(l); }
+  // #7209: a program that is not a plain reader or writer, run after a file is written, may load it (pytest reads conftest.py, python setup.py,
+  // nox, tox, make, a git commit hook): the body of every file written before the last such statement is judged in each language a loader reads
+  const lastProgram = statements.findLastIndex((s) => !ids.has(s) && !plainStatement(s));
+  if (lastProgram > 0) for (const [key, e] of written) {
+    if (!e.bodies.size || e.at >= lastProgram) continue;
+    runs.add(key);
+    for (const l of LOADER_LANGS) langsOf(key).add(l);
+  }
   const bodies = new Map(), unread = [];
   for (const key of runs) {
     const e = written.get(key);
@@ -11284,7 +11310,7 @@ function writtenBodies(command) {
     for (const b of e.bodies) if (b.trim()) for (const lang of kinds) bodies.set(lang + '\0' + b, { text: b, lang });
   }
   if (wild && anyRunnerOperand) unread.push('a computed file name');
-  return bodies.size > WRITTEN_MAX ? null : { bodies: [...bodies.values()], unread };
+  return new Set([...bodies.values()].map((b) => b.text)).size > WRITTEN_MAX ? null : { bodies: [...bodies.values()], unread };
 }
 // a body run by a shell is a command line; one an interpreter reads is judged as the heredoc fed to that interpreter (where its strings that start a process are read)
 const LANG_END = 'B7198_END';
