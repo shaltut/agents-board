@@ -166,7 +166,7 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
       return ansi.split('\n').map((line) => {
         const plain = stripVTControlCharacters(line);
         // Codex renders the placeholder dim. The same words in the user's input keep their ordinary style.
-        if (plain.trim() === '› Ask Codex to do anything' && /\x1b\[(?:0;)?2m *Ask Codex to do anything/.test(line)) return '›';
+        if (plain.trimEnd() === '› Ask Codex to do anything' && /\x1b\[(?:0;)?2m *Ask Codex to do anything/.test(line)) return '›';
         return plain;
       }).join('\n');
     },
