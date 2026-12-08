@@ -8656,32 +8656,66 @@ let psNesting = 0;
 // The words after each pwsh or powershell are read off the raw text with decodeWord (the splitter that scanCommands uses turns a backtick into
 // $, and PowerShell's escape character must reach the inner reading): quotes read the way the shell hands the string over. At most 8 programs
 // and 64 words each; the string is the words after -c / -Command (joined with a blank, as PowerShell joins them) or the word after -EncodedCommand.
-// Only a pwsh or powershell that RUNS counts (R1 on PR 684: the words in a gh comment body, an echo, a commit message or a heredoc are text,
-// and main allows them): not inside quotes, not in the body of a heredoc, and at a command position (first, after ; & | ( { or a newline, a
-// launcher such as sudo or env, a VAR=value, or behind a path); a message option's value (stripMessages) is blanked first.
-const PS_LAUNCHERS = /(?:^|[\s;&|(){])(?:sudo|env|time|nohup|exec|command|builtin|xargs|then|do|else|elif|stdbuf|nice|!)$/;
-function runsAt(text, idx) {
-  let quote = '';
-  for (let i = 0; i < idx; i++) {
+// A pwsh or powershell word RUNS unless it is inside quotes, in the body of a heredoc, or in a message's text (stripMessages blanks a message
+// option's value first): those are text, and main allows them (R1 on PR 684). Every other place counts, behind any launcher (timeout 5, nice -n 5,
+// stdbuf -oL, watch), in a pipeline, a group or a substitution: one forward pass, linear. Inside double quotes a $( ) or a backtick substitution runs.
+const PS_RUN_WORD = /(?:pwsh|powershell)(?:\.exe)?(?=[ \t])/iy;
+function psRuns(text) {
+  const n = text.length, at = [], pending = [];
+  let quote = '', i = 0;
+  while (i < n && at.length <= 64) {
     const c = text[i];
-    if (c === '\\' && quote !== "'") i++;
-    else if (quote) { if (c === quote) quote = ''; }
-    else if (c === "'" || c === '"') quote = c;
+    if (c === '\\' && quote !== "'") { i += 2; continue; }
+    if (quote) {
+      if (c === quote) quote = '';
+      else if (quote === '"' && (c === '\x60' || (c === '$' && text[i + 1] === '('))) {
+        // a substitution inside double quotes runs: its first word is a command word
+        let j = i + (c === '$' ? 2 : 1);
+        while (text[j] === ' ' || text[j] === '\t') j++;
+        PS_RUN_WORD.lastIndex = j;
+        if (PS_RUN_WORD.test(text)) at.push(j);
+      }
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; i++; continue; }
+    if (c === '\n' && pending.length) {
+      // the bodies of the heredocs that began on this line, each to its terminator line
+      i++;
+      for (const h of pending.splice(0)) {
+        while (i < n) {
+          let e = text.indexOf('\n', i);
+          if (e < 0) e = n;
+          let line = text.slice(i, e).replace(/\r$/, '');
+          if (h.dash) line = line.replace(/^\t+/, '');
+          i = Math.min(n, e + 1);
+          if (line === h.id) break;
+        }
+      }
+      continue;
+    }
+    if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') {
+      const h = /<<(-?)[ \t]*(['"]?)([A-Za-z_][\w-]*)\2/y;
+      h.lastIndex = i;
+      const m = h.exec(text);
+      if (m) { pending.push({ id: m[3], dash: m[1] === '-' }); i = h.lastIndex; continue; }
+    }
+    if ((c === 'p' || c === 'P') && !/[\w.-]/.test(text[i - 1] ?? ' ')) {
+      PS_RUN_WORD.lastIndex = i;
+      if (PS_RUN_WORD.test(text)) { at.push(i); i = PS_RUN_WORD.lastIndex; continue; }
+    }
+    i++;
   }
-  if (quote) return false;
-  const before = text.slice(0, idx);
-  const heredoc = [...before.matchAll(/<<-?[ \t]*(['"]?)([A-Za-z_][\w-]*)\1[^\n]*\n/g)].pop();
-  if (heredoc && !new RegExp(`\\n[ \\t]*${heredoc[2]}[ \\t]*(?:\\n|$)`).test(before.slice(heredoc.index + heredoc[0].length))) return false;
-  let t = before.replace(/[ \t]+$/, '').replace(/[^\s;&|(){}'"]*[\\/]$/, '').replace(/[ \t]+$/, '');
-  if (t === '') return true;
-  return /[;&|(\n{]$/.test(t) || PS_LAUNCHERS.test(t) || /(?:^|[\s;&|(])\w+=\S*$/.test(t);
+  return at;
 }
 function nestedPowerShell(req) {
   const text = stripMessages(req.command);
+  const starts = psRuns(text);
+  if (starts.length > 64) return 'more than 64 pwsh or powershell commands in one line: split it';
   let seen = 0;
-  for (const m of text.matchAll(/(?<![\w.-])(?:pwsh|powershell)(?:\.exe)?(?=[ \t])/gi)) {
-    if (!runsAt(text, m.index)) continue;
-    if (++seen > 8) return 'more than 8 pwsh or powershell commands in one line: split it';
+  for (const start of starts) {
+    const m = [/^(?:pwsh|powershell)(?:\.exe)?/i.exec(text.slice(start, start + 16))[0]];
+    m.index = start;
     const words = [];
     for (let i = m.index + m[0].length; i < text.length && words.length < 64;) {
       while (i < text.length && /[ \t]/.test(text[i])) i++;
@@ -8693,6 +8727,7 @@ function nestedPowerShell(req) {
     }
     const k = words.findIndex((x) => PS_COMMAND_FLAG.test(x) || PS_ENCODED_FLAG.test(x));
     if (k < 0) continue;
+    if (++seen > 8) return 'more than 8 pwsh or powershell commands with a -c string in one line: split it';
     const name = m[0].trim(), encoded = PS_ENCODED_FLAG.test(words[k]);
     let payload;
     if (encoded) {
