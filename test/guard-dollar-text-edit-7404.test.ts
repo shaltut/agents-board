@@ -48,6 +48,7 @@ test('#7404: a field a script fills in, handed to a shell, stays refused in a fr
 // of the script (a field is read as a filled word only where the command calls a format), and \{{ }} is a literal brace
 test('#7404: braces that are no format field are text, not a filled program word', () => {
   const rows = [
+    // (JS text in a Python string: its ${...} and {length:40} were read as fields; no name is handed to a shell, so the rule on a way to start a process is not asked)
     `python - <<'EOF'\np='a.mjs'\ns=open(p).read()\ns=s.replace(a,'''const own=Array.from({length:40},(_,i)=>E?\`Line ${D}{String.fromCharCode(97+i%26)} of it.\`:\`b ${D}{i}\`);''')\nopen(p,'w').write(s)\nEOF\nnode a.mjs`,
     `python - <<'EOF'\ns = s.replace(a, '''const own = \`line ${D}{String.fromCharCode(97 + i % 26)} of x\`;''')\nEOF`,
     `x=${D}(ps | awk '{print ${D}3}'); node f.mjs | tail -2`,
@@ -91,6 +92,14 @@ test('#7404: a script that sets its environment and runs a name it set stays ref
     `node -e "require('child_process').exec('${D}G a')"`,
     `python3 -c "import subprocess; subprocess.run('${D}G a', shell=True)"`,
     `php -r 'shell_exec("${D}G a");'`,
+    // R2 on cae553e8: the other ways to start a process
+    `perl -e 'qx{${D}P x}'`,
+    `perl -e '\`${D}P x\`'`,
+    `perl -e 'open(F, "${D}P x |")'`,
+    `perl -e 'open(F, "| ${D}P")'`,
+    `ruby -e '%x(${D}P x)'`,
+    `ruby -e '\`${D}P x\`'`,
+    `python3 -c "import asyncio; asyncio.run(asyncio.create_subprocess_shell('${D}P'))"`,
   ];
   const allowed: string[] = [];
   for (const role of ['builder', 'reviewer']) for (const c of rows) if (ask(c, role, 'bash', true).allow) allowed.push(`${role}: ${c}`);
