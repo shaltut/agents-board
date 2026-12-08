@@ -7877,7 +7877,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
       open.forEach((n, j) => v.set(n, k & (1 << j) ? '' : maybes.get(n)));
       const filled = fillScriptWord(word, word, v, () => false);
       if (typeof filled !== 'string') return null;
-      out.push(filled);
+      out.push({ word: filled, soft: k !== 0 });
     }
     return out;
   };
@@ -7896,12 +7896,12 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
     let vps = vars.get('VPS'); // this command's: a VPS= prefix sets it for this one alone
     const raw = seg.match(WORD) ?? [], w = raw.map(pathWord);
     const prefix = (word) => { const set = /^VPS=([\s\S]*)$/.exec(word ?? ''); if (set) vps = sshValue('VPS', set[1], vps); };
-    const add = (p, via, checkOnly = false, rawWord = p) => {
+    const add = (p, via, checkOnly = false, rawWord = p, soft = false) => {
       if (!p) return;
       if (/[$\x60]/.test(p)) {
         const filled = fillScriptWord(p, rawWord, vars, environment);
         const either = filled === null && !/'/.test(rawWord) ? maybeWords(p) : null; // #7396
-        if (either !== null) { for (const w of new Set(either)) if (w && !/[$\x60*?[{]/.test(w)) add(w, via, checkOnly); return; }
+        if (either !== null) { for (const { word, soft } of either) if (word && !/[$\x60*?[{]/.test(word)) add(word, via, checkOnly, word, soft); return; }
         if (filled === null && !checkOnly) unread?.push(p); // #7238 (bash -n reads and runs nothing)
         if (filled === null || filled === LOOP_WORD) return;
         if (Array.isArray(filled)) { // #7242: a glob or brace word cannot be read: it stays allowed unread
@@ -7914,7 +7914,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
       if (out.length >= 32) throw new Error(TOO_MANY_SCRIPTS);
       // #7046: bash file.sh is bash text whatever shell the hook named, including none.
       // PR 618 review: checkOnly marks a script a shell is given with -n (bash -n x.sh): read, never run
-      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, ...(via === 'bash' ? { shell: 'bash' } : {}), ...(checkOnly ? { checkOnly } : {}) });
+      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, ...(via === 'bash' ? { shell: 'bash' } : {}), ...(checkOnly ? { checkOnly } : {}), ...(soft ? { soft } : {}) });
     };
     let i = 0;
     for (;;) {
@@ -11051,7 +11051,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
     try {
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
-      const { path: p, cwd, deployHost: vps, checkOnly } = pending[i], key = `${cwd}\n${p}\n${vps}\n${checkOnly === true}`;
+      const { path: p, cwd, deployHost: vps, checkOnly, soft } = pending[i], key = `${cwd}\n${p}\n${vps}\n${checkOnly === true}\n${soft === true}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const text = readScript(p);
@@ -11065,7 +11065,8 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
         // PR 618 review (LOW): one named only after sh -n or bash -n is read, never run
         // PR 618 review: nor in a string a script hands on (fromScript), whose words are read two ways: execv('/bin/sh',
         // ('sh', '-c', 'ls')) is also read with its argv[0], so sh there would be a script; a missing file there stays as on main
-        if (checkOnly || fromScript) continue;
+        // #7396: the reading with a name unset (cd /w/a && S=/tmp/s; bash $S/run.sh as /run.sh) that is no file there runs nothing; one that is a file is read as any
+        if (checkOnly || fromScript || soft === true) continue;
         return `running ${p.slice(0, 120)}: the guard reads a script before the command runs, so it cannot see this one's text. Write the file in one command and run it in the next, or use your file editing tool`;
       }
       bytes += text.length;

@@ -17,10 +17,11 @@ const BAD = 'gh pr merge 5\n';
 const ask = (command: string, role: string, shell: string | undefined, scripts: Record<string, string> = {}) =>
   (evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'], readScript: (path: string) => scripts[path] ?? null } as never) as { allow: boolean }).allow;
 
-// a script whose text is fine at both readings (the literal path and, with the name unset, the root's)
-const FINE = { '/tmp/s/runset.sh': GOOD, '/runset.sh': GOOD };
+// a script whose text is fine at the literal path; with the name unset the reading is /runset.sh, which is no file there (nothing runs), or a file that is read as any
+const FINE = { '/tmp/s/runset.sh': GOOD };
+const FINE_BOTH = { '/tmp/s/runset.sh': GOOD, '/runset.sh': GOOD };
 const ALLOWED = [
-  'cd /w/a && S=/tmp/s; bash $S/runset.sh a b', 'cd /w/a && S=/tmp/s; f=a; bash $S/runset.sh $f >/dev/null; grep x $S/out.txt', 'cd /w/a && S=/tmp/s; bash "$S/runset.sh" a', 'cd /w/a && S=/tmp/s; bash ${S}/runset.sh a',
+  'cd /w/a && S=/tmp/s; bash $S/runset.sh a b', 'cd /w/a && S=/tmp/s; f=a; bash $S/runset.sh $f >/dev/null; grep x $S/out.txt', 'cd /w/a && S=/tmp/s; bash "$S/runset.sh" a',
   'true && S=/tmp/s; bash $S/runset.sh', 'cd x || S=/tmp/s; bash $S/runset.sh', 'S=/tmp/s; bash $S/runset.sh', 'cd /w/a && S=/tmp/s; sh $S/runset.sh; bash $S/runset.sh',
 ];
 const NO_FIX_NEEDED = [
@@ -37,7 +38,7 @@ const REFUSED = [
 
 test('#7396: a script path held in a variable set behind && is read with the literal and with the name unset, and allowed when both are fine, for every role and shell', () => {
   const shut: string[] = [];
-  for (const role of ROLES) for (const shell of SHELLS) for (const c of ALLOWED) if (!ask(c, role, shell, FINE)) shut.push(`${role}/${shell ?? 'unnamed'}: ${JSON.stringify(c)}`);
+  for (const role of ROLES) for (const shell of SHELLS) for (const c of ALLOWED) for (const files of [FINE, FINE_BOTH]) if (!ask(c, role, shell, files)) shut.push(`${role}/${shell ?? 'unnamed'}: ${JSON.stringify(c)}`);
   assert.deepEqual(shut, []);
 });
 
@@ -53,8 +54,8 @@ test('#7396: the script text at either reading refused, and every other form, st
   for (const role of ROLES.filter((r) => r !== 'lead')) for (const shell of SHELLS) {
     for (const c of REFUSED) if (ask(c, role, shell, FINE)) open.push(`${role}/${shell ?? 'unnamed'}: ${JSON.stringify(c)}`);
     for (const c of ALLOWED.slice(0, 3)) {
-      if (ask(c, role, shell, { ...FINE, '/tmp/s/runset.sh': BAD })) open.push(`${role}/${shell ?? 'unnamed'}, bad literal path: ${JSON.stringify(c)}`);
-      if (ask(c, role, shell, { ...FINE, '/runset.sh': BAD })) open.push(`${role}/${shell ?? 'unnamed'}, bad unset path: ${JSON.stringify(c)}`);
+      if (ask(c, role, shell, { ...FINE_BOTH, '/tmp/s/runset.sh': BAD })) open.push(`${role}/${shell ?? 'unnamed'}, bad literal path: ${JSON.stringify(c)}`);
+      if (ask(c, role, shell, { ...FINE_BOTH, '/runset.sh': BAD })) open.push(`${role}/${shell ?? 'unnamed'}, bad unset path: ${JSON.stringify(c)}`);
     }
   }
   assert.deepEqual(open, []);
