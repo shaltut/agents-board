@@ -45,6 +45,17 @@ test('#7192: a program word built with a command substitution is refused for a r
     // a <<WORD that opens no heredoc: inside quotes, in a comment, behind a backslash (R1 on 30e2c068): the lines after it run
     "bash -c 'true; cat <<EOF'\n$(echo bash) -c \"echo hi\"\nEOF", "echo x # <<EOF\n$(echo bash) -c \"echo hi\"\nEOF",
     "echo \\<<EOF\n$(echo bash) -c \"echo hi\"\nEOF", "echo \"cat <<EOF\"\n$(echo bash) -c \"echo hi\"\nEOF",
+    // an ANSI-C string ($'...', where \' is a quote inside it) or a ${ } holding the <<WORD: no heredoc opens (R1 on 077a8073)
+    "echo $'\\'' x\n$(echo bash) -c \"echo hi\"", "echo $'it\\'s' && $(echo bash) -c \"echo hi\"",
+    "echo $'\\' <<EOF'\n$(echo bash) -c \"echo hi\"\nEOF", "echo $'\\' <<'EOF''\n$(echo bash) -c \"echo hi\"\nEOF",
+    "echo $'\\' <<'EOF' x\\'\n$(echo bash) -c \"echo hi\"\nEOF",
+    "echo ${x:-a;cat <<EOF}\n$(echo bash) -c \"echo hi\"\nEOF", "echo \"${x:-\"a;cat <<EOF\"}\"\n$(echo bash) -c \"echo hi\"\nEOF",
+    // a body with an unquoted delimiter is never blanked, as bash runs its substitutions: its lines are read as commands even
+    // where only a reader takes the body, so a substitution where a command could stand (line start, after a word like done,
+    // inside ( )) is refused: a known false block, write <<'EOF'
+    'cat <<EOF | tee notes.txt\n$(date) started\nEOF', 'cat <<EOF || true\n$(date) started\nEOF',
+    // a ) in an unquoted heredoc inside $( ) closes nothing: the substitution goes on to the next line (#4802's fence row)
+    '"$(cat <<E\n)\nE\necho bash)" -c "echo hi"', '$(cat <<E\n)\nE\necho bash) -c "echo hi"',
   ]) for (const role of ['builder', 'reviewer', 'qa']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(open, []);
 });
@@ -58,13 +69,15 @@ test('#7184, #7192: a substitution in an argument, a path before the name, or $(
     '$(dirname "$0")/run.sh --fast',
     // a heredoc body cat reads, eval's own words, a redirect after the program, a braced parameter
     "echo \"$(cat <<'EOF'\n- runs `git status`, then $(date)\nEOF\n)\"", 'eval "$(ssh-agent -s)"', 'ls 2>/dev/null $(date +%F)', 'echo ${PORT} $(pgrep -f vite)',
-    // a heredoc piped only to readers, or with || after it; a backtick span holding a ) inside a $( ) (R1, #4837's rows)
-    'cat <<EOF | tee notes.txt\n$(date) started\nEOF', 'cat <<EOF || true\n$(date) started\nEOF', 'echo "$(echo `echo )`; date)"', 'echo "$(a `)`)" "$(date)"',
+    // a quoted heredoc piped only to readers, or with || after it; a backtick span holding a ) inside a $( ) (R1, #4837's rows)
+    "cat <<'EOF' | tee notes.txt\n$(date) started\nEOF", "cat <<'EOF' || true\n$(date) started\nEOF", 'echo "$(echo `echo )`; date)"', 'echo "$(a `)`)" "$(date)"',
     // a PowerShell -c string with its backtick escapes is code, not a program word (#5114's row)
     'pwsh -c "Get-Content `"notes.md`""', 'pwsh -c "Write-Host `"hi`""',
     // a reader's heredoc after other commands on its line (#4949's rows, #46403)
     "cd /tmp && python3 -I - <<'EOF'\n`--dry-run` is read before `--force`\nEOF", "cd 'a dir' && node <<'EOF'\n`--dry-run` is read before `--force`\nEOF",
     "true; cat <<'EOF'\n`git status` first\nEOF",
+    // an unquoted heredoc in a substitution that is an argument: whatever its closer, the word is no program
+    'printf "%s\\n" "$(cat <<EOF\n- built on $(date)\nEOF\n)"', 'x="$(cat <<EOF\nhi )\nEOF\n)"; echo "$x"',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // the lead may merge, however the name is spelled, and may run a program a substitution names
   for (const shell of SHELLS) for (const c of [`bash"$(true)" -c "${merge}"`, 'bas"$(echo h)" -c "echo hi"'])
