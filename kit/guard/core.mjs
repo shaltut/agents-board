@@ -9155,11 +9155,17 @@ const EVAL_UNREAD = 'eval runs its arguments as code, and here they hold a comma
 const EVAL_KEPT = /(?<![\w-])(eval[ \t]+(?:--[ \t]+)?)"\$\((?:ssh-agent -s|direnv hook (?:bash|zsh))\)"(?=$|[ \t;&|\n)])/g;
 const EVAL_NAME = new Set(['eval']);
 const EVAL_EXPANSION = /\$(?:$|[ \t(])/;
+// an echo's double-quoted word is read whole here: #6927's reading turns its substitutions into ( ) groups, and then
+// "$(eval $(x))" loses the $ that tells eval's argument is a substitution
+const evalArg = (raw, w, name, piped) => {
+  const kind = runnerArg(raw, w, name, piped);
+  return (i) => (kind(i) === 'expands' ? true : kind(i));
+};
 const evalScan = (text) => {
   // once per word list: the last word holding an expansion, and a case word that is a command (the scanner splits a case arm's
   // ) off, so its pattern stands before the eval). Each eval word is then one test: linear however many stand in a statement
   let words = null, lastExpansion = -1, caseAt = -1;
-  return !!scanCommands(text.replace(EVAL_KEPT, (m, head) => head + 'x'.repeat(m.length - head.length)), EVAL_NAME, () => true, runnerArg,
+  return !!scanCommands(text.replace(EVAL_KEPT, (m, head) => head + 'x'.repeat(m.length - head.length)), EVAL_NAME, () => true, evalArg,
     (w, name, i) => {
       if (name[i] !== 'eval' && cmdName(w[i]) !== 'eval') return false;
       if (w !== words) {
