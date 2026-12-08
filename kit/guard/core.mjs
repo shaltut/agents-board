@@ -12672,7 +12672,8 @@ const CASE_WORD = /(?<![\w.-])case(?![\w.-])/y; // case.txt and my.case are name
 // where the redirect target at i ends, read as one shell word: quotes, $( ), ${ }, <( ), >( ) and backticks nest. -1: it
 // does not close. -2: a substitution holds what this count cannot follow (case, a comment, a heredoc). powershell: the
 // backtick is the escape and a backslash is plain. One pass
-function wordEnd(text, i, powershell) {
+function wordEnd(text, i, powershell, hereString = false) {
+  const quotedInput = hereString && !powershell && text[i] === '"';
   const open = []; // what each open quote or bracket waits for
   if ((text[i] === '<' || text[i] === '>') && text[i + 1] === '(') { open.push(')'); i += 2; }
   for (; i < text.length; i++) {
@@ -12691,8 +12692,8 @@ function wordEnd(text, i, powershell) {
     if (c === "'") { open.push("'"); continue; }
     if (want === ')') {
       CASE_WORD.lastIndex = i;
-      // A Bash here-string takes a word on this line. A heredoc needs a separate body scan.
-      if (c === '<' && !powershell && text.startsWith('<<<', i) && text[i + 3] !== '<') { i += 2; continue; }
+      // Only the substitution supplying stdin gets this reading. A computed filename still fails closed.
+      if (c === '<' && quotedInput && open.length === 2 && open[0] === '"' && text.startsWith('<<<', i) && text[i + 3] !== '<') { i += 2; continue; }
       if ((c === '#' && /[\s;&|()]/.test(text[i - 1])) || (c === '<' && text[i + 1] === '<') || CASE_WORD.test(text)) return -2;
       if (c === ')') open.pop(); else if (c === '(') open.push(')');
       continue;
@@ -12768,7 +12769,7 @@ function shellUnredirected(text, left, depth = 0, lost = {}) {
         if (inner.lost) pipe.hold(m.index, end);
       }
     } else if (!match.startsWith('\\')) {
-      let to = wordEnd(text, end, powershell);
+      let to = wordEnd(text, end, powershell, match.includes('<<<'));
       if (to === -1 && !powershell) { powershell = true; to = wordEnd(text, end, true); }
       if (to < 0) {
         lost.found = true;

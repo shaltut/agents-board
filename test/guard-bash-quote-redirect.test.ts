@@ -27,6 +27,8 @@ test('#7365: a nested Bash here-string has a target and its substitution is stil
   const report = (command: string) => 'grep -q item <<<"$(' + command + ')"\n';
   const read = ask(report('head -1 <<<"$rows"'), 'bash');
   assert.equal(read.allow, true, read.reason);
+  const joined = ask('grep -q item <<<"$prefix$(head -1 <<<"$rows")"', 'bash');
+  assert.equal(joined.allow, true, joined.reason);
   assert.equal(ask(report('unset CB_ROLE <<<"$rows"'), 'bash').allow, false);
   assert.equal(ask(report('head -1 <<EOF\nitem\nEOF\n'), 'bash').allow, false);
 });
