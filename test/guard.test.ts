@@ -2577,9 +2577,12 @@ test('long commands stay fast', () => {
   };
   // a case that sits over its budget is judged by its growth against the same case at a quarter of the size (#5227)
   const smaller = new Map(build(50));
-  for (const [name, run] of build(200)) {
+  const pending = build(200).reverse();
+  while (pending.length) {
+    const [name, run] = pending.pop()!;
     if (!name.includes('open printf formats')) {
       withinBudgetOrGrowth(name, run, smaller.get(name), budget);
+      smaller.delete(name);
       continue;
     }
     const short = smaller.get(name)!;
