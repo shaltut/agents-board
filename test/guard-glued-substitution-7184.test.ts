@@ -39,6 +39,9 @@ test('#7192: a program word built with a command substitution is refused for a r
     "cat <<'EOF' | bash\n$(echo bash) -c \"echo hi\"\nEOF", 'cat <<EOF | bash\n$(echo bash) -c "echo hi"\nEOF',
     // a shell's heredoc after a reader on the same line: the body is the shell's
     "python3 x.py && bash <<'EOF'\n$(echo bash) -c \"echo hi\"\nEOF", "cat notes.txt; sh <<EOF\n$(echo gh) pr view 5\nEOF",
+    // a separator inside quotes or a process substitution starts no command (R1 on e6998e80)
+    "bash -c 'true; source /dev/stdin; cat' <<'EOF'\n$(echo bash) -c \"echo hi\"\nEOF", "sh -c 'eval \"$(cat)\"; cat' <<'EOF'\n$(echo bash) -c \"echo hi\"\nEOF",
+    "bash -c \"x;cat\" <<'EOF'\n$(echo bash) -c \"echo hi\"\nEOF", "bash --rcfile <(echo 'x; cat') <<'EOF'\n$(echo bash) -c \"echo hi\"\nEOF",
   ]) for (const role of ['builder', 'reviewer', 'qa']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   assert.deepEqual(open, []);
 });

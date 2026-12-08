@@ -9140,13 +9140,19 @@ function heredocBodiesBlanked(text) {
       return SUB_READER_AT.test(line);
     });
     // the body is the header's own command's: a reader where that command starts (cd x && python3 - <<EOF), not the line's
-    // first one (python3 x && bash <<EOF). One pass: the separators are walked alongside the headers
-    const seps = [...line.matchAll(/&&|\|\||[;&|({]/g)];
-    let s = 0, start = 0;
+    // first one (python3 x && bash <<EOF). A quote, a ) or a process substitution between that start and the header may put
+    // the separator inside a string or a group (bash -c 'x; cat' <<EOF): then nothing is blanked, which can only refuse more.
+    // One pass: the separators and those marks are walked alongside the headers
+    const marks = [...line.matchAll(/[<>]\(|&&|\|\||[;&|({]|[)'"\x60]/g)];
+    let s = 0, start = 0, unsure = false;
     for (const m of line.matchAll(SUB_HEREDOC_HEADER)) {
-      for (; s < seps.length && seps[s].index < m.index; s++) start = seps[s].index + seps[s][0].length;
+      for (; s < marks.length && marks[s].index < m.index; s++) {
+        const t = marks[s][0];
+        if (t.length === 2 && t[1] === '(' || /[)'"\x60]/.test(t)) unsure = true;
+        else [start, unsure] = [marks[s].index + t.length, false];
+      }
       SUB_READER_AT.lastIndex = start;
-      pending.push({ id: m[2] ?? m[3], from: k + 1, blank: piped && SUB_READER_AT.test(line) });
+      pending.push({ id: m[2] ?? m[3], from: k + 1, blank: piped && !unsure && SUB_READER_AT.test(line) });
     }
   }
   return changed ? lines.join('\n') : text;
