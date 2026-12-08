@@ -7068,6 +7068,8 @@ function scriptLangAt(text) {
       while (k > limit && !/[\s;&|(){}\x60\x22\x27=]/.test(text[k - 1])) k--;
       if (limit && k === limit) return true;
     }
+    // #7240: behind a launcher that takes its own arguments (timeout 5 python3 -c ..., find -exec, stdbuf -oL node -e ...)
+    if (afterLauncher(text, m.index)) return true;
     for (let hops = 0; hops < 8; hops++) {
       while (k > 0 && (text[k - 1] === ' ' || text[k - 1] === '\t')) k--;
       if (k === 0 || /[;&|(){}\n\x60\x22\x27=]/.test(text[k - 1])) return true;
@@ -13702,6 +13704,32 @@ function afterXargs(u, i) {
   }
   return k === words.length;
 }
+// #7240: a launcher that takes its own arguments before the program it starts: timeout 5 bash -c, stdbuf -oL sh -c, nice -n 5, taskset -c 0,1,
+// flock -n f, parallel -j4, and find ... -exec / -execdir / -ok / -okdir. The words between it and the shell or interpreter must be options,
+// their values (a number or duration, a mode, a signal, a word after a flag) or another launcher: the wrapped command is judged as if it
+// stood at the command position. A longer line (more than 12 words) is read as before: stricter only, never an allowance
+const UNREAD_LAUNCHERS = new Set(['timeout', 'stdbuf', 'nice', 'ionice', 'nohup', 'env', 'setsid', 'taskset', 'chrt', 'flock', 'time', 'unbuffer', 'watch', 'parallel', 'xargs', 'command', 'exec', 'builtin', 'chroot']);
+const LAUNCH_VALUE = /^(?:(?:[\d.]+[smhd]?|0x[\da-f]+|[\d,-]+)|[A-Z][A-Z\d]{1,9})$/;
+function afterLauncher(u, i) {
+  let s = i - 1;
+  while (s >= 0 && i - s < 512 && !/[;&|(\r\n`]/.test(u[s])) s--;
+  const words = u.slice(s + 1, i).trim().split(/[ \t]+/);
+  if (words.length > 12 || words[0] === '') return false;
+  let k = 0;
+  while (k < words.length && /^[A-Za-z_]\w*=/.test(words[k])) k++;
+  if (words[k] === undefined) return false;
+  // find's -exec starts after a \; of an earlier one (the statement then begins at the flag), or after find's own tests
+  if (/^-(?:exec|execdir|ok|okdir)$/.test(words[words.length - 1])) return words.length === 1 || words[k].replace(/^.*[\/\\]/, '') === 'find';
+  let seen = false, prev = '';
+  for (; k < words.length; k++) {
+    const w = words[k], n = w.replace(/^.*[\/\\]/, '');
+    if (UNREAD_LAUNCHERS.has(n) && (!seen || !prev.startsWith('-'))) seen = true;
+    else if (!seen) return false;
+    else if (!(w.startsWith('-') || /^[A-Za-z_]\w*=/.test(w) || LAUNCH_VALUE.test(w) || (prev.startsWith('-') && /^[\w.,:@\/=+-]{1,64}$/.test(w)) || (words[k - 1] === 'flock' && /^[\w.\/-]+$/.test(w)))) return false;
+    prev = w;
+  }
+  return seen;
+}
 // the inside of source <( ) that prints one double-quoted variable and nothing else: echo "$s", printf '%s\n' "$s", printf %s "${s}"
 // the inside of source <( ) that prints one single-quoted text: echo 'unset X', printf '%s\n' 'unset X'
 const SH_PRINTS_LIT = /^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s(?:\\n)?))[ \t]+'([^']{0,65536})'[ \t]*$/;
@@ -13709,7 +13737,9 @@ const SH_DEFAULT_SET =/\$\{[A-Za-z_]\w{0,199}:?=/;
 const SH_PRINTS_ONE =/^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s(?:\\n)?))[ \t]+"\$(?:\{([A-Za-z_]\w{0,199})\}|([A-Za-z_]\w{0,199}))"[ \t]*$/;
 // what else can bind a name in bash: a declaration, read, printf -v, mapfile, a loop word, getopts, ${s:=}, and a source or . of a file,
 // which can set any name (eval is a carrier: what it runs is read as code). With one of these in the line a variable not set there is not the environment's own
-const SH_SETS_ANY = /(?<![\w.$\/\\-])(?:source(?![ \t]+<\()|declare|typeset|read|mapfile|readarray|getopts|for|select|let|printf[^;\n|&]{0,256}-v)(?![\w.\/\\-])|(?<![\w.$\/\\-])\.[ \t](?![ \t]*<\()|\$\{[A-Za-z_]\w{0,199}:?=/;
+const SH_SETS_ANY = /(?<![\w.$\/\\-])(?:source(?![ \t]+<\()|declare|typeset|read|mapfile|readarray|getopts|for|select|let|printf[^;\n|&]{0,256}-v)(?![\w.\/\\-])|(?<![\w.$\/\\-])(?<!(?<=(?:^|[;&|\n({])[ \t]*(?:(?:then|do|else)[ \t]+)?(?:[A-Za-z_]\w*=[^\s\\"'$\x60]*[ \t]+)*)find[ \t]+(?:-[HLPOD]\w*[ \t]+)*)\.[ \t](?![ \t]*<\()|\$\{[A-Za-z_]\w{0,199}:?=/;
+// (#7240: every . is a source, but find's start folder (find . -exec sh -c, find -L .) is an argument: it sets no name. find must start
+// its command: after a start, ; & | ( { or a newline, then/do/else, and plain x=1 words; x=a\ find . ./e.sh is a source (R1 on PR 720))
 const GREP_ONLY = /[;&|(\n\r`{][ \t]*(?:(?:if|elif|while|until|do|then|else|time|!)[ \t]+)*(?:[A-Za-z_]\w*=\S*[ \t]+)*(?:e|f)?grep(?:\.exe)?(?:[ \t]+-[\w-]*)*[ \t]+$/i;
 const CMD_WORDS = new Set(['then', 'do', 'else', 'exec', 'command', 'builtin', 'time', 'nohup', 'nice', 'env', 'sudo', 'doas', 'setsid', '!', '{', '(']);
 // is i (in u, the text with its quoted spans blanked) where a command word starts: after an operator or a word that runs the next,
@@ -14016,7 +14046,7 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
     if (remotePipe) {
       const start = m.index + 1;
       if (!sshReadsStdin(t.slice(start, stmtEnd(start)))) continue;
-    } else if (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index)) continue; // (sh as an argument runs nothing)
+    } else if (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index) && !afterLauncher(unmasked, m.index)) continue; // (sh as an argument runs nothing)
     let head = m.index;
     if (remotePipe) {
       head++;
@@ -14044,6 +14074,13 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
       }
       const e = wordAt(k), w = t.slice(k, e);
       if (!w.startsWith('-')) break; // the script file and its arguments: no code word
+      // #7240: the code glued to its flag, bash -c"$s" or -c$s
+      const glued = /^-[A-Za-z]*c(?=["'$`])/.exec(w);
+      // (under freshShell the glued spelling is read as on main, not as a carrier: main's verdict for stdbuf -oL bash -c"$S" is kept, #7240)
+      if (glued && !freshShell) {
+        if (!(t[k + glued[0].length] === '$' && t[k + glued[0].length + 1] === "'")) refsIn(k + glued[0].length, e, true);
+        break;
+      }
       if (/^-[A-Za-z]*c[A-Za-z]*$/.test(w)) { // -c, -lc, -ec: the next word is the code
         let c = e;
         while (c < end && (t[c] === ' ' || t[c] === '\t')) c++;
@@ -14058,7 +14095,7 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
     }
   }
   for (const m of unmasked.matchAll(SH_INTERP)) { // #7230: node -e "$s", python3 -c $s, xargs perl -e "$s"
-    if (inBody[m.index] || (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index))) continue;
+    if (inBody[m.index] || (!atCommand(unmasked, m.index) && !afterXargs(unmasked, m.index) && !afterLauncher(unmasked, m.index))) continue;
     const flag = interpCodeFlag(m[1]), end = stmtEnd(m.index + m[0].length);
     let carried = false;
     for (let k = m.index + m[0].length; k < end;) {
@@ -14067,7 +14104,13 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
       const e = wordAt(k);
       if (e === k) { k++; continue; } // (a < > ( ) is no word)
       const w = t.slice(k, e);
+      const gluedAt = k + (/^-{1,2}[A-Za-z]+(?=["'$`])/.exec(w)?.[0].length ?? 0); // #7240: node -e"$s", python3 -c$s
       k = e;
+      if (!freshShell && gluedAt > k - w.length && flag.test(t.slice(k - w.length, gluedAt))) {
+        if (!carried) { carriers.push([m.index, m.index + m[0].length]); carried = true; }
+        if (!(t[gluedAt] === '$' && t[gluedAt + 1] === "'")) refsIn(gluedAt, k, true);
+        continue;
+      }
       if (!flag.test(w)) continue;
       if (!carried) { carriers.push([m.index, m.index + m[0].length]); carried = true; } // (an interpreter with a code word only)
       while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
@@ -14154,7 +14197,7 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
   // nothing but its words (no write, no method but .Invoke()), or a variable piped into one: any other statement may write it
   // (printf -v, declare "s=..", (gv s).Value = .., an API call). One pass over the statements
   const plainLine = () => {
-    const cuts = /&&|\|\||(?<![<>])&(?!>)|[;\r\n|]/g;
+    const cuts = /&&|\|\||(?<![<>])&(?!>)|(?<!\\);|[\r\n|]/g; // (a \; is find's -exec end, no cut: #7240)
     let c = 0;
     for (let from = 0; ;) {
       const m = cuts.exec(unmasked), to = m ? m.index : unmasked.length, seg = t.slice(from, to);
@@ -14163,7 +14206,7 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
         const a = PLAIN_ASSIGN.exec(seg);
         if (c < heads.length && heads[c][0] < to) {
           const [start, end, commandVariable] = heads[c];
-          if (!CARRIER_HEAD.test(t.slice(from, start))) return false;
+          if (!CARRIER_HEAD.test(t.slice(from, start)) && !afterLauncher(unmasked, start)) return false; // (#7240: behind a launcher the string is the same text)
           // A dot inside a literal filename argument is not a member access on the command variable.
           const plainArgs = commandVariable === true && /^(?:[ \t]+[\w./-]+)+[ \t]*$/.test(t.slice(end, to));
           if (!plainArgs && CARRIER_WRITES.test(unmasked.slice(end, to))) return false;
