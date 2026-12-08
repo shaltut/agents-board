@@ -1214,7 +1214,10 @@ new setting and wind-down work the same. The squad `count` per role is the most 
   limit the CLI retries is ignored, and no pane text goes to the board. Unless automatic backup is on (next point),
   nothing is closed or switched. The words can also be ordinary output at the bottom of an idle screen, so look at the
   pane before acting. `--dry-run` reads the screens too and prints `would say ...`; a screen it cannot read is said
-  once in its log (`cannot check <seat> for a quota stop`);
+  once in its log, as one line per machine and outage (`<machine>: <seats> not checked for a quota stop (<reason>); trying again
+  next tick`), and one line when a check there works again (`<machine>: seats checked for a quota stop again`). That line is only
+  for a machine where no seat could be read. When another seat on the machine reads, a seat that fails keeps its own line, once
+  while it lasts, with its reason (`cannot check <seat> for a quota stop: <reason>`), as does a failure after a good read;
 - switches a stopped seat to its squad's backup, only where the owner turned **Automatic backup** on for the project
   (settings page, off by default: a switch can send the project's code to the backup's provider) and the squad is
   supervised, with its pipeline on or off. The words must also stand where the CLI prints its own limit message (at the start of a line, the input

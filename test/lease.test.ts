@@ -336,10 +336,10 @@ test('a lease being given back is not renewed or taken again', async () => {
 
 test('a board that does not answer is no refusal: the tick is aborted only once the lease cannot be counted on', async () => {
   await setup();
-  let now = 1_000_000, broken = false;
+  let now = 1_000_000, broken = false, tries = 0;
   const flaky = () => {
     const real = client();
-    return { unsafe: (text: string, values: any[]) => (broken ? Promise.reject(new Error('connection refused')) : real.unsafe(text, values)),
+    return { unsafe: (text: string, values: any[]) => (broken ? (tries++, Promise.reject(new Error('connection refused'))) : real.unsafe(text, values)),
       end: (o?: any) => real.end(o) };
   };
   const mine = supervisorLease({ connect: flaky, holder: 'pc pid 1', clock: () => now });
@@ -348,7 +348,7 @@ test('a board that does not answer is no refusal: the tick is aborted only once 
     assert.equal(await mine.keep(), null);
     broken = true;
     const stop = timed(mine, { every: 25, abort: () => did.push('abort'), lost: () => did.push('lost'), say: (l) => said.push(l) });
-    await until(() => said.length >= 2);
+    await until(() => tries >= 2);
     assert.deepEqual(did, [], 'renewed a moment ago: still sure of it');
     now += SURE_MS;
     await until(() => did.includes('abort'));
@@ -357,6 +357,33 @@ test('a board that does not answer is no refusal: the tick is aborted only once 
     await until(() => mine.sure());
     stop();
     assert.match(said[0]!, /not renewed/);
+  } finally { broken = false; await mine.release(); }
+});
+
+// #7332: a board out of reach for minutes printed "not renewed" at every try, and never said it was renewed again
+test('a lease that was not renewed says so once per outage, and says when it is renewed again', async () => {
+  await setup();
+  let broken = false, tries = 0;
+  const flaky = () => {
+    const real = client();
+    return { unsafe: (text: string, values: any[]) => (broken ? (tries++, Promise.reject(new Error('connection refused'))) : real.unsafe(text, values)),
+      end: (o?: any) => real.end(o) };
+  };
+  const mine = supervisorLease({ connect: flaky, holder: 'pc pid 1' });
+  const said: string[] = [];
+  try {
+    assert.equal(await mine.keep(), null);
+    const stop = timed(mine, { every: 25, abort: () => {}, lost: () => {}, say: (l) => said.push(l) });
+    broken = true;
+    await until(() => tries >= 3);
+    assert.equal(said.filter((l) => /not renewed/.test(l)).length, 1, said.join('\n'));
+    broken = false;
+    await until(() => said.some((l) => /renewed again/.test(l)));
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(said.filter((l) => /renewed again/.test(l)).length, 1, 'once');
+    broken = true;
+    await until(() => said.filter((l) => /not renewed/.test(l)).length === 2);
+    stop();
   } finally { broken = false; await mine.release(); }
 });
 
