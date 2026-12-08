@@ -52,6 +52,8 @@ test('#7184, #7192: a substitution in an argument, a path before the name, or $(
     "echo \"$(cat <<'EOF'\n- runs `git status`, then $(date)\nEOF\n)\"", 'eval "$(ssh-agent -s)"', 'ls 2>/dev/null $(date +%F)', 'echo ${PORT} $(pgrep -f vite)',
     // a heredoc piped only to readers, or with || after it; a backtick span holding a ) inside a $( ) (R1, #4837's rows)
     'cat <<EOF | tee notes.txt\n$(date) started\nEOF', 'cat <<EOF || true\n$(date) started\nEOF', 'echo "$(echo `echo )`; date)"', 'echo "$(a `)`)" "$(date)"',
+    // a PowerShell -c string with its backtick escapes is code, not a program word (#5114's row)
+    'pwsh -c "Get-Content `"notes.md`""', 'pwsh -c "Write-Host `"hi`""',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // the lead may merge, however the name is spelled, and may run a program a substitution names
   for (const shell of SHELLS) for (const c of [`bash"$(true)" -c "${merge}"`, 'bas"$(echo h)" -c "echo hi"'])
