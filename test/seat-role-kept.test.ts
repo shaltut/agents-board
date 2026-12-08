@@ -105,3 +105,25 @@ test('two resets in a row (the relay restarted again before the seat bound) keep
   await sql`select cb.iam('pc', 'wV:p3', 'QA2@pc', 'demo')`;
   assert.deepEqual(await row(), { actor: 'QA2@pc', project: 'demo', role: 'qa', area: 'claims' });
 });
+
+// #6762 (rv470): cb.iam reads the pane's row for the restore flag, then upserts it. A reset by another connection between
+// the two (its transaction open while cb.iam starts) made the flag read the row before the reset and the upsert the row
+// after it, so the remembered role was dropped. The first read now locks the row: cb.iam waits for the reset and reads it
+test('#6762: a reset committed while cb.iam waits on the row is the row cb.iam restores from', async () => {
+  const { sql, row } = await setup();
+  const b = conn(`iam-b-${process.pid}`);
+  let bound: Promise<unknown> | undefined;
+  await sql.begin(async (tx: any) => {
+    await tx`select cb.inbox('pc', 'wV:p3', 0, 'S2')`; // the reset, not yet committed
+    bound = b`select cb.iam('pc', 'wV:p3', 'QA2@pc', 'demo')`.execute(); // a query runs only when started
+    // wait until cb.iam waits on the row this transaction holds
+    for (let i = 0; i < 200; i++) {
+      const [w] = await sql`select count(*)::int as n from pg_stat_activity where application_name = ${`iam-b-${process.pid}`} and wait_event_type = 'Lock'`;
+      if (w.n) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('cb.iam never waited on the pane row');
+  });
+  await bound;
+  assert.deepEqual(await row(), { actor: 'QA2@pc', project: 'demo', role: 'qa', area: 'claims' });
+});
