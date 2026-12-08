@@ -8059,7 +8059,29 @@ const forms = (t) => {
   return out;
 };
 const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
-const matchesFence = (t, relativeUnknown, cwd) => forms(dropGitSshCommand(t)).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+const matchesFenceOnce = (t, relativeUnknown, cwd) => forms(dropGitSshCommand(t)).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+// #7355: a long text (a script file's) is asked line by line, each line once per command: the fence reads the whole text a few hundred
+// times (each reading, each fill of its variables), and those passes differ in few lines. No pattern above crosses a line end but two,
+// whose text keeps the whole reading: SYSTEM_FENCE's blanks after $env:ProgramData (-ChildPath on the next line), and a quoted ssh
+// command over several lines (dropGitSshCommand). The cache is emptied for each command (evaluate) and when it grows past its bytes
+const FENCE_LINES = new Map(), FENCE_LINES_BYTES = 32e6, FENCE_LINES_FROM = 2000;
+const LINE_UNSAFE = /programdata|allusersprofile|GIT_SSH_COMMAND|sshCommand|\b(?:scp|sftp|rsync)\b/i;
+let fenceLinesBytes = 0;
+const fenceLinesClear = () => { FENCE_LINES.clear(); fenceLinesBytes = 0; };
+const matchesFence = (t, relativeUnknown, cwd) => {
+  if (t.length < FENCE_LINES_FROM || LINE_UNSAFE.test(t)) return matchesFenceOnce(t, relativeUnknown, cwd);
+  const pre = `${relativeUnknown ? 1 : 0}${cwd ?? ''}\0`;
+  return t.split('\n').some((line) => {
+    const key = pre + line;
+    let hit = FENCE_LINES.get(key);
+    if (hit === undefined) {
+      if (fenceLinesBytes > FENCE_LINES_BYTES) fenceLinesClear();
+      FENCE_LINES.set(key, (hit = matchesFenceOnce(line, relativeUnknown, cwd)));
+      fenceLinesBytes += key.length;
+    }
+    return hit;
+  });
+};
 const fencePath = (t) => matchesFence(t, false);
 // also: a relative name that is in the fence from where the shell is
 function redirects(seg, anyTarget, guardedPath, also = null) {
@@ -14125,6 +14147,7 @@ function scriptBodyGh(req, first) {
   return evaluateBase({ ...req, command: req.command.slice(0, at) + masked + req.command.slice(at + body.body.length) });
 }
 export function evaluate(req) {
+  fenceLinesClear(); // #7355: each command is judged cold, as the hook does
   const first = scriptBodyGh(req, evaluateBase(req));
   if (!first.allow || req?.tool !== 'shell' || typeof req.command !== 'string' || !/pwsh|powershell/i.test(req.command)) return first;
   const nested = nestedPowerShell(req);
