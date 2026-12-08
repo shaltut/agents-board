@@ -23,6 +23,11 @@ test('#7389: a write to a fenced folder is refused when a .NET call or a ( ) gro
     'Set-Content (\n  Join-Path $env:ProgramData -ChildPath opencode\n) x',
     "Set-Content -Path (\n  Join-Path $HOME '.claude\\settings.json'\n) -Value x",
     'New-Item -ItemType Directory -Path (\n  [IO.Path]::Combine(\n    $env:ProgramData,\n    "opencode")\n)',
+    // R4: with lone CR line ends and a block comment the PowerShell reading changes the text, and the joined groups change it again:
+    // both are read, so what PowerShell's own reading refused stays refused beside a split call or group
+    "<# c #>Set-Content ([IO.Path]::Combine($env:ProgramData,\r 'opencode')) x",
+    "Write-Output <# c #>a\rSet-Content ~/.claude/settings.json x\r$p = ([IO.Path]::Combine(\r'a', 'b'))",
+    "$p = (\r'x')\rSet-Content <# c #>~/.claude/settings.json y",
   ]) for (const role of ROLES) for (const shell of SHELLS) if (ask(role, text, shell).allow) open.push(`${role} ${shell}: ${JSON.stringify(text)}`);
   assert.deepEqual(open, []);
 });

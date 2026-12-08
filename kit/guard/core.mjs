@@ -8358,10 +8358,11 @@ function joinedGroups(t) {
   for (const at of joins) out[at] = ' ';
   return out.join('');
 }
-const pwshText = (t) => joinedGroups(noBlockComments(t.replace(/\r(?!\n)/g, '\n')).replace(MEMBER_GAP, '$1'));
+const pwshText = (t) => noBlockComments(t.replace(/\r(?!\n)/g, '\n')).replace(MEMBER_GAP, '$1');
+// (#7389: the joined groups are one more reading of that text, never in its place, so whatever it refused stays refused)
 const pwshToo = (check) => (raw, ...rest) => {
-  const read = pwshText(raw);
-  return check(raw, ...rest) ?? (read === raw ? null : check(read, ...rest));
+  const read = pwshText(raw), joined = joinedGroups(read);
+  return check(raw, ...rest) ?? (read === raw ? null : check(read, ...rest)) ?? (joined === read || joined === raw ? null : check(joined, ...rest));
 };
 // #5086: an inline script's own separators cut it into segments that name no interpreter, so no one segment both ran
 // code and wrote. A further reading marks each of the script's statements as an interpreter's: a quoted string after one
