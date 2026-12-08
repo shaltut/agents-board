@@ -1725,7 +1725,8 @@ const ASSIGN_NAME = /^([A-Za-z_]\w*)=/;
 const RUNS_AS_CODE = /^(?:GIT_|BASH|LESS|SHELL$|ENV$|PAGER|MANPAGER|EDITOR|VISUAL|BROWSER|PROMPT_|PS[0-4]$|IFS$|PATH$|HOME$|SSH_|LD_|DYLD_|PYTHON|NODE_|PERL|RUBY|ZDOTDIR$|XDG_|TERM|MAIL|CDPATH$|FCEDIT$|HISTFILE|TMOUT$|FUNCNEST$|COMP|PROMPT)/i;
 // A string printed by echo (kind 'expands') is text alone only where the output goes to the terminal: no redirect or pipe, no function (its output
 // can be captured and run), no process substitution anywhere in the command, and not inside a nested read, where it may be captured
-const printsToTerminal = (text) => !/[>|]|\(\s*\)|\bfunction\b|\bcoproc\b|<\(/.test(text);
+// (printf -v stores the string in a variable instead: PROMPT_COMMAND and the like run it)
+const printsToTerminal = (text) => !/[>|]|\(\s*\)|\bfunction\b|\bcoproc\b|<\(|printf[^;\n|&]{0,256}[ \t]-v/.test(text);
 // (uses of the name are read in the command as typed (cmd): the stripped text drops a "$M" argument when its output is piped on)
 const storedText = (raw, i, text, cmd) => {
   const name = ASSIGN_NAME.exec(raw[i])?.[1];
@@ -1858,7 +1859,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         // alone to a variable the rest of the command never names (so its text is no message's argument that stripMessages left, no
         // command, no export, no child's environment), is read for its substitutions alone (the same walk as #7187's, from the word as written)
         // (not in a nested read: there the output of a print can be captured, and a variable can leave an eval)
-        if (!nested && (kind === 'expands' ? (terminal ??= printsToTerminal(text)) : kind === true && storedText(raw, i, text, String(cmd)))) runs = wordSubstitutions(raw[i]) ?? runs;
+        if (!nested && (kind === 'expands' ? (terminal ??= printsToTerminal(text) && !REDEFINES_PRINT.test(cmd) && onlyPrints(String(cmd))) : kind === true && storedText(raw, i, text, String(cmd)))) runs = wordSubstitutions(raw[i]) ?? runs;
         const innerFed = piped[k] || fed || feeds(k);
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
         const missed = misses[innerFed ? 1 : 0];

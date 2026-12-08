@@ -50,6 +50,8 @@ test('#7196: every substitution is still code, and a variable that can run is re
     `GIT_EDITOR="$(true)'x'; ${M}"; git commit`, `LESSOPEN="|$(true)'x'; ${M} %s"; less f`, `PAGER="$(true)'x'; ${M}"; git log`,
     `GIT_EDITOR="$(true)'x'; ${M}"; gh pr comment 5 --body "$GIT_EDITOR"; git commit`, `PAGER="$(true) x; ${M}"; cb log 1 "$PAGER"; git log`,
     `M="$(true) x; ${M}"; echo hi`, `M="$(true)'x'; ${M}"; true`,
+    // printf -v stores the string in a variable instead of printing it (PROMPT_COMMAND runs it; main's guard-printed-text pin)
+    `printf -v PROMPT_COMMAND "x $(true); ${M}"`, `printf -v X "x $(true); ${M}"`, `printf -v X '%s' "x $(true) it's; ${M}"`, `printf -vX "x $(true); ${M}"`,
     `eval 'M="$(true) x; ${M}"; cb log 1 "$M"'; eval "$M"`,
   ];
   const wrong: string[] = [];
