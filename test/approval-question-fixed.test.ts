@@ -52,3 +52,21 @@ test('#7313: Ahmed on the dashboard may still rewrite it, and an ordinary questi
   assert.equal((await sql`select body from cb.questions where id = ${Number(n)}`)[0].body, 'which colour, really?');
   await seat`select cb.question_image_add(${String(n)}, ${PNG}, 'x', false, 'B1@m')`;
 });
+
+// Lead's addition on #7313: withdraw and reassign were refused only while the card sat at a pipeline approval step. Once the pipeline is off (or
+// the question is not at the step), a seat could withdraw Ahmed's approval question or hand it to another user.
+test('#7313: a seat cannot withdraw or reassign an approval question outside the pipeline step either; the dashboard can', async () => {
+  const { sql, seat, id } = await seed();
+  await sql`update cb.projects set pipeline = false where slug = 'demo'`;
+  await sql`insert into cb.users (name, display, role) values ('guest1', 'Guest One', 'admin')`;
+  await sql`insert into cb.user_projects (user_name, project) values ('guest1', 'demo')`;
+  for (const who of ['board', 'B1@m']) {
+    await assert.rejects(seat`select cb.withdraw(${String(id)}, ${who})`, /is the board's approval question: only Ahmed changes it/);
+    await assert.rejects(seat`select cb.question_assign(${String(id)}, 'guest1', ${who})`, /is the board's approval question: only Ahmed changes it/);
+  }
+  const [row] = await sql`select status, assigned_to from cb.questions where id = ${id}`;
+  assert.equal(row.status, 'open'); assert.equal(row.assigned_to, null);
+  await sql`select cb.question_assign(${String(id)}, 'guest1', 'ahmed')`;
+  await sql`select cb.withdraw(${String(id)}, 'ahmed')`;
+  assert.equal((await sql`select status from cb.questions where id = ${id}`)[0].status, 'withdrawn');
+});
