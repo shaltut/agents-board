@@ -1,8 +1,12 @@
 import { createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, parse, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+
+// On Windows a leading slash still needs a drive from the caller.
+const recordedDirectory = path => typeof path === 'string' && isAbsolute(path)
+  && (process.platform !== 'win32' || parse(path).root.length > 1);
 
 // Transcripts contain unrelated tool calls, output and private prose. Only shell tool inputs enter the corpus.
 export async function transcriptCommands(hours) {
@@ -10,11 +14,11 @@ export async function transcriptCommands(hours) {
   const rows = new Map();
   let errors = 0;
   function add(command, cwd, shell) {
-    if (typeof command !== 'string' || typeof cwd !== 'string') { errors++; return; }
+    if (typeof command !== 'string' || !recordedDirectory(cwd)) { errors++; return; }
     if (command.trim()) rows.set(JSON.stringify([command, cwd, shell]), { command, cwd, shell });
   }
   async function read(file, codex) {
-    let cwd = home;
+    let cwd;
     const stream = createReadStream(file, { encoding: 'utf8' });
     try {
       for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
@@ -22,14 +26,15 @@ export async function transcriptCommands(hours) {
         let row;
         try { row = JSON.parse(line); } catch { errors++; continue; }
         const p = row?.payload;
-        if (codex && ['session_meta', 'turn_context'].includes(row?.type) && typeof p?.cwd === 'string') cwd = p.cwd;
+        if (codex && ['session_meta', 'turn_context'].includes(row?.type) && p?.cwd !== undefined)
+          cwd = recordedDirectory(p.cwd) ? p.cwd : undefined;
         const time = Date.parse(row?.timestamp);
         if (!(time >= since && time <= until)) continue;
         if (!codex) {
           if (!Array.isArray(row.message?.content)) continue;
           for (const b of row.message.content) {
             if (b?.type === 'tool_use' && (b.name === 'Bash' || b.name === 'PowerShell'))
-              add(b.input?.command, row.cwd ?? home, b.name === 'Bash' ? 'bash' : 'powershell');
+              add(b.input?.command, row.cwd, b.name === 'Bash' ? 'bash' : 'powershell');
           }
           continue;
         }
@@ -42,7 +47,12 @@ export async function transcriptCommands(hours) {
         const raw = args?.cmd ?? args?.command;
         const workdir = args?.workdir ?? args?.working_directory;
         if (workdir != null && typeof workdir !== 'string') { errors++; continue; }
-        const folder = workdir ? resolve(cwd, workdir) : cwd;
+        let folder = cwd;
+        if (workdir != null) {
+          if (recordedDirectory(workdir)) folder = workdir;
+          else if (workdir && cwd && !parse(workdir).root) folder = resolve(cwd, workdir);
+          else folder = undefined;
+        }
         let shell = args?.shell ?? (process.platform === 'win32' ? 'powershell' : 'bash');
         let command = raw;
         if (Array.isArray(raw)) {
