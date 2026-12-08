@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -141,4 +141,52 @@ test('#7270: the run states what a count is about: the base and head commits (or
   assert.match(text, /corpus .*st2\.json: 1 rows/);
   const git = spawnSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf8', cwd: join(import.meta.dirname, '..') });
   if (git.status === 0) assert.equal(json('--base', 'HEAD', '--head', 'HEAD', '--corpus', corpusFile('st3.json', ['ls']), '--roles', 'builder', '--shells', 'bash').baseSha, git.stdout.trim());
+});
+
+// a git repository of its own, with a stub guard at each commit, so a ref can be moved and the working tree changed (the harness reads --repo)
+const repo = (name: string) => {
+  const dir = join(root, name);
+  mkdirSync(join(dir, 'kit', 'guard'), { recursive: true });
+  const git = (...a: string[]) => { const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  git('init', '-q');
+  const write = (allow: boolean) => writeFileSync(join(dir, 'kit', 'guard', 'core.mjs'), `export const evaluate = () => ({ allow: ${allow} });\n`);
+  return { dir, git, write, commit: (allow: boolean, msg: string) => { write(allow); git('add', '-A'); git('commit', '-q', '-m', msg); return git('rev-parse', 'HEAD'); } };
+};
+
+test('#7270 (R4 #1506): a ref is resolved once and the label names the tree that was judged, whichever way the ref moved between runs', () => {
+  const r = repo('moving');
+  const refuses = r.commit(false, 'refuses all'), allows = r.commit(true, 'allows all');
+  r.git('update-ref', 'refs/heads/side', refuses);
+  const rows = corpusFile('mv.json', ['a', 'b']);
+  const first = json('--repo', r.dir, '--base', 'side', '--head', allows, '--corpus', rows, '--roles', 'builder', '--shells', 'bash');
+  assert.equal(first.baseSha, refuses);
+  assert.equal(first.headSha, allows);
+  assert.equal(first.looser, 2); // the base (the ref, at the refusing commit) refuses, the head allows
+  r.git('update-ref', 'refs/heads/side', allows); // the ref moves
+  const second = json('--repo', r.dir, '--base', 'side', '--head', allows, '--corpus', rows, '--roles', 'builder', '--shells', 'bash');
+  assert.equal(second.baseSha, allows);
+  assert.equal(second.looser + second.stricter, 0); // and the tree judged moved with its label
+});
+
+test('#7270 (R4 #1506): the default head "." is this repository\'s working tree, labelled by the HEAD it stands on, not "folder"', () => {
+  const r = repo('workingtree');
+  const committed = r.commit(false, 'refuses all');
+  r.write(true); // an uncommitted change: the working tree allows, HEAD refuses
+  const out = json('--repo', r.dir, '--base', 'HEAD', '--corpus', corpusFile('wt.json', ['a']), '--roles', 'builder', '--shells', 'bash');
+  assert.equal(out.baseSha, committed);
+  assert.equal(out.headSha, `${committed} + the working tree`);
+  assert.equal(out.looser, 1);
+  // a folder is still "folder"
+  assert.equal(json('--repo', r.dir, '--base', r.dir, '--head', r.dir, '--corpus', corpusFile('wt2.json', ['a']), '--roles', 'builder', '--shells', 'bash').baseSha, 'folder');
+});
+
+test('#7270 (R4 #1506): the temp folders of a run, ref sides and a failed one too, are all removed at exit', () => {
+  const r = repo('cleanup');
+  const sha = r.commit(true, 'allows all');
+  const mine = mkdtempSync(join(tmpdir(), 'cb-guard-diff-tmp-')); // the child's own temp folder: other runs on the machine are not in it
+  const env = { ...process.env, TMPDIR: mine, TEMP: mine, TMP: mine };
+  const go = (...a: string[]) => spawnSync(process.execPath, [SCRIPT, ...a], { encoding: 'utf8', env });
+  assert.equal(go('--repo', r.dir, '--base', sha, '--head', sha, '--corpus', corpusFile('cl.json', ['a'])).status, 0);
+  assert.equal(go('--repo', r.dir, '--base', 'no-such-ref', '--corpus', corpusFile('cl2.json', ['a'])).status, 2);
+  assert.deepEqual(readdirSync(mine), []);
 });
