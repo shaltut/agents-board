@@ -33,6 +33,10 @@ test('#7388: a glob that may reach .claude is still refused unquoted, double-quo
     "eval 'cp x .c*/settings.json'", "echo 'cp x .c*/settings.json' | sh", "x='.c*'; cp a $x/settings.json", "trap 'cp x .c*/settings.json' EXIT",
     "xargs sh -c 'cp x .c*/settings.json'", "gh pr view 1 -q '.x' > .claude/settings.json", "jq '.' a.json > .claude/settings.json",
     "jq '.' a.json | tee .c*/settings.json", "gh api x --jq '.a' ; cp b .c*/settings.json", "jq '.' '.c*/settings.json' > .c*/settings.json",
+    // jq or gh made another program in the same command, and a filter joined to an expansion (lead, on the card)
+    "jq() { cp x \"$1\"; }; jq '.claude/settings.json'", "function jq { cp a \"$1\"; }\njq '.claude/settings.json'", "alias jq='cp x'; jq '.c*/settings.json'",
+    "gh() { cp x \"$3\"; }; gh x -q '.claude/settings.json'", "hash -p /bin/cp jq; jq '.claude/settings.json'",
+    `for p in "$@"; do\n  ${FETCH}\n  jq '.cx[]'"$x" f\ndone\n`, `for p in "$@"; do\n  ${FETCH}\n  jq "$x"'.cx[]' f\ndone\n`,
   ]) for (const role of ROLES) {
     const v = ask(role, text);
     if (v.allow || !/fence/.test(String(v.reason))) open.push(`${role}: ${JSON.stringify(text)}: ${v.allow ? 'allowed' : String(v.reason).slice(0, 60)}`);
