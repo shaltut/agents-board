@@ -18,9 +18,14 @@ test('reapplying the schema repairs silent ticks from the current opt-in period'
   await sql`insert into cb.events (at, actor, project, task_id, kind, data)
             values (now() - interval '2 days', 'board', 'demo', 1, 'message', '{"nudge":true}'),
                    (now() - interval '4 days', 'board', 'demo', 3, 'message', '{"nudge":true}')`;
+  // Stage reminders share the nudge flag, including one sent in the very same tick.
+  await sql`insert into cb.events (at, actor, project, task_id, kind, data)
+            select last_ping_at - case when task_id = 1 then interval '1 minute' else interval '0' end,
+                   'board', 'demo', task_id, 'message', '{"nudge":true,"stall":true}'
+            from cb.task_pings where task_id in (1, 2)`;
   await sql.unsafe(readFileSync('db/schema.sql', 'utf8'));
   const stamps = await sql`select p.task_id, p.last_ping_at is null as cleared, p.last_ping_at = e.at as restored
-    from cb.task_pings p left join cb.events e on e.task_id = p.task_id and e.data ? 'nudge' order by p.task_id`;
+    from cb.task_pings p left join cb.events e on e.task_id = p.task_id and e.data = '{"nudge":true}' order by p.task_id`;
   assert.deepEqual(stamps.map(r => [r.cleared, r.restored]), [[false, true], [true, null], [true, null]]);
 });
 
