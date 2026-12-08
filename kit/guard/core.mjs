@@ -8752,8 +8752,10 @@ const FEED_CB = /((?:^|[;&|\n(])[ \t]*(?:echo|printf)[ \t]+[^|;&\n$\x60*?[{()\\]
 function squadTrustRun(command) {
   if (braceBuildsTrust(String(command ?? ''))) return SQUAD_TRUST;
   // lead, PR 682 (option b): the xargs, parallel and shortcut readings need a reason: the text names squad or trust, or the shell fills a word in
-  const named = /squad|trust|[$\x60]/i.test(String(command ?? ''));
-  const text = unbrace(String(command ?? '').replace(/`(?=\w)/g, '')).replace(FEED_CB, (all, head, rest) => (/squad/i.test(all) && /trust/i.test(all) ? all : head + rest));
+  // R1: the names may be split by quotes or backslashes (sq''uad, sq\uad) or spelled by a glob (s?uad): read the text without them, and each word as a glob
+  const flat = String(command ?? '').replace(/['"\\]/g, '');
+  const named = /squad|trust|[$\x60]/i.test(flat) || flat.split(/[\s;&|()<>]+/).some((x) => /[*?[{]/.test(x) && ((x = unbrace(x)), couldSpell(x, 'squad') || couldSpell(x, 'trust')));
+  const text = unbrace(String(command ?? '').replace(/`(?=\w)/g, '')).replace(FEED_CB, (all, head, rest) => { const flat = all.replace(/['"]/g, ''); return /squad/i.test(flat) && /trust/i.test(flat) ? all : head + rest; });
   const run = scanCommands(text, CB_NAMES, (w, i) => {
     const words = w.slice(i + 1), squads = [], trusts = [];
     words.forEach((x, j) => { if (couldSpell(x, 'squad')) squads.push(j); if (couldSpell(x, 'trust')) trusts.push(j); });
