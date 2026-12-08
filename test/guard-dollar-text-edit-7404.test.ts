@@ -196,3 +196,22 @@ test('#7404: a perl backreference ${1} in an s/// text stays plain text', () => 
   const c = `perl -pi -e 's/^(a)/${D}{1}b/' f`;
   for (const role of ['builder', 'lead']) assert.equal(ask(c, role, 'bash', true).allow, true, role);
 });
+
+// R2 on 815: what an interpreter runs as code, in every spelling, keeps the refusal of main in both shell kinds (they hand an unset $P to a shell)
+test('#7404: the code of an interpreter, in each way it is given, stays refused', () => {
+  const rows = [
+    `perl -E 'system("${D}P x")'`, `perl -lne 'system("${D}P x")' f`, `perl -pie 'system("${D}P x")' f`, `perl -lane 'system("${D}P x")' f`,
+    `python3 -Ic "import os; os.system('${D}P x')"`,
+    `node --eval="require('child_process').execSync('${D}P x')"`, `perl -e"system('${D}P x')"`,
+    `perl "-Mstrict;system(q{${D}P x})" f`, `PERL5OPT="-Mstrict;system(q{${D}P x})" perl f`,
+    `deno eval "Deno.run({cmd: ['sh', '-c', '${D}P x']})"`, `bun eval "Bun.spawnSync(['sh', '-c', '${D}P x'])"`,
+    `echo "Deno.run({cmd: ['sh', '-c', '${D}P x']})" | deno run -`,
+    `node <(echo "require('child_process').execSync('${D}P x')")`, `python3 <(printf "import os; os.system('${D}P x')")`,
+    `env node -e "require('child_process').execSync('${D}P x')"`, `timeout 5 node -e "require('child_process').execSync('${D}P x')"`,
+    `nice python3 -c "import os; os.system('${D}P x')"`, `echo a | xargs python3 -c "import os; os.system('${D}P x')"`,
+    `find . -exec perl -e 'system("${D}P x")' {} \;`, `sudo node -e "require('child_process').execSync('${D}P x')"`,
+  ];
+  const allowed: string[] = [];
+  for (const role of ['builder', 'reviewer']) for (const fresh of [true, false]) for (const c of rows) if (ask(c, role, 'bash', fresh).allow) allowed.push(`${role} fresh ${fresh}: ${c.slice(0, 60)}`);
+  assert.deepEqual(allowed, []);
+});
