@@ -269,17 +269,26 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
       const stop: QuotaSignal | null = a.detectQuotaStop(seatHandle, herdrAgent, tail);
       d.memory.unreadTold.delete(s.actor);
       const lead = leadOf(state), isLead = leads(s.role) || s.actor === lead, toTell = isLead ? undefined : lead;
-      if (status.state === 'refused') {
-        if (s.refused_told) continue;
-        if (d.dryRun) { out.push(`would say ${s.actor} is stuck on a provider refusal`); continue; }
-        await call('supervise_log', { project: state.project, what: 'refused', session: s.actor, note: `herdr pane ${pane}` }, d.sql);
+      const refusalMenu = status.state === 'blocked' && status.detail === 'provider refusal menu';
+      if (s.refusal_menu_told && tail && ((status.safeToClose && a.atInputPrompt?.(tail)) || status.state === 'working' || status.state === 'refused')) {
+        if (!d.dryRun) await call('supervise_log', { project: state.project, what: 'menu_cleared', session: s.actor }, d.sql);
+        if (status.state === 'working') continue;
+      }
+      if (status.state === 'refused' || refusalMenu) {
+        if (refusalMenu ? s.refusal_menu_told : s.refused_told) continue;
+        const reason = refusalMenu ? 'is blocked on a provider refusal menu' : 'is stuck on a provider refusal';
+        if (d.dryRun) { out.push(`would say ${s.actor} ${reason}`); continue; }
+        await call('supervise_log', { project: state.project, what: refusalMenu ? 'refusal_menu' : 'refused', session: s.actor, note: `herdr pane ${pane}` }, d.sql);
         const where = `herdr pane ${pane}${m ? ` on ${m}` : ''}`;
-        out.push(`${s.actor} is stuck on a provider refusal (${where})${toTell ? '' : ': no other live lead to tell; it is on the board'}`);
+        out.push(`${s.actor} ${reason} (${where})${toTell ? '' : ': no other live lead to tell; it is on the board'}`);
         if (!toTell) continue;
         const cards = s.held_ids?.length
           ? `It holds ${s.held_ids.map((id) => `#${id}`).join(', ')}.`
           : s.holds ? `It holds ${s.holds} card(s).` : 'It holds no open cards.';
-        await tell(d, toTell, `supervisor: ${s.actor} is stuck on a provider refusal: ${where} shows that the provider refused a turn in this conversation (later turns are refused too). ${cards} Nothing was resent, rephrased, switched or closed: move any held card and restart the seat fresh.`, out);
+        const notice = refusalMenu
+          ? `supervisor: ${s.actor} is blocked on a provider refusal menu in ${where}. ${cards} The menu is waiting for a selection.`
+          : `supervisor: ${s.actor} is stuck on a provider refusal: ${where} shows that the provider refused a turn in this conversation (later turns are refused too). ${cards} Nothing was resent, rephrased, switched or closed: move any held card and restart the seat fresh.`;
+        await tell(d, toTell, notice, out);
         continue;
       }
       if (stop?.kind !== 'quota') continue;
@@ -507,6 +516,7 @@ async function closeOne(d: Deps, state: State, name: string, log: Log, switching
     const fresh = await call('supervise_state', { project: state.project }, sql) as State;
     s = fresh.sessions.find((x) => x.actor === name);
     if (s?.refused_told) { await unmark(); return { line: `skip closing ${name}: it is stuck on a provider refusal` }; }
+    if (s?.refusal_menu_told) { await unmark(); return { line: `skip closing ${name}: its provider refusal menu is open` }; }
     if (windDown) { // #4559: it may keep cards, but only while the project still gets no work and it is still quiet
       if (!fresh.winding_down) { await unmark(); return { line: `skip closing ${name}: ${state.project} is enabled again` }; }
       if (!s || s.jobs_running || (s.bound && s.bound !== fresh.project) || !windDownQuiet(s, fresh.state_at, d.now, fresh.rules)) { await unmark(); return { line: `skip closing ${name}: it is working again` }; }

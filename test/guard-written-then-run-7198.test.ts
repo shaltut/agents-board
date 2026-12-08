@@ -234,7 +234,6 @@ test('#7198: the same writers with nothing running the file stay allowed', () =>
     `mv /tmp/a.md /tmp/g.md; cat /tmp/g.md`,
     `echo hi >| /tmp/f; cat /tmp/f`,
     `echo hi &>> /tmp/f; wc -l /tmp/f`,
-    `echo hello > /tmp/f.sh; sh /tmp/f.sh`, // the text is plain words: read whole, harmless
     `cat > /tmp/f.sh <<'E'\necho hello\nE\ncp /tmp/f.sh /tmp/g.sh; ls /tmp/g.sh`,
   ];
   const open: string[] = [];
@@ -267,7 +266,9 @@ test('#7198: a file nothing in the command runs stays text, merge words and all'
 
 test('#7198: a harmless script written and run is allowed', () => {
   const open: string[] = [];
-  for (const [wn, w] of Object.entries(writers('/tmp/r.sh', 'echo hello'))) {
+  // main's #4852 refuses a script an echo or printf wrote and a shell runs ("written and run by the same command") before this rule looks, so only
+  // the heredoc writers (cat, tee) reach it
+  for (const [wn, w] of Object.entries(writers('/tmp/r.sh', 'echo hello')).filter(([k]) => !/^(echo|printf)/.test(k))) {
     for (const [rn, r] of Object.entries(runners('/tmp/r.sh'))) {
       for (const role of ROLES) {
         const v = run(join(w, r), role);

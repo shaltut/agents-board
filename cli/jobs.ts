@@ -339,17 +339,28 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   // #6799: with no --tail, ask the runner's tail path, which reads the log's last 1 MB: a whole log streamed over the tailnet
   // (8 MB at ~0.3 MB/s) ran into the timeout only for cb to keep its last 1 MB. That path does not say the log's size
   url.searchParams.set('tail', tail || String(LOG_CAP));
-  const dead = () => new Error(`${onRunner(String(j.runner))} is not answering`);
+  const unavailable = async (): Promise<Result> => {
+    const list = await call('jobs_list', { project: j.project }, sql);
+    const live = list.runners.some((runner: any) => runner.name === j.runner && runner.live);
+    const who = onRunner(String(j.runner));
+    const why = live ? `${who} is live but its log address is unreachable` : `${who} is not answering at its log address`;
+    if (!j.summary) throw new Error(`${why}; no summary is stored yet. See cb job ${j.id} for its state`);
+    const lines = String(j.summary).trimEnd().split(/\r?\n/);
+    const count = tail === undefined ? lines.length : Number(tail);
+    const text = shownText(count ? lines.slice(-count).join('\n') : '');
+    const note = `${why}; showing the stored summary`;
+    return { out: `${note}\n${JOB_OUTPUT}\n${text}`, json: { id: j.id, log: `${JOB_OUTPUT} ${text}`, source: 'summary', note }, code: 0 };
+  };
   let res: Response;
   const signal = AbortSignal.timeout(LOG_MS);
-  try { res = await fetch(url, { signal, redirect: 'error' }); } catch { throw dead(); }
+  try { res = await fetch(url, { signal, redirect: 'manual' }); } catch { return unavailable(); }
   // #6348: the runner's own peer list refused (runner.json log.peers); a seat on its own machine reads through 127.0.0.1
   if (res.status === 403) throw new Error(refusedWords(String(j.runner), url.hostname === '127.0.0.1'));
   if (!res.ok) throw new Error(`${onRunner(String(j.runner))} answered ${res.status}`);
   // #6349: streamed: a huge log is never held whole. #6354: the cap holds for --tail too (the runner sends at most 1 MB, but the
   // address on the board is not always the runner), and a body that does not end gives what was read, not "not answering"
   let read: { body: Buffer; total: number; stopped: boolean };
-  try { read = await readCapped(res, LOG_CAP); } catch { throw dead(); }
+  try { read = await readCapped(res, LOG_CAP); } catch { return unavailable(); }
   const big = read.total > LOG_CAP;
   const why = signal.aborted ? `did not end within ${LOG_MS / 1000} s` : 'broke off';
   const note = read.stopped ? `… (log cut: the runner's reply ${why}; showing ${big ? 'the last 1 MB read' : 'what was read'})\n`
