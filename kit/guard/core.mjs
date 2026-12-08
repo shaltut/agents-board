@@ -8785,7 +8785,8 @@ function squadTrustRun(command) {
   // R1: the names may be split by quotes or backslashes (sq''uad, sq\uad) or spelled by a glob (s?uad): read the text without them, and each word as a glob
   const flat = String(command ?? '').replace(/['"\\]/g, '');
   const named = /squad|trust|[$\x60]/i.test(flat) || flat.split(/[\s;&|()<>]+/).some((x) => /[*?[{]/.test(x) && ((x = unbrace(x)), couldSpell(x, 'squad') || couldSpell(x, 'trust')));
-  const text = unbraceKeep(String(command ?? '').replace(/`(?=\w)/g, '')).replace(FEED_CB, (all, head, rest) => { const flat = all.replace(/['"]/g, ''); return /squad/i.test(flat) && /trust/i.test(flat) ? all : head + rest; });
+  // the feed exemption reads the text before the braces are kept (unbraceKeep drops the brace characters FEED_CB excludes from a literal feed)
+  const text = unbraceKeep(String(command ?? '').replace(/`(?=\w)/g, '').replace(FEED_CB, (all, head, rest) => { const flat = all.replace(/['"]/g, ''); return /squad/i.test(flat) && /trust/i.test(flat) ? all : head + rest; }));
   const run = scanCommands(text, CB_NAMES, (w, i) => {
     const words = w.slice(i + 1), squads = [], trusts = [];
     words.forEach((x, j) => { const raw = w.raw?.[i + 1 + j]; if (couldSpell(x, 'squad', raw)) squads.push(j); if (couldSpell(x, 'trust', raw)) trusts.push(j); });

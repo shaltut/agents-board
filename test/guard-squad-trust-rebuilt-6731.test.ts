@@ -15,6 +15,8 @@ test('#6731: cb squad trust rebuilt by xargs, parallel, a brace group, a glob, a
     'cb squad trust x', // the plain form stays
     'echo squad trust x | xargs cb', 'echo trust x | xargs cb squad', 'echo trust | xargs -I{} cb squad {} x', 'printf "squad trust" | xargs -n2 cb',
     'echo squad trust y | parallel cb', 'echo trust | parallel cb squad {}', 'echo squad trust | xargs cb --machine pc',
+    // a brace group in the feed is not a literal feed (the echo exemption reads plain words only)
+    'echo squad {tr,x}ust | xargs cb', 'echo {tr,x}ust | xargs cb squad', 'echo squad {a,b} | xargs cb',
     // R1 on b0100376: the names split by quotes, backslashes or globs after a shortcut or an xargs feed still name squad and trust
     "alias x=cb\nx sq''uad tr''ust", 'alias x=cb\nx sq\\uad tr\\ust', 'alias x=cb\nx s?uad t?ust', "echo sq''uad tr''ust | xargs cb", 'echo s?uad t?ust | xargs cb',
     'cb squad {trust,x}', 'cb {squad,x} trust y', 'cb squad tru{s,}t y', 'cb squad {tr,}ust y',
