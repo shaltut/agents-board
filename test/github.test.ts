@@ -17,7 +17,7 @@ const { callFn } = await import('../server/rpc.ts');
 let ghc: any;
 const asGithub = () => (ghc ??= postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-github/test' } }));
 const clients: any[] = [];
-after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end(), ghc?.end()]));
+after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end(), ghc?.end(), gh.endGithubPool()]));
 
 const R = 'acme/widgets', WEB = `https://github.com/${R}`;
 const T0 = '2026-11-11T10:00:00.000Z';                   // the checkpoint

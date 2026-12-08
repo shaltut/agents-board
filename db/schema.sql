@@ -1444,6 +1444,7 @@ drop function if exists cb._skipped cascade;
 drop function if exists cb._picked cascade;
 drop function if exists cb.answers_pending cascade;
 drop function if exists cb.answer_delivered cascade;
+drop function if exists cb._answer_delivered cascade;
 drop function if exists cb._answer_is_for cascade;
 drop function if exists cb.brief cascade;
 drop function if exists cb.seen cascade;
@@ -1947,15 +1948,11 @@ $$;
 -- sent_back_at (#616): the relay delivers that send-back only (its sent_back.at); a question rewritten (or sent back
 -- again) since is left as it is, quietly. answered_at (#1346), likewise: the answer it pushed; one changed since is
 -- left answered, and the next push carries it. Without it (cb delivered), the answer as it is now.
-create function cb.answer_delivered(id text, delivered_to text default null, actor text default null, sent_back_at text default null,
-                                    answered_at text default null)
+create function cb._answer_delivered(id text, delivered_to text, sent_back_at text, answered_at text)
 returns void language plpgsql as $$
 #variable_conflict use_variable
 declare qid bigint := cb.norm_id(id); cur text; ans text; at_ timestamptz;
 begin
-  -- #7314 step 2: the relay signs its marks 'relay' (its connection is a seat's on the worker API); cb.set_actor refuses that name to everyone
-  -- else, so this one function takes it itself. What it opens is what it did before: marking an answer delivered for the seat it names.
-  if trim(coalesce(actor, '')) = 'relay' then perform set_config('cb.actor', 'relay', true); else perform cb.set_actor(actor); end if;
   select q.status, q.answer, q.answered_at into cur, ans, at_ from cb.questions q where q.id = qid for update;
   if cur is null then raise exception 'question Q% not found', qid; end if;
   if cur = 'delivered' then return; end if;
@@ -1990,6 +1987,21 @@ begin
   update cb.tasks t set status = cb._freed_status(t.assignee, t.project)
    where t.blocked_on = qid and t.status = 'blocked';
   perform set_config('cb.note', '', true);
+end $$;
+
+-- #7314 step 2: the relay signs its marks 'relay' (its connection is a seat's on the worker API); cb.set_actor refuses that name to everyone
+-- else, so this one function takes it itself, for the one call (R4, PR 779: put back afterwards). cb._answer_delivered holds the work and
+-- every return of it, so the caller's own name is back after a mark, an already-delivered no-op and a sent-back mark; a raise rolls the
+-- setting back with the statement. What it opens is what it did before: marking an answer delivered for the seat it names.
+create function cb.answer_delivered(id text, delivered_to text default null, actor text default null, sent_back_at text default null,
+                                    answered_at text default null)
+returns void language plpgsql as $$
+#variable_conflict use_variable
+declare saved text := current_setting('cb.actor', true); relay boolean := trim(coalesce(actor, '')) = 'relay';
+begin
+  if relay then perform set_config('cb.actor', 'relay', true); else perform cb.set_actor(actor); end if;
+  perform cb._answer_delivered(id, delivered_to, sent_back_at, answered_at);
+  if relay then perform set_config('cb.actor', coalesce(saved, ''), true); end if;
 end $$;
 
 -- Snapshot a session reads at start.

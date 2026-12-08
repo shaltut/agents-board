@@ -152,10 +152,34 @@ test('#7314 step 2: answer_delivered takes the name relay from a seat connection
   await seat`select cb.answer_delivered(${String(q1)}, 'B1@mac', 'relay')`;
 });
 
+// R4 on PR 779: the name 'relay' is borrowed for the one call and put back on every way out (marked, already delivered, a refused mark), so the
+// next write in the same transaction carries the caller's own name
+test('#7314 step 2: answer_delivered puts the caller\'s name back after a mark, after an already-delivered no-op, and after a refused mark', async () => {
+  const { sql, seat } = await setup();
+  const ask = async () => Number((await seat`select cb.ask('demo', 'which?', '["a","b"]'::jsonb, actor => 'B1@mac') as q`)[0].q);
+  const q1 = await ask(), q2 = await ask();
+  for (const q of [q1, q2]) await sql`select cb.answer(${String(q)}, 'a', 'ahmed')`;
+  await seat.begin(async (tx: any) => {
+    await tx`select cb.set_actor('B1@mac')`;
+    const who = async () => (await tx`select current_setting('cb.actor') as w`)[0].w;
+    await tx`select cb.answer_delivered(${String(q1)}, 'B1@mac', 'relay')`;
+    assert.equal(await who(), 'B1@mac', 'after a mark');
+    await tx`select cb.answer_delivered(${String(q1)}, 'B1@mac', 'relay')`;
+    assert.equal(await who(), 'B1@mac', 'after an already-delivered no-op');
+    await assert.rejects(tx.savepoint((sp: any) => sp`select cb.answer_delivered(${String(q2)}, 'B2@mac', 'relay')`), /answer goes to B1@mac, not B2@mac/);
+    assert.equal(await who(), 'B1@mac', 'after a refused mark');
+    await tx`select cb.log('demo', 'written after the relay mark', null, '{}'::jsonb)`; // no actor argument: it takes cb.actor
+  });
+  assert.equal((await sql`select actor from cb.events where summary = 'written after the relay mark'`)[0].actor, 'B1@mac');
+});
+
 // the poller: its own small pool named cb-github, so that github is a connection's name and not a word anyone may pass
 test('#7314 step 2: the poller\'s database pool is its own, named cb-github, at most two connections', () => {
   const src = readFileSync(new URL('../server/github.ts', import.meta.url), 'utf8');
   assert.match(src, /app: 'cb-github'/);
   assert.match(src, /max: 2\b/);
   assert.doesNotMatch(src, /import \{ sql \} from '\.\/db\.ts'/, 'the shared pool named cb is no longer the poller\'s');
+  // R4 on PR 779: a suite that runs the poller closes the pool when it is done (stopGithub does not: the poller may start again)
+  assert.match(src, /export (?:const|function|async function) endGithubPool\b/);
+  for (const f of ['github.test.ts', 'close-on-merge.test.ts']) assert.match(readFileSync(new URL(`./${f}`, import.meta.url), 'utf8'), /endGithubPool\(\)/, f);
 });

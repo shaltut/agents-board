@@ -8,7 +8,7 @@ import { freshDb, postgres, TEST_URL } from './helpers.ts'; // sets CB_DATABASE_
 const gh = await import('../server/github.ts');
 const { sql: serverSql } = await import('../server/db.ts');
 const clients: any[] = [];
-after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end()]));
+after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end(), gh.endGithubPool()]));
 const conn = (name: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: name } }); clients.push(c); return c; };
 
 const R = 'acme/widgets', WEB = `https://github.com/${R}`;
