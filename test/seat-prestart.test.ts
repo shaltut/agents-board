@@ -76,7 +76,7 @@ const ok = (o: unknown) => ({ status: 0, stdout: JSON.stringify(o), stderr: '' }
 function pane(env0: Record<string, string | undefined>, cwd: string, shell = 'bash') {
   const calls: string[][] = [], typed: string[] = [];
   const env = { ...env0 };
-  let out = '', agent: { names: string[]; password: string | null; tmp: string } | null = null;
+  let out = '', agent: { names: string[]; password: string | null; tmp: string; scheduling: number[] | null } | null = null;
   const sh = (script: string) => spawnSync(BASH, ['-c', script],{ env: env as NodeJS.ProcessEnv, cwd, encoding: 'utf8' });
   const run: Runner = (_m, args) => {
     calls.push(args);
@@ -95,7 +95,8 @@ function pane(env0: Record<string, string | undefined>, cwd: string, shell = 'ba
     }
     if (a === 'agent' && b === 'start') {
       // the agent: a node child of the same shell, after every typed line. Names only, plus the one value under test.
-      const r = sh(`${typed.join('\n')}\nnode -e "process.stdout.write('\\nAGENT ' + JSON.stringify({ names: Object.keys(process.env), password: process.env.OPENCODE_SERVER_PASSWORD || null, tmp: require('os').tmpdir() }))"`);
+      const scheduling = "process.platform === 'linux' ? [require('os').getPriority(), Number(require('fs').readFileSync('/proc/self/oom_score_adj', 'utf8'))] : null";
+      const r = sh(`${typed.join('\n')}\nnode -e "process.stdout.write('\\nAGENT ' + JSON.stringify({ names: Object.keys(process.env), password: process.env.OPENCODE_SERVER_PASSWORD || null, tmp: require('os').tmpdir(), scheduling: ${scheduling} }))"`);
       agent = JSON.parse(r.stdout.slice(r.stdout.lastIndexOf('AGENT ') + 6));
       return ok({ result: { type: 'agent_started' } });
     }
@@ -311,6 +312,7 @@ test('startOne, Codex: the agent starts in a pane whose real env has no Claude-o
   assert.ok(p.agent, 'the agent ran');
   assert.deepEqual(p.agent!.names.filter(isClaudeOnly), []);
   assert.ok(p.agent!.names.includes('CB_KEEP_ME'));
+  if (process.platform === 'linux') assert.deepEqual(p.agent!.scheduling, [5, 500]);
 });
 
 test('startOne, OpenCode: the password is made in the pane, reaches the agent, sits in a 0600 file, and is on no herdr argv', { skip: !bashOk && 'no bash' }, (t) => {
@@ -354,22 +356,22 @@ test('startOne fails closed: no guard, an untrusted agy folder, an unknown shell
 
 test('startOne, Claude: only a POSIX pane prepares Linux scheduling before the agent starts (#6901)', () => {
   for (const shell of ['bash', 'zsh', 'pwsh', 'fish']) {
-  const calls: string[][] = [];
-  const run: Runner = (_m, args) => {
-    calls.push(args);
-    if (args[0] === 'tab') return ok({ result: { pane: { pane_id: 'w9:p2' } } });
-    if (args[1] === 'process-info') return ok({ foreground_processes: [{ name: shell }] });
-    if (args[1] === 'wait-output') return ok({ matched_line: 'cb-seat-ready:' + args.join(' ').match(/:([a-f0-9]{12})/)![1] });
-    return ok({});
-  };
-  assert.ok(startOne(launch('claude', '/w/x'), run, noPause, GATE).ok);
-  const posix = shell === 'bash' || shell === 'zsh';
-  assert.deepEqual(calls.map((c) => c.slice(0, 2).join(' ')), ['tab create', 'pane process-info', ...(posix ? ['pane run', 'pane wait-output'] : []), 'agent start', 'agent prompt']);
-  if (posix) {
-    const line = calls.find(c => c[1] === 'run')![3]!;
-    assert.match(line, /500.*>.*oom_score_adj/);
-    assert.match(line, /renice -n 5 -p "?\$\$/);
-  }
+    const calls: string[][] = [];
+    const run: Runner = (_m, args) => {
+      calls.push(args);
+      if (args[0] === 'tab') return ok({ result: { pane: { pane_id: 'w9:p2' } } });
+      if (args[1] === 'process-info') return ok({ foreground_processes: [{ name: shell }] });
+      if (args[1] === 'wait-output') return ok({ matched_line: 'cb-seat-ready:' + args.join(' ').match(/:([a-f0-9]{12})/)![1] });
+      return ok({});
+    };
+    assert.ok(startOne(launch('claude', '/w/x'), run, noPause, GATE).ok);
+    const posix = shell === 'bash' || shell === 'zsh';
+    assert.deepEqual(calls.map((c) => c.slice(0, 2).join(' ')), ['tab create', 'pane process-info', ...(posix ? ['pane run', 'pane wait-output'] : []), 'agent start', 'agent prompt']);
+    if (posix) {
+      const line = calls.find(c => c[1] === 'run')![3]!;
+      assert.match(line, /500.*>.*oom_score_adj/);
+      assert.match(line, /renice -n 5 -p "?\$\$/);
+    }
   }
 });
 
@@ -533,6 +535,7 @@ function promptWorld(prompts: ('ok' | 'stall' | 'timeout')[], screen: (string | 
   let n = 0, reads = 0;
   const run: Runner = (_m, args) => {
     calls.push(args);
+    if (args[1] === 'process-info') return ok({ foreground_processes: [{ name: 'pwsh' }] });
     if (args[0] === 'tab') return ok({ result: { pane: { pane_id: 'w9:p2' } } });
     if (args[0] === 'agent' && args[1] === 'prompt') { const k = prompts[n++]; return k === 'stall' ? STALLED : k === 'timeout' ? TIMED_OUT : ok({}); }
     if (args[0] === 'agent' && args[1] === 'get') return ok({ result: { agent: { agent_status: 'idle' } } });

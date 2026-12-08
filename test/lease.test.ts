@@ -246,6 +246,7 @@ function heldStart(renewal: ReturnType<typeof keepAliveApart>, ms: number) {
   const herdr: Runner = (_m, args) => {
     calls.push(args.slice(0, 2).join(' '));
     if (calls.length === 1) hold(ms);
+    if (args[1] === 'process-info') return { status: 0, stdout: '{"foreground_processes":[{"name":"pwsh"}]}' };
     return { status: 0, stdout: JSON.stringify({ result: { pane_id: 'p1' } }), stderr: '' } as ReturnType<Runner>;
   };
   const run = fenced(herdr, () => renewal); // as one tick's

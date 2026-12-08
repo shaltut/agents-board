@@ -197,6 +197,7 @@ function fake(handler: (c: Call) => any) {
     calls.push(c);
     const reply = handler(c);
     if (reply) return reply;
+    if (args[1] === 'process-info') return { status: 0, stdout: '{"foreground_processes":[{"name":"pwsh"}]}' };
     if (args[0] === 'workspace' && args[1] === 'list') {
       return wsList(...['demo', 'iris', 'kitlive'].flatMap((p) => Object.keys(squad.roles).map((role): [string, string] => [role, `${p}-claude-${role}-default`])));
     }
