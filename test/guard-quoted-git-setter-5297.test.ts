@@ -22,6 +22,9 @@ test('#5297: a whole-quoted git command-variable value is judged whole', () => {
   // the other variables git runs, and core.editor through exported GIT_CONFIG pairs, quoted or not
   rows.push(`export "GIT_SSH_COMMAND=ssh \\"\\"; ${M}"; git fetch`, `export "GIT_PAGER=less \\"\\"; ${M}"; git log`,
     `export "GIT_SEQUENCE_EDITOR=true \\"\\"; ${M}"; git rebase -i HEAD~2`,
+    // the value alone in quotes, ending in an escaped quote (R2's note on the card, from the PR 691 review)
+    `export GIT_SSH_COMMAND="sh -c \\"${M}\\""; git fetch`, `export GIT_PAGER="sh -c \\"${M}\\""; git log`,
+    `export GIT_EDITOR="sh -c \\"${M}\\""; git commit`, `declare -x GIT_SSH_COMMAND="sh -c \\"${M}\\""; git fetch`,
     `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor 'GIT_CONFIG_VALUE_0=${M}'; git commit`,
     `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor GIT_CONFIG_VALUE_0='${M}'; git commit`,
     `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.sshCommand "GIT_CONFIG_VALUE_0=ssh \\"\\"; ${M}"; git fetch`,
@@ -35,7 +38,7 @@ test('#5297: a whole-quoted git command-variable value is judged whole', () => {
 test('#5297: ordinary quoted values stay allowed', () => {
   const shut: string[] = [];
   for (const c of [`export GIT_EDITOR="code --wait"; git commit`, `export GIT_PAGER='less -R'; git log`, `env "GIT_EDITOR=code --wait" git commit`,
-    `export "GIT_EDITOR=code \\"--wait\\""; git commit`, `export 'GIT_EDITOR=vim '"-n"; git commit`, `declare -x "GIT_SSH_COMMAND=ssh -i k"; git fetch`,
+    `export "GIT_EDITOR=code \\"--wait\\""; git commit`, `export GIT_EDITOR="code \\"--wait\\""; git commit`, `export 'GIT_EDITOR=vim '"-n"; git commit`, `declare -x "GIT_SSH_COMMAND=ssh -i k"; git fetch`,
     `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor GIT_CONFIG_VALUE_0='code --wait'; git commit`,
     `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name 'GIT_CONFIG_VALUE_0=A B'; git commit`]) if (!ask(c, 'builder')) shut.push(c);
   assert.deepEqual(shut, []);
