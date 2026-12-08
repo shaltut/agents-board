@@ -118,6 +118,39 @@ test('#7198: a computed run target after a write, or a name an earlier statement
   assert.deepEqual(open, []);
 });
 
+// R2's FAIL on 3c2cd582: make reads a Makefile it was not told about by name, and a lone . is source only where a command starts
+test('#7198: a written Makefile or package.json that make, just, rake or npm reads is judged as code', () => {
+  const open: string[] = [];
+  const rows = [
+    `echo '${MERGE}' > /tmp/Makefile.inc; make -f /tmp/Makefile.inc`,
+    `printf 'all:\\n\\t${MERGE}\\n' > Makefile; make`,
+    `printf 'all:\\n\\t${MERGE}\\n' > Makefile; make all`,
+    `printf 'all:\\n\\t${MERGE}\\n' > makefile; gmake`,
+    `cat > Makefile <<'E'\nall:\n\t${MERGE}\nE\nmake`,
+    `cat > Makefile <<'E'\nall:\n\t${MERGE}\nE\nmake -C /tmp -f Makefile`,
+    `echo 'x:\\n\\t${MERGE}' > Justfile; just x`,
+    `cp /tmp/a Makefile; make`,
+    `echo '{"scripts":{"x":"${MERGE}"}}' > package.json; npm run x`,
+  ];
+  for (const role of ROLES) for (const c of rows) { const v = run(c, role); if (v.allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 80)}`); }
+  assert.deepEqual(open, []);
+});
+
+test('#7198: a lone . as an argument is not source: jq . f, find ., grep -c . f after a write stay allowed', () => {
+  const rows = [
+    `python3 gen.py > out.json; jq . out.json`,
+    `echo x > out.log; find . -name out.log`,
+    `echo x > t.log; grep -c . t.log`,
+    `jq . .claude/settings.json > "${D}out"`,
+    `ls . > /tmp/list.txt; cat /tmp/list.txt`,
+  ];
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of rows) { const v = run(c, role); if (!v.allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 70)} -> ${v.reason?.slice(0, 60)}`); }
+  assert.deepEqual(open, []);
+  // and a . that starts a command still sources the file
+  for (const role of ROLES) for (const c of [`echo '${MERGE}' > /tmp/f; . /tmp/f`, `echo '${MERGE}' > /tmp/f; true && . /tmp/f`, `cp /tmp/a /tmp/g; cat /tmp/x | . /tmp/g`]) assert.equal(run(c, role).allow, false, c);
+});
+
 test('#7198: running files nothing in the command writes or mentions stays allowed', () => {
   const rows = [
     `chmod +x build.sh && ./build.sh`,
