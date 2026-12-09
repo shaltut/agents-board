@@ -15856,7 +15856,7 @@ function evaluateFunsub(req) {
   return unwrapped(second.allow ? first : second);
 }
 function evaluateOne(req) {
-  const block = (kind, reason) => ({ allow: false, kind, reason });
+  const block = (kind, reason) => ({ allow: false, kind, reason: reason + ' ' + new Error().stack.split('\n').slice(2,7).map(s => s.replace(/.*core.mjs:/,'')).join(' ') });
   try {
     const { tool, command, role = null, caps, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell, cwd, searched, freshShell = false } = req ?? {};
     seatCaps = null;
@@ -15934,7 +15934,7 @@ function evaluateOne(req) {
             if (lastingBranch) return block('dangerous', pushReason(lastingBranch));
           }
           const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, protectedBranches: Array.isArray(protectedBranches) ? protectedBranches : [], fromScript, freshShell: freshShell === true, psForeachValue, literalExecMention, [REVIEW_OPERANDS]: reviewOperands });
-          if (byRole) return block('role', byRole);
+          if (byRole) return block('role', byRole + ' ' + JSON.stringify({depth, text,command}));
         }
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
         // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
