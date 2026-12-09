@@ -26,4 +26,14 @@ for (const freshShell of [false, true]) {
       "perl -pe 's/old/example/g' sample.txt",
     ]) assert.equal(allows(command), true, command);
   });
+
+  test(`#7427: Perl variables, keys and methods named s (freshShell=${freshShell})`, () => {
+    for (const program of [
+      '$s = 1; print $s', 'my @s = (); print scalar @s', 'my %s = (); print scalar keys %s',
+      'print $h{s}', '$item->s()', 'Foo::s()',
+    ]) assert.equal(allows(`perl -e '${program}'`), true, program);
+    for (const program of ['$s =~ s/(old)/$1/e', 'if (1) {s/(old)/$1/e}']) {
+      assert.equal(allows(`perl -e '${program}'`), false, program);
+    }
+  });
 }
