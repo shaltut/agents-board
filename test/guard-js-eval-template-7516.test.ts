@@ -27,6 +27,12 @@ const refused = [
   "node -e 'require(\"child_process\").execSync(`git push origin main`)'", "node -e 'x = `git ${a} --force`'",
   // a double-quoted -e string: bash runs the backticks, and a ${...} there is bash's
   'node -e "x = `${g} pr merge 5`"', 'node -e "console.log(`${r}`)"',
+  // a program that can start a process (child_process, exec, spawn, fork, Bun, eval, Function, dlopen) hands its templates to a shell: read as before (R2 on 9cba44ba)
+  "node -e 'require(\"child_process\").execSync(`${g} pr merge 5`)'", "node -e 'require(\"child_process\").execSync(`${s}`)'",
+  "node -e 'const {spawnSync}=require(\"child_process\");spawnSync(`${s}`,{shell:true})'", "node -e 'require(\"child_process\").exec(`${s} x`)'",
+  "node -e 'require(\"child_process\").execSync(`${process.env.S}`)'", "node -e 'require(\"child_process\").fork(`${s}`)'", "node -p 'require(\"child_process\").execSync(`${g}`)'",
+  "bun -e 'Bun.spawn([`${g}`])'", "bun -e 'import {$} from \"bun\"; await $`${g} pr merge 5`'", "node -e 'eval(`${s}`)'", "node -e 'new Function(`${s}`)()'",
+  "node -e 'process.dlopen(m, `${s}`)'", "node --eval 'const cp=require(\"node:child_process\");cp.execFileSync(`${s}`)'", "node -e 'import(`${s}`)'",
   // ruby and perl run a backtick string as a shell command
   "ruby -e 'puts `${g} pr merge 5`'", "perl -e 'print `${g} pr merge 5`'", "ruby -e 'x = `#{g} pr merge 5`'",
   // a ${...} in a quoted string that is not a backtick one stays a filled word; the program the shell fills in is unread
