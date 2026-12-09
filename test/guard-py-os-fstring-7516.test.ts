@@ -28,6 +28,8 @@ const refused = [
   heredoc('import os\ngetattr(os, "sys" + "tem")(f"{s}")'), heredoc('import os\nx = os\nprint(f"{x.name}")'), heredoc('import os\nprint(f"{os.name}")\neval(f"{s}")'),
   heredoc('import os\nprint(f"{os.name}")\nexec(f"{s}")'), heredoc('import os\nprint(f"{os.__dict__}")'), heredoc('import os\nprint(f"{os.path.os}")'),
   heredoc('import os\nprint(f"{os.name}")\n__import__("subprocess").run(f"{s}")'), heredoc('import os\nprint(f"{os.environ}")\nimport ctypes'),
+  // os.environ and os.getenv are not plain (the installed guard refuses os.environ: CB_ROLE; lead's parity rule on e9e08948)
+  heredoc('import os\nos.environ["X"] = g\nprint(f"{g}")'), heredoc('import os\nprint(f"{os.environ}")'), heredoc('import os\nprint(f"{os.getenv(\'HOME\')}")'), "python3 -c 'import os; os.environ[\"X\"]=g; print(f\"{g}\")'",
   heredoc('import os\nprint(f"{os.name}")\nimportlib.import_module(f"{m}")'),
   "python3 -c 'import os; os.system(f\"{g} pr merge 5\")'", "python3 -c 'import subprocess; subprocess.run(f\"{s}\", shell=True)'",
   "python3 -c 'import os; print(f\"{os.name}\"); os.popen(f\"{s}\")'",

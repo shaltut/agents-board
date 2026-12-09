@@ -17,7 +17,7 @@ const allowed = [
   "node -e 'const r=[1];console.log(`${r[0]}`)'",
   "node -e 'const r=1;console.log(`${r}`)'",
   // the same shapes: other flags and runtimes, several fields, a field after text
-  "node -p '`${1+1}`'", "node --eval 'console.log(`${process.argv[1]}`)' x", "bun -e 'console.log(`${1}`)'", "nodejs -e 'console.log(`${1} of ${2}`)'",
+  "node -p '`${1+1}`'", "node --eval 'console.log(`${1}`)' x", "bun -e 'console.log(`${1}`)'", "nodejs -e 'console.log(`${1} of ${2}`)'",
   "node --input-type=module -e 'console.log(`${1}`)'", "node -e 'for (const f of [1,2]) console.log(`${f} is ${f * 2}`)'",
   "node -e 'console.log(`n=${1}`); console.log(`${2} items`)'", "cd /tmp/a && node -e 'console.log(`${1}`)' | head -3",
 ];
@@ -33,6 +33,12 @@ const refused = [
   "node -e 'require(\"child_process\").execSync(`${process.env.S}`)'", "node -e 'require(\"child_process\").fork(`${s}`)'", "node -p 'require(\"child_process\").execSync(`${g}`)'",
   "bun -e 'Bun.spawn([`${g}`])'", "bun -e 'import {$} from \"bun\"; await $`${g} pr merge 5`'", "node -e 'eval(`${s}`)'", "node -e 'new Function(`${s}`)()'",
   "node -e 'process.dlopen(m, `${s}`)'", "node --eval 'const cp=require(\"node:child_process\");cp.execFileSync(`${s}`)'", "node -e 'import(`${s}`)'",
+  // spelled-around starts (R2 on e9e08948): computed names, escapes, roots to the global object, a name no word list holds
+  "node -e 'require(\"ch\"+\"ild_pro\"+\"cess\")[\"ex\"+\"ecSync\"](`${g} pr merge 5`)'", "node -e 'const m=\"ex\"+\"ecSync\";require(\"child\"+\"_process\")[m](`${g}`)'",
+  "node -e 'require(\"\\x63hild_process\").execSync(`${g} pr merge 5`)'", "node -e 'require(\"\\u0063hild_process\").execSync(`${g}`)'",
+  "node -e 'process.mainModule.require(\"child_process\").execSync(`${g} pr merge 5`)'", "node -e 'globalThis.process.binding(`${s}`)'", "node -e 'module.require(\"x\")(`${s}`)'",
+  "node -e 'this.constructor.constructor(`${s}`)()'", "node -e 'console.constructor.constructor(`${s}`)()'", "node -e 'Reflect.get(this, `${s}`)'", "node -e 'x = Object.getOwnPropertyDescriptor(this, `${s}`)'",
+  "node -e '(function(){return this})()[\"pro\"+\"cess\"].exit(`${s}`)'", "node -e 'console.log(`${[1][\"con\"+\"structor\"]}`)'", "node -e 'with (this) { console.log(`${1}`) }'",
   // ruby and perl run a backtick string as a shell command
   "ruby -e 'puts `${g} pr merge 5`'", "perl -e 'print `${g} pr merge 5`'", "ruby -e 'x = `#{g} pr merge 5`'",
   // a ${...} in a quoted string that is not a backtick one stays a filled word; the program the shell fills in is unread

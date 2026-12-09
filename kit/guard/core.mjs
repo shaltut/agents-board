@@ -7396,7 +7396,7 @@ const PY_C_ARG = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*)(?:\.exe)?["']?(?:[ \
 // #7516: os is a reach word for a process (os.system, os.popen, os.exec*, os.spawn*, os.fork), not for its plain attributes: import os and os.name, os.path,
 // os.environ, os.getcwd ... are no start (only here, where the strings a body may hand a shell are weighed; a process word or any other use of os still counts)
 const PY_OS_IMPORT = /(^|[;'"])[ \t]*import[ \t]+os[ \t]*(?=[;'"]|$)/gm;
-const PY_OS_PLAIN = /(?<![\w.])os\.(?:name|sep|linesep|pathsep|curdir|pardir|devnull|environ|getenv|getcwd|listdir|scandir|walk|stat|path|cpu_count|getpid|fspath)(?!\w)/g;
+const PY_OS_PLAIN = /(?<![\w.])os\.(?:name|sep|linesep|pathsep|curdir|pardir|devnull|getcwd|listdir|scandir|walk|stat|path|cpu_count|getpid|fspath)(?!\w)/g;
 const pyOsPlain = (code) => code.replace(PY_OS_IMPORT, '$1').replace(PY_OS_PLAIN, 'OSOK');
 const pyStartsNothing = (code) => pyRunsNothing(pyOsPlain(code));
 // whether the command's scripts may start a process: any script language but python does; python does unless every python
@@ -7502,9 +7502,13 @@ function emitArgList(list, executables, out) {
 const QUOTE_OP = /(?<![\w$@%&])(?:qq|qx|qw|q|%[qQwWxi]?)[ \t]*([(\[{<\/|!#])/g;
 const QUOTE_CLOSE = { '(': ')', '[': ']', '{': '}', '<': '>' };
 const STRING_HEREDOC = /<<(?:[~-]|<[ \t]*)?(\x22|\x27|\x60)?([A-Za-z_]\w*)\1?/g;
-// a code flag right before a quote: python -c, node -e/-p/--eval, perl -e/-pe/-E, ruby -e, php -r, pwsh -Command
-const JS_STARTS = /child_process|exec|spawn|fork|\bBun\b|\beval\b|\bFunction\b|dlopen|binding|worker|\bvm\b|\bimport\b/i;
+// #7516 (R2 on 9cba44ba, e9e08948): a node -e program keeps its ${...} as JS only when it can start no process. No word list alone
+// holds (require("ch"+"ild_pro"+"cess"), \x64 escapes, process.mainModule), so also: no root to the global object (this, global,
+// globalThis, process, module, require, function, Function, constructor, Error), no computed name (a [ that is not a digit index,
+// Reflect, Object, Proxy, with) and no escape
+const JS_STARTS =/child_process|exec|spawn|fork|dlopen|binding|worker|\b(?:require|import|process|global|globalThis|module|Bun|Deno|eval|Function|vm|this|constructor|prototype|__proto__|Reflect|Proxy|Object|Error|Symbol|with|function|arguments)\b|\\[ux]|\[(?![0-9\]])/i;
 const JS_EVAL_BEFORE =/(?<![\w.\/-])(?:node|nodejs|bun)(?:\.exe)?(?:[ \t]+--?[\w-]+(?:=[^\s'"]+)?)*?[ \t]+(?:-e|-p|--eval|--print)[ \t]+$/;
+// a code flag right before a quote: python -c, node -e/-p/--eval, perl -e/-pe/-E, ruby -e, php -r, pwsh -Command
 const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[ \t]+$/i;
 // a script language as a program: the word starts a command (after a separator, an opening quote or a wrapper word such as
 // env, sudo or xargs and their options), not a word of a message (cb log 1 "pkill node")
