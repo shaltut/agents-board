@@ -6968,9 +6968,18 @@ function perlPartEnd(text, from, open) {
 }
 function perlReplacementRuns(program) {
   // Skip hash names in term position and literal hash keys. A bare { can also start a block containing a substitution.
-  const subs = /(?:^|[;({=]|\b(?:my|our|local|keys|values)\b)\s*%s\b|[$@%]\w+\{s\}|(?<![$@]|->|::)\bs\s*([^\w\s])/g;
-  for (let m; (m = subs.exec(program));) {
-    if (!m[1]) continue;
+  const subs = /(?:^|[;({=]|\b(?:my|our|local|keys|values)\b)\s*%s\b|[$@%]\w+\{s\}|(?<![$@]|->|::)\bs\s*([^\w\s])/y;
+  for (let i = 0; i < program.length;) {
+    if (program[i] === '#') { const end = program.indexOf('\n', i); i = end < 0 ? program.length : end + 1; continue; }
+    if (program[i] === "'" || program[i] === '"') {
+      const end = perlPartEnd(program, i + 1, program[i]);
+      i = end < 0 ? program.length : end + 1;
+      continue;
+    }
+    subs.lastIndex = i;
+    const m = subs.exec(program);
+    if (!m) { i++; continue; }
+    if (!m[1]) { i = subs.lastIndex; continue; }
     const open = m[1], end = perlPartEnd(program, subs.lastIndex, open);
     if (end < 0) return true;
     let start = end + 1, delimiter = open;
@@ -6987,7 +6996,7 @@ function perlReplacementRuns(program) {
     const flags = program.slice(last + 1, k);
     if (/[$@]\{(?!\w+\})/.test(replacement)) return true;
     if (flags.includes('e')) return true;
-    subs.lastIndex = k;
+    i = k;
   }
   return false;
 }
@@ -14113,9 +14122,9 @@ const SH_SOURCE = /(?<![\w.$\/\\-])(?:source|\.)[ \t]+(?=<\()/g;
 // #7230: the same for an interpreter's code word (node -e, python3 -c, perl -e, ruby -e, bun --eval), and for a shell or an
 // interpreter xargs starts. Every word of the interpreter's statement is looked at
 // (an option's value may stand before the code flag), so a flag after a script's name counts too: it can only refuse more
-const SH_INTERP = /(?<![\w.$\/\\-])(node(?:js)?|bun|python[\d.]*|py|perl|ruby|php)(?:\.exe)?(?![\w.\/\\-])/g;
+const SH_INTERP = /(?<![\w.$\/\\-])(node(?:js)?|bun|python[\d.]*|py|perl|ruby|php[\d.]*)((?:\.exe)?)(?![\w.\/\\-])/g;
 const INTERP_CODE_FLAG = { node: /^(?:-e|-p|-pe|--eval|--print)$/, perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, python: /^-[A-Za-z]*c$/, php: /^-r$/ };
-const interpCodeFlag = (name) => INTERP_CODE_FLAG[/^(?:node|bun)/.test(name) ? 'node' : /^py/.test(name) ? 'python' : name];
+const interpCodeFlag = (name) => INTERP_CODE_FLAG[/^(?:node|bun)/.test(name) ? 'node' : /^py/.test(name) ? 'python' : /^php/.test(name) ? 'php' : name];
 // xargs, after x=1 words, with its options (and the values of those that take one) before the program it starts
 const XARGS_VALUED = new Set(['-a', '-E', '-d', '-I', '-i', '-L', '-l', '-n', '-P', '-s']);
 function afterXargs(u, i) {
