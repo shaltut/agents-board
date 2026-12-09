@@ -127,6 +127,17 @@ const runs = [
   '$ExecutionContext.InvokeCommand | ForEach-Object InvokeScript "$($a) $($b)"',
   '$ExecutionContext.InvokeCommand | ForEach-Object -MemberName InvokeScript -ArgumentList "$($a) $($b)"',
   two + '$ExecutionContext.InvokeCommand | % InvokeScript $m',
+  // PowerShell closes and opens strings with the typographic quotes U+2018-U+201E too: a string closed by one hides a statement from a reading
+  // of the line that knows only ' and " (every such quote makes the line read as before)
+  two + 'Write-Output "a”; iex $m; Write-Output “b"',
+  two + 'Write-Output "a”; & $m; Write-Output “b"',
+  two + 'Write-Output "a”; $m | iex; Write-Output “b"',
+  two + 'Write-Output "a„; pwsh -c $m; Write-Output “b"',
+  two + 'Write-Output “a"; iex $m; Write-Output "b',
+  two + "Write-Output 'a’; iex $m; Write-Output ‘b'",
+  two + "Write-Output 'a’; & $m; Write-Output ‘b'",
+  two + "Write-Output 'a‚; $m | iex; Write-Output ‛b'",
+  two + "Write-Output ‘a'; iex $m; Write-Output 'b",
   // other programs with the string, and a real merge
   two + 'foo $m',
   two + 'cb log 1 $m',

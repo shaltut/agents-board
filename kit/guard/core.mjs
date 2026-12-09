@@ -951,6 +951,9 @@ function psCodeText(t) {
   return out;
 }
 function psSafeLine(command) {
+  // PowerShell opens and closes strings with the typographic quotes U+2018-U+201E too (U+201F as well here): psCodeText reads only ' and ", so
+  // a string closed by one could hide a statement as string text. Not read: the line is read as before
+  if (/[‘-‟]/.test(command)) return false;
   const code = psCodeText(command);
   if (code === null || /::|(?<![&>])&(?![&\d])|<\(/.test(code)) return false;
   for (const m of code.matchAll(/\.([A-Za-z_]\w*)[ \t]*\(/g)) if (!PS_SAFE_METHOD.test(m[1])) return false;
@@ -14510,7 +14513,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
       return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
     } finally {
       lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = scriptGitSegments = scriptParts = null;
-      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; psTypedRuns = false; createdIn.clear();
+      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; psTypedRuns = true; createdIn.clear();
     }
   };
   const first = once(req);
