@@ -8,9 +8,12 @@ import { evaluate } from '../kit/guard/core.mjs';
 const run = (role: string, command: string) => evaluate({ tool: 'shell', role, command } as never);
 const ROLES = ['builder', 'lead', 'architect', 'reviewer'];
 
-test('#7334: a PowerShell actor assignment leaves the following card body as text', () => {
-  const command = "$env:CB_ACTOR='w1@m'\ncb add demo 'title' -b 'Seen in cb (and the ledger).'";
-  for (const role of ['builder', 'reviewer', 'qa']) {
+test('#7334: PowerShell assignments leave subsequent board message bodies as text', () => {
+  const commands = [
+    "$env:CB_ACTOR='w1@m'\ncb add demo 'title' -b 'Seen in cb (and the ledger).'",
+    "$t='x.'\ncb tell w1 'see \"cb (\" here.'",
+  ];
+  for (const role of ['builder', 'reviewer', 'qa']) for (const command of commands) {
     const ask = (text: string) => evaluate({ tool: 'shell', shell: 'powershell', role, command: text });
     const result = ask(command);
     assert.equal(result.allow, true, result.reason);
