@@ -13,9 +13,9 @@ test('#7474: a standalone PowerShell value is printed beside another command', (
     'git status\n"a $($x.y) $z"',
     '$o = node x.mjs; "done $($o.Count) $o"',
     '$r = cb jobs; "$($r.Count) $($r[0])"',
-    'Get-ChildItem | ForEach-Object { "$($_.Name) $($_.Length)" }',
-    'Select-String x a.txt | % { "$($_.LineNumber) $($_.Line)" }',
-    'sls x a.txt | ForEach-Object { "$($_.LineNumber) $($_.Line)" }',
+    'git status; Get-ChildItem | ForEach-Object { "$($_.Name) $($_.Length)" }',
+    'git status; Select-String x a.txt | % { "$($_.LineNumber) $($_.Line)" }',
+    'git status; sls x a.txt | ForEach-Object { "$($_.LineNumber) $($_.Line)" }',
   ];
   const refusals = [] as string[];
   for (const role of roles) for (const command of allowed) {
