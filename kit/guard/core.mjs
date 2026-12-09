@@ -7531,7 +7531,9 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
     // (only a template that closes in the body: one that runs past the delimiter holds shell lines)
     if (quote === '\x60' && js && m.index >= js[0] && to < js[1]) raw = raw.replace(INTERPOLATION, JS_FIELD);
     raw = raw.replace(INTERPOLATION, '$X');
-    const decoded = codeEscapes(raw); // a raw string's text is raw itself, read too
+    // (#7474: in a PowerShell line the string is PowerShell's own, where a backslash is plain text (the escape is the backtick), so
+    // "C:\w\r.mjs" holds no carriage return; the strings inside a code argument of it are the language's, decoded one level down)
+    const decoded = room.ps && depth === 3 ? raw : codeEscapes(raw); // a raw string's text is raw itself, read too
     const gap = end < 0 ? null : text.slice(end, m.index);
     end = Math.min(text.length, to + quote.length);
     // #7367: a quoted variable that is the command word of the line ("$P" -e 1 after P=node;) is the program, which the variable rules read; it is no string a script
@@ -7603,7 +7605,7 @@ function scriptPayloads(command, shell, fresh = false) {
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
   const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
-  const out = new Set(), room = { left: 16 * text.length + 4000, fresh };
+  const out = new Set(), room = { left: 16 * text.length + 4000, fresh, ps: shell === 'powershell' };
   const js = jsBody(text);
   if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js)) return null;
   let at = 0;
@@ -12075,11 +12077,40 @@ function printerOutput(name, args, size) {
   while (end && output[end - 1] === '\n') end--;
   return output.slice(0, end);
 }
-function printedProgram(code) {
+// #7407: in a program the outer shell does NOT fill in (a single-quoted -c word) the substitution is run by the inner shell, and where its output is only a value
+// nothing runs it: the right side of NAME= (also after export, local, declare, readonly, typeset), or an argument of echo, printf, cb (it runs no word it is given), [ [[ or test. The statement it stands in is the text
+// since the last ; & | { } or line end, or the ( it is in, outside quotes; anywhere else (the command word, behind a wrapper, any other command's argument) it is read as before
+const VALUE_POSITION = /^[ \t]*(?:(?:export|local|declare|readonly|typeset)[ \t]+(?:-[A-Za-z]+[ \t]+)*)?[A-Za-z_]\w*=["']?$|^[ \t]*(?:(?:if|elif|while|until|then|do|else|!)[ \t]+)*(?:echo|printf|cb|\[\[?|test)(?:[ \t]|$)/;
+// the scan walks the program once (heads come in order): quotes and $( ) groups are followed, so a ) or | inside a double-quoted string ends no statement
+function valuePositions(code) {
+  const frames = [{ stmt: 0, q: null }];
+  let i = 0;
+  return (at) => {
+    for (; i < at; i++) {
+      const f = frames[frames.length - 1], c = code[i], next = code[i + 1];
+      if (f.q === "'") { if (c === "'") f.q = null; continue; }
+      if (c === '\\') { i++; continue; }
+      if (f.q === '"') {
+        if (c === '"') f.q = null;
+        else if (c === '$' && next === '(') { frames.push({ stmt: i + 2, q: null }); i++; }
+        continue;
+      }
+      if (c === "'" || c === '"') f.q = c;
+      else if (c === '$' && next === '(') { frames.push({ stmt: i + 2, q: null }); i++; }
+      else if (c === '(') frames.push({ stmt: i + 1, q: null });
+      else if (c === ')') { if (frames.length > 1) frames.pop(); else f.stmt = i + 1; }
+      else if (c === ';' || c === '&' || c === '|' || c === '{' || c === '}' || c === '\n') f.stmt = i + 1;
+    }
+    return VALUE_POSITION.test(code.slice(frames[frames.length - 1].stmt, at));
+  };
+}
+function printedProgram(code, single = false) {
   const chunks = [];
   let end = 0;
+  const valued = single ? valuePositions(code) : null;
   PRINTED_PROGRAM.lastIndex = 0;
   for (let head; (head = PRINTED_PROGRAM.exec(code));) {
+    if (valued && valued(head.index)) continue;
     const args = [];
     LITERAL_PRINT_WORD.lastIndex = PRINTED_PROGRAM.lastIndex;
     let at = LITERAL_PRINT_WORD.lastIndex;
@@ -12243,8 +12274,8 @@ export function innerCommands(text, shell, programs = null) {
     }
     const alias = aliases?.get(first);
     if (alias) words = [...alias.split(/[ \t]+/), ...words.slice(1)];
-    const program = (code) => {
-      const printed = readPrinters && (code.includes('$(') || code.includes('`')) && !PRINTERS.has(cmdName(first)) ? printedProgram(code) : null;
+    const program = (code, single = false) => {
+      const printed = readPrinters && (code.includes('$(') || code.includes('`')) && !PRINTERS.has(cmdName(first)) ? printedProgram(code, single) : null;
       if (printed !== null || alias) {
         const inner = printed ?? code;
         found.add(inner);
@@ -12271,7 +12302,7 @@ export function innerCommands(text, shell, programs = null) {
             programs.add(x);
             read(x, false, depth + 1);
           }
-          program(x);
+          program(x, /^'[^']*'$/.test(words[i]));
           judge(x, outerOff(words[i]), false, depth, NAMES_WORDS.test(x) || MOVES_WORDS.test(x) ? placed(x, words, i) : undefined);
         }
       }
