@@ -15564,7 +15564,7 @@ const ARITH_INDEX = /(\$\{!?[A-Za-z_]\w*|(?<![\w$])(?:(?<=^|[;&|\n({])|(?<=[;&|\
 const HEREDOC_QUOTED = /<<-?[ \t]*['"\\]/;
 const HEREDOC_INTERPRETER = /^(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|php|lua)$/;
 const HEREDOC_WRAPPERS =new Set(['time', 'nohup', 'exec', 'command', 'env', 'sudo']);
-// the words of a header text, split on blanks and at redirection operators outside quotes (a quoted word stays one word, so a < or ; inside it is no operator); with `stop`, at the first
+// the words of a header text, split on blanks outside quotes (a quoted word stays one word, so a ; inside it is no operator); with `stop`, at the first
 // unquoted ; & | ( (but not the & of 2>&1 or &>): what follows is another command
 function headerWords(text, stop = false) {
   const words = [];
@@ -15576,8 +15576,6 @@ function headerWords(text, stop = false) {
     if (c === "'" || c === '"') { q = c; word += c; continue; }
     if (stop && /[;|(]/.test(c)) break;
     if (stop && c === '&' && !(/[<>]/.test(text[i - 1] ?? '') || text[i + 1] === '>')) break;
-    // an unquoted < or > ends the word before it (a<f is the word a and the redirect <f); a digit-only word before it is the descriptor and stays
-    if ((c === '<' || c === '>') && word && !/^\d+$/.test(word) && !/^[\d&]*[<>&]*$/.test(word)) { words.push(word); word = ''; }
     if (c === ' ' || c === '\t') { if (word) words.push(word); word = ''; } else word += c;
   }
   if (word) words.push(word);
@@ -15587,7 +15585,7 @@ function headerWords(text, stop = false) {
 // never an argument or the delimiter; a pipe after the header, an empty or unclear command, anything else is unknown, and unknown is read as bash
 function heredocToInterpreter(line) {
   // one pass outside quotes: where the command holding the heredoc starts (after the last ; & | ( before it) and whether a pipe follows it
-  let q = '', at = -1, cut = 0, piped = false;
+  let q = '', at = -1, cut = 0, piped = false, lt = 0; // lt: the unquoted < in the line
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
     if (q) { if (c === q) q = ''; else if (q === '"' && c === '\\') i++; continue; }
@@ -15596,11 +15594,14 @@ function heredocToInterpreter(line) {
     else if (c === '<' && line[i + 1] === '<') {
       if (at >= 0 || line[i + 2] === '<') return false; // two heredocs or a here-string: the recipient is unclear
       at = i++;
-    } else if (/[;&|(]/.test(c) && !(c === '&' && (/[<>]/.test(line[i - 1] ?? '') || line[i + 1] === '>'))) {
+      lt += 2;
+    } else if (c === '<') lt++;
+    else if (/[;&|(]/.test(c) && !(c === '&' && (/[<>]/.test(line[i - 1] ?? '') || line[i + 1] === '>'))) {
       if (at < 0) cut = i + 1; else if (c === '|') piped = true;
     }
   }
-  if (at < 0 || piped || q) return false;
+  // the python exception is for a header whose only < is the heredoc operator itself: any other input redirect (< f, <f, 0<f, <>, <&, <(, <<<) may take stdin
+  if (at < 0 || piped || q || lt !== 2) return false;
   // a digit-only word glued to << is the descriptor the heredoc is for (3<<'EOF'): only fd 0 is the program's stdin
   const fd = /(?:^|[ \t])(\d+)$/.exec(line.slice(cut, at));
   if (fd && fd[1] !== '0') return false;
@@ -15617,11 +15618,10 @@ function heredocToInterpreter(line) {
   }
   return false;
 }
-// whether the heredoc is the interpreter's program: no other input redirect competes for fd 0 (the last one wins), and the words before any bare - are only
+// whether the heredoc is the interpreter's program: the words before any bare - are only
 // value-less switches (python: -I -u -B -E -s -S -O -b -q -v -x; others none); a script name, -c, -m or any other switch means stdin is only data. After a bare -
 // the words are the program's own arguments. A redirect of output (> f, 2>&1) is skipped
 function suppliesProgram(python, words) {
-  if (words.some((w) => /^\d*<(?!<)/.test(w))) return false;
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
     if (/^(?:\d*>>?|&>>?|>\|)$/.test(w)) { i++; continue; }

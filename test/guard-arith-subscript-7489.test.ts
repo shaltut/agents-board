@@ -199,6 +199,8 @@ test('#7489: a quoted heredoc is program text only when it is the interpreter\'s
     // the same competing redirect after a quoted separator, and a heredoc that is not for fd 0
     `python3 - <<'EOF' 'a;b' < other.py${Y}EOF`, `python3 - <<'EOF' 'a&&b' <other.py${Y}EOF`, `python3 - <<'EOF' "x;y" 0< other.py${Y}EOF`, `python3 - 'a;b' < other.py <<'EOF'${Y}EOF`,
     `python3 - <<'EOF' 'a|b' < other.py${Y}EOF`,
+    // any other < in the header reads the body as bash (the lead's rule): <> and <( too
+    `python3 - <> f <<'EOF'${Y}EOF`, `python3 - <>f <<'EOF'${Y}EOF`, `python3 - <(echo x) <<'EOF'${Y}EOF`, `python3 - <<'EOF' <(echo x)${Y}EOF`, `python3 - 0<<<x <<'EOF'${Y}EOF`,
     // adjacent and spaced operators decide alike: a redirect ends the word before it (NO-GO #2429)
     `python3 - a<other.py <<'EOF'${Y}EOF`, `python3 -<other.py <<'EOF'${Y}EOF`, `python3 - <<'EOF' a<other.py${Y}EOF`, `python3 - <<'EOF' x>o<other.py${Y}EOF`, `python3 - x'y'<other.py <<'EOF'${Y}EOF`, `python3 a<other.py <<'EOF'${Y}EOF`, `python3 - 3<<'EOF'${Y}EOF`, `python3 3<<'EOF'${Y}EOF`, `python3 - 2<<'EOF'${Y}EOF`, `python3 - 1<<'EOF'${Y}EOF`,
   ];
