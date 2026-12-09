@@ -5,7 +5,7 @@ import { evaluate } from '../kit/guard/core.mjs';
 // #7489: bash reads a variable named in an arithmetic context as an expression, and the subscript of a[...] is expanded there, so a command
 // substitution in the variable's text runs: L='a[$(cmd)]'; echo $((L)). The guard read the quoted text as data. The rule (R2's review, the
 // lead's ruling): a name read in $(( )), $[ ], (( )), let, declare -i, [[ -eq ]], a subscript, ${x:L} or ${!name} that the command gives
-// anything but a plain number is refused, whatever the text is: n=$(wc -l < f) too, since the guard cannot tell cat from wc by what they print.
+// anything but a plain number is refused, whatever the text is: n=$(cat f) too, since the guard cannot tell what a command prints (#7515: but wc -l < f, grep -c, grep -n | cut -d: -f1 print one number, by their shape).
 // A name the command never gives text is runtime data and allowed.
 const ROLES = ['builder', 'reviewer', 'qa', 'lead'];
 const ask = (command: string, role: string) => evaluate({
@@ -29,7 +29,7 @@ const refused = [
   `${S}; x=abc; echo \${x:L}`, `${S}; x=abc; echo \${x:1:L}`, `${S}; echo $(($L))`, `${S}; echo $((\${L}))`, `${S}; x=$((L)); echo $x`, `${S}; for ((i=L;i<3;i++)); do :; done`,
   `${S}; let x=L`, `${S}; declare -i x; x=L`, `${S}; typeset -i x y; y=2; x=L`, `${S}; [[ 1 -lt L ]]`, `${S}; if ((L)); then echo y; fi`,
   // the lead's ruling: any text that is not a plain number, a command's output too (the guard cannot tell what a command prints)
-  `n=$(wc -l < f); echo $((n+1))`, `n=$(cat f); echo $((n))`, `n=\`wc -l < f\`; (( n > 3 ))`, `read -r n; echo $((n))`, `read n <f; let n+1`, `mapfile -t n < f; echo $((n))`,
+  `n=$(wc -l f); echo $((n+1))`, `n=$(cat f); echo $((n))`, `n=\`wc -l f\`; (( n > 3 ))`, `read -r n; echo $((n))`, `read n <f; let n+1`, `mapfile -t n < f; echo $((n))`,
   `for i in $(seq 1 3); do echo $((i*2)); done`, `for i in 1 'a[$(date)]'; do echo $((i)); done`, `L='a[$(date)]'; echo $((L))`, `L='a[1]'; echo $((L))`,
   // R2's rows on 2033759d: a printed word is still a command's output; a child shell reads the name from the environment
   `L=$(printf '%s' 'a[$(${MERGE})]'); echo $((L))`, `printf -v L '%s' 'a[$(${MERGE})]'; echo $((L))`, `printf -v n '%s' "$(cat f)"; echo $((n))`,
@@ -41,7 +41,7 @@ const refused = [
   `${Array.from({ length: 70 }, (_, i) => `v${i}=1`).join('; ')}; w='a[$(gh pr merge 5)]'; echo $((w))`, `${Array.from({ length: 70 }, (_, i) => `v${i}=1`).join('; ')}; w=$(cat f); echo $((w+1))`, `for i in ${Array.from({ length: 20 }, (_, i) => i).join(' ')} 'a[$(gh pr merge 5)]'; do echo $((i)); done`,
   // a read of another name is as safe as that name: unsafe when it holds text, as before for a never-assigned one
   `x=$(cat f); declare -i n=$x`, `x=$(cat f); n=$x; echo $((n))`, `x=$(cat f); n="$x"; echo $((n))`, `x='a[$(gh pr merge 5)]'; n=$x; echo $((n))`, `x='a[$(gh pr merge 5)]'; declare -i n=\${x}`,
-  `declare -i x; x=$(cat f)`, `declare -i n=$(wc -l < f)`, `n=$(cat f); [[ $n -gt 3 ]]`, `n=$(cat f); echo \${a[n]}`,
+  `declare -i x; x=$(cat f)`, `declare -i n=$(wc -l f)`, `n=$(cat f); [[ $n -gt 3 ]]`, `n=$(cat f); echo \${a[n]}`,
 ];
 // a number, or text no arithmetic reads
 const allowed = [
@@ -69,7 +69,7 @@ test('#7489: plain numbers, names nothing reads as arithmetic and unset names st
 });
 
 test('#7489: the verdict names the variable and what to do', () => {
-  const r = ask(`n=$(wc -l < f); echo $((n+1))`, 'builder');
+  const r = ask(`n=$(wc -l f); echo $((n+1))`, 'builder');
   assert.equal(r.allow, false);
   assert.match(String(r.reason), /\bn\b.*not a plain number/);
 });
