@@ -18,7 +18,7 @@ const ALLOWED = [
   // the real command: an id, a label and the exit status
   'for h in 1 2; do git merge-file x y z; echo "$h conflicts=$?"; done; node -e 1', 'echo "$h conflicts=$?"; node -e 1',
   // one variable, or no interpreter: allowed before
-  'echo "$a"; node -e 1', 'echo "$a $b"', 'echo "$a $b" > out.txt', 'echo "$a $b" | cat; node -e 1',
+  'echo "$a"; node -e 1', 'echo "$a $b"', 'echo "$a $b" > out.txt', 'echo "$a $b" | cat; node -e 1', 'echo "$a $b" | head -1 && node -e 1',
 ];
 const REFUSED = [
   // the same two variables as a string the script's own code hands to a shell
@@ -26,7 +26,7 @@ const REFUSED = [
   // the same two variables as an argument of the program, not of an echo
   'node -e 1 "$a $b"',
   // R2 on 8c844d83: a pipe into an interpreter feeds it the string; an echo inside a command substitution prints the command
-  'echo "$a $b" | python3 -c 1', 'echo "$a $b" | node -e 1', 'echo "$a $b" | python3 x.py', 'echo "$a $b" | perl -e 1', '$(echo "$a $b"); node -e 1', '$(true; echo "$a $b"); node -e 1',
+  'echo "$a $b" | python3 -c 1', 'echo "$a $b" | node -e 1', 'echo "$a $b" | python3 x.py', 'echo "$a $b" | perl -e 1', 'echo "$a $b" | cat | python3 -c 1', 'echo "$a $b" | tee x | node -e 1', 'echo "$a $b" | sort --compress-program=sh | python3 -c 1', 'echo "$a $b" | sort | node -e 1', '$(echo "$a $b"); node -e 1', '$(true; echo "$a $b"); node -e 1',
 ];
 
 test('#7471: the quoted variables of a shell echo are data beside an interpreter call, for every role (bash)', () => {

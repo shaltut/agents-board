@@ -7130,7 +7130,8 @@ const ECHO_VARIABLES = /^[ \t]*(?:(?:[\w.-]+=)?\$(?:\w+|\{\w+\}|[?#])(?:[ \t]+|$
 const ECHO_WORD = /(?:^|[;&|\n(])[ \t]*echo(?:[ \t]+-[neE]+)*[ \t]+$/;
 // after the closing quote: the end of the statement, a redirect, or a pipe into a plain reader (a pipe into an interpreter feeds it the string; R2 on #7471). A text with a $( or a backtick
 // before it is never freed: the echo may be a command substitution whose output is a command
-const ECHO_END = /^(?:[ \t]*(?:[;&)\n]|\|\||$|>)|[ \t]*\|[ \t]*(?:cat|tee|head|tail|grep|wc|sort|uniq)(?![\w.-]))/;
+// (the reader must end the pipeline: cat | python3 -c 1 feeds the interpreter too; sort takes --compress-program; a window of 200 characters that does not reach the end of the statement is not freed)
+const ECHO_END = /^(?:[ \t]*(?:[;&)\n]|\|\||$|>)|[ \t]*\|[ \t]*(?:cat|tee|head|tail|grep|wc|uniq)(?![\w.-])[^|;&\n)]*(?:[;&)\n]|\|\||$))/;
 const LITERAL_OPEN = /(?:(?<![A-Za-z0-9_])([rRbBuUfF]{1,2}))?(\x22\x22\x22|\x27\x27\x27|\x22|\x27|\x60)/g;
 // printf's escapes (#4859), and JS's \u{...}
 const codeEscapes = (s) => decodeEscapes(s.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_all, h) => `\\U${h.padStart(8, '0')}`));
@@ -7355,7 +7356,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
     }
     // #7471: the quoted argument of the shell's own echo (at the start of a statement, at the top of the text, not inside a script's code) that holds only variables, blanks and
     // name=$var labels (echo "$h conflicts=$?") is data the shell prints: no string a script hands to a shell, and judged alone as two filled words ($a $b) it was refused
-    if (depth === 3 && quote === '"' && !prefix && ECHO_VARIABLES.test(raw) && ECHO_WORD.test(text.slice(Math.max(0, m.index - 24), m.index)) && ECHO_END.test(text.slice(end, end + 24)) && !/\$\(|\x60/.test(text.slice(0, m.index))) {
+    if (depth === 3 && quote === '"' && !prefix && ECHO_VARIABLES.test(raw) && ECHO_WORD.test(text.slice(Math.max(0, m.index - 24), m.index)) && ECHO_END.test(text.slice(end, end + 200)) && !/\$\(|\x60/.test(text.slice(0, m.index))) {
       LITERAL_OPEN.lastIndex = end;
       continue;
     }
