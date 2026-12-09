@@ -2449,6 +2449,8 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     }
     // the segment as written, for a rule that must see what the words drop (#6635: a ( before a word)
     w.seg = active[k][0];
+    w.scanned = text;
+    w.at = active[k].index;
     for (const i of found) {
       const hit = fn(w, i, raw);
       if (hit) return hit;
@@ -7286,6 +7288,117 @@ function sedPrintRule(lookup = '') {
 }
 const SED_PRINT = sedPrintRule();
 const SED_LOOKUP_PRINT = sedPrintRule('\\0|');
+// #7311: a sed program the shell fills in. The e check reads the text before the shell expands it (x='a/e touch z #'; sed -n "/$x/p" f runs the e), so a
+// program that holds $name, ${name}, $( ), $@ or a backtick outside single quotes is unread, unless every name in it is set on the same line, before the
+// sed, to a plain word (letters, digits, _ . -): then it is read as filled in (n=5; sed -n "${n}p" f; new=bar; sed "s/old/$new/" f). What the line did before
+// the sed must be assignments, or a command known to set no variable: anything else (a function, a loop, a group, read, eval, a prefix assignment of the
+// sed itself) may have changed the names, and the program stays unread. One pass over the text before the sed
+// (the word the scanner hands over has each backtick as " $ ": a $ before a blank is read as an expansion too)
+const SED_EXPANDS = /\$[A-Za-z_{(@*#?!$0-9 -]|\x60/;
+const SED_FIELD = /\\[\s\S]|\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))|\$[A-Za-z_{(@*#?!$0-9 -]|\x60/g;
+const SED_PLAIN = /^[\w.-]*$/;
+const SED_LITERAL_VALUE = /^(?:[^\s$\x60\\'"();&|<>]*|'[^'$\x60\\]*'|"[^"$\x60\\]*")$/;
+const SAFE_BEFORE_SED = /^[ \t]*(?:cd|echo|printf|cat|ls|pwd|true|head|tail|grep|wc|sort)(?![\w.-])[^$\x60(){}<>\\]*$/;
+// Recover arguments only for the actual, directly invoked script. A computed word leaves the invocation unknown.
+function sedScriptArgs(command, path) {
+  const words = command.trim().split(/[ \t]+/);
+  const shell = /^(?:bash|sh)$/.test(words[0]);
+  const file = words[shell ? 1 : 0];
+  if (!file || !/^[\w./-]+$/.test(file) || file.startsWith('-') || (!shell && !file.startsWith('./')) ||
+      file.replace(/^\.\//, '') !== path.replace(/^\.\//, '')) return null;
+  const args = words.slice(shell ? 2 : 1);
+  return args.every(word => /^(?:[\w./-]+|'[\w./-]*'|"[\w./-]*")$/.test(word)) ? args.map(unquote) : null;
+}
+const SED_POSITIONAL_SET = /^([A-Za-z_]\w*)=("?)\$(?:([1-9])|\{([1-9]\d*)(?::-([\w.-]*))?\})\2$/;
+const SED_OPTION_LINE = /^set(?:[ \t]+[-+][euxf]+)*(?:[ \t]+[-+][euxf]*o[ \t]+(?:pipefail|errexit|nounset|xtrace))?$/;
+// Simple output arguments have no substitutions, assignments, redirections or statement separators.
+const SED_OUTPUT_ARGS = /^(?:[ \t]+(?:[\w./:%-]+|\$[A-Za-z_]\w*|"[\w ./:%$-]*"|'[\w ./:%$-]*'))*[ \t]*$/;
+// The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
+// the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
+function plainNamesBefore(before, args) {
+  if (args) {
+    // Only whole, self-contained lines may be discarded. Keep unknown syntax for the conservative prefix check.
+    const lines = before.split('\n');
+    let copied = 0;
+    for (let i = 0; i < lines.length - 1; i++) {
+      const line = lines[i].trim();
+      const position = SED_POSITIONAL_SET.exec(line);
+      if (position) {
+        const value = args[Number(position[3] ?? position[4]) - 1] || position[5] || '';
+        copied += value.length;
+        if (copied > MAX_ARRAY_FILL || !SED_PLAIN.test(value)) return null;
+        lines[i] = position[1] + '=' + value;
+      } else if (line.startsWith('#') || SED_OPTION_LINE.test(line) ||
+          (/^echo\b/.test(line) && SED_OUTPUT_ARGS.test(line.slice(4))) || /^cd[ \t]+[\w./-]+$/.test(line)) lines[i] = '';
+      else if (/^printf\b/.test(line)) {
+        const format = /^printf[ \t]+(?:'([^']*)'|"([^"]*)"|([\w.%/-]+))(?=[ \t]|$)/.exec(line);
+        const literal = format && (format[1] ?? format[2] ?? format[3]);
+        if (!literal || literal.startsWith('-') || /[^\w .:%/-]/.test(literal.replace(/\\[nrt]/g, '')) || /%(?![%sdif])/.test(literal) || !SED_OUTPUT_ARGS.test(line.slice(format[0].length))) return null;
+        lines[i] = '';
+      }
+      else if (/['"\\]/.test(line)) return null;
+    }
+    before = lines.join('\n');
+  }
+  if (/['"|&#\\]/.test(before)) return null;
+  const vars = new Map();
+  const pieces = before.split(/;|\n/);
+  pieces.pop(); // the sed's own statement so far: a prefix assignment (n=5 sed ...) is in the sed's environment, not set for its words
+  for (const piece of pieces) {
+    // (an option after export, declare, typeset, readonly or local changes what the name means: declare -n x=y makes x another name, so any option leaves the program unread)
+    if (/^[ \t]*(?:export|declare|typeset|readonly|local)[ \t]+-/.test(piece)) return null;
+    const t = piece.trim().replace(/^(?:export|declare|typeset|readonly|local)[ \t]+/, '');
+    if (!t) continue;
+    const words = t.split(/[ \t]+/);
+    if (words.every((w) => /^[A-Za-z_]\w*=/.test(w))) {
+      for (const w of words) {
+        const eq = w.indexOf('='), value = w.slice(eq + 1);
+        const positional = args && SED_POSITIONAL_SET.exec(w);
+        if (positional) vars.set(positional[1], args[Number(positional[3] ?? positional[4]) - 1] || positional[5] || '');
+        else if (SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, eq), value);
+        else vars.set(w.slice(0, eq), null); // a computed binding is distinct from an inherited name
+      }
+    } else if (!SAFE_BEFORE_SED.test(piece) || /^[ \t]*printf[ \t]+-v/.test(piece)) return null;
+  }
+  return vars;
+}
+function fillSedProgram(token, before, args, loopBody) {
+  // Every iteration supplies a decimal address; no word from the list can change sed's command.
+  if (loopBody) {
+    const header = /(?:^|[;\n])[ \t]*for[ \t]+([a-zA-Z_]\w*)[ \t]+in(?:[ \t]+\d+)+[ \t]*[;\n][ \t]*$/.exec(before);
+    if (header && token === '"${' + header[1] + '}p"') {
+      if (plainNamesBefore(before.slice(0, header.index) + '\n', args) !== null) return { token: '"1p"', inherited: false };
+    }
+  }
+  const arithmetic = /^"\$\(\([^()]+\)\)(?:,\$\(\([^()]+\)\))?p"$/.test(token);
+  // These literal readers can supply stdin or decide whether sed runs. None changes sed's bindings.
+  if ((arithmetic || /^(?:-[a-zA-Z]*e|--expression=)?"s[^\w\s\\]/.test(token)) && /[|&][ \t]*$/.test(before)) {
+    const start = Math.max(before.lastIndexOf(';'), before.lastIndexOf('\n')) + 1;
+    const stages = before.slice(start).split(/&&|\|\||\|/);
+    if (!stages.pop().trim() && stages.every(stage => /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true|git[ \t]+show)(?:[ \t]+(?:[\w./:-]+|"\^?\$[a-zA-Z_]\w*"))*[ \t]*$/.test(stage))) before = before.slice(0, start);
+  }
+  const vars = plainNamesBefore(before, args);
+  if (vars === null) return null;
+  if (arithmetic) {
+    for (const [, expression] of token.matchAll(/\$\(\(([^()]+)\)\)/g)) {
+      if (!/^[ \t]*(?:\d+|[a-zA-Z_]\w*)(?:[ \t]*[+*-][ \t]*(?:\d+|[a-zA-Z_]\w*))*[ \t]*$/.test(expression)) return null;
+      for (const name of expression.match(/[a-zA-Z_]\w*/g) ?? []) if (!/^\d+$/.test(vars.get(name) ?? '')) return null;
+    }
+    return { token: token.replace(/\$\(\([^()]+\)\)/g, '1'), inherited: false };
+  }
+  const inherit = args && /(?:^|[;\n])[ \t]*$/.test(before);
+  let bad = false, inherited = false;
+  const filled = token.replace(SED_FIELD, (field, braced, bare, at) => {
+    if (field.startsWith('\\')) return field;
+    const name = braced ?? bare;
+    // A surviving backslash changes how sed reads the first character of an unknown value.
+    if (name && inherit && !vars.has(name) && token[at - 1] !== '\\') { inherited = true; return field; }
+    const value = vars.get(name);
+    if (value == null || !SED_PLAIN.test(value)) { bad = true; return ''; }
+    return value;
+  });
+  return bad ? null : { token: filled, inherited };
+}
 // #7407: a list of plain commands separated by ; or a newline (s/a/b/; s/c/d/): each an optional address, then p, d, = , a y///, or an s with the flags 0-9 g p i I m M
 // only (no e, no w). Nothing in it runs a command, reads or writes a file: what is not exactly that (an e command, a w or e flag, r, a block, a label, a comment, a
 // line that goes on) is no list. One pass: a pattern is scanned once, to its closing delimiter
@@ -7316,11 +7429,12 @@ function sedPlainList(script) {
   }
 }
 // GNU sed executes the pattern space for a bare e or an e substitution flag. Input may supply any part of it.
-function sedPayload(script, out, literal = false) { // literal: the program is one single-quoted word, so a $ or backtick in it is text
+function sedPayload(script, out, literal = false, filled = false) { // literal: the program is one single-quoted word, so a $ or backtick in it is text
   if (!script.includes('e')) return true;
-  const command = /^(?:\d+(?:,\d+)?|\$)?[ \t]*!?[ \t]*e[ \t]+([^\r\n]+)$/.exec(script.trim());
+  // (a program the shell filled in is judged as the grammar only: its e command, written out, was never typed by the seat, #7311)
+  const command = filled ? null : /^(?:\d+(?:,\d+)?|\$)?[ \t]*!?[ \t]*e[ \t]+([^\r\n]+)$/.exec(script.trim());
   if (command) { out.push(command[1]); return true; }
-  const whole = /^s([^\\\s\w])\^\.\*\$\1((?:(?!\1)[^&\\\r\n])+)\1e$/.exec(script);
+  const whole = filled ? null : /^s([^\\\s\w])\^\.\*\$\1((?:(?!\1)[^&\\\r\n])+)\1e$/.exec(script);
   if (whole) { out.push(whole[2]); return true; }
   // Only skip a whole ordinary substitution or addressed print. An unplaced e stays unread.
   return /^(?:\d+(?:,\d+)?|\$)?s([^\\\s\w])(?:(?!\1)[^\\\n]|\\[^\n])*\1(?:(?!\1)[^\\\n]|\\[^\n])*\1[0-9gpIiMm]*$/.test(script)
@@ -7353,12 +7467,14 @@ function sedLineNumberProgram(word) {
   if (!found || /\x60|\$(?!\/|$)/.test(inner.replace(/\\[\s\S]/g, ''))) return null;
   return inner.replace(/\\([\\$"\x60])/g, '$1');
 }
-function filterPayloads(command) {
+function filterPayloads(command, positionalArgs, scriptSedFields = false) {
+  if (scriptSedFields && !/[$\x60]/.test(command)) return [];
   if (!/(?:awk|sed)/i.test(command.replace(/["'\\\x60^]/g, ''))) return [];
   const out = [];
   const unread = scanCommands(command, TEXT_FILTERS, (words, i, raw) => {
     if (!isCommandWord(words, i)) return null;
     const sed = cmdName(words[i]) === 'sed', programs = [], args = words.slice(i + 1);
+    if (scriptSedFields && !sed) return null;
     const spec = sed ? PASS_ARGS.sed : AWK_ARGS;
     // GNU accepts abbreviated long option names. A shortened program selector may carry its script after '='.
     if (args.some((arg) => arg.startsWith('--') && arg !== '--' && spec.lcode.some((flag) => {
@@ -7369,13 +7485,30 @@ function filterPayloads(command) {
       programs.push([flag === 'f' || flag === '--file' ? null : value, at]));
     if (!code && pos.length) programs.push([pos[0], firstPos]);
     for (const [program, at] of programs) {
+      const token = raw?.[i + 1 + at];
+      if (scriptSedFields && (program == null || !token || sedWordIsLiteral(token) || !SED_EXPANDS.test(token.replace(/\\[\s\S]/g, '.')))) continue;
       if (sed && /^\$[dp]$/.test(program) && /^(?:-[a-zA-Z]*e|--expression=)?'\$[dp]'$/.test(raw[i + 1 + at])) continue;
       if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
       if (sed) {
-        const word = raw?.[i + 1 + at] ?? '', number = /^(?:-[a-zA-Z]*e|--expression=)?"/.test(word) && word.includes('$(grep') ? sedLineNumberProgram(word) : null;
+        const word = token ?? '', number = /^(?:-[a-zA-Z]*e|--expression=)?"/.test(word) && word.includes('$(grep') ? sedLineNumberProgram(word) : null;
         // A single named text file can yield zero or many line numbers. Limit this reading to addressed p, = and d commands.
         if (number === null) {
-          if (!sedPayload(program, out, sedWordIsLiteral(word))) return FILTER_UNREAD;
+          // #7311: the word as typed says whether the shell fills the program in: single-quoted whole, it is text; with an expansion in it, it is read as filled in
+          // from names this line set to plain words, or not at all; with none (an escaped $), it is text too. No word (a nested command): as before
+          let script = program, literal = token !== undefined && sedWordIsLiteral(token), filled = false;
+          if (token !== undefined && !literal) {
+            if (SED_EXPANDS.test(token.replace(/\\[\s\S]/g, '.'))) {
+              // (the text before this sed's own segment: a nested or unplaced command has none, and its program stays unread)
+              const loopBody = i === 1 && words[0] === 'do';
+              const directArgs = (i === 0 || loopBody) && words.scanned === command ? positionalArgs : null;
+              const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at), directArgs, loopBody);
+              if (filledToken === null) return FILTER_UNREAD;
+              script = unquote(filledToken.token.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
+              literal = !filledToken.inherited;
+              filled = true;
+            } else literal = true;
+          }
+          if (!sedPayload(script, out, literal, filled)) return FILTER_UNREAD;
         } else {
           for (const part of number.split(';')) {
             const addresses = SED_LOOKUP_PRINT.exec(part);
@@ -11865,6 +11998,9 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       // #4776: bash drops a script's carriage returns too. #7046: a file bash runs, or whose shebang is bash, is bash
       // text even when the hook names no shell (or names another): \" stays an escaped quote there
       const bodyShell = pending[i].shell === 'bash' || /^#![^\n]*[/ \t]bash(?=\s|$)/.test(text) ? 'bash' : shell;
+      if ((pending[i].shell === 'bash' || shellScript(p, text)) && filterPayloads(text, i === 0 ? sedScriptArgs(command, p) : null, true) === null) {
+        return `running ${p.slice(0, 120)}, whose text is ${FILTER_UNREAD}`;
+      }
       const read = readings(text, bodyShell);
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       {
@@ -16347,7 +16483,7 @@ function evaluateOne(req) {
           if (PS_EXPRESSION_NAME.test(body) && !PS_LABEL_VALUES.test(body)) fed.push(body);
         }
       }
-      const filters = depth === 0 && psBoardNotes ? [] : filterPayloads(command);
+      const filters = depth === 0 && psBoardNotes ? [] : filterPayloads(command, freshShell === true && depth === 0 && !fromScript && shell === 'bash' ? [] : null);
       if (filters === null) return block('input', FILTER_UNREAD);
       for (const payload of filters) fed.push(payload);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
