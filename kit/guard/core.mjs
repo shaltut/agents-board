@@ -14971,16 +14971,22 @@ function bodyCommand({ text, lang }) {
   if (lang === 'sed') return text.split('\n').every(sedLineIsPlain) ? ':' : null;
   if (lang === 'package') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
     try {
-      const scripts = JSON.parse(text)?.scripts;
+      const file = JSON.parse(text);
+      if (file && typeof file === 'object' && !Array.isArray(file) && !('scripts' in file)) return ':'; // #7490: npm reads no command from a package file with no scripts object
+      const scripts = file?.scripts;
       return scripts && typeof scripts === 'object' && Object.values(scripts).every((v) => typeof v === 'string') ? Object.values(scripts).join('\n') : null;
     } catch { return null; }
   }
   return text.includes(LANG_END) ? null : lang + " - <<'" + LANG_END + "'\n" + text + '\n' + LANG_END;
 }
-function judgeWritten(req, depth) {
+// #7490: five levels of files that write and run files are read (three before); past the third level the bodies judged in all are capped, so the
+// work stays bounded where 32 texts a level would multiply
+const WRITTEN_DEPTH = 5, WRITTEN_DEEP_BODIES = 64;
+function judgeWritten(req, depth, deep = { left: WRITTEN_DEEP_BODIES }) {
   const w = writtenBodies(req.command);
-  if (w === null || (depth >= 3 && w.bodies.length)) {
-    return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files three deep): split the command' };
+  if (w !== null && depth >= 3) deep.left -= w.bodies.length;
+  if (w === null || (depth >= WRITTEN_DEPTH && w.bodies.length) || deep.left < 0) {
+    return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files five deep): split the command' };
   }
   if (w.lost.length) return { allow: false, kind: 'input', reason: 'a file this command writes with a heredoc and then runs holds a text the guard could not read (a heredoc inside a case arm): write it in one command and run it in the next' };
   for (const entry of w.bodies) {
@@ -14989,7 +14995,7 @@ function judgeWritten(req, depth) {
     const sub = { ...req, command: body };
     const r = evaluateOne(sub);
     if (!r.allow) return { ...r, reason: `a file this command writes and then runs holds code the guard refuses: ${r.reason}` };
-    const deeper = judgeWritten(sub, depth + 1);
+    const deeper = judgeWritten(sub, depth + 1, deep);
     if (deeper) return deeper;
   }
   return null;
