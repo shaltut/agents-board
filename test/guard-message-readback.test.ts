@@ -55,7 +55,7 @@ test('#7334: PowerShell sends literal notes from variables to board recipients',
 });
 
 test('#7334: a lead can prompt seats selected by a numeric loop and read their output', () => {
-  const command = 'for n in 1 2; do herdr agent prompt d$n "Read E:/w/p/$n.txt."; done; herdr agent read d1 --source visible';
+  const command = 'for n in 1 2; do herdr agent prompt d$n "Read E:/w/p/$n.txt." 2>&1 | cut -c1-120; done; sleep 2; herdr agent read d1 --source visible 2>&1 | tail -12';
   for (const freshShell of [false, true]) {
     const result = evaluate({ tool: 'shell', shell: 'bash', role: 'lead', command, freshShell, cwd: '/tmp/w', readScript: () => null });
     assert.equal(result.allow, true, result.reason);
