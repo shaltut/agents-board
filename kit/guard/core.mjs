@@ -15864,7 +15864,9 @@ const ARITH_NUMBER_AT = new RegExp(String.raw`${NUM_SUBST}(?=[ \t\n;&|)]|$)`, 'y
 const ARITH_REDEFINES = /(?<![\w.\/$-])(?:alias|unalias|hash|enable|source|eval|function|command_not_found_handle|BASH_ENV|PATH|IFS)(?![\w.\/-])|(?<![^\s;&|(){}<>$"'\x60=])[^\s;&|(){}<>$"'\x60=]{1,64}[ \t]*\([ \t]*\)|(?:^|[;&|\n({])[ \t]*\.[ \t]+\S/m;
 const ARITH_SHELL_C = /(?:\b(?:ba|z|da|k|a|c|t)?sh|\bsu|\bpwsh)\b[^;&|\n]*[ \t]-[A-Za-z]*c\b/;
 const redefinesNames = (source) => {
-  const view = ARITH_SHELL_C.test(source) ? source : blankSingles(source).replace(/"(?:[^"\\$\x60]|\\[\s\S])*"/g, '""');
+  // #7529: each whole double-quoted string is matched, and blanked when it holds no $ or backtick; a pattern that skipped a string holding a $ paired its
+  // closing quote with the next string's opening one, which showed the word function of a later string and hid a real definition between the two
+  const view = ARITH_SHELL_C.test(source) ? source : blankSingles(source).replace(/"(?:[^"\\]|\\[\s\S])*"/g, (s) => (/[$\x60]/.test(s) ? s : '""'));
   return ARITH_REDEFINES.test(view);
 };
 // literal: what literalNames returns, ok(name, at): the command binds name only to one plain literal word and names it in no other way (below). A $name in a grep operand
