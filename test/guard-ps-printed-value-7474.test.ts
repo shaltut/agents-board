@@ -10,6 +10,7 @@ const ask = (command: string, role: string, freshShell = true) => evaluate({
 test('#7474: a standalone PowerShell value is printed beside another command', () => {
   const allowed = [
     'git status; "a $($x.y) $z"',
+    'git status\n"a $($x.y) $z"',
     '$o = node x.mjs; "done $($o.Count) $o"',
     '$r = cb jobs; "$($r.Count) $($r[0])"',
     'Get-ChildItem | ForEach-Object { "$($_.Name) $($_.Length)" }',
