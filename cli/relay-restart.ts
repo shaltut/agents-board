@@ -30,7 +30,7 @@ export function clearRestart(file: string, pid: number) {
   if (request(file)?.pid === pid) rmSync(file, { force: true });
 }
 
-export async function cooperativeRestart(o: { lock: string; file: string; pid: number; relaunch: () => unknown; log: (m: string) => void }) {
+export async function cooperativeRestart(o: { lock: string; file: string; pid: number; agent?: string; relaunch: () => unknown; log: (m: string) => void }) {
   const tmp = `${o.file}.tmp.${process.pid}`;
   rmSync(tmp, { force: true });
   try { writeFileSync(tmp, JSON.stringify({ pid: o.pid, at: Date.now() }), { mode: 0o600, flag: 'wx' }); renameSync(tmp, o.file); }
@@ -56,3 +56,6 @@ export async function cooperativeRestart(o: { lock: string; file: string; pid: n
   if (!held) o.relaunch();
   return true;
 }
+
+/** #7507 (stub: the relay's own kind, as before) */
+export const restartAgent = (_file: string, _pid: number, own: string) => own;

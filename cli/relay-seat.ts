@@ -68,3 +68,6 @@ export function nameForUnnamed(list: unknown, kept: string | undefined, derived:
   const held = new Set(Array.isArray(agents) ? agents.map((x: any) => x?.name).filter((n: unknown) => typeof n === 'string') : []);
   return [kept, derived].find((n) => n && HERDR_NAME.test(n) && !held.has(n)) ?? null;
 }
+
+/** #7507 (stub: names nothing, as before) */
+export const otherAgentInPane = (_list: unknown, _pane: string, _agent: string): string | null => null;
