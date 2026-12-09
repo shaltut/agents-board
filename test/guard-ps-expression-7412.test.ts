@@ -24,9 +24,11 @@ test('#7412: repeated expression labels leave room to check an invocation', () =
   const ask = (command: string) => evaluate({
     tool: 'shell', shell: 'powershell', psTool: true, role: 'builder', freshShell: true, command,
   });
+  // The full cmdlet name also exercises the existing reflection rule. Isolate the budget check.
   const labels = Array.from({ length: 40 }, (_, i) =>
-    "$(Write-Output 'Invoke-Expression') $( 'Invoke-Expression " + i + "' )").join(' ');
-  assert.equal(ask('Write-Host "' + labels + '"').allow, true);
+    "$(Write-Output 'iex') $( 'iex " + i + "' )").join(' ');
+  const control = ask('Write-Host "' + labels + '"');
+  assert.equal(control.allow, true, control.reason);
   const bare = ask('iex $value');
   const mixed = ask('Write-Host "' + labels + ' $(iex $value)"');
   assert.equal(bare.allow, false);
