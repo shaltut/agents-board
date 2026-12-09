@@ -18,7 +18,7 @@ const allowed = [
   "node -e 'const r=1;console.log(`${r}`)'",
   // the same shapes: other flags and runtimes, several fields, a field after text
   "node -p '`${1+1}`'", "node --eval 'console.log(`${1}`)' x", "bun -e 'console.log(`${1}`)'", "nodejs -e 'console.log(`${1} of ${2}`)'",
-  "node --input-type=module -e 'console.log(`${1}`)'", "node -e 'for (const f of [1,2]) console.log(`${f} is ${f * 2}`)'",
+  "node --input-type=module -e 'console.log(`${1}`)'", "node -e 'for (const f of [1]) console.log(`${f} is ${f * 2}`)'",
   "node -e 'console.log(`n=${1}`); console.log(`${2} items`)'", "cd /tmp/a && node -e 'console.log(`${1}`)' | head -3",
 ];
 
@@ -39,6 +39,10 @@ const refused = [
   "node -e 'process.mainModule.require(\"child_process\").execSync(`${g} pr merge 5`)'", "node -e 'globalThis.process.binding(`${s}`)'", "node -e 'module.require(\"x\")(`${s}`)'",
   "node -e 'this.constructor.constructor(`${s}`)()'", "node -e 'console.constructor.constructor(`${s}`)()'", "node -e 'Reflect.get(this, `${s}`)'", "node -e 'x = Object.getOwnPropertyDescriptor(this, `${s}`)'",
   "node -e '(function(){return this})()[\"pro\"+\"cess\"].exit(`${s}`)'", "node -e 'console.log(`${[1][\"con\"+\"structor\"]}`)'", "node -e 'with (this) { console.log(`${1}`) }'",
+  // R2 on f9bc8db4: a computed name that starts with a digit, a variable as the index, getBuiltinModule and mainModule
+  "node -e 'x = (()=>0)[0||\"con\"+\"structor\"](\"return glo\"+\"balThis.pro\"+\"cess\")(); console.log(`${1}`)'", "node -e 'const m=\"con\"+\"structor\"; (()=>0)[m](`${s}`)()'",
+  "node -e 'x = [1,2]; console.log(`${x}`)'", "node -e 'x = a[1+0]; console.log(`${x}`)'", "node -e 'x = a[0x1]; console.log(`${x}`)'",
+  "node -e 'getBuiltinModule(`${s}`)'", "node -e 'x.mainModule.exports(`${s}`)'",
   // ruby and perl run a backtick string as a shell command
   "ruby -e 'puts `${g} pr merge 5`'", "perl -e 'print `${g} pr merge 5`'", "ruby -e 'x = `#{g} pr merge 5`'",
   // a ${...} in a quoted string that is not a backtick one stays a filled word; the program the shell fills in is unread

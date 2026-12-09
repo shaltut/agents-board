@@ -7506,7 +7506,7 @@ const STRING_HEREDOC = /<<(?:[~-]|<[ \t]*)?(\x22|\x27|\x60)?([A-Za-z_]\w*)\1?/g;
 // holds (require("ch"+"ild_pro"+"cess"), \x64 escapes, process.mainModule), so also: no root to the global object (this, global,
 // globalThis, process, module, require, function, Function, constructor, Error), no computed name (a [ that is not a digit index,
 // Reflect, Object, Proxy, with) and no escape
-const JS_STARTS =/child_process|exec|spawn|fork|dlopen|binding|worker|\b(?:require|import|process|global|globalThis|module|Bun|Deno|eval|Function|vm|this|constructor|prototype|__proto__|Reflect|Proxy|Object|Error|Symbol|with|function|arguments)\b|\\[ux]|\[(?![0-9\]])/i;
+const JS_STARTS =/child_process|exec|spawn|fork|dlopen|binding|worker|\b(?:require|import|process|global|globalThis|module|Bun|Deno|eval|Function|vm|this|constructor|prototype|__proto__|Reflect|Proxy|Object|Error|Symbol|with|function|arguments|getBuiltinModule|mainModule)\b|\\[ux]|\[(?![0-9]+\])/i;
 const JS_EVAL_BEFORE =/(?<![\w.\/-])(?:node|nodejs|bun)(?:\.exe)?(?:[ \t]+--?[\w-]+(?:=[^\s'"]+)?)*?[ \t]+(?:-e|-p|--eval|--print)[ \t]+$/;
 // a code flag right before a quote: python -c, node -e/-p/--eval, perl -e/-pe/-E, ruby -e, php -r, pwsh -Command
 const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[ \t]+$/i;
