@@ -124,6 +124,10 @@ test('#7334: a board notification can select both the card result and its own ou
     const result = evaluate({ ...request, command });
     assert.equal(result.allow, true, result.reason);
     assert.equal(evaluate({ ...request, command: command + '; iex $r' }).allow, false);
+    for (const consumer of ['iex', 'sh']) {
+      const piped = command.replace(/Select-Object -Last 1$/, consumer);
+      assert.equal(evaluate({ ...request, command: piped }).allow, false, consumer);
+    }
   }
 });
 
