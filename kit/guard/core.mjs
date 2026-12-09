@@ -8477,10 +8477,44 @@ function noBlockComments(t) {
   return out + t.slice(done);
 }
 const MEMBER_GAP = /(::|[\])}][ \t]*\.)(?:\s+|#(?:(?!::|[\])}][ \t]*\.)[^\r\n])*[\r\n])+/g;
+// #7389: line ends PowerShell reads as blanks: in a .NET call's arguments ([IO.Path]::Combine($env:ProgramData,<newline> 'opencode')),
+// and at the start and end of a ( ) group ((<newline>'~/.claude/settings.json')). There the one-line form was refused and the split
+// one allowed, the write cut off from its path. A line end among a command's arguments in a group is a parse error in PowerShell, and
+// $( ), @( ) and { } hold statements: those are left. Only a group that closes is joined. Quotes are not followed: a ( or ) in a
+// string only adds this reading, judged as well as the plain lines, so it can only add a refusal. One pass, linear
+const PS_CALL = /[\w\]]\s*(?:::|\.)\s*\w+$/, PS_SPLIT = /\([ \t]*\r?\n|\n[ \t]*\)|[:.][ \t]*\w+[ \t]*\(/;
+function joinedGroups(t) {
+  if (!PS_SPLIT.test(t)) return t;
+  const open = [], joins = [];
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i], top = open.at(-1);
+    if (ch === '\n') {
+      if (top?.call) top.ends.push(i);
+      else if (top?.ch === '(') (top.content ? top.trail : top.ends).push(i);
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') continue;
+    if ((ch === ')' && top?.ch === '(') || (ch === '}' && top?.ch === '{')) {
+      open.pop();
+      for (const at of top.ends) joins.push(at);
+      for (const at of top.trail) joins.push(at);
+    } else if (top) { top.content = true; top.trail = []; }
+    if (ch === '(' || ch === '{') {
+      const plain = ch === '(' && t[i - 1] !== '$' && t[i - 1] !== '@';
+      open.push({ ch: plain ? '(' : ch === '(' ? '$(' : '{', call: plain && PS_CALL.test(t.slice(Math.max(0, i - 64), i)), content: false, ends: [], trail: [] });
+    } else if (ch === ')' && open.at(-1)?.ch === '$(') open.pop();
+    if (ch === ')' || ch === '}') { const up = open.at(-1); if (up) { up.content = true; up.trail = []; } }
+  }
+  if (!joins.length) return t;
+  const out = t.split('');
+  for (const at of joins) { out[at] = ' '; if (out[at - 1] === '\r') out[at - 1] = ' '; } // a CRLF's CR goes with its LF
+  return out.join('');
+}
 const pwshText = (t) => noBlockComments(t.replace(/\r(?!\n)/g, '\n')).replace(MEMBER_GAP, '$1');
+// (#7389: the joined groups are one more reading of that text, never in its place, so whatever it refused stays refused)
 const pwshToo = (check) => (raw, ...rest) => {
-  const read = pwshText(raw);
-  return check(raw, ...rest) ?? (read === raw ? null : check(read, ...rest));
+  const read = pwshText(raw), joined = joinedGroups(read);
+  return check(raw, ...rest) ?? (read === raw ? null : check(read, ...rest)) ?? (joined === read || joined === raw ? null : check(joined, ...rest));
 };
 // #5086: an inline script's own separators cut it into segments that name no interpreter, so no one segment both ran
 // code and wrote. A further reading marks each of the script's statements as an interpreter's: a quoted string after one
