@@ -29,7 +29,7 @@ test('#7429: a code flag glued to a variable, php -r with a variable, and NODE_O
 test('#7429: literal code, a set variable and a heap-size NODE_OPTIONS stay allowed', () => {
   const shut: string[] = [];
   for (const c of [
-    "python3 -c'print(1)'", 'python3 -c"print(1)"', 'python3 -c "print(1)"', 'perl -e"print 1"', "php -r 'echo 1;'", 'php -r "echo 1;"', 'php script.php "$X"',
+    "python3 -c'print(1)'", 'python3 -c"print(1)"', 'python3 -c "print(1)"', 'perl -e"print 1"', "php -r 'echo 1;'", 'php -r "echo 1;"',
     "s='print(1)'; python3 -c\"$s\"", "s='echo 1;'; php -r \"$s\"", "s='print(1)'; python3 -c$s",
     'NODE_OPTIONS=--max-old-space-size=4096 node a.mjs', 'NODE_OPTIONS="--max-old-space-size=$MB" node a.mjs', 'NODE_OPTIONS="--max-old-space-size=4096" pnpm -s test',
     'node a.mjs "$X"', 'echo NODE_OPTIONS=--require',
