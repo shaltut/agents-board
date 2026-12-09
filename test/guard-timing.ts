@@ -2,6 +2,9 @@
 // machine's own pace, the load beside a slow run, and growth against the same case at a quarter of the size.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluate } from '../kit/guard/core.mjs';
 
@@ -171,13 +174,29 @@ export function withinBudgetOrGrowth(name: string, run: (again: number) => unkno
 }
 
 // Seat hooks load the guard per command. Keep unrelated rows' JIT history out of this row's CPU measurements.
-export function runTimingRow(row: TimingRow) {
-  const child = spawnSync(process.execPath, [fileURLToPath(new URL('./guard-timing-worker.ts', import.meta.url))], {
-    input: JSON.stringify(row), encoding: 'utf8',
-  });
-  if (child.error) throw child.error;
-  if (child.stdout) process.stdout.write(child.stdout);
-  assert.equal(child.status, 0, child.stderr || `${row.name} timing child exited with ${child.signal ?? child.status}`);
+// #7464: the row goes in a temp file the worker is given by path, not on stdin: on the MacBook a worker stood in its blocking read
+// of stdin for 7 minutes, the end of the input never reaching it. And the worker has a timeout: a row's worst honest path is 18
+// full-size runs (3 in bestRun, 3 in each of PAIRS growth pairs), each at most GROWTH_CEILING times a budget of at most 2 base,
+// so 60 base and 30 s for Node's start leave room on a loaded runner, while a hang is a red row in minutes, not a lost hour.
+// worker and timeoutMs: for the test of this (guard-timing-hang-7464)
+export function runTimingRow(row: TimingRow, o: { worker?: string; timeoutMs?: number } = {}) {
+  const worker = o.worker ?? fileURLToPath(new URL('./guard-timing-worker.ts', import.meta.url));
+  const timeoutMs = o.timeoutMs ?? 60 * row.base + 30_000;
+  const dir = mkdtempSync(join(tmpdir(), 'cb-timing-row-'));
+  try {
+    const file = join(dir, 'row.json');
+    writeFileSync(file, JSON.stringify(row));
+    const child = spawnSync(process.execPath, [worker, file], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL' });
+    if ((child.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') {
+      if (child.stdout) process.stdout.write(child.stdout);
+      throw new Error(`${row.name}: the timing worker did not end within ${timeoutMs} ms and was killed${child.stderr ? `: ${child.stderr}` : ''}`);
+    }
+    if (child.error) throw child.error;
+    if (child.stdout) process.stdout.write(child.stdout);
+    assert.equal(child.status, 0, child.stderr || `${row.name} timing child exited with ${child.signal ?? child.status}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 export type TimingRow = { name: string; base: number } & (
