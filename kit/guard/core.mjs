@@ -6993,6 +6993,75 @@ function feedsUnread(seg) {
 }
 const SUBSTITUTES_TEXT = /\$\(|\x60/;
 const TEXT_FILTERS = new Set(['awk', 'gawk', 'mawk', 'nawk', 'sed']);
+const PERL_EDIT = new Set(['perl']);
+// Perl lets a paired pattern use a different delimiter for the replacement.
+function perlPartEnd(text, from, open) {
+  const close = QUOTE_CLOSE[open] ?? open;
+  for (let k = from, depth = 1; k < text.length; k++) {
+    if (text[k] === '\\') k++;
+    else if (text[k] === close && --depth === 0) return k;
+    else if (open !== close && text[k] === open) depth++;
+  }
+  return -1;
+}
+function perlReplacementRuns(program) {
+  // Only a whole output-only program can exempt a possible s in its printed text.
+  let i = 0;
+  while (i < program.length) {
+    while (/\s/.test(program[i] ?? '')) i++;
+    if (!program.startsWith('print', i)) break;
+    i += 5;
+    if (!/\s/.test(program[i] ?? '')) break;
+    while (/\s/.test(program[i] ?? '')) i++;
+    const quote = program[i++];
+    if (quote !== "'" && quote !== '"') break;
+    while (i < program.length && program[i] !== quote && !/[$@\\]/.test(program[i])) i++;
+    if (program[i++] !== quote) break;
+    while (/\s/.test(program[i] ?? '')) i++;
+    if (i === program.length) return false;
+    if (program[i++] !== ';') break;
+    while (/\s/.test(program[i] ?? '')) i++;
+    if (i === program.length) return false;
+  }
+  const subs = /(?:^|[;({=]|\b(?:my|our|local|keys|values)\b)\s*%s\b|[$@%]\w+\{s\}|(?<![$@]|->|::)\bs\s*([^\w\s])/g;
+  for (let m; (m = subs.exec(program));) {
+    if (!m[1]) continue;
+    const open = m[1], end = perlPartEnd(program, subs.lastIndex, open);
+    if (end < 0) return true;
+    let start = end + 1, delimiter = open;
+    if (QUOTE_CLOSE[open]) {
+      while (/\s/.test(program[start] ?? '')) start++;
+      delimiter = program[start++];
+      if (!delimiter) return true;
+    }
+    const last = perlPartEnd(program, start, delimiter);
+    if (last < 0) return true;
+    const replacement = program.slice(start, last);
+    let k = last + 1;
+    while (/[a-z]/i.test(program[k] ?? '')) k++;
+    const flags = program.slice(last + 1, k);
+    if (/[$@]\{(?!\w+\})/.test(replacement)) return true;
+    if (flags.includes('e')) return true;
+    subs.lastIndex = k;
+  }
+  return false;
+}
+function unreadPerlEdit(command) {
+  if (!command.includes('perl')) return false;
+  return scanCommands(command, PERL_EDIT, (words, i) => {
+    if (!isCommandWord(words, i)) return null;
+    for (let j = i + 1; j < words.length; j++) {
+      const opt = words[j];
+      if (opt === '--' || !opt.startsWith('-')) break;
+      const code = /^-([npwlTa]*)([eE])/.exec(opt);
+      if (code) {
+        const program = opt.slice(code[0].length) || words[++j] || '';
+        if (perlReplacementRuns(program)) return true;
+      }
+    }
+    return null;
+  }, runnerArg);
+}
 const FILTER_UNREAD = 'awk or sed may run a shell command the guard cannot read: write the literal command out';
 const AWK_ARGS = { val: 'Fv', code: 'ef', lval: ['--assign', '--field-separator'], lcode: ['--source', '--file'] };
 const AWK_LITERAL = /\s*\(\s*"([^"\\\n]*)"\s*\)/y;
@@ -14103,9 +14172,9 @@ const SH_SOURCE = /(?<![\w.$\/\\-])(?:source|\.)[ \t]+(?=<\()/g;
 // #7230: the same for an interpreter's code word (node -e, python3 -c, perl -e, ruby -e, bun --eval), and for a shell or an
 // interpreter xargs starts. Every word of the interpreter's statement is looked at
 // (an option's value may stand before the code flag), so a flag after a script's name counts too: it can only refuse more
-const SH_INTERP = /(?<![\w.$\/\\-])(node(?:js)?|bun|python[\d.]*|py|perl|ruby)(?:\.exe)?(?![\w.\/\\-])/g;
-const INTERP_CODE_FLAG = { node: /^(?:-e|-p|-pe|--eval|--print)$/, perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, python: /^-[A-Za-z]*c$/ };
-const interpCodeFlag = (name) => INTERP_CODE_FLAG[/^(?:node|bun)/.test(name) ? 'node' : /^py/.test(name) ? 'python' : name];
+const SH_INTERP = /(?<![\w.$\/\\-])(node(?:js)?|bun|python[\d.]*|py|perl|ruby|php[\d.]*)((?:\.exe)?)(?![\w.\/\\-])/g;
+const INTERP_CODE_FLAG = { node: /^(?:-e|-p|-pe|--eval|--print)$/, perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, python: /^-[A-Za-z]*c$/, php: /^-r$/ };
+const interpCodeFlag = (name) => INTERP_CODE_FLAG[/^(?:node|bun)/.test(name) ? 'node' : /^py/.test(name) ? 'python' : /^php/.test(name) ? 'php' : name];
 // xargs, after x=1 words, with its options (and the values of those that take one) before the program it starts
 const XARGS_VALUED = new Set(['-a', '-E', '-d', '-I', '-i', '-L', '-l', '-n', '-P', '-s']);
 function afterXargs(u, i) {
@@ -14423,6 +14492,12 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     const marked = replaceHeredocs(t, (all, line) => line + all.slice(line.length).replace(/[^\n]/g, '\u0000'));
     if (marked.length === t.length) for (let i = 0; i < t.length; i++) if (marked[i] === '\u0000') inBody[i] = 1;
   }
+  for (const m of unmasked.matchAll(/\bNODE_OPTIONS\s*=/g)) {
+    if (inBody[m.index]) continue;
+    const start = m.index + m[0].length, value = t.slice(start, wordAt(start));
+    if (/(?:--require|--import|--loader|(?:^|[\s"'])-r)(?=[=\s$"']|$)/.test(value)
+      && /\$|\x60/.test(value) && !/^'[^']*'$/.test(value)) return PS_UNREAD;
+  }
   // #7250: trap runs its action as shell code. The action a double-quoted or bare word fills in at the trap line is judged like eval's argument: a
   // variable set to one quoted string is that text (judged as the literal action is, #7108), any other (unset, read, built, a $1, a name set later)
   // is unread, in a fresh shell too (it is no program the seat's environment names). A single-quoted action is text read when the trap runs, so it
@@ -14509,9 +14584,12 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
       const e = wordAt(k);
       if (e === k) { k++; continue; } // (a < > ( ) is no word)
       const w = t.slice(k, e);
+      const attached = /^py/.test(m[1]) ? /^-[bBdEhiIOPqRsSuvx]*c(?=.)/.exec(w) : null;
+      const arg = attached ? k + attached[0].length : e;
       k = e;
-      if (!flag.test(w)) continue;
+      if (!attached && !flag.test(w)) continue;
       if (!carried) { carriers.push([m.index, m.index + m[0].length]); carried = true; } // (an interpreter with a code word only)
+      if (attached) { refsIn(arg, e, true); continue; }
       while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
       if (!(t[k] === '$' && t[k + 1] === "'")) refsIn(k, wordAt(k), true);
     }
@@ -15701,6 +15779,7 @@ function evaluateOne(req) {
       }
       const filters = filterPayloads(command);
       if (filters === null) return block('input', FILTER_UNREAD);
+      if (role && unreadPerlEdit(command)) return block('role', 'the Perl edit evaluates its replacement as code the guard cannot read; use a literal replacement');
       for (const payload of filters) fed.push(payload);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
       for (const payload of fed) {
