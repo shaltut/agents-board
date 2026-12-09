@@ -3034,8 +3034,13 @@ const SUB_COMMAND = /(?:\$\(|[$\x60;]|&&|\|\|?)\s*[\w./-]*/g;
 // written as one mark (ANY_TEXT) before the words are read; one that never closes takes the rest of the line. A plain ${G} stays as it is:
 // the variable rule reads it (cp ${SRC} /tmp/ is a copy of whatever it names)
 const ANY_TEXT = '';
-function markExpansions(text) {
-  const t = String(text ?? '');
+// A literal array assignment immediately before the copy fixes its source at that statement (#7288).
+const FIRST_ARRAY_COPY = /^([ \t]*([A-Za-z_]\w*)=\(([\w./-]+(?:[ \t]+[\w./-]+)*)\)[ \t]*[;\n][ \t]*cp[ \t]+")\$\{\2\[(\d+)\]\}(?="[ \t])/;
+function markExpansions(text, freshShell) {
+  const t = freshShell ? text.replace(FIRST_ARRAY_COPY, (word, prefix, _name, values, index) => {
+    const source = values.split(/[ \t]+/)[Number(index)];
+    return source === undefined ? word : prefix + source;
+  }) : text;
   let out = '', i = 0;
   while (i < t.length) {
     const j = t.indexOf('${', i);
@@ -11811,7 +11816,7 @@ export function checkRole(command, role, options = {}) {
   if (why || !role || options.fromScript || options.shell === 'powershell' || can(role, 'merge')) return why;
   return unreadScriptFile(String(command ?? ''), options.deployHost, options.freshShell === true);
 }
-function checkRoleRules(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false, psForeachValue = false, literalExecMention = false, [REVIEW_OPERANDS]: reviewOperands } = {}) {
+function checkRoleRules(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [], fromScript = false, freshShell = false, psForeachValue = false, literalExecMention = false, [REVIEW_OPERANDS]: reviewOperands } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -11949,7 +11954,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   // (read on the text with its brace groups too: unbrace drops {,2} and the name it makes)
   const programVars = programVariables(command);
   const rename = (w, i) => renamedProgram(w, i, programVars);
-  let renamed = scanCommands(unbrace(String(command ?? '').includes('${') && RENAMER_WORD.test(command) ? markExpansions(command) : command), RENAMERS, rename, runnerArg);
+  let renamed = scanCommands(unbrace(String(command ?? '').includes('${') && RENAMER_WORD.test(command) ? markExpansions(command, freshShell && shell !== 'powershell') : command), RENAMERS, rename, runnerArg);
   // brace groups are written out only for a copy, link or move; any other command skips the pass
   if (!renamed && String(command ?? '').includes('{') && RENAMER_WORD.test(command)) {
     const exp = expandBraceWords(command);
