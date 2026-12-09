@@ -23,7 +23,7 @@ import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, busyGat
 import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
-import { HERDR_NAMED, herdrNameForPane, nameForUnnamed, namelessDead, readRunningModel, unnamedAgentInPane, watchdogStep, type Watch } from './relay-seat.ts';
+import { HERDR_NAMED, herdrNameForPane, nameForUnnamed, namelessDead, otherAgentInPane, readRunningModel, unnamedAgentInPane, watchdogStep, type Watch } from './relay-seat.ts';
 import { launcherPane, locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
 import { herdrName, realRun } from './squad-up.ts';
 import { asAgentSource, clearRefusal, refusalWords, tellRefusal, type AgentSource } from './relay-refusal.ts';
@@ -42,7 +42,7 @@ import { readReceipt, writeReceipt, RECEIPT_RETRY_MS, type DeliveryReceipt, type
 import { isNetworkError } from './survive.ts';
 import { relayLoadGate } from './relay-reload.ts';
 import { startDetached } from './detach.ts';
-import { cooperativeRestart, restartRequested, clearRestart, declineRestart, RESTART_GRACE_MS } from './relay-restart.ts';
+import { cooperativeRestart, restartRequested, restartAgent, clearRestart, declineRestart, RESTART_GRACE_MS } from './relay-restart.ts';
 
 // the path this relay was started with: a release flip (cb update) changes what it points at (started-as.ts)
 const SELF = startedAs(process.argv[1], import.meta.filename);
@@ -141,7 +141,7 @@ const touch = () => { if (lockPid() !== process.pid) return; const now = new Dat
 /** The adapter's answer; an unknown one counts as alive (it never stops a relay, never takes a seat). */
 // #4610: codex and agy read liveness and deliver through herdr by the seat's agent name, which this relay learns from this
 // machine's herdr by its pane (the relay runs where the seat runs). Until herdr lists an agent in the pane, it stays unset.
-let unnamedFound = false, unnamedSaid = false, actorTried = false; // #6177: herdr lists the seat's agent with no name
+let unnamedFound = false, unnamedSaid = false, actorTried = false, kindSaid = false; // #6177: herdr lists the seat's agent with no name
 const learnHerdrName = () => {
   if (!HERDR_NAMED.has(adapter.kind) || seat.herdrName) return;
   try {
@@ -164,6 +164,14 @@ const learnHerdrName = () => {
           const r = realRun(null, ['agent', 'rename', at, want], 10_000);
           if (r.status === 0) { seat.herdrName = want; log(`named the unnamed ${adapter.kind} agent in this pane ${want}`); }
           else if (!unnamedSaid) { unnamedSaid = true; log(`unnamed ${adapter.kind} agent in this pane: herdr agent rename ${want} failed (exit ${r.status})`); }
+        } else if (!at && !kindSaid) { // #7507: no agent of this seat's kind, but another kind in the pane: the seat is bound as the wrong agent
+          const other = otherAgentInPane(list, PANE, adapter.kind) ?? (now ? otherAgentInPane(list, now, adapter.kind) : null);
+          if (other) {
+            kindSaid = true;
+            const msg = `pane runs ${other}, seat bound as ${adapter.kind}: cb iam ${seat.actor ?? '<name>'} --agent ${other}, then cb relay --agent ${other} --restart`;
+            log(msg);
+            writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'AGENT_KIND_MISMATCH', msg, machine: M, pane: PANE, actor: seat.actor ?? null, agent: adapter.kind, release: codeNow()?.slice(0, 10), exit: 0 });
+          }
         } else if (at && !unnamedSaid && (seat.actor || actorTried)) { unnamedSaid = true; log(`unnamed ${adapter.kind} agent in this pane: no free herdr name for it (the seat's name is not known or is taken): herdr agent rename <pane> <name>`); }
       }
     }
@@ -189,7 +197,7 @@ const aliveNow = async () => {
   if (namelessDead(adapter.kind, seat.herdrName)) return false; // review 98 I1: no name, no agent to reach
   try { return await adapter.isAlive(seat); } catch { return true; }
 };
-const relaunch = (pane = PANE) => spawn(process.execPath, [SELF, '--child', '--pane', pane, '--agent', adapter.kind],
+const relaunch = (pane = PANE, kind = adapter.kind) => spawn(process.execPath, [SELF, '--child', '--pane', pane, '--agent', kind],
   { detached: true, stdio: 'ignore', windowsHide: true, env: relaunchEnv(process.env) }).unref();
 /** The env inbox answers: its socket is there (statSync, never a connect to a Windows pipe) and, on POSIX, accepts a
  *  connection (a killed Claude can leave its socket file behind, so a file is not enough). Same probe as isAlive. */
@@ -230,7 +238,7 @@ if (!process.argv.includes('--child')) {
   if (process.argv.includes('--restart')) {
     const old = seatLockHolder(LOCK); // only a fresh lock's pid is a relay: a stale one's may be any process by now
     if (old && old !== process.pid) {
-      const done = await cooperativeRestart({ lock: LOCK, file: RESTART, pid: old, relaunch: launch, log });
+      const done = await cooperativeRestart({ lock: LOCK, file: RESTART, pid: old, agent: flag('--agent') ? AGENT : undefined, relaunch: launch, log });
       // #5266: 6, declined: the running relay keeps its own code because the changed code failed its load check
       if (done === 'declined') { process.stderr.write('the running relay declined the restart: the changed relay code failed its load check'); process.exit(6); }
       process.exit(done ? 0 : 1);
@@ -1029,10 +1037,11 @@ async function followPane(): Promise<boolean> {
   }
   keepCopies();
   if (next !== PANE) try { renameSync(HELD, join(tmpdir(), `cb-relay-${seatKey(M, next)}.held`)); } catch {} // none held: no file
+  const to = restartAgent(RESTART, process.pid, adapter.kind); // a restart that asked for another kind hands over as it (#7507)
   clearRestart(RESTART, process.pid);
   release();
   await unbridge();
-  relaunch(next);
+  relaunch(next, to);
   process.exit(0);
 }
 /** A relay that never found its agent, in a pane herdr no longer has (moved or closed): says so on its row (cb sessions
@@ -1122,9 +1131,10 @@ async function watchdog() {
         return;
       }
       keepCopies();
+      const to = restartAgent(RESTART, process.pid, adapter.kind); // a restart that asked for another kind hands over as it (#7507)
       clearRestart(RESTART, process.pid);
       release(); leaving = true;
-      unbridge().finally(() => { relaunch(); process.exit(0); });
+      unbridge().finally(() => { relaunch(PANE, to); process.exit(0); });
       return;
     }
   } finally { ticking = false; }

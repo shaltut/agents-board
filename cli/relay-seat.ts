@@ -69,5 +69,11 @@ export function nameForUnnamed(list: unknown, kept: string | undefined, derived:
   return [kept, derived].find((n) => n && HERDR_NAME.test(n) && !held.has(n)) ?? null;
 }
 
-/** #7507 (stub: names nothing, as before) */
-export const otherAgentInPane = (_list: unknown, _pane: string, _agent: string): string | null => null;
+/** #7507: the kind of an agent herdr lists in this pane when none of the seat's own kind is there (a seat moved from codex to agy in the same
+ *  pane): the relay says so instead of reading "agent not alive". Null when its own kind is there, or the pane holds nothing. */
+export function otherAgentInPane(list: unknown, pane: string, agent: string): string | null {
+  const agents = (list as any)?.result?.agents ?? (list as any)?.agents;
+  if (!Array.isArray(agents)) return null;
+  const here = agents.filter((x: any) => x && x.pane_id === pane && typeof x.agent === 'string' && x.agent);
+  return here.some((x: any) => x.agent === herdrKind(agent)) ? null : (here[0]?.agent ?? null);
+}
