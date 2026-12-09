@@ -15524,22 +15524,36 @@ const ARITH_INDEX = /(\$\{!?[A-Za-z_]\w*|(?<![\w$])(?:(?<=^|[;&|\n({])|(?<=[;&|\
 const HEREDOC_QUOTED = /<<-?[ \t]*['"\\]/;
 const HEREDOC_INTERPRETER = /^(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|php|lua)$/;
 const HEREDOC_WRAPPERS =new Set(['time', 'nohup', 'exec', 'command', 'env', 'sudo']);
+// the stages of the command outside its heredoc bodies, as words, with an index from each name a stage holds to the stages that hold it (made once)
+const stageName = (w) => unquote(w).replace(/^[\d&]*(?:>>?|<)/, '').replace(/^\.\//, '');
+function indexStages(source) {
+  const list = cutAt(replaceHeredocs(source, (all, line, id) => line + '\n' + id), ';&\n', true).flatMap((st) => cutAt(st, '|').map(wordsOf));
+  const byName = new Map();
+  list.forEach((words, i) => { for (const n of new Set(words.map(stageName))) { const at = byName.get(n); if (at) at.push(i); else byName.set(n, [i]); } });
+  return { list, byName, memo: new Map() };
+}
+// whether the body written to `file` is run by python alone: the stages that name it are the writers (a stage that writes it and runs nothing from it) and
+// python runs of it (python x.py, python -I x.py), every run comes after the first writer and one after the last; a shell, ./x.py, chmod, cp or any other use
+// is a consumer that may read it as shell, a run before the writer reads an earlier file, and python stays unproven. Once per file: the work is linear
+function runsOnlyAsPython(file, ix) {
+  const key = stageName(file);
+  if (COMPUTED.test(file) || file.startsWith('-')) return false;
+  if (ix.memo.has(key)) return ix.memo.get(key);
+  const same = (w) => stageName(w) === key;
+  const writers = [], runs = [];
+  let ok = true;
+  for (const i of ix.byName.get(key) ?? []) {
+    const words = ix.list[i];
+    const ran = runnerOperands(words).filter((o) => o.some(same));
+    if (ran.length) { if (ran.some((o) => o.lang !== 'python3')) { ok = false; break; } runs.push(i); } else if (stageWrites(words).files.some(same)) writers.push(i); else { ok = false; break; }
+  }
+  const result = ok && writers.length > 0 && runs.length > 0 && runs.every((r) => r > writers[0]) && runs.at(-1) > writers.at(-1);
+  ix.memo.set(key, result);
+  return result;
+}
 // whether the command that receives the heredoc on this header line is a non-shell interpreter: its own first word (after VAR=x, time, env, uv run ...),
 // never an argument or the delimiter; a pipe after the header, an empty or unclear command, anything else is unknown, and unknown is read as bash
-// the stages of the command outside its heredoc bodies, as words: every stage that names `file` must be the one that writes it or a python run of it
-// (python x.py, python -I x.py); a shell, ./x.py, chmod, cp or any other use is a consumer that may read it as shell, and python stays unproven
-function runsOnlyAsPython(file, stages) {
-  const same = (w) => unquote(w).replace(/^\.\//, '') === file.replace(/^\.\//, '');
-  if (COMPUTED.test(file) || file.startsWith('-')) return false;
-  let python = false;
-  for (const words of stages) {
-    if (!words.some(same)) continue;
-    const runs = runnerOperands(words).filter((o) => o.some(same));
-    if (runs.length) { if (runs.some((o) => o.lang !== 'python3')) return false; python = true; } else if (!stageWrites(words).files.some(same)) return false;
-  }
-  return python;
-}
-function heredocToInterpreter(line, stages) {
+function heredocToInterpreter(line, ix) {
   // one pass outside quotes: where the command holding the heredoc starts (after the last ; & | ( before it) and whether a pipe follows it
   let q = '', at = -1, cut = 0, piped = false;
   for (let i = 0; i < line.length; i++) {
@@ -15564,7 +15578,7 @@ function heredocToInterpreter(line, stages) {
       const rest = line.slice(at).replace(/^<<-?[ \t]*(?:'[^']*'|"[^"]*"|\\?\w+)/, '').split(/[;&]/)[0];
       const written = stageWrites(wordsOf(words.join(' ') + ' ' + rest)).files;
       // a whole-file write: an append (>>, tee -a) leaves earlier text in the file that this body does not describe
-      return written.length === 1 && !/>>|(?:^|[ \t])(?:-\w*a\w*|--append)(?=[ \t]|$)/.test(words.join(' ') + ' ' + rest) && runsOnlyAsPython(written[0], stages);
+      return ix !== null && written.length === 1 && !/>>|(?:^|[ \t])(?:-\w*a\w*|--append)(?=[ \t]|$)/.test(words.join(' ') + ' ' + rest) && runsOnlyAsPython(written[0], ix);
     }
     return HEREDOC_INTERPRETER.test(w.replace(/^.*\//, ''));
   }
@@ -15607,8 +15621,8 @@ function arithRefusal(source) {
   // the body of a heredoc with a quoted delimiter that a non-shell interpreter reads is that program's text (python, node, perl), not bash's: its subscripts and
   // names are no bash arithmetic. Any other body (bash, sh, ssh, cat | bash, an unclear recipient) is read as bash
   // the command's stages with its heredoc bodies taken out, for a cat or tee heredoc to ask where its file is run
-  const stages = source.includes('<<') && /\b(?:cat|tee)\b/.test(source) ?cutAt(replaceHeredocs(source, (all, line, id) => line + '\n' + id), ';&\n', true).flatMap((st) => cutAt(st, '|').map(wordsOf)) : [];
-  const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (HEREDOC_QUOTED.test(line) && heredocToInterpreter(line, stages) ? `${line}\n${id}` : all)) : source;
+  const ix = source.includes('<<') && /\b(?:cat|tee)\b/.test(source) ? indexStages(source) : null;
+  const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (HEREDOC_QUOTED.test(line) && heredocToInterpreter(line, ix) ? `${line}\n${id}` : all)) : source;
   const assigns = [];
   // the word at i as bash reads it: [value, end, as written]; a $(( )) is kept whole (it is a number)
   const wordAt = (i) => {

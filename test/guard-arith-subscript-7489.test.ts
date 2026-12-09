@@ -173,12 +173,17 @@ test('#7489: a quoted heredoc body written to one file that only python runs in 
     `cat > tab.py <<'EOF'${Y}EOF\npython -I tab.py`, `cat <<'EOF' > tab.py${Y}EOF\npython3 tab.py`, `cat > tab.txt <<'EOF'${Y}EOF\npython tab.txt`, `cat > tab <<'EOF'${Y}EOF\npython ./tab`,
     `cat > /tmp/t.py <<'EOF'${Y}EOF\npython /tmp/t.py`, `tee tab.py <<'EOF' >/dev/null${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; python tab.py`,
     `cd /x && cat > "tab.py" <<'EOF'${Y}EOF\npython -I "tab.py" arg`,
+    `cat >tab.py <<'EOF'${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython <tab.py`, `cat > a.py <<'EOF'${Y}EOF\ncat > b.py <<'EOF'${Y}EOF\npython a.py; python b.py`,
+    `cat > tab.py <<'EOF'${Y}EOF\npython tab.py\ncat > tab.py <<'EOF'${Y}EOF\npython tab.py`,
   ];
   const shell = [
     `bash <<'EOF'${Y}EOF`, `cat <<'EOF'${Y}EOF`, `cat > tab.py <<'EOF'${Y}EOF`, `cat > tab.py <<'EOF'${Y}EOF\nbash tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nchmod +x tab.py; ./tab.py`,
     `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; bash tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; cp tab.py x.sh`, `cat > tab.py <<'EOF'${Y}EOF\npython other.py`,
     `cat > tab.sh <<'EOF'${Y}EOF\nbash tab.sh`, `cat > $f <<'EOF'${Y}EOF\npython $f`, `cat > tab.py > b.sh <<'EOF'${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nsource tab.py`,
     `cat > tab.py <<'EOF'${Y}EOF\nnode tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nsh < tab.py`, `cat > tab.py <<'EOF' | bash${Y}EOF\npython tab.py`,
+    // a python run before the writer reads an earlier file (NO-GO #2413), also when a later one follows only the first of two writes
+    `python tab.py\ncat > tab.py <<'EOF'${Y}EOF`, `python tab.py; cat > tab.py <<'EOF'${Y}EOF`, `python tab.py && cat > tab.py <<'EOF'${Y}EOF`, `python tab.py\ncat > tab.py <<'EOF'${Y}EOF\nbash tab.py`,
+    `cat > tab.py <<'EOF'${Y}EOF\npython tab.py\ncat > tab.py <<'EOF'${Y}EOF`, `cat > a.py <<'EOF'${Y}EOF\ncat > b.py <<'EOF'${Y}EOF\npython a.py; bash b.py`,
     // an append is no whole-file write: the file holds earlier text this body does not describe (NO-GO #2411)
     `cat >> tab.py <<'EOF'${Y}EOF\npython tab.py`, `cat <<'EOF' >> tab.py${Y}EOF\npython tab.py`, `tee -a tab.py <<'EOF' >/dev/null${Y}EOF\npython tab.py`, `tee --append tab.py <<'EOF'${Y}EOF\npython tab.py`,
     `tee tab.py <<'EOF' >> log.txt${Y}EOF\npython tab.py`,
