@@ -6078,8 +6078,10 @@ function messageReadback(command, judge, shell) {
   const stages = STAND_IN.test(outside) ? outside : outside
     .replace(/^[ \t]*env[ \t]*\|[ \t]*sh[ \t]+-c[ \t]+'cat[ \t]*>[ \t]*\/dev\/null'[ \t]*;/, ';')
     .replace(/&&[ \t]*true[ \t]*\|[ \t]*sh[ \t]*(?![\s\S])/, '&& true');
-  // The leading literal actor assignment selects the board identity. Only its following statements can run the message.
-  const runnerStages = shell === 'powershell' ? stages.replace(/^[ \t]*\$env:CB_ACTOR[ \t]*=[ \t]*'[\w.@-]+'[ \t]*(?=\r?\n)/i, '') : stages;
+  // An assignment target isn't a program. Keep its value and all other words visible to the runner check.
+  const runnerStages = shell === 'powershell'
+    ? stages.replace(/^([ \t]*)\$(?=(?:env:)?[a-z_]\w*[ \t]*=(?!=))/gim, '$1')
+    : stages;
   const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(runnerStages) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
     // node is the board CLI launcher here; arguments and subsequent commands remain visible.
     if (i === 0 && raw?.[0] === 'node' && /^(?:\.\/)?cli\/cb\.ts$/.test(raw[1] ?? '') && READBACK_MESSAGE.test(words.seg)) return null;
