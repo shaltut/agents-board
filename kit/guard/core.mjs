@@ -3682,6 +3682,17 @@ const GH_READ_VERBS = new Map(Object.entries({ pr: /^(?:view|list|ls|diff|checks
   label: /^(?:list|ls)$/, auth: /^status$/, event: /^listen$/, alias: /^(?:list|ls)$/, extension: /^(?:list|ls|search)$/,
   extensions: /^(?:list|ls|search)$/, ext: /^(?:list|ls|search)$/ })); // alias and extension lists read this machine's own setup
 const GH_READ_COMMANDS = /^(?:search|api|co|status|help|version|completion|accessibility|actions|environment)$/; // co: gh pr checkout, which changes nothing on GitHub
+// #7450: seats without capabilities use only the named reads within the existing command/verb pairs.
+function ghSeatRead(w, i, j) {
+  const sub = w[j];
+  if (ghStrayOpt(w, i + 1) >= 0 || w.grouped?.has(j)) return false;
+  if (sub === 'status') return true;
+  if (ghStrayOpt(w, j + 1) >= 0) return false;
+  const at = pastOpts(w, j + 1, GH_OPT_ARG), verb = w[at];
+  if (w.grouped?.has(at)) return false;
+  if (sub === 'search') return /^(?:code|commits|issues|prs|repos)$/.test(verb);
+  return /^(?:view|list|diff|checks|status|search)$/.test(verb) && GH_READ_VERBS.get(sub)?.test(verb);
+}
 // gh's commands that have verbs: where gh is not plainly a command (an assignment, a wrapper the guard does not know, a case arm) one of
 // these followed by a verb is judged too; any other word after gh there is a name or a search (which gh, grep gh docs/)
 const GH_WITH_VERBS = /^(?:pr|co|issue|run|workflow|release|repo|label|auth|secret|variable|gist|cache|ruleset|rs|project|codespace|cs|config|extension|extensions|ext|alias|ssh-key|gpg-key|org|attestation|at|agent-task|copilot|preview)$/;
@@ -9556,12 +9567,17 @@ const RG_CONFIG_NAME = /(?<![\w$]|\$\{)RIPGREP_CONFIG_PATH(?!\w)/i;
 const RG_CONFIG_SETTER = /(?<![\w.$:\\/-])(?:export|declare|typeset|local|readonly|read|mapfile|readarray|getopts|let|setx|setenv|putenv|set|set-item|si|new-item|ni|set-content|sc|add-content|ac|set-variable|sv|new-variable|nv|copy-item|cpi|rename-item|rni|move-item|mi|launchctl|printf[ \t]+-v)(?![\w-])|SetEnvironmentVariable/i;
 function ripgrepConfigSet(command) {
   if (!/RIPGREP/i.test(command)) return null;
+  return setsCommandEnv(command, RG_CONFIG_SET, RG_CONFIG_NAME) ? RG_CONFIG_WHY : null;
+}
+const GH_HELPER_SET = /(?<![\w$]|\$\{)(?:GH_(?:PAGER|BROWSER|EDITOR)|PAGER|BROWSER)(?!\w)\}?[ \t]*\+?=(?!=)/i;
+const GH_HELPER_NAME = /(?<![\w$]|\$\{)(?:GH_(?:PAGER|BROWSER|EDITOR)|PAGER|BROWSER)(?!\w)/i;
+function setsCommandEnv(command, assignment, name) {
   const text = stripMessages(command);
   for (const t of [text, text.replace(/["'\x60\\]/g, '')]) {
-    if (RG_CONFIG_SET.test(t)) return RG_CONFIG_WHY;
-    for (const seg of t.split(/[;&|\r\n]/)) if (RG_CONFIG_NAME.test(seg) && RG_CONFIG_SETTER.test(seg)) return RG_CONFIG_WHY;
+    if (assignment.test(t)) return true;
+    for (const seg of t.split(/[;&|\r\n]/)) if (name.test(seg) && RG_CONFIG_SETTER.test(seg)) return true;
   }
-  return null;
+  return false;
 }
 function seatVarChange(command, shell) {
   const ps = shell === 'powershell'; // only where the hook says so: a cmdlet name in a bash command must not switch the reading
@@ -11381,6 +11397,11 @@ function leadOnlyRules(command, role, shell, psForeachValue = false) {
   const green = mergeGreenRun(command, psForeachValue); // #6681
   if (green) return green;
   const readOnly = readOnlySeat(role);
+  const noCaps = role && capsOf(role).length === 0;
+  // A helper exported by one command can be used by a later GitHub read in the same shell.
+  if (noCaps && setsCommandEnv(sparePatterns(command, shell, false, true), GH_HELPER_SET, GH_HELPER_NAME)) {
+    return 'this seat cannot set a pager, browser or editor for GitHub; use its default helper';
+  }
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
   // repos/{owner}/{repo}/pulls/5/merge -X PUT)
@@ -11388,6 +11409,7 @@ function leadOnlyRules(command, role, shell, psForeachValue = false) {
     let j = pastOpts(w, i + 1, GH_OPT_ARG);
     const runs = ghRuns(w, i, j); // #4661 L2
     if (runs) return runs;
+    if (noCaps && ghMayRun(w, i) && !ghSeatRead(w, i, j)) return 'this seat can only read GitHub; ask the lead to post or make a change';
     if (w[j] === 'api') return ghApiWrites(w, j) ? GH_WRITES : null; // #4638
     if (w[j] === 'alias' && /^(?:set|import)$/.test(w[pastOpts(w, j + 1, GH_OPT_ARG)] ?? '')) return `gh alias ${w[pastOpts(w, j + 1, GH_OPT_ARG)]} renames a gh command past the merge rule: ${LEAD_MERGES}`;
     // #6928 (R2): a word the shell fills in where pr or merge stands, a PowerShell expression (gh pr ('mer'+'ge') 5, $('merge'),
