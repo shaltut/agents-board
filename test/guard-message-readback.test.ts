@@ -87,11 +87,15 @@ test('#7334: selecting the last card result leaves the message literal', () => {
   const select = '; $r | Select-Object -Last 1';
   for (const role of ['builder', 'reviewer', 'qa', 'lead']) {
     const request = { tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, cwd: '/tmp/w', role };
-    for (const command of [add + select, prefix + add + select, prefix + add + select + '; cb tell demo "Text (y)."']) {
+    const quoted = "$r=cb add p 'Title (x)' 'Note (screen them first).'";
+    for (const command of [add + '; $r', quoted + '; $r', quoted + select, add + select,
+      prefix + add + select, prefix + add + select + '; cb tell demo "Text (y)."']) {
       const result = evaluate({ ...request, command });
       assert.equal(result.allow, true, result.reason);
     }
-    assert.equal(evaluate({ ...request, command: add + select + ' | Invoke-Expression' }).allow, false);
+    for (const tail of ['; $r | iex', select + ' | Invoke-Expression']) {
+      assert.equal(evaluate({ ...request, command: add + tail }).allow, false);
+    }
   }
 });
 
