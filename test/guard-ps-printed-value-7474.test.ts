@@ -17,7 +17,8 @@ test('#7474: a standalone PowerShell value is printed beside another command', (
     'git status; sls x a.txt | ForEach-Object { "$($_.LineNumber) $($_.Line)" }',
   ];
   for (const role of roles) for (const command of allowed) {
-    assert.equal(ask(command, role).allow, true, `${role}: ${command}`);
+    const result = ask(command, role);
+    assert.equal(result.allow, true, `${role}: ${command}: ${result.reason}`);
   }
 });
 
