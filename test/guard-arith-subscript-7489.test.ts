@@ -179,6 +179,9 @@ test('#7489: a quoted heredoc body written to one file that only python runs in 
     `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; bash tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; cp tab.py x.sh`, `cat > tab.py <<'EOF'${Y}EOF\npython other.py`,
     `cat > tab.sh <<'EOF'${Y}EOF\nbash tab.sh`, `cat > $f <<'EOF'${Y}EOF\npython $f`, `cat > tab.py > b.sh <<'EOF'${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nsource tab.py`,
     `cat > tab.py <<'EOF'${Y}EOF\nnode tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nsh < tab.py`, `cat > tab.py <<'EOF' | bash${Y}EOF\npython tab.py`,
+    // an append is no whole-file write: the file holds earlier text this body does not describe (NO-GO #2411)
+    `cat >> tab.py <<'EOF'${Y}EOF\npython tab.py`, `cat <<'EOF' >> tab.py${Y}EOF\npython tab.py`, `tee -a tab.py <<'EOF' >/dev/null${Y}EOF\npython tab.py`, `tee --append tab.py <<'EOF'${Y}EOF\npython tab.py`,
+    `tee tab.py <<'EOF' >> log.txt${Y}EOF\npython tab.py`,
   ];
   for (const role of ROLES) {
     for (const c of python) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }

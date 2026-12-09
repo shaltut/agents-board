@@ -15563,7 +15563,8 @@ function heredocToInterpreter(line, stages) {
     if (w === 'cat' || w === 'tee') { // the body is only written to a file: it is python's text when the same command runs that file, and only python does
       const rest = line.slice(at).replace(/^<<-?[ \t]*(?:'[^']*'|"[^"]*"|\\?\w+)/, '').split(/[;&]/)[0];
       const written = stageWrites(wordsOf(words.join(' ') + ' ' + rest)).files;
-      return written.length === 1 && runsOnlyAsPython(written[0], stages);
+      // a whole-file write: an append (>>, tee -a) leaves earlier text in the file that this body does not describe
+      return written.length === 1 && !/>>|(?:^|[ \t])(?:-\w*a\w*|--append)(?=[ \t]|$)/.test(words.join(' ') + ' ' + rest) && runsOnlyAsPython(written[0], stages);
     }
     return HEREDOC_INTERPRETER.test(w.replace(/^.*\//, ''));
   }
