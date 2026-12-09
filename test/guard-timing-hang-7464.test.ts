@@ -14,14 +14,16 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 const ROW: TimingRow = { kind: 'shell', name: 'a row that hangs', full: 'ls', quarter: 'ls', base: 1000 };
 
 test('#7464: a timing worker that never ends is killed after the timeout and named as a failure', () => {
+  // review #2233: the fixture "hangs" for 10 s, then ends with 0: far past the 1.5 s timeout, yet finite, so a runTimingRow without
+  // the timeout fails this row in 10 s (as a pass the assertion refuses) instead of stranding the runner (spawnSync cannot be interrupted)
   const worker = join(dir, 'hang.mjs');
-  writeFileSync(worker, 'setInterval(() => {}, 1000);\n');
+  writeFileSync(worker, 'setTimeout(() => process.exit(0), 10_000);\n');
   const from = Date.now();
   assert.throws(() => runTimingRow(ROW, { worker, timeoutMs: 1500 }), (e: any) => {
     assert.match(String(e?.message), /a row that hangs: the timing worker did not end within 1500 ms/);
     return true;
   });
-  assert.ok(Date.now() - from < 15_000, `the hang ended in ${Date.now() - from} ms`);
+  assert.ok(Date.now() - from < 8_000, `killed at the timeout, not at the fixture's own end: ${Date.now() - from} ms`);
 });
 
 test('#7464: the worker gets its row from a file named by its argument, and the file is gone afterwards', () => {
