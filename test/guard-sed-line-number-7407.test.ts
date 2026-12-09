@@ -41,6 +41,9 @@ test('#7407: zero or several matching lines from one file can supply a print add
     assert.equal(lines.filter(line => match.test(line)).length, count);
     const address = (files: string) => `$(grep -n '${pattern}' ${files} | cut -d: -f1)`;
     assert.equal(ask(`sed -n "${address(file)},+4p" ${file}`, 'builder'), true);
+    assert.equal(ask(`sed -n "/${address(file)}/p" ${file}`, 'builder'), false);
+    assert.equal(ask(`sed -n "1,/label${address(file)}/p" ${file}`, 'builder'), false);
+    assert.equal(ask(`sed -n "1${address(file)}p" ${file}`, 'builder'), false);
     assert.equal(ask(`sed -n "${address(file + ' second.txt')},+4p" ${file}`, 'builder'), false);
     assert.equal(ask(`sed -n "${address(file)}w output.txt" ${file}`, 'builder'), false);
   }
