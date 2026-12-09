@@ -1950,7 +1950,9 @@ function onlyPrints(text) {
 }
 // and a line that may make echo or printf something else (a function, an alias, enable -n with hash -p, a sourced file, an
 // exported function) takes no text reading (R2 round 3): one bounded regex, fail closed
-const REDEFINES_PRINT = /\b(?:alias|enable|hash|function|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[\s;&|({])\.[ \t]|(?:echo|printf)[ \t]*\(/;
+const REDEFINES_PRINT = /\b(?:alias|enable|hash|function|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[;&|\n\r({])[ \t]*\.[ \t]|(?:(?<![\w.\/-])(?:then|do|else|elif|if|while|until|command|builtin|exec|time|nohup|env|sudo|nice|xargs)|(?<![^\s;&|({])\w+=(?:"[^"]*"|'[^']*'|[^\s;&|(){}<>"'])*|[)!])[ \t]+\.[ \t]|(?:echo|printf)[ \t]*\(/;
+// (#7516: a . is a source only where a command starts, after a launcher or after assignments; as an argument, grep -c . f, it is no source. Never wider than
+// the old blank-led reading: a ) or ! counts only with a blank before the dot, so prose ("(itest). DB files") is none)
 const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
 const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
@@ -7391,7 +7393,12 @@ const PY_C_ARG = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*)(?:\.exe)?["']?(?:[ \
 // (UTF-7 spells import os as +AGkAbQBwAG8AcgB0ACAAbwBz-), so it counts as able. Node, deno, bun, ruby, perl and the rest are
 // always able: JS reaches Function by too many spellings for a list of words to hold.
 // (main's #6375 pyRunsNothing is the same check, with its review C2 rule for characters outside printable ASCII)
-const pyStartsNothing = (code) => pyRunsNothing(code);
+// #7516: os is a reach word for a process (os.system, os.popen, os.exec*, os.spawn*, os.fork), not for its plain attributes: import os and os.name, os.path,
+// os.environ, os.getcwd ... are no start (only here, where the strings a body may hand a shell are weighed; a process word or any other use of os still counts)
+const PY_OS_IMPORT = /(^|[;'"])[ \t]*import[ \t]+os[ \t]*(?=[;'"]|$)/gm;
+const PY_OS_PLAIN = /(?<![\w.])os\.(?:name|sep|linesep|pathsep|curdir|pardir|devnull|getcwd|listdir|scandir|walk|stat|path|cpu_count|getpid|fspath)(?!\w)/g;
+const pyOsPlain = (code) => code.replace(PY_OS_IMPORT, '$1').replace(PY_OS_PLAIN, 'OSOK');
+const pyStartsNothing = (code) => pyRunsNothing(pyOsPlain(code));
 // whether the command's scripts may start a process: any script language but python does; python does unless every python
 // body found (each heredoc whose header names python and no other language, each -c string) starts nothing. A command that names
 // python but none of whose bodies are found is held able: its code is somewhere the guard did not place
@@ -7408,7 +7415,7 @@ function scriptsMayStart(text) {
   if (other || SCRIPT_LANG.test(text.replace(new RegExp(PY_WORD.source, 'gi'), ' '))) return true;
   // the whole text too: a body cut wrongly from a quoting the guard misreads must not pass for one that starts nothing
   // (an import line's own names are checked by pyStartsNothing: import pathlib, sys names sys as a module, not its reach)
-  if (PY_REACH.test(text.replace(/^[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])[^\n;]*/gm, '')) || PY_COOKIE.test(text)) return true;
+  if (PY_REACH.test(pyOsPlain(text).replace(/^[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])[^\n;]*/gm, '')) || PY_COOKIE.test(text)) return true;
   for (const m of text.matchAll(PY_C_ARG)) bodies.push(m[1].slice(1, -1).replace(/[\\\x60](?=[\x22\\\x60$])/g, ''));
   // an unquoted heredoc whose body the reader above does not follow (a quote in the body): #6375's scriptBody takes it when the
   // body holds no $( or backtick, so the shell fills in nothing that runs
@@ -7520,6 +7527,12 @@ function emitArgList(list, executables, out) {
 const QUOTE_OP = /(?<![\w$@%&])(?:qq|qx|qw|q|%[qQwWxi]?)[ \t]*([(\[{<\/|!#])/g;
 const QUOTE_CLOSE = { '(': ')', '[': ']', '{': '}', '<': '>' };
 const STRING_HEREDOC = /<<(?:[~-]|<[ \t]*)?(\x22|\x27|\x60)?([A-Za-z_]\w*)\1?/g;
+// #7516 (R2 on 9cba44ba, e9e08948): a node -e program keeps its ${...} as JS only when it can start no process. No word list alone
+// holds (require("ch"+"ild_pro"+"cess"), \x64 escapes, process.mainModule), so also: no root to the global object (this, global,
+// globalThis, process, module, require, function, Function, constructor, Error), no computed name (a [ that is not a digit index,
+// Reflect, Object, Proxy, with) and no escape
+const JS_STARTS =/child_process|exec|spawn|fork|dlopen|binding|worker|\b(?:require|import|process|global|globalThis|module|Bun|Deno|eval|Function|vm|this|constructor|prototype|__proto__|Reflect|Proxy|Object|Error|Symbol|with|function|arguments|getBuiltinModule|mainModule)\b|\\[ux]|\[(?![0-9]+\])/i;
+const JS_EVAL_BEFORE =/(?<![\w.\/-])(?:node|nodejs|bun)(?:\.exe)?(?:[ \t]+--?[\w-]+(?:=[^\s'"]+)?)*?[ \t]+(?:-e|-p|--eval|--print)[ \t]+$/;
 // a code flag right before a quote: python -c, node -e/-p/--eval, perl -e/-pe/-E, ruby -e, php -r, pwsh -Command
 const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[ \t]+$/i;
 // a script language as a program: the word starts a command (after a separator, an opening quote or a wrapper word such as
@@ -7696,7 +7709,11 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQu
     if (/f/i.test(prefix)) raw = raw.replace(F_FIELD, '$X');
     // (only a template that closes in the body: one that runs past the delimiter holds shell lines)
     if (quote === '\x60' && js && m.index >= js[0] && to < js[1]) raw = raw.replace(INTERPOLATION, JS_FIELD);
-    raw = raw.replace(INTERPOLATION, '$X');
+    // #7516: the program of node -e '...' (single-quoted: bash leaves ${...} alone, and a backtick string is a JS template whose fields the script fills in) is read
+    // as a JS body, as a quoted heredoc is (#7077): its own templates are marked below, in the pass over the program's strings. Any other quote or runtime: as before
+    // (not a program that can start a process: it hands its strings to a shell, so they are read as before; R2 on #7516)
+    const jsProgram = quote === "'" && !prefix && !raw.includes(JS_FIELD) && !JS_STARTS.test(raw) && JS_EVAL_BEFORE.test(text.slice(Math.max(0, m.index - 96), m.index));
+    if (!jsProgram) raw = raw.replace(INTERPOLATION, '$X');
     // (#7474: in a PowerShell line the string is PowerShell's own, where a backslash is plain text (the escape is the backtick), so
     // "C:\w\r.mjs" holds no carriage return; the strings inside a code argument of it are the language's, decoded one level down)
     const decoded = room.ps && depth === 3 ? raw : codeEscapes(raw); // a raw string's text is raw itself, read too
@@ -7738,7 +7755,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQu
     // the code argument itself (python -c '...', node -e "..."): the script, whose own strings are read, not a string of it
     if (!prefix && CODE_FLAG_BEFORE.test(text.slice(Math.max(0, m.index - 24), m.index))) {
       close();
-      groups.push({ raw, decoded, code: true });
+      groups.push({ raw, decoded, code: true, js: jsProgram });
     } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
     else if (run?.execPath && /^\s*(?:,\s*[[(]?|})\s*$/.test(gap)) {
       // The name can also denote a user function that consumes every argument. Keep both readings for a distinct argv[0].
@@ -7763,7 +7780,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQu
     if (!g.code) for (const s of new Set([g.raw, g.decoded, g.decoded.replace(FORMAT_FIELD, (f, at, all) => room.fresh && f[0] === '{' && (!FORMAT_CALL.test(text) || (all[at - 1] === '{' && all[at + f.length] === '}')) ? f : '$X')])) if (/\S/.test(s)) out.add(s);
     // the strings inside it, once: from the decoded text, which holds what the raw one does
     // (a code argument always: its quote operators and here-documents hold strings with no quote character)
-    if (depth > 0 && (g.code || /[\x22\x27\x60]|<</.test(g.decoded)) && !scriptStringsOf(g.decoded, depth - 1, out, room)) return false;
+    if (depth > 0 && (g.code || /[\x22\x27\x60]|<</.test(g.decoded)) && !scriptStringsOf(g.decoded, depth - 1, out, room, false, g.js ? [0, g.decoded.length] : null)) return false;
     if (out.size > SCRIPT_STRINGS_MAX) return false;
   }
   return true;
@@ -8190,11 +8207,12 @@ const PY_HEADER = new RegExp(String.raw`(?:^|&&)[ \t]*${PYTHON_SCRIPT}(?![\w.-])
 // decodes the source by it, and UTF-7 writes import os as +AGkAbQBwAG8AcgB0ACAAbwBz-, so no word would be seen (review C1).
 // Python reads a cookie on lines 1 and 2 only; any line is simpler and costs nothing real. encoding="utf-8" in code is no comment
 const PY_COOKIE = /^[ \t\f\v]*#[^\n\r]*coding[:=]|\uFEFF/m;
-// review C2: python reads identifiers as NFKC (fullwidth ｏｓ, bold 𝐨𝐬, _＿class_＿ name os, system and __), so a body with any
-// character outside printable ASCII (tab, CR, LF, FF aside) is read as written. One test, linear
-const PY_NOT_ASCII = /[^\x20-\x7e\t\r\n\f]/;
+// review C2: python reads identifiers as NFKC (fullwidth ｏｓ, bold 𝐨𝐬, _＿class_＿ name os, system and __), so the body is read as NFKC
+// too (#7516: a non-ASCII character in a string or comment, an ellipsis or a dash, no longer makes every body one that may start a process;
+// a word that normalizes to a reach word is seen). One normalization, linear
 function pyRunsNothing(code) {
-  if (PY_COOKIE.test(code) || PY_NOT_ASCII.test(code)) return false;
+  if (PY_COOKIE.test(code)) return false;
+  code = code.normalize('NFKC');
   let other = false;
   for (const statement of code.split(/[;\n]/)) {
     if (!/\S/.test(statement) || /^[ \t]*#/.test(statement)) continue;
