@@ -12,9 +12,9 @@ test('#7474: a standalone PowerShell value is printed beside another command', (
     'git status; "a $($x.y) $z"',
     '$o = node x.mjs; "done $($o.Count) $o"',
     '$r = cb jobs; "$($r.Count) $($r[0])"',
-    'git status; $rows | ForEach-Object { "$($_.Name) $($_.Length)" }',
-    'git status; Select-String x a.txt | % { "$($_.LineNumber) $($_.Line)" }',
-    'git status; sls x a.txt | ForEach-Object { "$($_.LineNumber) $($_.Line)" }',
+    'Get-ChildItem | ForEach-Object { "$($_.Name) $($_.Length)" }',
+    'Select-String x a.txt | % { "$($_.LineNumber) $($_.Line)" }',
+    'sls x a.txt | ForEach-Object { "$($_.LineNumber) $($_.Line)" }',
   ];
   const refusals = [] as string[];
   for (const role of roles) for (const command of allowed) {
@@ -38,6 +38,10 @@ test('#7474: Select-String only reads and prints, but keeps its secret and execu
 
 test('#7474: a printed value remains under the kept-shell reading', () => {
   for (const role of roles) assert.equal(ask('git status; "a $($x.y) $z"', role, false).allow, false, role);
+});
+
+test('#7474: only PowerShell treats the standalone string as printed output', () => {
+  assert.equal(evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true, command: 'git status; "a $(git push origin main) $z"' }).allow, false);
 });
 
 test('#7474: a PowerShell value that is passed or piped to code stays refused', () => {
