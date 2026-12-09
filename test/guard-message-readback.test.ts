@@ -116,6 +116,17 @@ test('#7334: printing a selected card result inside a PowerShell string', () => 
   }
 });
 
+test('#7334: a board notification can select both the card result and its own output', () => {
+  const command = '$r=cb add p "" -s next -p P1 -b "(screen" -l x,ui,x --type change --parent none 2>&1; ' +
+    'cb tell n@h "x: ($(($r | Select-Object -Last 1))):" 2>&1 | Select-Object -Last 1';
+  for (const role of ['builder', 'reviewer', 'qa', 'lead']) {
+    const request = { tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, cwd: '/tmp/w', role };
+    const result = evaluate({ ...request, command });
+    assert.equal(result.allow, true, result.reason);
+    assert.equal(evaluate({ ...request, command: command + '; iex $r' }).allow, false);
+  }
+});
+
 test('#7334: a literal shell snippet may be passed as a data file to Node', () => {
   const command = ["$sp='/tmp/w'", "@'", 'r=x; echo a | sed "s#^$r:##"', "'@ | Set-Content \"$sp\\n.sh\"", 'node "$sp\\p.mjs" "$sp\\n.sh"'].join('\n');
   const result = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, cwd: '/tmp/w', role: 'builder', command,
