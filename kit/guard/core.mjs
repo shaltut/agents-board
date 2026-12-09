@@ -7419,7 +7419,9 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
     // (only a template that closes in the body: one that runs past the delimiter holds shell lines)
     if (quote === '\x60' && js && m.index >= js[0] && to < js[1]) raw = raw.replace(INTERPOLATION, JS_FIELD);
     raw = raw.replace(INTERPOLATION, '$X');
-    const decoded = codeEscapes(raw); // a raw string's text is raw itself, read too
+    // (#7474: in a PowerShell line the string is PowerShell's own, where a backslash is plain text (the escape is the backtick), so
+    // "C:\w\r.mjs" holds no carriage return; the strings inside a code argument of it are the language's, decoded one level down)
+    const decoded = room.ps && depth === 3 ? raw : codeEscapes(raw); // a raw string's text is raw itself, read too
     const gap = end < 0 ? null : text.slice(end, m.index);
     end = Math.min(text.length, to + quote.length);
     // #7367: a quoted variable that is the command word of the line ("$P" -e 1 after P=node;) is the program, which the variable rules read; it is no string a script
@@ -7491,7 +7493,7 @@ function scriptPayloads(command, shell, fresh = false) {
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
   const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
-  const out = new Set(), room = { left: 16 * text.length + 4000, fresh };
+  const out = new Set(), room = { left: 16 * text.length + 4000, fresh, ps: shell === 'powershell' };
   const js = jsBody(text);
   if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js)) return null;
   let at = 0;
