@@ -6863,7 +6863,7 @@ function perlReplacementRuns(program) {
     while (/[a-z]/i.test(program[k] ?? '')) k++;
     const flags = program.slice(last + 1, k);
     if (/[$@]\{(?!\w+\})/.test(replacement)) return true;
-    if (flags.includes('e') && (flags.indexOf('e') !== flags.lastIndexOf('e') || !/^\s*(?:(?:uc|lc)\s+)?\$\d+\s*$/.test(replacement))) return true;
+    if (flags.includes('e')) return true;
     subs.lastIndex = k;
   }
   return false;
@@ -6872,18 +6872,16 @@ function unreadPerlEdit(command) {
   if (!command.includes('perl')) return false;
   return scanCommands(command, PERL_EDIT, (words, i) => {
     if (!isCommandWord(words, i)) return null;
-    let inplace = false, runs = false;
     for (let j = i + 1; j < words.length; j++) {
       const opt = words[j];
       if (opt === '--' || !opt.startsWith('-')) break;
       const code = /^-([npwlTa]*)([eE])/.exec(opt);
       if (code) {
         const program = opt.slice(code[0].length) || words[++j] || '';
-        if (perlReplacementRuns(program)) runs = true;
+        if (perlReplacementRuns(program)) return true;
       }
-      else if (/^-[npwlTa]*i/.test(opt)) inplace = true;
     }
-    return inplace && runs || null;
+    return null;
   }, runnerArg);
 }
 const FILTER_UNREAD = 'awk or sed may run a shell command the guard cannot read: write the literal command out';
