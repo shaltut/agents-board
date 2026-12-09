@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
 import { sized, textLength, withinBudgetOrGrowth, type TimingRow } from './guard-timing.ts';
 
-const row: TimingRow = JSON.parse(readFileSync(0, 'utf8'));
+// #7464: the row comes in the file named by the argument (runTimingRow writes and removes it), not on stdin
+const row: TimingRow = JSON.parse(readFileSync(process.argv[2]!, 'utf8'));
 if (row.kind === 'long') {
   const { longCommandRows } = await import('./guard-long-command-rows.ts');
   const atSize = (kb: number) => {
