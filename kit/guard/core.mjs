@@ -15516,7 +15516,12 @@ function blankSingles(text) {
     if (c === '"') dq = !dq;
     if (c === "'" && !dq) {
       // (a program handed to a shell, bash -c '...' or eval '...', is code: left as written)
-      if (/(?:-[A-Za-z]*c|\beval)[ \t]+$/.test(out.slice(-48))) { out += c; i++; continue; }
+      if (/(?:-[A-Za-z]*c|\beval)[ \t]+$/.test(out.slice(-48))) {
+        const shut = text.indexOf("'", i + 1), to = shut < 0 ? text.length : shut + 1; // both quotes go with it: the text after the closing one is read as outer code
+        out += text.slice(i, to);
+        i = to;
+        continue;
+      }
       const ansi = out.endsWith('$');
       let j = i + 1;
       for (; j < text.length && text[j] !== "'"; j++) if (ansi && text[j] === '\\') j++;

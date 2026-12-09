@@ -63,3 +63,21 @@ test('#7489: the verdict names the variable and what to do', () => {
   assert.equal(r.allow, false);
   assert.match(String(r.reason), /\bn\b.*not a plain number/);
 });
+
+// R4's finding on 77bcd886: the program of bash -c / eval keeps both its quotes, so the text after the closing one is read as outer code again.
+// Before, the closing quote opened a string that masked the code up to the next quote (a bypass), and the data after it was read as code.
+test('#7489: after a program handed to a shell, the outer statements are read as code and quoted data stays data', () => {
+  const open = [
+    `L=$(cat f); bash -c 'echo a'; echo $((L)); echo 'x'`, `L=$(cat f); eval 'true'; echo $((L)); echo 'x'`, `L=$(cat f); sh -c 'true' ; echo $((L+1)) ; echo 'a' 'b'`,
+    `L=$(cat f); bash -lc 'echo a' && (( L > 1 )) && echo 'y'`, `L=$(cat f); bash -c 'echo a'; let L+1; echo 'z'`, `L=$(cat f); bash -c 'echo a' 'b'; echo $((L))`,
+    `L=$(cat f); bash -c 'echo $((L))'; echo 'x'`, `L=$(cat f); bash -c 'echo a'; echo 'x'; echo $((L))`,
+  ];
+  const data = [
+    `L=$(cat f); bash -c 'echo a'; echo '$((L))'`, `L=$(cat f); bash -c 'echo a'; echo 'x' '$((L))'; echo 'y'`, `L=$(cat f); bash -c 'echo a'; echo "$L" 'x $((L))'`,
+    `L=$(cat f); echo 'a'; bash -c 'echo b'; echo 'c $((L))'`, `bash -c 'echo a'; echo $((N)); echo 'x'`, `L=5; bash -c 'echo $((L))'; echo 'x'`,
+  ];
+  for (const role of ROLES) {
+    for (const c of open) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
+    for (const c of data) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
+  }
+});
