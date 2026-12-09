@@ -7287,7 +7287,11 @@ const STANDS_ALONE = (s) => !/[\x22\x27\x60\\\n]|<<|\$\(/.test(s) && (s.match(/\
 // after a word opens too (ruby and perl take system"..." and system'...')
 // #7471: what an echo's quoted argument may hold to be no payload: variables and name=$var labels, blanks between
 const ECHO_VARIABLES = /^[ \t]*(?:(?:[\w.-]+=)?\$(?:\w+|\{\w+\}|[?#])(?:[ \t]+|$))+$/;
-const ECHO_WORD = /(?:^|[;&|\n(])[ \t]*echo(?:[ \t]+-[neE]+)*[ \t]+$/;
+const ECHO_WORD = /[;&|\n(][ \t]*echo(?:[ \t]+-[neE]+)*[ \t]+$/;
+function echoBeforeQuote(text, at) {
+  // Only the real start of the input supplies an implicit statement boundary.
+  return ECHO_WORD.test(at <= 24 ? ';' + text.slice(0, at) : text.slice(at - 25, at));
+}
 // after the closing quote: the end of the statement (a blank, then ; & ) newline || the end of the text, or a redirect >). No pipe is freed, into any program: a pipe into an interpreter feeds it the
 // string, and a reader's own arguments hold quotes and escapes that a scan for the end of the statement would have to read (R2 on #7471, four rounds). A text with a $( or a backtick before the
 // echo is never freed: the echo may be a command substitution whose output is a command
@@ -7438,6 +7442,7 @@ function splitWords(value, method, separator) {
 function scriptStringsOf(text, depth, out, room, line = false, js = null) {
   room.left -= text.length;
   if (room.left < 0) return false;
+  const firstSubstitution = depth === 3 ? text.search(/\$\(|\x60/) : -1;
   const groups = []; // a list: { strings: [..] } per comma-separated run
   const execPaths = new Set();
   for (const m of text.matchAll(/\b(?:exec[lv]p?e?\s*\(|spawn[lv]p?e?\s*\(\s*[\w.]+\s*,|(?:exec|system)\s*\{)\s*(?=["'])/g)) {
@@ -7516,7 +7521,8 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
     }
     // #7471: the quoted argument of the shell's own echo (at the start of a statement, at the top of the text, not inside a script's code) that holds only variables, blanks and
     // name=$var labels (echo "$h conflicts=$?") is data the shell prints: no string a script hands to a shell, and judged alone as two filled words ($a $b) it was refused
-    if (depth === 3 && quote === '"' && !prefix && ECHO_VARIABLES.test(raw) && ECHO_WORD.test(text.slice(Math.max(0, m.index - 24), m.index)) && ((ECHO_END.lastIndex = end), ECHO_END.test(text)) && !/\$\(|\x60/.test(text.slice(0, m.index))) {
+    if (depth === 3 && quote === '"' && !prefix && (firstSubstitution < 0 || firstSubstitution >= m.index)
+        && ECHO_VARIABLES.test(raw) && echoBeforeQuote(text, m.index) && ((ECHO_END.lastIndex = end), ECHO_END.test(text))) {
       LITERAL_OPEN.lastIndex = end;
       continue;
     }
