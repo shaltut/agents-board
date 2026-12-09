@@ -48,6 +48,11 @@ test('#7311: unresolved script bindings stay unread', () => {
 test('#7334: sed prints the line selected by a literal loop index', () => {
   const command = 'for n in 6 7; do sed -n "${n}p" f.txt; done';
   for (const role of ROLES) assert.equal(ask(command, role), true, role);
+  for (const role of ROLES) {
+    const result = evaluate({ tool: 'shell', shell: 'bash', role, command, freshShell: true, cwd: '/tmp/w', readScript: () => null,
+      protectedBranches: ['main', 'master'], hosts: [] });
+    assert.equal(result.allow, true, result.reason);
+  }
   assert.equal(scriptAllows(command), true);
 });
 
@@ -64,6 +69,21 @@ test('#7334: literal script arguments can select a sed pattern', () => {
   assert.equal(scriptAllows('d=$2; grep "^$d" list.txt | sed "s#^$d##"', 'bash ./s.sh first topic'), true);
   assert.equal(scriptAllows('p=$1; echo a | sed "s#^refs/x/$p:##"'), true);
   assert.equal(scriptAllows('p=$1; echo a | sed "s#^refs/x/$p:##"', 'bash ./s.sh "$ARG"'), false);
+});
+
+test('#7334: absolute-path script replay reads positional sed patterns with no arguments', () => {
+  const file = '/tmp/w/report.sh';
+  for (const body of ['p=$1; echo a | sed "s#^refs/x/$p:##"', 'd=$2; grep "^$d" list.txt | sed "s#^$d##"']) {
+    let reads = 0;
+    const result = evaluate({ tool: 'shell', shell: 'bash', psTool: false, freshShell: true, role: 'builder', cwd: '/tmp/w',
+      command: 'bash ' + file, protectedBranches: ['main', 'master'], hosts: [], readScript: (path: string) => {
+        if (path !== file) return null;
+        reads++;
+        return '#!/bin/bash\n' + body + '\n';
+      } });
+    assert.ok(reads > 0);
+    assert.equal(result.allow, true, result.reason);
+  }
 });
 
 test('#7311: a version edit reads literal caller arguments and defaults', () => {

@@ -56,7 +56,24 @@ test('#7334: PowerShell sends literal notes from variables to board recipients',
 
 test('#7334: a lead can prompt seats selected by a numeric loop and read their output', () => {
   const command = 'for n in 1 2; do herdr agent prompt d$n "Read E:/w/p/$n.txt."; done; herdr agent read d1 --source visible';
-  const result = evaluate({ tool: 'shell', shell: 'bash', role: 'lead', command });
+  for (const freshShell of [false, true]) {
+    const result = evaluate({ tool: 'shell', shell: 'bash', role: 'lead', command, freshShell, cwd: '/tmp/w', readScript: () => null });
+    assert.equal(result.allow, true, result.reason);
+  }
+});
+
+test('#7334: a PowerShell card body may contain a parenthetical instruction', () => {
+  for (const prose of ['screen them first', 'sudo is documented here']) {
+    const command = '$r=cb add p "Title (x)" "Note (' + prose + ')."';
+    const result = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, cwd: '/tmp/w', role: 'lead', command });
+    assert.equal(result.allow, true, result.reason);
+  }
+});
+
+test('#7334: a literal shell snippet may be passed as a data file to Node', () => {
+  const command = ["$sp='/tmp/w'", "@'", 'r=x; echo a | sed "s#^$r:##"', "'@ | Set-Content \"$sp\\n.sh\"", 'node "$sp\\p.mjs" "$sp\\n.sh"'].join('\n');
+  const result = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, cwd: '/tmp/w', role: 'builder', command,
+    readScript: (path: string) => path.endsWith('p.mjs') ? 'console.log(process.argv[2])' : null });
   assert.equal(result.allow, true, result.reason);
 });
 
