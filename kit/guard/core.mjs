@@ -13529,10 +13529,10 @@ function redirectsOf(seg) {
   return { targets, rest };
 }
 // one statement: the files it writes by a literal name, and the names it runs
-function statementOf(seg) {
+function statementOf(seg, pipedText) {
   const { targets, rest } = redirectsOf(seg);
   const words = rest.trim().split(/[ \t]+/).filter(Boolean);
-  const out = { writes: [], runs: [] };
+  const out = { writes: [], runs: [], producesText: false };
   // command position, past assignments and wrappers with their option values
   let i = 0, wrapped = false;
   for (; i < words.length; i++) {
@@ -13575,7 +13575,8 @@ function statementOf(seg) {
     return out;
   }
   const add = (t) => { if (t && !NOT_A_FILE.test(t) && !UNREADABLE.test(t)) out.writes.push(t); };
-  if (TEXT_WRITERS.test(lower)) targets.forEach(add);
+  out.producesText = TEXT_WRITERS.test(lower) || (pipedText && lower === 'head');
+  if (out.producesText) targets.forEach(add);
   if (lower === 'tee') words.slice(i + 1).filter((a) => !a.startsWith('-')).forEach(add);
   return out;
 }
@@ -13607,8 +13608,12 @@ function writtenAndRun(command) {
   // in order: only a statement after the write runs what was written (a file the heredoc wrote and >> adds to is no longer
   // the body judged, and counts as written)
   const written = new Set();
-  for (const seg of quotedBlank(outside.join('\n')).replace(/>\|/g, '> ').replace(/&>/g, '> ').split(/&&|\|\||\|&|[;&|\n]/)) {
-    const st = statementOf(seg);
+  const segments = quotedBlank(outside.join('\n')).replace(/>\|/g, '> ').replace(/&>/g, '> ').split(/(&&|\|\||\|&|[;&|\n])/);
+  let pipedText = false;
+  for (let i = 0; i < segments.length; i += 2) {
+    if (pipedText && !segments[i].trim() && segments[i + 1] === '\n') continue;
+    const st = statementOf(segments[i], pipedText);
+    pipedText = st.producesText && (segments[i + 1] === '|' || segments[i + 1] === '|&');
     const ran = st.runs.find((r) => written.has(BASE_OF(r)));
     if (ran !== undefined) {
       return { bodies, refuse: `${ran.slice(0, 120)} is written and run by the same command: the guard reads a script before the command runs, so it cannot see this one's text. Write the file in one command and run it in the next, or use your file editing tool` };
