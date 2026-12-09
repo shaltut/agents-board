@@ -49,6 +49,16 @@ test('#7378: a delete of a system folder, or of one behind a variable that may b
   assert.deepEqual(open, []);
 });
 
+// the refusal names the way out (the lead's ruling on 825)
+test('#7378: the refusal of a variable that may be empty in front of a system folder says to write ${T:?} in place of $T', () => {
+  const bad: string[] = [];
+  for (const role of ROLES) for (const shell of SHELLS) {
+    const r = evaluate({ tool: 'shell', command: 'cd /; rm -rf $T/etc', role, shell, protectedBranches: ['main'] } as never) as { allow: boolean; reason?: string };
+    if (r.allow || !(r.reason ?? '').includes('${T:?}')) bad.push(`${role}/${shell ?? 'unnamed'}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
 // (bash only: with no shell named the text is read as PowerShell too, where ${T:?} is a variable of another name: refused, as before)
 test('#7378: ${T:?} in front of a system folder stays allowed in bash: the shell stops when T is empty', () => {
   const shut: string[] = [];

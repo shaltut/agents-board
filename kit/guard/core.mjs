@@ -1506,7 +1506,7 @@ const PATTERNS = [
   // recursive rm (any flag order, -r/-R/--recursive, with or without -f; a non-TTY rm -r never prompts);
   // the target is a bare / /* ~ ~/ ~/* ~/.* (also quoted), not ~/tmp/x
   ['rm -rf /', RM_ROOT],
-  ['recursive delete whose target the guard cannot read as text (a glob after a cd to a root or the temp root, a target from xargs or a pipe, a substitution, a variable the command does not set, /./tmp, /tmp/{*,.*}): write the target out', UNREADABLE_DELETE],
+  ['recursive delete whose target the guard cannot read as text (a glob after a cd to a root or the temp root, a target from xargs or a pipe, a substitution, a variable the command does not set, /./tmp, /tmp/{*,.*}): write the target out; for a variable that may be empty in front of a folder name ($T/etc) write ${T:?} in place of $T, the shell then stops when T is empty', UNREADABLE_DELETE],
   ['recursive delete of the temp root itself or everything in it (/tmp, /tmp/*, $TMPDIR, $env:TEMP: it holds every seat\'s relay state on this host; name the entries: /tmp/<prefix>*)', RM_TEMP],
   ['find that deletes under a root, drive or home folder (name a folder under it instead: find ~/w ... works)', FIND_ROOT_DELETE],
   ['mkfs.', String.raw`\bmkfs\.`],
