@@ -117,7 +117,7 @@ const CASE_AT = /case[ \t\r\n]/y;
 // #4774: outside quotes, a \ before one of these is a Windows path (cd C:\w\x): both shells read the quoting alike
 const BARE_ESCAPE = /\\[A-Za-z0-9_.-]/y;
 const DELIMITER_END = /(?=[ \t\n;&|<>()]|\r\n)/y;
-function bashReader(text) {
+function bashReader(text, bashEscapes = false) {
   let i = 0;
   let plainTo = 0; // the line already checked for a #, so many of them on one line are checked once
   const r = {
@@ -160,6 +160,7 @@ function bashReader(text) {
           // #6930: only a curly double quote ends PowerShell's "...": a curly single one is a letter there, as in bash
           else if (c === '`' || PS_DQUOTE.test(c)) lost();
           else if (c === '\\') { // PowerShell does not escape with \: the next character is read again on its own
+            if (bashEscapes && /[\x60\\]/.test(text[i + 1] ?? '')) { i += 2; continue; }
             PLAIN_ESCAPED.lastIndex = i + 1;
             if (!PLAIN_ESCAPED.test(text)) lost();
           }
@@ -219,10 +220,10 @@ function lineIndex(text, re) {
     return e?.at[e.k];
   };
 }
-function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredocs bash reads, as offsets in the answer
+function replaceHeredocs(text, fn, docs = [], bashEscapes = false) { // docs: filled with the heredocs bash reads, as offsets in the answer
   if (!text.includes('<<')) return text;
   const ends = lineIndex(text, END_LINE), closings = lineIndex(text, CLOSING_LINE);
-  const bash = bashReader(text);
+  const bash = bashReader(text, bashEscapes);
   // whether bash reads the heredoc found at `at` on the line ending at nl, with its body ending where the guard's does
   const isHeredoc = (at, nl, f) => {
     bash.read(at);
@@ -7326,6 +7327,12 @@ function plainNamesBefore(before, args) {
     }
     before = lines.join('\n');
   }
+  // A pipeline of literal readers supplies stdin and leaves the preceding shell assignments in scope.
+  if (before.trimEnd().endsWith('|')) {
+    const start = Math.max(before.lastIndexOf(';'), before.lastIndexOf('\n')) + 1;
+    const stages = before.slice(start).trimEnd().slice(0, -1).split('|');
+    if (stages.every(stage => /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort)(?:[ \t]+[\w./:-]+)*[ \t]*$/.test(stage))) before = before.slice(0, start);
+  }
   if (/['"|&#\\]/.test(before)) return null;
   const vars = new Map();
   const pieces = before.split(/;|\n/);
@@ -12327,9 +12334,9 @@ function readerHeredoc(line, at, isStart) {
   SUB_READER_AT.lastIndex = k;
   return SUB_READER_AT.test(line);
 }
-const heredocBodiesBlanked = (text) => (text.includes('<<') ? replaceHeredocs(text, (all, line, id, isStart, _s, at) =>
+const heredocBodiesBlanked = (text, bashEscapes) => (text.includes('<<') ? replaceHeredocs(text, (all, line, id, isStart, _s, at) =>
   (all.startsWith(line) && all.endsWith(id) && pipedToReaders(line) && readerHeredoc(line, at, isStart)
-    ? line + all.slice(line.length, all.length - id.length).replace(/[^\n]/g, ' ') + id : all)) : text);
+    ? line + all.slice(line.length, all.length - id.length).replace(/[^\n]/g, ' ') + id : all), [], bashEscapes) : text);
 // a redirect may stand before the program (2>/dev/null $(x) -c ..., > out $(x)): it and its separate target are skipped too
 const SUB_REDIRECT = /^(?:\d*|&)[<>]/;
 const beforeBuilt = (x, k, w) => beforeProgram(x, k, w) || SUB_REDIRECT.test(x) || (k > 0 && /^(?:\d*|&)[<>]+[&|]?$/.test(w[k - 1]));
@@ -12371,8 +12378,8 @@ const evalRunsUnread = (text) => {
   if (!bare.includes('eval') && !text.includes('eval')) return false;
   return evalScan(text) || (bare !== text && evalScan(bare));
 };
-function substitutionBuildsCommand(source, depth = 0) {
-  const text = heredocBodiesBlanked(source.replace(SUB_WHICH, (_, a, b) => a ?? b));
+function substitutionBuildsCommand(source, depth = 0, bashEscapes = false) {
+  const text = heredocBodiesBlanked(source.replace(SUB_WHICH, (_, a, b) => a ?? b), bashEscapes);
   if (!text.includes('$(') && !text.includes('\x60')) return false;
   if (depth >= SUB_DEPTH) return true;
   const data = dataBodyBlanked(text);
@@ -16040,7 +16047,8 @@ function evaluateOne(req) {
       }
       if (role && !can(role, 'merge')) for (const text of substitutionCommands) {
         const joined = text.replace(/\\\r?\n/g, '');
-        if (substitutionBuildsCommand(text) || (joined !== text && substitutionBuildsCommand(joined))) return block('role', SUB_BUILT);
+        const bashEscapes = shell === 'bash' && text === req.command;
+        if (substitutionBuildsCommand(text, 0, bashEscapes) || (joined !== text && substitutionBuildsCommand(joined, 0, bashEscapes))) return block('role', SUB_BUILT);
       }
       if (role && !can(role, 'merge')) for (const text of substitutionCommands) if (evalRunsUnread(text)) return block('role', EVAL_UNREAD); // #7201
       return { allow: true };
