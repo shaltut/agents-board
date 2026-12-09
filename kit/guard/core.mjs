@@ -15024,6 +15024,8 @@ function runnerOperands(words) {
     }
     if (name in IMPLICIT_FILES && !explicit) ops.push(...IMPLICIT_FILES[name]);
     ops.lang = langOf(name);
+    // #7490: only a script runner reads nothing from a package file with no scripts; npm start runs a written server.js by default, npx . runs its bin file, npm install a binding.gyp
+    if (ops.lang === 'package' && /^(?:npm|yarn|pnpm)$/.test(name) && (name === 'npm' ? /^(?:run|run-script|test|t|tst|rum)$/ : /^run$/).test(ops[0] ?? '')) ops.lang = 'package-run';
     out.push(ops);
   }
   if (k0 < words.length && COMPUTED.test(words[k0]) && !/^(?:\[\[?|\}|\))$/.test(words[k0])) out.push([words[k0]]); // [ and [[ are the test, not a program filled in
@@ -15112,7 +15114,7 @@ function statementKind(s) {
   return named ?? true;
 }
 const GIT_DIR = /(?:^|[\/\\])\.git(?:[\/\\]|$)/; // a written hook or git config is code whatever file a commit names
-const READ_LANGS = new Set(['shell', 'sed', 'awk', 'package']);
+const READ_LANGS = new Set(['shell', 'sed', 'awk', 'package', 'package-run']);
 const LOADER_LANGS = ['shell', 'python3', 'ruby', 'node', 'perl', 'php', 'lua'];
 // #7209 (lead's ruling): a file written in the command, that no later word names, is code only when the tool that runs later loads it by a fixed name;
 // any other name is data (#6954 ruling B). [the name, the languages the tool reads it in, the words of the tool that load it]
@@ -15296,7 +15298,7 @@ function writtenBodies(command) {
       if (typeof item !== 'string') { const mark = item.id + ':' + [...kinds].join(','); if (expanded.has(mark)) continue; expanded.add(mark); }
       for (const b of typeof item === 'string' ? [item] : item) {
         // #7395: only the languages the guard reads exactly; a written node, python, ruby or perl file is a known gap (its strings are the script reader's, which main refuses as a heredoc too)
-        if (b.trim()) { seen.add(b); for (const l of kinds) { const lang = l ?? 'shell'; if (READ_LANGS.has(lang) && (lang !== 'package' || key === 'package.json')) bodies.set(lang + '\0' + b, { text: b, lang }); } }
+        if (b.trim()) { seen.add(b); for (const l of kinds) { const lang = l ?? 'shell'; if (READ_LANGS.has(lang) && (!lang.startsWith('package') || key === 'package.json')) bodies.set(lang + '\0' + b, { text: b, lang }); } }
         if (seen.size > WRITTEN_MAX) return null; // more distinct texts than the guard reads (not text x language pairs): stop early
       }
     }
@@ -15324,10 +15326,10 @@ function bodyCommand({ text, lang }) {
   // an awk program that starts a process (system, a pipe, getline) or a sed script that runs or writes (the e and w forms): refused unless it holds neither
   if (lang === 'awk') return /system\s*\(|getline|\|(?!\|)|ENVIRON|-f\s/.test(text.replaceAll('||', '')) ? null : ':';
   if (lang === 'sed') return text.split('\n').every(sedLineIsPlain) ? ':' : null;
-  if (lang === 'package') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
+  if (lang === 'package' || lang === 'package-run') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
     try {
       const file = JSON.parse(text);
-      if (file && typeof file === 'object' && !Array.isArray(file) && !('scripts' in file)) return ':'; // #7490: npm reads no command from a package file with no scripts object
+      if (lang === 'package-run' && file && typeof file === 'object' && !Array.isArray(file) && !('scripts' in file)) return ':'; // #7490: npm run and npm test read no command from a package file with no scripts object
       const scripts = file?.scripts;
       return scripts && typeof scripts === 'object' && Object.values(scripts).every((v) => typeof v === 'string') ? Object.values(scripts).join('\n') : null;
     } catch { return null; }
