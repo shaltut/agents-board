@@ -15,6 +15,9 @@ const ask = (command: string, role: string, script?: string) => evaluate({
 const allowed = [
   'echo "$p: $(grep -c . ids.txt)"', 'echo "$p: $(ls . f)"', 'echo "$p: $(find . -name x | wc -l)"', 'echo "$p: $(cd . && pwd)"', 'echo "$p: $(sed -n 1p . f)"',
   'echo "$p: $(grep -c . $S/$p-ids.txt) jobs: $(xargs < $S/$p-ids.txt)"', 'for p in a b; do echo "$p: $(grep -c . $S/$p-ids.txt)"; done',
+  // prose or a string that holds ). or !. is no source: the text reading must not turn off for it (the narrowing never adds a refusal)
+  'cd /tmp; p=$1\necho "(x). y"; echo "$p $r: width $(wc -l < $S/a-$p.txt) files"', 'cd /tmp; p=$1\n# pins run pure (itest). DB files\necho "$p $r: width $(wc -l < $S/a-$p.txt) files; ran $(grep -cxF -f $S/r-$p.txt $S/a-$p.txt)"',
+  'p=$1\necho "wow!. x"; echo "$p $r: $(wc -l < $S/a.txt)"', 'p=$1\necho "(a)."; echo "then. else. do. $p $r: $(wc -l < $S/a.txt)"',
 ];
 
 const T = 'echo "$p: $(grep -c x f)"';
