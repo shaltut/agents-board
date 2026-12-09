@@ -83,7 +83,7 @@ test('#7507: cb relay with no --agent refuses when the pane runs another kind th
     await sql`select cb.iam('testbox', ${pane}, 'W1@testbox', 'demo', 'builder', null, null, null, 'codex')`;
     const r = spawnSync(process.execPath, [resolve('cli/cb.ts'), 'relay'], { encoding: 'utf8', timeout: 45_000, windowsHide: true,
       env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', HERDR_PANE_ID: pane, CB_AGENT: '', CB_ACTOR: '',
-        CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CB_TEST_PANE_KIND: 'agy',
+        CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CB_TEST_PANE_KIND: 'agy', CB_MCP_GATE_OK: 'codex', // the codex adapter's MCP gate reads this machine's codex config: shut here, it refuses before the kind check
         NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/herdr-agent-kind.mjs')).href}` } });
     assert.notEqual(r.status, 0, `${r.stdout}\n${r.stderr}`);
     assert.doesNotMatch(r.stdout, /relay on/);
