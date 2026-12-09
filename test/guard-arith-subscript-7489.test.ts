@@ -106,3 +106,22 @@ test('#7489: the text of a program handed to a quoted heredoc, python -c or node
     for (const c of bash) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
   }
 });
+
+// R4's finding on e59c0ce6: a quoted heredoc body is data only to the outer shell; a shell that receives it reads its arithmetic. Only the body a
+// non-shell interpreter reads (python, node, deno, bun, ruby, perl, php, lua) is left out, and not when any shell word is on the line or pipes it on.
+test('#7489: a quoted heredoc body that a shell receives is read as bash; the paired python body is not', () => {
+  const E = "<<'EOF'";
+  const shell = [
+    `n=$(cat f); bash ${E}\necho $((n))\nEOF`, `n=$(cat f); bash - ${E}\necho $((n))\nEOF`, `n=$(cat f); sh ${E}\nlet n+1\nEOF`, `n=$(cat f); bash -s ${E}\necho \${a[n]}\nEOF`,
+    `n=$(cat f); cat ${E} | bash\necho $((n))\nEOF`, `n=$(cat f); ssh host ${E}\necho $((n))\nEOF`, `n=$(cat f); xargs -0 sh -c ${E}\necho $((n))\nEOF`,
+    `n=$(cat f); source /dev/stdin ${E}\necho $((n))\nEOF`, `n=$(cat f); env bash ${E}\necho $((n))\nEOF`, `n=$(cat f); python3 - ${E} | bash\nprint(1)\nEOF\necho $((n))`,
+  ];
+  const interpreter = [
+    `python3 - ${E}\nL=open('f.txt').read().split('\\n')\nfor i in [3,4,5]:\n    print(L[i])\nEOF`, `cd /tmp && python3 - ${E}\nL=[1]\nprint(L[0])\nEOF`,
+    `node - ${E}\nconst L=[1];console.log(L[0])\nEOF`, `perl - ${E}\n@L=(1);print $L[0];\nEOF`, `uv run python - ${E}\nL=[1]\nprint(L[0])\nEOF`, `time python3 - ${E}\nL=[1]\nprint(L[0])\nEOF`,
+  ];
+  for (const role of ROLES) {
+    for (const c of shell) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
+    for (const c of interpreter) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
+  }
+});

@@ -15505,6 +15505,9 @@ const ARITH_WORDS = /(?<![\w.\/-])let[ \t]+[^\n;&|]*|(?<![\w.\/-])(?:declare|typ
 const ARITH_TEST = /\[\[[\s\S]*?\]\]/g; // only the operands of -eq -ne -lt -le -gt -ge are numbers there
 // a subscript bash reads as arithmetic: ${a[L]} and a[L]= at the start of a command; elsewhere name[..] is a glob, or another language's index (print(L[i]))
 const ARITH_INDEX = /(\$\{!?[A-Za-z_]\w*|(?<![\w$])(?:(?<=^|[;&|\n({])|(?<=[;&|\n({][ \t]*))[A-Za-z_]\w*(?=\[[^\]\n]*\]\+?=))\[([^\]\n]*)\]/g;
+const HEREDOC_QUOTED = /<<-?[ \t]*['"\\]/;
+const HEREDOC_INTERPRETER = /(?<![\w.\/-])(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|php|lua)(?![\w.-])/;
+const HEREDOC_SHELL = /(?<![\w.\/-])(?:(?:ba|z|da|k|a|c|t)?sh|eval|source|xargs|ssh|su|sudo|pwsh|powershell|cmd|script|watch|flock|busybox)(?![\w-])|(?<![\w.\/-])\.[ \t]/;
 const ARITH_NUMBER_WORD = /^(?:\$\(\([\s\S]*\)\)|\$(?:\{#[^}]*\}|[#?$!]|RANDOM|SECONDS|LINENO))$/; // as written: a number whatever it holds
 const ARITH_PLAIN = /^[\w\s+\-*\/%()<>=!&|^~?:,]*$/; // an expression of words and operators: no $, backtick, quote, bracket or backslash
 // the text with the inside of each single-quoted string blanked (same length): nothing there is read, and $'..' is skipped with its escapes. A quote inside
@@ -15539,8 +15542,9 @@ function blankSingles(text) {
 // the names an arithmetic context reads, as text (or null when the text is fine)
 function arithRefusal(source) {
   if (!/\$\(\(|\$\[|\(\(|\blet\b|\b(?:declare|typeset|local)\b|\[\[|\w\[|\$\{!|\$\{\w+:/.test(source)) return null;
-  // the body of a heredoc with a quoted delimiter is the program's text (python, node, perl, a file), not bash's: its subscripts and names are no bash arithmetic
-  const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (/<<-?[ \t]*['"\\]/.test(line) ? `${line}\n${id}` : all)) : source;
+  // the body of a heredoc with a quoted delimiter that a non-shell interpreter reads is that program's text (python, node, perl), not bash's: its subscripts and
+  // names are no bash arithmetic. A body any shell may read (bash, sh, eval, source, ssh, xargs, su on the line, a pipe to one, cat, tee) is read as bash
+  const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (HEREDOC_QUOTED.test(line) && HEREDOC_INTERPRETER.test(line) && !HEREDOC_SHELL.test(line) ? `${line}\n${id}` : all)) : source;
   const assigns = [];
   // the word at i as bash reads it: [value, end, as written]; a $(( )) is kept whole (it is a number)
   const wordAt = (i) => {
