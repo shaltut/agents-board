@@ -14058,9 +14058,12 @@ const SH_SOURCE = /(?<![\w.$\/\\-])(?:source|\.)[ \t]+(?=<\()/g;
 // #7230: the same for an interpreter's code word (node -e, python3 -c, perl -e, ruby -e, bun --eval), and for a shell or an
 // interpreter xargs starts. Every word of the interpreter's statement is looked at
 // (an option's value may stand before the code flag), so a flag after a script's name counts too: it can only refuse more
-const SH_INTERP = /(?<![\w.$\/\\-])(node(?:js)?|bun|python[\d.]*|py|perl|ruby)(?:\.exe)?(?![\w.\/\\-])/g;
-const INTERP_CODE_FLAG = { node: /^(?:-e|-p|-pe|--eval|--print)$/, perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, python: /^-[A-Za-z]*c$/ };
-const interpCodeFlag = (name) => INTERP_CODE_FLAG[/^(?:node|bun)/.test(name) ? 'node' : /^py/.test(name) ? 'python' : name];
+const SH_INTERP = /(?<![\w.$\/\\-])(node(?:js)?|bun|python[\d.]*|py|perl|ruby|php[\d.]*)(?:\.exe)?(?![\w.\/\\-])/g;
+const INTERP_CODE_FLAG = { node: /^(?:-e|-p|-pe|--eval|--print)$/, perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, python: /^-[A-Za-z]*c$/, php: /^-[rR]$/ };
+const interpCodeFlag = (name) => INTERP_CODE_FLAG[/^(?:node|bun)/.test(name) ? 'node' : /^py/.test(name) ? 'python' : /^php/.test(name) ? 'php' : name];
+// #7429: NODE_OPTIONS that preloads code (--require, -r, --import, a loader) from a value the shell fills in
+const NODE_OPTIONS_SET = /(?<![\w.$\/\\-])NODE_OPTIONS\+?=/g;
+const NODE_PRELOAD = /(?:^|[\s"'])(?:--require|--import|--loader|--experimental-loader|-r)(?=[\s="']|$)/;
 // xargs, after x=1 words, with its options (and the values of those that take one) before the program it starts
 const XARGS_VALUED = new Set(['-a', '-E', '-d', '-I', '-i', '-L', '-l', '-n', '-P', '-s']);
 function afterXargs(u, i) {
@@ -14440,13 +14443,26 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
       if (k >= end) break;
       const e = wordAt(k);
       if (e === k) { k++; continue; } // (a < > ( ) is no word)
-      const w = t.slice(k, e);
+      const w = t.slice(k, e), at = k;
       k = e;
+      // #7429: the flag glued to its value (python3 -c"$X"): the flag ends where a quote or $ begins, and the value is the rest of the word
+      const head = w.replace(/["'$\x60][^]*$/, '');
+      if (head !== w && head !== '' && flag.test(head)) {
+        if (!carried) { carriers.push([m.index, m.index + m[0].length]); carried = true; }
+        const v = at + head.length;
+        if (!(t[v] === '$' && t[v + 1] === "'")) refsIn(v, e, true);
+        continue;
+      }
       if (!flag.test(w)) continue;
       if (!carried) { carriers.push([m.index, m.index + m[0].length]); carried = true; } // (an interpreter with a code word only)
       while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
       if (!(t[k] === '$' && t[k + 1] === "'")) refsIn(k, wordAt(k), true);
     }
+  }
+  for (const m of unmasked.matchAll(NODE_OPTIONS_SET)) { // #7429: NODE_OPTIONS="--require $S/x.js" node a.mjs
+    if (inBody[m.index]) continue;
+    const from = m.index + m[0].length, val = t.slice(from, wordAt(from));
+    if (/[$\x60]/.test(val) && NODE_PRELOAD.test(val)) unread = true;
   }
   const shellRefs = new Set(refs.slice(shellAt).map((r) => r[0]));
   for (const m of unmasked.matchAll(SH_SOURCE)) { // source <(echo "$s"), . <(printf ...)
