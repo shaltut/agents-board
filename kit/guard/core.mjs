@@ -15564,31 +15564,33 @@ const ARITH_INDEX = /(\$\{!?[A-Za-z_]\w*|(?<![\w$])(?:(?<=^|[;&|\n({])|(?<=[;&|\
 const HEREDOC_QUOTED = /<<-?[ \t]*['"\\]/;
 const HEREDOC_INTERPRETER = /^(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|php|lua)$/;
 const HEREDOC_WRAPPERS =new Set(['time', 'nohup', 'exec', 'command', 'env', 'sudo']);
-// the stages of the command outside its heredoc bodies, as words, with an index from each name a stage holds to the stages that hold it (made once)
+// the stages of the command outside its heredoc bodies, each classified once (stageWrites and runnerOperands once per stage, not per name): for every name
+// a stage holds, one event in stage order: 'w' it writes the file and runs nothing from it, 'p' it runs the file with python, 'o' any other use (a shell or
+// another interpreter runs it, ./x, chmod, cp, a mention). The work is the words of the command
 const stageName = (w) => unquote(w).replace(/^[\d&]*(?:>>?|<)/, '').replace(/^\.\//, '');
-function indexStages(source) {
-  const list = cutAt(replaceHeredocs(source, (all, line, id) => line + '\n' + id), ';&\n', true).flatMap((st) => cutAt(st, '|').map(wordsOf));
-  const byName = new Map();
-  list.forEach((words, i) => { for (const n of new Set(words.map(stageName))) { const at = byName.get(n); if (at) at.push(i); else byName.set(n, [i]); } });
-  return { list, byName, memo: new Map() };
+function classifyStages(source) {
+  const events = new Map(), verdicts = new Map();
+  cutAt(replaceHeredocs(source, (all, line, id) => line + '\n' + id), ';&\n', true).flatMap((st) => cutAt(st, '|').map(wordsOf)).forEach((words) => {
+    const kind = new Map();
+    const mark = (name, k) => kind.set(name, kind.has(name) && kind.get(name) !== k ? 'o' : k);
+    for (const op of runnerOperands(words)) for (const x of op) mark(stageName(x), op.lang === 'python3' ? 'p' : 'o');
+    for (const x of stageWrites(words).files) mark(stageName(x), 'w');
+    for (const w of words) { const n = stageName(w); if (!kind.has(n)) kind.set(n, 'o'); }
+    kind.forEach((k, n) => { const at = events.get(n); if (at) at.push(k); else events.set(n, [k]); });
+  });
+  return { events, verdicts };
 }
-// whether the body written to `file` is run by python alone: the stages that name it are the writers (a stage that writes it and runs nothing from it) and
-// python runs of it (python x.py, python -I x.py), every run comes after the first writer and one after the last; a shell, ./x.py, chmod, cp or any other use
-// is a consumer that may read it as shell, a run before the writer reads an earlier file, and python stays unproven. Once per file: the work is linear
+// whether the body written to `file` is run by python alone: its events are writes and python runs only, every run after the first write and one after the
+// last. A shell, ./x.py, chmod, cp or any other use is a consumer that may read it as shell, a run before the write reads an earlier file, and python
+// stays unproven. Once per file
 function runsOnlyAsPython(file, ix) {
   const key = stageName(file);
   if (COMPUTED.test(file) || file.startsWith('-')) return false;
-  if (ix.memo.has(key)) return ix.memo.get(key);
-  const same = (w) => stageName(w) === key;
-  const writers = [], runs = [];
-  let ok = true;
-  for (const i of ix.byName.get(key) ?? []) {
-    const words = ix.list[i];
-    const ran = runnerOperands(words).filter((o) => o.some(same));
-    if (ran.length) { if (ran.some((o) => o.lang !== 'python3')) { ok = false; break; } runs.push(i); } else if (stageWrites(words).files.some(same)) writers.push(i); else { ok = false; break; }
-  }
-  const result = ok && writers.length > 0 && runs.length > 0 && runs.every((r) => r > writers[0]) && runs.at(-1) > writers.at(-1);
-  ix.memo.set(key, result);
+  if (ix.verdicts.has(key)) return ix.verdicts.get(key);
+  const ev = ix.events.get(key) ?? [];
+  const first = ev.indexOf('w'), last = ev.lastIndexOf('w');
+  const result = !ev.includes('o') && first >= 0 && ev.lastIndexOf('p') > last && ev.indexOf('p') > first;
+  ix.verdicts.set(key, result);
   return result;
 }
 // whether the command that receives the heredoc on this header line is a non-shell interpreter: its own first word (after VAR=x, time, env, uv run ...),
@@ -15661,7 +15663,7 @@ function arithRefusal(source) {
   // the body of a heredoc with a quoted delimiter that a non-shell interpreter reads is that program's text (python, node, perl), not bash's: its subscripts and
   // names are no bash arithmetic. Any other body (bash, sh, ssh, cat | bash, an unclear recipient) is read as bash
   // the command's stages with its heredoc bodies taken out, for a cat or tee heredoc to ask where its file is run
-  const ix = source.includes('<<') && /\b(?:cat|tee)\b/.test(source) ? indexStages(source) : null;
+  const ix = source.includes('<<') && /\b(?:cat|tee)\b/.test(source) ? classifyStages(source) : null;
   const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (HEREDOC_QUOTED.test(line) && heredocToInterpreter(line, ix) ? `${line}\n${id}` : all)) : source;
   const assigns = [];
   // the word at i as bash reads it: [value, end, as written]; a $(( )) is kept whole (it is a number)
