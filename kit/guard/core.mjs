@@ -916,11 +916,13 @@ function substitutionsOf(q) {
 let stripShell = null;
 let psToolStrings = false;
 let psTypedRuns = true; // #7455: the typed PowerShell command is not made only of harmless commands (psSafeLine)
+let psFreshShell = false;
 // #7455: a typed PowerShell line whose every command is a harmless one (a short list) may read its double-quoted strings as values: a string
 // with two $( ) is no command and its first argument. Any other command (a shell, an interpreter, Start-Process, a COM or process object, a
 // file written and then loaded, & or . on anything) may hand the string it is given to something that runs it, so the line is read as before.
 // The line is read as code only: a string's text is dropped, the text of each $( ) in it stays, as a statement of its own.
-const PS_SAFE_COMMAND = /^(?:write-\w+|select-object|foreach-object|where-object|sort-object|measure-object|group-object|get-\w+|convertto-\w+|convertfrom-\w+|format-\w+|out-host|out-string|out-null|test-path|join-path|split-path|%|\?|select|where|sort|echo)$/i;
+// #7474: Select-String (and sls) reads text; secret and code-execution rules still judge its inputs and consumers.
+const PS_SAFE_COMMAND = /^(?:write-\w+|select-object|select-string|sls|foreach-object|where-object|sort-object|measure-object|group-object|get-\w+|convertto-\w+|convertfrom-\w+|format-\w+|out-host|out-string|out-null|test-path|join-path|split-path|%|\?|select|where|sort|echo)$/i;
 const PS_KEYWORD = /^(?:if|elseif|else|foreach|for|while|do|until|switch|default|throw|return|param|try|catch|finally|break|continue|in)$/i;
 const PS_SAFE_METHOD = /^(?:ToString|Trim|TrimStart|TrimEnd|Replace|Substring|Split|Contains|StartsWith|EndsWith|ToUpper|ToLower|ToUniversalTime|ToLocalTime|IndexOf|PadLeft|PadRight)$/i;
 function psCodeText(t) {
@@ -943,6 +945,7 @@ function psCodeText(t) {
       else if (c === '"') { k++; str(); out += ' _ '; }
       else if (c === '`') { k += 2; out += ' '; }
       else if (inGroup && c === ')' && parens === 0) { k++; depth--; return; }
+      else if (inGroup && c === '=' && !/[=!<>]/.test(t[k - 1] ?? '') && t[k + 1] !== '=') throw new RangeError('assignment');
       else { if (c === '(') parens++; else if (c === ')') parens--; out += c; k++; }
     }
     depth--;
@@ -968,9 +971,37 @@ function psSafeLine(command) {
   }
   return true;
 }
+const PS_VALUE_WORD = /^"(?:`[\s\S]|[^"`])*"$/;
+const PS_FOREACH_OUTPUT = /(?:^|[;\r\n])[ \t]*(?<pipeline>[^;\r\n]*\|[ \t]*(?:%(?=[ \t])|foreach-object\b)[^{}]*\{[ \t]*(?:(?:[^;{}\r\n]+[;\r\n][ \t]*)*)(?<value>"(?:`[\s\S]|[^"`])*"))[ \t]*\}[ \t]*(?=$|[;\r\n])/gi;
+function psPrintedValues(text) {
+  const found = new Map();
+  for (const m of text.matchAll(/[^;&|\r\n]+/g)) {
+    const value = m[0].trim();
+    if (!PS_VALUE_WORD.test(value) || !psSafeLine(value)) continue;
+    let left = m.index - 1, right = m.index + m[0].length;
+    while (left >= 0 && /[ \t]/.test(text[left])) left--;
+    while (right < text.length && /[ \t]/.test(text[right])) right++;
+    if ((left < 0 || /[;\r\n]/.test(text[left])) && (right === text.length || /[;\r\n]/.test(text[right]))) {
+      found.set(m.index + m[0].indexOf(value), value.length);
+    }
+  }
+  for (const m of text.matchAll(PS_FOREACH_OUTPUT)) {
+    if (psSafeLine(m.groups.pipeline) && psSafeLine(m.groups.value)) {
+      found.set(m.index + m[0].lastIndexOf(m.groups.value), m.groups.value.length);
+    }
+  }
+  return found;
+}
+function blankPsPrintedValues(text) {
+  const values = psPrintedValues(text);
+  if (!values.size) return text;
+  const chars = text.split('');
+  for (const [at, length] of values) for (let i = at; i < at + length; i++) chars[i] = ' ';
+  return chars.join('');
+}
 // the string rules of #7455 may read this text: the typed line of a PowerShell tool that is made only of harmless commands (a script file is
 // read as before: what a file may do with a string it builds is #7461)
-const psValueReading = () => psToolStrings && stripShell === 'powershell' && !scriptText && !psTypedRuns;
+const psValueReading = (printed = false) => psToolStrings && stripShell === 'powershell' && !scriptText && (!psTypedRuns || (psFreshShell && printed));
 // A PowerShell here-string (pwsh 7.6, by its parser): @' or @" that starts a word (a blank before the @) and ends its line
 // (blanks allowed), up to the first line starting with ' then @ (" then @), at its very start. Where it ends, the
 // position after its @; -1 to read the text as before. Fail closed: the first line that starts, after any blanks, with
@@ -2261,6 +2292,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   // Only runnerArg's double-quoted operand check uses quiet. Read before backticks become $.
   const quiet = quoted === runnerArg && typed.includes('"') && substitutionsQuoted(typed);
   const text = typed.replace(EOL_JOIN, '$1 ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
+  const printedValues = psFreshShell && psToolStrings && stripShell === 'powershell' && !scriptText && psTypedRuns ? psPrintedValues(text) : new Set();
   // #6937: after PowerShell's --% a quote opens nothing, so the lines after it are statements of their own: a text with the word is cut at every
   // ; & | and newline, quotes or not, as the flat reading of the fresh-environment rules does
   const matches = lastSegments?.text === text ? lastSegments.matches : [...text.matchAll(STOP_WORD.test(text) ? STOP_SEGMENTS : SEGMENT)];
@@ -2273,7 +2305,8 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   const segs = active.map((m) => {
     const cached = parsed.get(m[0]);
     if (cached) return cached;
-    const raw = m[0].match(WORD) ?? [], grouped = new Set();
+    const tokens = [...m[0].matchAll(WORD)];
+    const raw = tokens.map((x) => x[0]), offsets = tokens.map((x) => x.index), grouped = new Set();
     // #6928: a word right after a ( is (the start of) a PowerShell expression, whose value the shell passes: the words drop the ( so it
     // is marked here, in one pass (only the blanks between a word and the ( before it are read again), when the segment has a (
     if (m[0].includes('(')) {
@@ -2288,7 +2321,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     const plain = raw.map(unquote);
     const quotes = [];
     for (let i = 0; i < raw.length; i++) if (/["'\\]/.test(raw[i]) && /[\s;&|]/.test(plain[i])) quotes.push(i);
-    const segment = { raw, plain, quotes, grouped, name: raw.map((x) => scannedName(x, names)) };
+    const segment = { raw, plain, quotes, grouped, offsets, name: raw.map((x) => scannedName(x, names)) };
     if (shared ? m[0].length <= 2048 && parsed.size < 1024 : parsed.size < 128) parsed.set(m[0], segment);
     return segment;
   });
@@ -2319,7 +2352,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   const misses = [new Set(), new Set()];
   for (const [k, segment] of segs.entries()) {
     if (checkedSegments?.has(active[k][0])) continue;
-    const { raw, plain, quotes, name, grouped } = segment;
+    const { raw, plain, quotes, name, grouped, offsets } = segment;
     let found = hitCache?.get(segment);
     if (found?.length === 0 && !quotes.length) continue;
     const w = plain.slice();
@@ -2336,7 +2369,9 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     let isCommand;
     for (const i of quotes) {
       // #7187: the substitutions of a double-quoted word, whatever apostrophes stand around them, are code the shell runs
-      const subs = dqSubstitutions(raw[i], w[i], psToolStrings && stripShell === 'powershell' && !scriptText);
+      const printed = psValueReading(printedValues.has(active[k].index + offsets[i]))
+        && /^"(?:`[\s\S]|[^"`])*"$/.test(raw[i]);
+      const subs = printed ? null : dqSubstitutions(raw[i], w[i], psToolStrings && stripShell === 'powershell' && !scriptText);
       if (subs) {
         const hit = scanCommands(subs, names, fn, quoted, isHit, true, piped[k] || fed || feeds(k));
         if (hit) return hit;
@@ -2373,7 +2408,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         if (!nested && (kind === 'expands' ? (terminal ??= printsToTerminal(text) && !REDEFINES_PRINT.test(cmd) && onlyPrints(String(cmd))) : kind === true && storedText(raw, i, text, String(cmd)))) runs = wordSubstitutions(raw[i]) ?? runs;
         // #7455: a whole double-quoted PowerShell string that is assigned, printed or starts a statement without & is a value: only the
         // text of each $( ) is read, as a group of its own, so the words after one ) are no argument of the command inside the one before
-        if (psValueReading() && /^"(?:`[\s\S]|[^"`])*"$/.test(raw[i])
+        if (printed
           && (kind === 'expands' || (kind === true && psValueWord(w, i, text, active[k].index)))) runs = psGroups(raw[i]) ?? runs;
         const innerFed = piped[k] || fed || feeds(k);
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
@@ -7642,7 +7677,10 @@ function scriptPayloads(command, shell, fresh = false, outer = false) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
-  const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
+  let text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
+  if (psToolStrings && shell === 'powershell' && fresh && !scriptText) {
+    text = blankPsPrintedValues(text);
+  }
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000, fresh, ps: shell === 'powershell' };
   const js = jsBody(text);
@@ -10406,7 +10444,8 @@ const aliasMerge = (whole) => {
   return (file || CB_WORD.test(t)) && (/merge-green/i.test(t) || filled) && (/--go\b/i.test(t) || filled);
 };
 function mergeGreenRun(command, psForeachValue) {
-  const text = String(command ?? '');
+  let text = String(command ?? '');
+  if (psFreshShell && psToolStrings && stripShell === 'powershell' && !scriptText) text = blankPsPrintedValues(text);
   // #7266: with message text taken out (an alias word or a seat address's @ there is prose), as a shell makes no alias from it;
   // but a line that also makes one outside its messages is read whole, as the message may be run as code (R2 on 9aef8f5a)
   const prose = text.includes('cb') ? stripMessages(text) : text;
@@ -15407,6 +15446,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
   const once = (r) => {
     bashOnly = r?.shell === 'bash';
     psToolStrings = ps;
+    psFreshShell = ps && r.freshShell === true;
     // (a fresh shell only: in a kept shell a function or alias made by an earlier command may stand behind a name on the list)
     psTypedRuns = !(ps && r.freshShell === true && psSafeLine(r.command));
     nameCache = new Map();
@@ -15419,7 +15459,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
       return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
     } finally {
       lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = scriptGitSegments = scriptParts = null;
-      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; psTypedRuns = true; createdIn.clear();
+      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; psTypedRuns = true; psFreshShell = false; createdIn.clear();
     }
   };
   const first = once(req);
