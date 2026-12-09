@@ -8,6 +8,11 @@ import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
 
 const ROLES = ['builder', 'reviewer', 'qa', 'investigator', 'architect', 'lead'];
+test('#7422: the program limit counts distinct literal bodies and refuses overflow', () => {
+  const bodies = Array.from({ length: 256 }, (_, i) => `bash -c 'echo label${i}'`);
+  assert.equal(ask([...bodies, bodies[0]].join('; '), 'builder'), true);
+  assert.equal(ask([...bodies, "bash -c 'echo another'"].join('; '), 'builder'), false);
+});
 const ask = (command: string, role: string) =>
   (evaluate({ tool: 'shell', command, role, shell: 'bash', freshShell: true, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
 
