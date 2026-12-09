@@ -99,6 +99,23 @@ test('#7334: selecting the last card result leaves the message literal', () => {
   }
 });
 
+test('#7334: printing a selected card result inside a PowerShell string', () => {
+  const add = '$r=cb add p "Title (x)" -b "A note (screen them first)." 2>&1; ';
+  for (const role of ['builder', 'reviewer', 'qa', 'lead']) {
+    const request = { tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, cwd: '/tmp/w', role };
+    for (const output of [
+      'cb tell demo "Done ($(($r | Select-Object -Last 1))): text."',
+      'cb tell demo "Done $($r | Select-Object -Last 1): text."',
+      'cb tell demo "Done ($(($r | Select-Object -Last 1)))."',
+      'Write-Output "Done $($r | Select-Object -Last 1)"',
+    ]) {
+      const result = evaluate({ ...request, command: add + output });
+      assert.equal(result.allow, true, result.reason);
+    }
+    assert.equal(evaluate({ ...request, command: add + 'Write-Output "Done $($r | iex)"' }).allow, false);
+  }
+});
+
 test('#7334: a literal shell snippet may be passed as a data file to Node', () => {
   const command = ["$sp='/tmp/w'", "@'", 'r=x; echo a | sed "s#^$r:##"', "'@ | Set-Content \"$sp\\n.sh\"", 'node "$sp\\p.mjs" "$sp\\n.sh"'].join('\n');
   const result = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, cwd: '/tmp/w', role: 'builder', command,
