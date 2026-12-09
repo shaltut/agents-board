@@ -24,6 +24,8 @@ function scriptAllows(body: string, command = 'bash ./s.sh') {
   return result.allow;
 }
 for (const body of [
+    'r=x; echo a | sed "s/^$r://"',
+    'r=x; echo a | sed "s#^$r:##"',
     'VERSION=$1\n' + version,
     ['set -e', 'VERSION="$1"', 'echo "$VERSION"', version].join('\n'),
     'sed "s/__HOST__/$HOST/g" tmpl > out',
