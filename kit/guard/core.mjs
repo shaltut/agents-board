@@ -15811,6 +15811,15 @@ const NUM_INNER = String.raw`[ \t]*(?:(?:[^|$\x60()&;<>\\\n \t][^|$\x60()&;<>\\\
 const NUM_SUBST = String.raw`(?:"\$\(${NUM_INNER}\)"|\$\(${NUM_INNER}\)|"\x60${NUM_INNER}\x60"|\x60${NUM_INNER}\x60)`; // quotes balanced: "$(a) $(b)" is not one number
 const ARITH_NUMBER_SUBST = new RegExp(String.raw`^${NUM_SUBST}$`);
 const ARITH_NUMBER_AT = new RegExp(String.raw`${NUM_SUBST}(?=[ \t\n;&|)]|$)`, 'y'); // the word at an index (decodeWord stops at the ( of $( )
+// R2 on #7515: wc, grep and cut are trusted by name, so a command that can redefine a name (a function, an alias, PATH, hash, enable, source, . file, eval,
+// command_not_found_handle, BASH_ENV) reads every substitution as before. Quoted text with no $ or backtick in it (a pattern: "source", 'hash\|alias') is blanked first,
+// and a program handed to a shell (-c, eval) stays as written, which is what blankSingles does for single quotes; one pass each, linear.
+const ARITH_REDEFINES = /(?<![\w.\/$-])(?:alias|unalias|hash|enable|source|eval|function|command_not_found_handle|BASH_ENV|PATH)(?![\w.\/-])|(?<![^\s;&|(){}<>$"'\x60=])[^\s;&|(){}<>$"'\x60=]{1,64}[ \t]*\([ \t]*\)|(?:^|[;&|\n({])[ \t]*\.[ \t]+\S/m;
+const ARITH_SHELL_C = /(?:\b(?:ba|z|da|k|a|c|t)?sh|\bsu|\bpwsh)\b[^;&|\n]*[ \t]-[A-Za-z]*c\b/;
+const redefinesNames = (source) => {
+  const view = ARITH_SHELL_C.test(source) ? source : blankSingles(source).replace(/"(?:[^"\\$\x60]|\\[\s\S])*"/g, '""');
+  return ARITH_REDEFINES.test(view);
+};
 const numberSubstAt = (text, i) => { ARITH_NUMBER_AT.lastIndex = i; const m = ARITH_NUMBER_AT.exec(text); return m && m[0].length <= 2000 ? m[0] : null; };
 // a word that is a number whatever it holds: $(( )), ${#x}, $#, $?, $$, $!, RANDOM, SECONDS, LINENO, or a substitution that prints only one
 const numberWord = (raw) => ARITH_NUMBER_WORD.test(raw) || (raw.length <= 2000 && ARITH_NUMBER_SUBST.test(raw));
@@ -15851,10 +15860,11 @@ function arithRefusal(source) {
   // names are no bash arithmetic. Any other body (bash, sh, ssh, cat | bash, an unclear recipient) is read as bash
   const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (HEREDOC_QUOTED.test(line) && heredocToInterpreter(line) ? `${line}\n${id}` : all)) : source;
   const assigns = [];
+  const numeric = !redefinesNames(source); // (#7515: only where nothing in the command can change what wc, grep and cut are)
   // the word at i as bash reads it: [value, end, as written]; a $(( )) is kept whole (it is a number)
   const wordAt = (i) => {
     if (text.startsWith('$((', i)) { let d = 0, e = i + 1; for (; e < text.length; e++) { if (text[e] === '(') d++; else if (text[e] === ')' && --d === 0) break; } const raw = text.slice(i, e + 1); return [raw, Math.min(e + 1, text.length), raw]; }
-    const num = numberSubstAt(text, i); // #7515: a substitution that prints one number is that number's word
+    const num = numeric ? numberSubstAt(text, i) : null; // #7515: a substitution that prints one number is that number's word
     if (num) return [num, i + num.length, num];
     const [v, e] = decodeWord(text, i, false);
     return [v, e, text.slice(i, e)];
