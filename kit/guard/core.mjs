@@ -8633,7 +8633,9 @@ const DEFINES_FN = /(?:^|[;&|\n({])[^\S\n]*(?:[\w.:-]+\s*\(\s*\)\s*[{(\n]|functi
 // reading blocks on its own; the joined one runs only when joining changed something, so the cost is at most two passes.
 const joinLines = (t) => t.replace(/(?<!\\)((?:\\\\)*)\\\r?\n/g, '$1').replace(/`\r?\n/g, ' ');
 const rawAndJoined = (check) => (raw, ...rest) => {
-  const joined = joinLines(raw);
+  // #7195: where the hook names bash the joined reading starts from what stripMessages leaves. A ` ending a line of a quoted heredoc's
+  // body (inline code in prose) joined the end line to the body, so the body was no longer dropped and its words were judged as commands
+  const joined = joinLines(bashOnly ? stripMessages(raw) : raw);
   return check(raw, ...rest) ?? (joined === raw ? null : check(joined, ...rest));
 };
 // #4594: >| (n>| too) is bash's noclobber override, a redirect: read as > before the split, or its | cut the target off
@@ -9670,6 +9672,7 @@ function bodyEnd(text, at, ps) {
 // is read as before, so the extra reading is bounded and the linear-time pins stay as they are.
 // Any quoted heredoc header starts the second reading: a --body-file - heredoc whose prose holds a backtick pair (`CB_ROLE`) is a
 // substitution to it as well; it reads the text stripMessages leaves, so only what that already drops goes out of the reading.
+// #7195: that covers a quoted-delimiter heredoc a text writer reads (cat > note.md <<'EOF') too: the backtick pairs of a review's inline code are text
 const MESSAGE_DOC = /<<-?[ \t]*['"]/;
 const MESSAGE_DOC_MAX = 32768;
 // #6927: and the same for a quoted heredoc outside any substitution that stripMessages drops as text (cat > r.mjs <<'EOF' with
@@ -14739,6 +14742,470 @@ function funsubRead(text) {
   // and its quotes are dropped (R2, PR 545), so what a group there runs stands in plain code whatever the quotes round it pair as
   return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
+// #7198: a file the command writes and runs later in the same command is code, whatever its delimiter or name says: stripMessages drops
+// the body of a quoted heredoc a text writer reads, and the guard cannot read a file the command is still writing. Where a later statement
+// names the file and holds a shell, an interpreter or a wrapper (RUN_WORD), or starts with the file as the program, the body is judged as a
+// command line of its own (a body that writes and runs another is read the same way, three levels deep, then refused). Only a body the
+// guard reads whole is judged that way: a heredoc to cat or tee, an echo or printf of plain words to a redirect or tee. A file made any
+// other way (cp, mv, ln, install, dd, cat f > g, a decoder in a pipe, an echo with an expansion, a write through a file descriptor) and then
+// run is refused: its text is not in the command. A file nothing runs stays text. One pass over the statements; bodies capped
+const RUN_WORD = new RegExp(String.raw`(?:^|[\s;&|(\x60"'=])(?:sh|bash|zsh|dash|ksh|ash|csh|tcsh|fish|source|eval|exec|node|nodejs|deno|bun|python[\d.]*|py|ruby|perl|php|lua|pwsh|powershell|awk|gawk|sed|env|xargs|sudo|nohup|setsid|timeout|busybox|command|builtin|make|gmake|just|rake|ninja|npm|yarn|pnpm|npx)(?:\.exe)?(?=[\s;&|)\x60"'<]|$)|(?:^|[|(])[ \t]*\.(?=\s)`, 'i');
+const WRITTEN_MAX = 32;
+// the text cut at unquoted separators (a backslash and a quote pair as bash reads them; a quote left open runs to the end).
+// >| and &> are redirects, not a pipe or a background; 2>&1 is not a separator either
+function cutAt(text, seps, comments = false) {
+  const out = [];
+  let from = 0, q = '', stop = -1, nest = 0, bt = false; // nest, bt: inside a ${ } or $( ) or a backtick pair, where a # is no comment (a word of it, a ; after it still runs)
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = ''; continue; }
+    if (comments) {
+      if (c === '\x60') bt = !bt;
+      else if (c === '$' && (text[i + 1] === '{' || text[i + 1] === '(')) { nest++; i++; continue; }
+      else if (nest > 0) { if (c === '(' || c === '{') nest++; else if (c === ')' || c === '}') nest--; }
+    }
+    if (c === '\\') i++;
+    else if (c === "'" || c === '"') q = c;
+    else if (comments && c === '#' && nest === 0 && !bt && (i === 0 || /\s/.test(text[i - 1]))) { // #7368: an unquoted # that starts a word is a comment to the end of its line: its ; cuts nothing and it is no part of the statement
+      stop = i;
+      const nl = text.indexOf('\n', i);
+      i = nl < 0 ? text.length : nl - 1;
+    }
+    else if (seps.includes(c)) {
+      if ((c === '|' && text[i - 1] === '>') || (c === '&' && (text[i + 1] === '>' || text[i - 1] === '>' || text[i - 1] === '<'))) continue;
+      out.push(text.slice(from, stop >= from ? stop : i));
+      from = i + 1;
+      stop = -1;
+    }
+  }
+  out.push(text.slice(from, stop >= from ? stop : text.length));
+  return out;
+}
+const wordsOf = (stage) => cutAt(stage, ' \t\r').filter(Boolean);
+const IS_ASSIGN = /^[A-Za-z_]\w*=/;
+// bash -lc 'prog' / sh -c "prog": [the statement with the program blanked, then the program's own statements], three levels deep. A program with an expansion
+// inside double quotes, or one that is not quoted, is left whole (read as before)
+const SHELL_PROGRAM = /\b(?:ba|z|da|k|)sh[ \t]+(?:-[A-Za-z]+[ \t]+)*?-[A-Za-z]*c[A-Za-z]*[ \t]+(?:'([^']*)'|"([^"\\$`]*)")/;
+function programParts(s, depth = 0) {
+  const m = depth < 3 ? SHELL_PROGRAM.exec(s) : null;
+  if (!m) return [s];
+  const program = m[1] ?? m[2];
+  const outer = `${s.slice(0, m.index + m[0].length - program.length - 2)}""${s.slice(m.index + m[0].length)}`; // the program's quotes stay, its text goes
+  return [outer, ...cutAt(program, ';&\n', true).filter((x) => x.trim()).flatMap((x) => programParts(x, depth + 1))];
+}
+const WRITE_REDIRECT = /^(?:\d*|&)(?:>\||>>?|<>)(.*)$/;
+// what one stage of a statement writes: the files (a redirect of any kind, tee, the destination of cp mv ln install rsync, dd of=, curl -o,
+// wget -O, sed -i), its command word, and its plain words (redirects and heredoc marks left out)
+function stageWrites(words) {
+  const files = [];
+  let k = 0;
+  // a group's ( or {, and the word that opens a condition or a body, come before the command: ( cp a b | bash $f ), { cp a b; }, do cp a b
+  while (k < words.length && (IS_ASSIGN.test(words[k]) || /^(?:[({]|!|if|then|else|elif|while|until|do|time)$/.test(words[k]))) k++;
+  const cmd = unquote(words[k] ?? '').replace(/^[({]+/, '').replace(/^.*\//, '');
+  const args = [];
+  let inTest = cmd === '[[' && words.includes(']]'); // inside [[ ]] a > or >= compares strings
+  for (let i = 0; i < words.length; i++) {
+    if (inTest) { if (words[i] === ']]') inTest = false; if (i > k) args.push(unquote(words[i])); continue; }
+    const r = WRITE_REDIRECT.exec(words[i]);
+    if (r && !r[1].startsWith('=')) {
+      const t = unquote(r[1] || (words[++i] ?? ''));
+      if (t && !t.startsWith('&') && !/^[<>]?\(/.test(t) && t !== '/dev/null') files.push(t); // a process substitution (>(cmd)) is no file
+    } else if (i > k && !/^\d*</.test(words[i])) args.push(unquote(words[i]));
+  }
+  const operands = args.filter((a) => !a.startsWith('-'));
+  if (cmd === 'tee') files.push(...operands);
+  else if (/^(?:cp|mv|ln|install|ginstall|rsync)$/.test(cmd)) { if (operands.length) files.push(operands.at(-1)); }
+  else if (cmd === 'dd') { for (const a of args) if (a.startsWith('of=')) files.push(a.slice(3)); }
+  else if (cmd === 'curl' || cmd === 'wget') { for (let i = 0; i + 1 < args.length; i++) if (/^(?:-o|-O|--output|--output-document)$/.test(args[i])) files.push(args[i + 1]); }
+  else if (cmd === 'sed' && args.some((a) => /^-\w*i/.test(a))) files.push(...operands.slice(1));
+  // an option that names an output file, on any command (sort f -o g, --output=g)
+  const shellWord = /^(?:sh|bash|zsh|dash|ksh|ash|csh|tcsh|fish|pwsh|powershell)$/i.test(cmd); // their -o is set -o, not an output file
+  for (let i = 0; i < args.length; i++) {
+    if (/^(?:-o|--output|--out|--outfile)$/.test(args[i]) && i + 1 < args.length && !(shellWord && args[i] === '-o') && !(args[i] === '-o' && /^\w+=/.test(args[i + 1]))) files.push(args[i + 1]);
+    const m = /^--(?:output|out|outfile)=(.+)$/.exec(args[i]);
+    if (m) files.push(m[1]);
+  }
+  return { files, cmd, args };
+}
+const RUN_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'csh', 'tcsh', 'fish', 'source', '.', 'eval', 'exec', 'node', 'nodejs', 'deno', 'bun', 'ruby', 'perl', 'php', 'lua', 'pwsh', 'powershell', 'awk', 'gawk', 'sed', 'env', 'xargs', 'sudo', 'nohup', 'setsid', 'timeout', 'busybox', 'command', 'builtin', 'py', 'make', 'gmake', 'just', 'rake', 'ninja', 'npm', 'yarn', 'pnpm', 'npx']);
+const isRunName = (w) => { const n = unquote(w).replace(/^.*\//, '').replace(/\.exe$/i, '').toLowerCase(); return RUN_NAMES.has(n) || /^python[\d.]*$/.test(n); };
+const COMPUTED = /[$\x60*?[{]/;
+// for each shell, interpreter or wrapper in the words: the operands it names (the file it reads, its input redirect), the -c and -e strings
+// left to the other rules; a command word the shell fills in is an operand of its own
+// a build tool reads a file it names by default when no -f names another (make reads Makefile)
+const IMPLICIT_FILES = { make: ['Makefile', 'makefile', 'GNUmakefile'], gmake: ['Makefile', 'makefile', 'GNUmakefile'], just: ['Justfile', 'justfile'], rake: ['Rakefile'], ninja: ['build.ninja'], npm: ['package.json'], yarn: ['package.json'], pnpm: ['package.json'], npx: ['package.json'] };
+// the text of a message the statement carries (an option -m, --message, --body, --title; the words of an echo or printf with no pipe) as blanks of the same length
+const MESSAGE_SPAN = /'[^']*'|"(?:[^"\\]|\\.)*"/g;
+const WRITTEN_MESSAGE_OPT = /(?:^|\s)(?:-m|-b|-t|--message|--body|--title|--subject|--description)(?:=|\s+)$/;
+function blankMessages(s) {
+  if (/[\\\x60]/.test(s)) return s; // an escape or a backtick: the quotes may not pair the way the shell pairs them
+  const all = !s.includes('|') && /^\s*(?:echo|printf|cb\s+(?:tell|log|note|ask))\b/.test(s);
+  return s.replace(MESSAGE_SPAN, (m, off) => (all || WRITTEN_MESSAGE_OPT.test(s.slice(Math.max(0, off - 12), off)) ? ' '.repeat(m.length) : m));
+}
+// the language a runner reads a written file in: a shell's text is judged as shell, the rest as the heredoc an interpreter reads (its strings that start a process)
+const langOf = (name) => (/^python[\d.]*$|^py$/.test(name) ? 'python3' : /^(?:ruby|rake)$/.test(name) ? 'ruby' : /^(?:node|nodejs|deno|bun)$/.test(name) ? 'node' : /^(?:npm|yarn|pnpm|npx)$/.test(name) ? 'package' : /^(?:perl|php|lua)$/.test(name) ? name : /^(?:awk|gawk|mawk)$/.test(name) ? 'awk' : name === 'sed' ? 'sed' : 'shell');
+const runName = (w) => unquote(w).replace(/^.*\//, '').replace(/\.exe$/i, '').toLowerCase();
+const CLOSE_TAIL = /[)}]+$/; // ( cp a x.sh; bash x.sh ): the close of the group glued to the file name
+function runnerOperands(words) {
+  const out = [];
+  let k0 = 0;
+  for (; k0 < words.length; k0++) { // leading assignments and redirects (>$f cmd) come before the command word
+    if (IS_ASSIGN.test(words[k0]) || /^[{(!]$/.test(words[k0])) continue; // a group or negation opens the command: { $x f; } runs $x
+    if (/^[\d&]*(?:>>?|>\||<>?)$/.test(words[k0])) { k0++; continue; }
+    if (/^[\d&]*(?:>>?|>\||<>?)./.test(words[k0])) continue;
+    break;
+  }
+  // a lone . is source only where a command starts (jq . f, find . are not); each runner reads up to the next one, so the pass is linear
+  const at = [];
+  for (let i = 0; i < words.length; i++) if (isRunName(words[i]) && (i === k0 || unquote(words[i]) !== '.')) at.push(i);
+  for (let n = 0; n < at.length; n++) {
+    const i = at[n], end = n + 1 < at.length ? at[n + 1] : words.length;
+    const name = runName(words[i]);
+    const ops = [];
+    let explicit = false;
+    for (let k = i + 1; k < end; k++) {
+      const w = words[k];
+      if (w === '<') { if (k + 1 < words.length) ops.push(words[++k]); continue; }
+      if (/^<[^<(]/.test(w)) { ops.push(w.slice(1)); continue; }
+      if (/^[\d&]*[<>]/.test(w)) { if (/^[\d&]*>>?$/.test(w)) k++; continue; }
+      if (/^(?:sed|awk|gawk|mawk)$/.test(name)) { // the files these read are data: only a program file, -f, is run
+        const f = /^(?:--file=|-f)(.+)$/.exec(w);
+        if (/^(?:-f|--file)$/.test(w)) { if (k + 1 < words.length) ops.push(words[++k]); } else if (f) ops.push(f[1]);
+        continue;
+      }
+      if (name in IMPLICIT_FILES && /^(?:-f|--file|--makefile)$/.test(w)) { explicit = true; if (k + 1 < words.length) ops.push(words[++k]); continue; }
+      if (name in IMPLICIT_FILES && /^(?:-f|--file=|--makefile=)./.test(w)) { explicit = true; ops.push(w.replace(/^(?:-f|--file=|--makefile=)/, '')); continue; }
+      if (/^-(?:[a-z]*c|e|command|encodedcommand|ec)$/i.test(w)) { k++; continue; }
+      if (w.startsWith('-') || IS_ASSIGN.test(w) || isRunName(w)) continue;
+      ops.push(w);
+    }
+    if (name in IMPLICIT_FILES && !explicit) ops.push(...IMPLICIT_FILES[name]);
+    ops.lang = langOf(name);
+    out.push(ops);
+  }
+  if (k0 < words.length && COMPUTED.test(words[k0]) && !/^(?:\[\[?|\}|\))$/.test(words[k0])) out.push([words[k0]]); // [ and [[ are the test, not a program filled in
+  // a file fed to the stdin of a program that is no plain filter (ssh host < f, docker exec -i c < f, su < f) may be run as commands there
+  const prog = stageWrites(words).cmd;
+  if (!isRunName(prog) && !STDIN_PLAIN.has(prog)) {
+    const ins = [];
+    for (let k = 0; k < words.length; k++) {
+      const w = words[k], m = /^\d*<(?![<(&])(.+)$/.exec(w);
+      if (/^\d*<$/.test(w) && k + 1 < words.length) ins.push(words[++k]); else if (m) ins.push(m[1]);
+    }
+    if (ins.length) { ins.lang = 'shell'; out.push(ins); }
+  }
+  return out;
+}
+// commands that change no file but through a redirect or tee
+const NO_WRITE = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'cut', 'ls', 'stat', 'file', 'chmod', 'chown', 'test', '[', '[[', 'diff', 'cmp', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'realpath', 'readlink', 'dirname', 'basename', 'less', 'more', 'nl', 'od', 'xxd', 'cd', 'pwd', 'echo', 'printf', 'true', 'false']);
+// programs that read their stdin as data: a file fed to them is not run (the others, ssh and the like, may read it as commands)
+const STDIN_FILTERS = ['sort', 'uniq', 'tr', 'sed', 'awk', 'gawk', 'mawk', 'jq', 'tac', 'rev', 'column', 'paste', 'fold', 'fmt', 'base64', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'comm', 'join', 'expand', 'unexpand', 'iconv', 'dos2unix', 'tee', 'read', 'mapfile', 'readarray', 'cp', 'mv', 'rm', 'python3', 'ruby'];
+// the stages that run no file the command did not name: the plain readers and writers, git add/diff/status/log/show, gh pr comment/view, cb tell/log/note.
+// Anything else (a test runner, a build tool, a package manager, a git commit with its hooks, a shell) may load a file written earlier (#7209)
+const PLAIN_PROGRAMS = new Set([...NO_WRITE, 'tee', 'cp', 'mv', 'ln', 'rm', 'mkdir', 'touch']);
+const plainStage = (st) => {
+  const w = stageWrites(wordsOf(st));
+  const sub = w.args.find((a) => !a.startsWith('-')) ?? '';
+  if (w.cmd === 'git') return /^(?:add|diff|status|log|show)$/.test(sub);
+  if (w.cmd === 'gh') return sub === 'pr' && /^(?:comment|view)$/.test(w.args.filter((a) => !a.startsWith('-'))[1] ?? '');
+  if (w.cmd === 'cb') return /^(?:tell|log|note)$/.test(sub);
+  return PLAIN_PROGRAMS.has(w.cmd);
+};
+// a group's opening ( or {, and the word that opens a condition or a body (if then else while until do time !), come before the command of a statement;
+// a ) or } that no ( or { of the statement opened closes the group: the command of `(pytest)` is pytest, that of `if echo x > f` is echo
+const LEAD = /^\s*(?:[({]\s*|(?:if|then|else|elif|while|until|do|time|!)(?=\s|$)\s*)+/;
+function unwrapStatement(s) {
+  let t = s.replace(LEAD, '');
+  for (let n = 0; n < 8 && /[)}]\s*$/.test(t); n++) {
+    const close = t.trimEnd().at(-1), open = close === ')' ? '(' : '{';
+    if (t.split(open).length >= t.split(close).length) break;
+    t = t.trimEnd().slice(0, -1);
+  }
+  return t;
+}
+// a case: its header (case WORD in) and the pattern of an arm ( pat) or (pat) or a|"b c") come before the command of a statement; the ;; ;& ;;& ending an arm
+// are split off as empty statements. An arm pattern is read only between a case and its esac
+const CASE_HEAD = /^\s*case\s+\S+\s+in\b\s*/;
+const ARM = /^\s*\(?(?:"[^"]*"|'[^']*'|[^\s()|;"'])+(?:\|(?:"[^"]*"|'[^']*'|[^\s()|;"'])+)*\)\s*/;
+const stripArm = (s) => s.replace(ARM, '');
+function normalizeStatements(raw) {
+  let inCase = 0;
+  return raw.map((r) => {
+    let s = unwrapStatement(r);
+    const head = CASE_HEAD.exec(s);
+    if (head) { s = s.slice(head[0].length); inCase++; }
+    if (inCase > 0) s = stripArm(s);
+    if (/^\s*esac\b/.test(s)) inCase = Math.max(0, inCase - 1);
+    return unwrapStatement(s);
+  });
+}
+// gh pr create|edit|comment --body-file|-F f and git commit -F|--file f read f as text (the lead's ruling on #7209): the files named, or null for any other stage
+function textFiles(st) {
+  const w = stageWrites(wordsOf(st));
+  const words = w.args.filter((a) => !a.startsWith('-'));
+  const flags = w.cmd === 'gh' ? /^(?:--body-file|-F)$/ : /^(?:--file|-F)$/;
+  if (!(w.cmd === 'gh' ? words[0] === 'pr' && /^(?:create|edit|comment)$/.test(words[1] ?? '') : w.cmd === 'git' && words[0] === 'commit')) return null;
+  const files = new Set();
+  for (let i = 0; i < w.args.length; i++) {
+    const a = w.args[i], eq = /^--(?:body-file|file)=(.+)$/.exec(a), glued = w.cmd === 'git' && /^-[a-zA-Z]*F(.+)$/.exec(a);
+    if (flags.test(a)) { if (i + 1 < w.args.length) files.add(baseName(w.args[++i])); } else if (eq) files.add(baseName(eq[1])); else if (glued) files.add(baseName(glued[1]));
+    else if (w.cmd === 'git' && /^-[a-zA-Z]*F$/.test(a) && i + 1 < w.args.length) files.add(baseName(w.args[++i]));
+  }
+  return files;
+}
+// a command substitution or process substitution outside single quotes may run anything; a subshell, group, loop or if starts with a word not in the list.
+// Returns true (plain), false (a program), or the set of files its text-reading stages name: plain for those files only
+function statementKind(s) {
+  if (/\$\(|\x60|<\(|>\(/.test(s.replace(/'[^']*'/g, "''"))) return false;
+  // the words that open or close a loop, a case or an if run nothing themselves: the commands inside are statements of their own
+  if (/^\s*(?:(?:for|select|case)\b|(?:fi|done|esac|break|continue)\s*$|[)}\s]*$)/.test(s)) return true;
+  let named = null;
+  for (const st of cutAt(s, '|')) {
+    if (!st.trim() || plainStage(st)) continue;
+    const f = textFiles(st);
+    if (!f) return false;
+    named = named ? new Set([...named, ...f]) : f;
+  }
+  return named ?? true;
+}
+const GIT_DIR = /(?:^|[\/\\])\.git(?:[\/\\]|$)/; // a written hook or git config is code whatever file a commit names
+const READ_LANGS = new Set(['shell', 'sed', 'awk', 'package']);
+const LOADER_LANGS = ['shell', 'python3', 'ruby', 'node', 'perl', 'php', 'lua'];
+// #7209 (lead's ruling): a file written in the command, that no later word names, is code only when the tool that runs later loads it by a fixed name;
+// any other name is data (#6954 ruling B). [the name, the languages the tool reads it in, the words of the tool that load it]
+// (#7415: conftest.py, setup.py, noxfile.py, sitecustomize.py and a gulpfile are python or node text: they join this list when the script reader can judge them)
+const FIXED_LOADERS = [
+  [/^tox\.ini$/i, ['shell'], /\b(?:tox|pytest|py\.test)\b/],
+  [/^pytest\.ini$/i, ['shell'], /\b(?:pytest|py\.test|tox)\b/],
+  [/^setup\.cfg$/i, ['shell'], /\b(?:pytest|py\.test|tox|pip3?|pipx|uv)\b|-m\s+build\b/],
+  [/^\.envrc$/i, ['shell'], /\bdirenv\b/],
+];
+const STDIN_PLAIN = new Set([...NO_WRITE, ...STDIN_FILTERS]);
+// what a statement writes and whether the guard reads the text it writes whole: a first stage that is cat (no operands) or tee, for a heredoc,
+// or echo or printf of words with no expansion, and then only tee stages; its texts are the printed words
+function writtenStatementWrites(statement, heredoc) {
+  const stages = cutAt(statement, '|').map((st) => stageWrites(wordsOf(st)));
+  const first = stages[0];
+  let texts = null;
+  if (heredoc && (first.cmd === 'tee' || (first.cmd === 'cat' && !first.args.length))) texts = [];
+  // plain words: no expansion, and no backslash but \n and \t (printf and echo -e spell other characters with the rest: not read)
+  else if (!heredoc && (first.cmd === 'echo' || first.cmd === 'printf') && first.args.every((a) => !/[$\x60]/.test(a) && !/\\(?![nt])/.test(a))) {
+    const args = first.args.map((a) => a.replaceAll('\\n', '\n').replaceAll('\\t', '\t'));
+    texts = [...args, args.join(' '), args.join('\n')];
+  }
+  // each file with the text the guard knows it holds: the first stage's own files, and the files of a tee that only tees follow (a later stage that is
+  // no tee, a pipe into pytest, writes nothing of the first stage's text but does not change what the first stage wrote)
+  const entries = [], seen = new Set();
+  stages.forEach((st, i) => {
+    const known = i === 0 || (st.cmd === 'tee' && (first.cmd === 'tee' || !first.files.length) && stages.slice(1, i).every((x) => x.cmd === 'tee'));
+    for (const file of st.files) { const key = (known ? 'k' : 'u') + file; if (!seen.has(key)) { seen.add(key); entries.push({ file, texts: known ? texts : null }); } } // once per file: 40000 redirects to one name are one entry
+  });
+  return { entries };
+}
+// the bodies of the files the command writes with a text it holds (#7198); a file written any other way is a known gap (#5348)
+function writtenBodies(command) {
+  const none = { bodies: [], lost: [] };
+  // a command with no writer and no runner in it writes and runs nothing
+  if (!/>|\btee\b|\b(?:cp|mv|ln|install|ginstall|rsync|dd|curl|wget|sed)\b|(?:^|\s)(?:-o|--out\w*)(?=[\s=])/.test(command) && !RUN_WORD.test(command)) return none;
+  const docs = [], ids = new Set(); // ids: the end words, left as lines of their own in `outside`
+  const outside = replaceHeredocs(command, (all, line, id) => {
+    const nl = all.indexOf('\n'), last = all.lastIndexOf('\n');
+    docs.push({ line, body: last > nl ? all.slice(nl + 1, last) : '' });
+    ids.add(id);
+    return `${line}\n${id}`;
+  });
+  const written = new Map(); // base name of the file -> { bodies, the statements that write it }
+  const arrays = new Map(); // the same list of texts, one array
+  const shared = (a) => { const k = a.join('\0'); if (!arrays.has(k)) { a.id = arrays.size; arrays.set(k, a); } return arrays.get(k); };
+  const statements = normalizeStatements(cutAt(outside, ';&\n', true)).filter((s) => s.trim()); // a run of ; or blank lines is no statement (#4834)
+  const stmtSet = new Set(statements);
+  const note = (file, at) => {
+    const key = baseName(file);
+    if (!written.has(key)) written.set(key, { bodies: new Set(), at, paths: new Set(), stmts: new Set() });
+    const e = written.get(key);
+    e.paths.add(file);
+    e.stmts.add(at); // the statements that write it: a runner in the same statement does not run its own output (#7230)
+    e.at = Math.min(e.at, at); // the first statement that writes it
+    return e;
+  };
+  const headers = new Set();
+  for (const d of docs) {
+    for (const raw of cutAt(d.line, ';&\n', true)) {
+      if (!raw.includes('<<')) continue;
+      // the same words the statement list lost (a case header, an arm pattern): the form that is in the list is the statement
+      const s = [unwrapStatement(raw), unwrapStatement(stripArm(unwrapStatement(raw).replace(CASE_HEAD, '')))].find((x) => stmtSet.has(x)) ?? unwrapStatement(raw);
+      headers.add(s);
+      const at = Math.max(0, statements.indexOf(s));
+      const w = writtenStatementWrites(s, true);
+      for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) e.bodies.add(d.body); }
+    }
+  }
+  let bodyEnd = null; // the end word of a heredoc the guard did not read: its lines are text of a file, not statements
+  const bodyAt = new Set();
+  statements.forEach((s, at) => {
+    if (bodyEnd !== null) { bodyAt.add(at); if (s.trim() === bodyEnd) bodyEnd = null; return; }
+    if (headers.has(s)) return;
+    const w = writtenStatementWrites(s, false);
+    // a heredoc the guard did not read as one (a case arm: bash's reader is unsure there) leaves its body as lines of the command: the file's text is lost
+    const lost = /^\s*(?:cat|tee)\b/.test(s) && /<<(?!<)/.test(s);
+    // one array of texts for the statement, shared by its files (files x words would be quadratic)
+    for (const { file, texts } of w.entries) { const e = note(file, at); if (texts) e.bodies.add(texts.canon ??= shared(texts)); if (lost) e.lost = true; }
+    if (lost) { const m = /<<-?[ \t]*(?:"([^"]+)"|'([^']+)'|\\?(\w+))/.exec(s); if (m) bodyEnd = m[1] ?? m[2] ?? m[3]; }
+  });
+  // the runners of each statement, with the operands they name (R2's FAIL on b72a0377: a computed name, a glob, a loop, a name an earlier
+  // statement mentions). A computed operand (a $, a backtick, a glob, a brace) may name any file written, so each one is run; a literal
+  // operand an earlier statement that can change a file mentions is a file written a way the guard cannot read
+  const stageOps = statements.map((s) => cutAt(s, '|').map((st) => runnerOperands(wordsOf(st))));
+  const operandsOf = stageOps.map((stages) => stages.flat());
+  const computedAt = new Map(), runnerAt = new Map(); // statement -> the last pipeline stage with a computed runner operand, with any runner operand
+  const named = new Set();
+  const langs = new Map(); // base name -> the languages the runners that name it read it in
+  const langsOf = (key) => { if (!langs.has(key)) langs.set(key, new Set()); return langs.get(key); };
+  stageOps.forEach((stages, j) => stages.forEach((lists, stage) => {
+    for (const ops of lists) {
+      for (const operand of ops) {
+        runnerAt.set(j, stage);
+        if (/[$\x60*?[{~]/.test(operand)) { computedAt.set(j, stage); continue; }
+        const key = baseName(unquote(operand.replace(CLOSE_TAIL, '')));
+        if (written.has(key)) { named.add(key); langsOf(key).add(ops.lang); } // a file a runner names, or reads by default (make reads Makefile)
+      }
+    }
+  }));
+  // what a statement writes from the pipeline stage of its last runner or after it (bash $f > out.log, bash $f | tee out.log) is that runner's own output;
+  // what an earlier stage writes (cp evil.sh x.sh | bash $f, bash $g | cp evil.sh x.sh | bash $f) is not: a later runner runs it (R2's NO-GO on 5103d417, a8cb98fe)
+  const splits = new Map();
+  const outputOf = (j, stage) => {
+    const k = j + ':' + stage;
+    if (!splits.has(k)) {
+      const stages = cutAt(statements[j], '|').map((st) => stageWrites(wordsOf(st)).files.map((f) => baseName(unquote(f))));
+      splits.set(k, { own: new Set(stages.slice(stage).flat()), earlier: new Set(stages.slice(0, stage).flat()) });
+    }
+    return splits.get(k);
+  };
+  const ownOutput = (j, key) => { const o = outputOf(j, computedAt.get(j)); return o.own.has(key) && !o.earlier.has(key); };
+  if (!written.size) return none;
+  const runs = new Set(named);
+  for (const [at, s0] of statements.entries()) {
+    // #7390: the program of bash -c 'prog' is read as statements of its own: a word of it is judged by the command it stands in (cb log 7 - < note.md
+    // reads the file for cb), where the shell word before the quotes made every file named inside a program run
+    for (const s of programParts(blankMessages(s0))) { // a commit message or an echo is text: the words in it run nothing
+      let runner = null;
+      const own = new Set(cutAt(s, '|').flatMap((st) => stageWrites(wordsOf(st)).files.map((f) => baseName(unquote(f))))); // what the statement writes it does not run (sed -i f)
+      for (const m of s.matchAll(NAME_TOKEN)) {
+        const key = baseName(m[0]);
+        if (!written.has(key) || own.has(key)) continue;
+        // where it is written: after a redirect or tee, or the destination word of cp mv ln install
+        if (/(?:>>?|>\||&>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?$/.test(s.slice(Math.max(0, m.index - 40), m.index))) continue;
+        runner ??= RUN_WORD.test(s) || baseName(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*["']?(\S*)/.exec(s)[1].replace(/["']/g, ''));
+        if (runner === true || runner === key) {
+          runs.add(key);
+          // the languages of the runners of this statement; sed and awk read a file as data unless -f names it, so a statement that names the file for another runner (python -I t.py | sed -n 1p) gives no sed text
+          for (const ops of operandsOf[at]) if ((ops.lang !== 'sed' && ops.lang !== 'awk') || ops.some((o) => baseName(unquote(o.replace(CLOSE_TAIL, ''))) === key)) langsOf(key).add(ops.lang);
+        }
+      }
+    }
+  }
+  // a computed operand may name any file written; its own statement's output is no file it runs (#7230: bash "$f" > "$f.out", f=x.sh; bash $f > out.log)
+  for (const [key, e] of written) {
+    if (![...computedAt.keys()].some((j) => e.stmts.size > 1 || !e.stmts.has(j) || !ownOutput(j, key))) continue;
+    runs.add(key);
+    // the languages of the runners in the statements with a computed operand, not of every runner in the command; a computed program word is a shell
+    const had = langsOf(key).size;
+    for (const j of computedAt.keys()) for (const stage of stageOps[j]) for (const ops of stage) langsOf(key).add(ops.lang);
+    if (langsOf(key).size === had) langsOf(key).add('shell');
+  }
+  // #7209: a program that is not a plain reader or writer, run after a file is written, may load it (pytest reads conftest.py, python setup.py,
+  // nox, tox, make, a git commit hook): the body of every file written before the last such statement is judged in each language a loader reads
+  // a statement whose only programs are text readers (gh pr create --body-file f, git commit -F f) is a program for every file but those it names
+  let lastAny = -1;
+  const lostRun = [];
+  const readers = []; // [statement, the files it names]
+  statements.forEach((s, j) => {
+    if (ids.has(s) || bodyAt.has(j)) return;
+    const kind = statementKind(s);
+    if (kind === false) lastAny = j; else if (kind !== true) readers.push([j, kind]);
+  });
+  const tooMany = readers.length * written.size > 1e6; // fail closed past a million key/statement pairs
+  const toolAt = new Map(); // the last statement whose words are a tool that loads a fixed name, by the tool's pattern
+  const lastTool = (re, key) => { // the file's own name is no tool word (tox.ini, pytest.ini, sitecustomize.py hold one)
+    const id = re.source + '\0' + key;
+    if (!toolAt.has(id)) { let last = -1; statements.forEach((s, j) => { if (!ids.has(s) && !bodyAt.has(j) && re.test(blankMessages(s).split(key).join(' '))) last = j; }); toolAt.set(id, last); }
+    return toolAt.get(id);
+  };
+  for (const [key, e] of written) {
+    if (!e.bodies.size && !e.lost) continue;
+    const git = [...e.paths].some((p) => GIT_DIR.test(p));
+    const fixed = git ? null : FIXED_LOADERS.find(([name]) => name.test(key));
+    if (!git && !fixed) continue; // no fixed name a tool loads: the file is data unless a later word names it (the runners above)
+    let last = -1;
+    if (fixed) last = lastTool(fixed[2], key);
+    else { last = lastAny; for (const [j, files] of readers) if (j > last && (tooMany || !files.has(key) || git)) last = j; }
+    if (last < 0 || e.at > last) continue; // a program in the statement that writes it (a pipe stage, a group) loads it too
+    runs.add(key);
+    if (e.lost) lostRun.push(key); // a program loads a file whose heredoc was not read: refused
+    for (const l of fixed ? fixed[1] : LOADER_LANGS) langsOf(key).add(l);
+  }
+  const bodies = new Map(), seen = new Set(), expanded = new Set();
+  for (const key of runs) {
+    const e = written.get(key);
+    const kinds = langs.get(key)?.size ? langs.get(key) : new Set(['shell']);
+    for (const item of e.bodies) {
+      if (typeof item !== 'string') { const mark = item.id + ':' + [...kinds].join(','); if (expanded.has(mark)) continue; expanded.add(mark); }
+      for (const b of typeof item === 'string' ? [item] : item) {
+        // #7395: only the languages the guard reads exactly; a written node, python, ruby or perl file is a known gap (its strings are the script reader's, which main refuses as a heredoc too)
+        if (b.trim()) { seen.add(b); for (const l of kinds) { const lang = l ?? 'shell'; if (READ_LANGS.has(lang) && (lang !== 'package' || key === 'package.json')) bodies.set(lang + '\0' + b, { text: b, lang }); } }
+        if (seen.size > WRITTEN_MAX) return null; // more distinct texts than the guard reads (not text x language pairs): stop early
+      }
+    }
+  }
+  return seen.size > WRITTEN_MAX ? null : { bodies: [...bodies.values()], lost: lostRun };
+}
+// a body run by a shell is a command line; one an interpreter reads is judged as the heredoc fed to that interpreter (where its strings that start a process are read)
+const LANG_END = 'B7198_END';
+// one line of a sed script that neither runs a command nor writes a file: blank, a comment, an address and a one-letter command, or s///flags and y/// with no e or w flag
+function sedLineIsPlain(line) {
+  const l = line.trim();
+  if (!l || l.startsWith('#')) return true;
+  const m = /^(?:[0-9$]+(?:,[0-9$]+)?|\/[^\/]*\/)?!?\s*([a-zA-Z=])(.*)$/.exec(l);
+  if (!m) return false;
+  if (/^[pdqnPDNGHghx=lz]$/.test(m[1]) && !m[2].trim()) return true;
+  if (m[1] !== 's' && m[1] !== 'y') return false;
+  const d = m[2][0];
+  if (!d || /[\\\n]/.test(d)) return false;
+  let at = 1, parts = 0; // the two delimiters after the first, each not escaped
+  for (; at < m[2].length && parts < 2; at++) { if (m[2][at] === '\\') at++; else if (m[2][at] === d) parts++; }
+  return parts === 2 && /^[gpiI0-9]*\s*$/.test(m[2].slice(at));
+}
+function bodyCommand({ text, lang }) {
+  if (lang === 'shell') return text;
+  // an awk program that starts a process (system, a pipe, getline) or a sed script that runs or writes (the e and w forms): refused unless it holds neither
+  if (lang === 'awk') return /system\s*\(|getline|\|(?!\|)|ENVIRON|-f\s/.test(text.replaceAll('||', '')) ? null : ':';
+  if (lang === 'sed') return text.split('\n').every(sedLineIsPlain) ? ':' : null;
+  if (lang === 'package') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
+    try {
+      const scripts = JSON.parse(text)?.scripts;
+      return scripts && typeof scripts === 'object' && Object.values(scripts).every((v) => typeof v === 'string') ? Object.values(scripts).join('\n') : null;
+    } catch { return null; }
+  }
+  return text.includes(LANG_END) ? null : lang + " - <<'" + LANG_END + "'\n" + text + '\n' + LANG_END;
+}
+function judgeWritten(req, depth) {
+  const w = writtenBodies(req.command);
+  if (w === null || (depth >= 3 && w.bodies.length)) {
+    return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files three deep): split the command' };
+  }
+  if (w.lost.length) return { allow: false, kind: 'input', reason: 'a file this command writes with a heredoc and then runs holds a text the guard could not read (a heredoc inside a case arm): write it in one command and run it in the next' };
+  for (const entry of w.bodies) {
+    const body = bodyCommand(entry);
+    if (body === null) return { allow: false, kind: 'input', reason: 'a file this command writes and then runs cannot be read as the language it runs in (a line the guard reads it by, or a package file with no scripts object): write it in one command and run it in the next' };
+    const sub = { ...req, command: body };
+    const r = evaluateOne(sub);
+    if (!r.allow) return { ...r, reason: `a file this command writes and then runs holds code the guard refuses: ${r.reason}` };
+    const deeper = judgeWritten(sub, depth + 1);
+    if (deeper) return deeper;
+  }
+  return null;
+}
 // #7240: a launcher that takes its own arguments (timeout 5, stdbuf -oL, nice -n 5, taskset -c 0, flock -n f, parallel -j4, find ... -exec) starts the
 // program after it, and the rules that read a command at a command position (an unread variable run as code, the strings of a script's code) did
 // not see through it. The command is judged a second time with the launchers and their options taken off each statement, and refused if either
@@ -15101,6 +15568,10 @@ function evaluateFunsubText(req) {
   if (inert !== null && inert !== req.command) req = { ...req, command: inert };
   const first = evaluateOne(req);
   const command = req?.command;
+  if (first.allow && typeof command === 'string') { // #7198: a file the command writes and runs
+    const written = judgeWritten(req, 0);
+    if (written) return written;
+  }
   // the same command with its launchers taken off (#7240): a refusal of either reading stands
   const unwrapped = (out) => {
     if (!out.allow || req?.tool !== 'shell' || typeof command !== 'string') return out;
