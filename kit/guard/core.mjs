@@ -6095,7 +6095,8 @@ const READBACK_REASON = 'a command can read a message back as code: send the mes
 // A batch made entirely of literal assignments and board notifications has no shell or filter consuming its prose.
 const PS_NOTE_STRING = /'(?:[^'\r\n\u2018-\u201f]|'')*'/g;
 const PS_LAST_RESULT = String.raw`\$[a-z_]\w*[ \t]*\|[ \t]*Select-Object[ \t]+-Last[ \t]+1`;
-const PS_PRINT_RESULT = new RegExp(String.raw`((?:^|;)[ \t]*(?:cb[ \t]+tell[ \t]+[\w.@-]+|Write-Output)[ \t]+"[\w .,:()!-]*)\$\((?:\(${PS_LAST_RESULT}\)|${PS_LAST_RESULT})\)(?=[\w .,:()!-]*"[ \t]*(?:;|$))`, 'gim');
+const PS_OUTPUT_TAIL = String.raw`(?:[ \t]+2>&1[ \t]*\|[ \t]*Select-Object[ \t]+-Last[ \t]+1)?`;
+const PS_PRINT_RESULT = new RegExp(String.raw`((?:^|;)[ \t]*(?:cb[ \t]+tell[ \t]+[\w.@-]+|Write-Output)[ \t]+"[\w .,:()!-]*)\$\((?:\(${PS_LAST_RESULT}\)|${PS_LAST_RESULT})\)(?=[\w .,:()!-]*"${PS_OUTPUT_TAIL}[ \t]*(?:;|$))`, 'gim');
 const PS_NOTE_ASSIGN = /^\$(?:env:CB_ACTOR|[a-z_]\w*)[ \t]*=[ \t]*''$/i;
 const PS_NOTE_VALUE = String.raw`(?:''|\$[a-z_]\w*(?:\.Substring\((?:\d+|\$[a-z_]\w*\.IndexOf\(''\))\))?)`;
 const PS_NOTE_SEND = new RegExp(String.raw`^cb[ \t]+(?:tell[ \t]+[\w.@-]+|log[ \t]+\d+)[ \t]+(?:${PS_NOTE_VALUE}|\([ \t]*${PS_NOTE_VALUE}(?:[ \t]*\+[ \t]*${PS_NOTE_VALUE})*[ \t]*\))(?:[ \t]+2>&1[ \t]*\|[ \t]*Select-Object[ \t]+-First[ \t]+1)?$`, 'i');
