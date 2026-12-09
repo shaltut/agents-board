@@ -6,6 +6,7 @@
 // command it is (a secret file read in it is refused as before). Loosens: R1 or R2 reviews. Pure: every string is only asked of the guard, none is run.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { evaluate } from '../kit/guard/core.mjs';
 
 const ROLES = ['builder', 'reviewer', 'qa', 'investigator', 'architect', 'lead'];
@@ -30,6 +31,20 @@ const ALLOWED = [
   `sed -n "$(grep -n 'x' f | cut -d: -f1)p;5p" f`,
   `sed -n "$(grep -n 'x' f | cut -d: -f1)q" f`.replace('q" f', 'p" f'),
 ];
+test('#7407: zero or several matching lines from one file can supply a print address', () => {
+  const file = 'test/guard-sed-line-number-7407.test.ts';
+  const lines = readFileSync(new URL(import.meta.url), 'utf8').split('\n');
+  for (const [pattern, count] of [['^no matching fixture line', 0], ['^    // match fixture', 2]] as const) {
+    // match fixture
+    // match fixture
+    const match = new RegExp(pattern);
+    assert.equal(lines.filter(line => match.test(line)).length, count);
+    const address = (files: string) => `$(grep -n '${pattern}' ${files} | cut -d: -f1)`;
+    assert.equal(ask(`sed -n "${address(file)},+4p" ${file}`, 'builder'), true);
+    assert.equal(ask(`sed -n "${address(file + ' second.txt')},+4p" ${file}`, 'builder'), false);
+    assert.equal(ask(`sed -n "${address(file)}w output.txt" ${file}`, 'builder'), false);
+  }
+});
 // what is not exactly that pipe stays refused (each of these has an e in the sed program or in what the guard cannot read)
 const REFUSED = [
   `sed -n "$(grep -n 'x' f | cut -d: -f1)s/a/b/e" f`, `sed -n "$(grep -n 'x' f | cut -d: -f1)e" f`, `sed -n "$(grep -n 'x' f | cut -d: -f1)e $C" f`, 

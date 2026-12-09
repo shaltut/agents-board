@@ -7094,7 +7094,8 @@ function filterPayloads(command) {
       if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
       if (sed) {
         const word = raw?.[i + 1 + at] ?? '', number = /^(?:-[a-zA-Z]*e|--expression=)?"/.test(word) && word.includes('$(grep') ? sedLineNumberProgram(word) : null;
-        if (!(number === null ? sedPayload(program, out, sedWordIsLiteral(word)) : sedPayload(number, out, true))) return FILTER_UNREAD;
+        // A single named text file can yield zero or many line numbers. Limit this reading to addressed p, = and d commands.
+        if (!(number === null ? sedPayload(program, out, sedWordIsLiteral(word)) : number.split(';').every(part => SED_PRINT.test(part)))) return FILTER_UNREAD;
         continue;
       }
       if (!awkPipePayload(program, out)) return FILTER_UNREAD;
@@ -12167,7 +12168,7 @@ function bashTextOnly(text) {
   return true;
 }
 // shell: the hook's own word for the line (see bashTextOnly); where it names PowerShell or nothing, both readings stay (#6951)
-// programs (#7422): when an array, it takes the program of each bash-family shell -c on a line, as the shell reads it (nested ones too)
+// programs (#7422): collect distinct bash-family -c bodies, including nested ones.
 export function innerCommands(text, shell, programs = null) {
   const found = new Set(), done = new Set(), judged = new Set();
   let room = 8 * text.length + 4000; // all the putting in place of one command: it keeps the work linear
@@ -12282,7 +12283,11 @@ export function innerCommands(text, shell, programs = null) {
         else if (/^(?:-$|[-+].)/.test(x)) skip = SHELL_VALUE_OPTION.test(x);
         else {
           pending = false;
-          if (programs !== null && leads && !ps && !outerFills(words[i]) && programs.length < MAX_SPLIT_STRINGS && !NAMES_WORDS.test(x) && !(MOVES_WORDS.test(x) && i + 1 < words.length)) { programs.push(x); read(x, false, depth + 1); }
+          if (programs !== null && leads && !ps && !outerFills(words[i]) && !NAMES_WORDS.test(x) && !(MOVES_WORDS.test(x) && i + 1 < words.length) && !programs.has(x)) {
+            if (programs.size >= MAX_SPLIT_STRINGS) throw new Refusal(TOO_MANY_STRINGS);
+            programs.add(x);
+            read(x, false, depth + 1);
+          }
           program(x, /^'[^']*'$/.test(words[i]));
           judge(x, outerOff(words[i]), false, depth, NAMES_WORDS.test(x) || MOVES_WORDS.test(x) ? placed(x, words, i) : undefined);
         }
@@ -14983,7 +14988,7 @@ function evaluateOne(req) {
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
         // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
         // #7422: and the same for the program of a shell -c word (bash -lc 'a=$X; $a'), which is a command line the shell runs
-        const layers = []; // the programs of the shell -c words on the line, bash's reading of them
+        const layers = new Set(); // the programs of the shell -c words on the line, bash's reading of them
         if (HAS_C_FLAG.test(written)) innerCommands(stripMessages(written), shell, layers);
         if (role) {
           for (const text of [written, ...layers]) {
