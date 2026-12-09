@@ -28,7 +28,7 @@ test('#7491: Add-Content and Set-Content with text that names cb squad or cb are
   assert.deepEqual(refused, []);
 });
 
-test('#7491: a write to the alias: or function: drive, and an alias, copy or move that makes cb run under another name, stay refused', () => {
+test('#7491: a write to the alias: or function: drive, an alias, copy or move that makes cb run under another name, and a text naming both squad and trust stay refused', () => {
   const rows = [
     'Set-Item Alias:g cb; g squad trust',
     'Set-Content Alias:g cb',
@@ -40,6 +40,8 @@ test('#7491: a write to the alias: or function: drive, and an alias, copy or mov
     'Set-Alias g cb; g squad trust',
     "Set-Content g.ps1 'cb squad trust'; ./g.ps1",
     "Add-Content g.ps1 'cb squad trust'; pwsh g.ps1",
+    "Set-Content g.ps1 'cb squad tr`ust'; pwsh g.ps1",
+    "Set-Content g.ps1 'cb sq''uad trust'",
   ];
   const open: string[] = [];
   for (const role of ROLES) for (const c of rows) if (ask(c, role, 'powershell').allow) open.push(`${role}: ${c.slice(0, 70)}`);

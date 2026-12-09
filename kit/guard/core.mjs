@@ -3865,6 +3865,7 @@ function ghChanges(w, i, j, role) {
 // or BASH_CMDS (the alias and hash tables as variables) is refused for every role, whatever it names: honest seats do not write them
 const ITEM_MAKER = new Set(['set-item', 'new-item', 'si', 'ni', 'set-content', 'add-content', 'sc', 'ac', 'copy-item', 'cpi', 'copy',
   'cp', 'move-item', 'mi', 'move', 'mv', 'rename-item', 'rni', 'ren']);
+const CONTENT_WRITERS = new Set(['set-content', 'add-content', 'sc', 'ac']);
 const ALIAS_MAKERS = new Set(['set-alias', 'new-alias', 'sal', 'nal', 'alias', 'hash', ...ITEM_MAKER]);
 const BASH_TABLE = /^BASH_(?:ALIASES|CMDS)(?!\w)/;
 const DRIVE_VARIABLE = /^\$\{?(?:alias|function):/i;
@@ -10400,6 +10401,9 @@ function squadTrustRun(command) {
   // an alias or a hash table entry for cb runs it under another name, past this rule
   if (!named) return null;
   return scanCommands(text, ALIAS_MAKERS, (w, i) => {
+    // #7491: Set-Content and Add-Content write their text to a file: a word cb in it is data (a write to the alias: or function: drive is the drive rule's).
+    // A command naming both squad and trust stays as it was: the file it writes may be run next
+    if (CONTENT_WRITERS.has(w.names[i]) && !(/squad/i.test(flat.replace(/`/g, '')) && /trust/i.test(flat.replace(/`/g, '')))) return null;
     const args = w.slice(i + 1, i + 1 + ARGS);
     return args.some((x, k) => w.names[i + 1 + k] === 'cb' || CB_ALIASED.test(x)) ? `${SQUAD_TRUST}. ${w[i].slice(0, 20)} makes an alias for cb, which runs it under another name past the squad trust rule: run cb by its own name` : null;
   }, runnerArg, aliasMaker);
