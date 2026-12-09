@@ -12,10 +12,10 @@ const ask = (command: string, role: string) => evaluate({
 const heredoc = (body: string, head = "python3 - <<'EOF'") => `${head}\n${body}\nEOF`;
 
 const allowed = [
-  heredoc('import os\nprint(f"{os.name}")'), heredoc('import os\nprint(f"{os.name} {os.sep}")'), heredoc('import os\nt = 1\nf = 2\nprint(f"[{t}]({f}) {os.getcwd()}")'),
-  heredoc('import os\nprint(f"{os.path.join(a, b)} {os.environ.get(c)}")', "python3 <<'EOF'"), heredoc('import os, sys\nprint(f"{os.getpid()} {sys.argv}")'),
-  heredoc('import os\nfor n in os.listdir("."):\n    print(f"{n} {os.stat(n).st_size}")'), heredoc('import os\nprint(f"{os.cpu_count()}")', "python - <<'EOF'"),
-  "python3 -c 'import os; print(f\"{os.name}\")'", "python3 -c 'import os; print(f\"{os.getcwd()} {os.sep}\")'",
+  heredoc('import os\nprint(f"{os.name}")'), heredoc('import os\nprint(f"os {os.name} sep {os.sep}")'), heredoc('import os\nt = 1\nf = 2\nprint(f"[{t}]({f}) {os.getcwd()}")'),
+  heredoc('import os\nprint(f"path {os.path.join(a, b)} dir {os.getcwd()}")', "python3 <<'EOF'"), heredoc('import os\nimport sys\nprint(f"pid {os.getpid()} args {sys.argv}")'),
+  heredoc('import os\nfor n in os.listdir("."):\n    print(f"file {n} size {os.stat(n).st_size}")'), heredoc('import os\nprint(f"{os.cpu_count()}")', "python - <<'EOF'"),
+  "python3 -c 'import os; print(f\"{os.name}\")'", "python3 -c 'import os; print(f\"cwd {os.getcwd()} sep {os.sep}\")'",
 ];
 
 const refused = [

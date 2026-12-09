@@ -7393,7 +7393,12 @@ const PY_C_ARG = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*)(?:\.exe)?["']?(?:[ \
 // (UTF-7 spells import os as +AGkAbQBwAG8AcgB0ACAAbwBz-), so it counts as able. Node, deno, bun, ruby, perl and the rest are
 // always able: JS reaches Function by too many spellings for a list of words to hold.
 // (main's #6375 pyRunsNothing is the same check, with its review C2 rule for characters outside printable ASCII)
-const pyStartsNothing = (code) => pyRunsNothing(code);
+// #7516: os is a reach word for a process (os.system, os.popen, os.exec*, os.spawn*, os.fork), not for its plain attributes: import os and os.name, os.path,
+// os.environ, os.getcwd ... are no start (only here, where the strings a body may hand a shell are weighed; a process word or any other use of os still counts)
+const PY_OS_IMPORT = /(^|[;'"])[ \t]*import[ \t]+os[ \t]*(?=[;'"]|$)/gm;
+const PY_OS_PLAIN = /(?<![\w.])os\.(?:name|sep|linesep|pathsep|curdir|pardir|devnull|environ|getenv|getcwd|listdir|scandir|walk|stat|path|cpu_count|getpid|fspath)(?!\w)/g;
+const pyOsPlain = (code) => code.replace(PY_OS_IMPORT, '$1').replace(PY_OS_PLAIN, 'OSOK');
+const pyStartsNothing = (code) => pyRunsNothing(pyOsPlain(code));
 // whether the command's scripts may start a process: any script language but python does; python does unless every python
 // body found (each heredoc whose header names python and no other language, each -c string) starts nothing. A command that names
 // python but none of whose bodies are found is held able: its code is somewhere the guard did not place
@@ -7410,7 +7415,7 @@ function scriptsMayStart(text) {
   if (other || SCRIPT_LANG.test(text.replace(new RegExp(PY_WORD.source, 'gi'), ' '))) return true;
   // the whole text too: a body cut wrongly from a quoting the guard misreads must not pass for one that starts nothing
   // (an import line's own names are checked by pyStartsNothing: import pathlib, sys names sys as a module, not its reach)
-  if (PY_REACH.test(text.replace(/^[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])[^\n;]*/gm, '')) || PY_COOKIE.test(text)) return true;
+  if (PY_REACH.test(pyOsPlain(text).replace(/^[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])[^\n;]*/gm, '')) || PY_COOKIE.test(text)) return true;
   for (const m of text.matchAll(PY_C_ARG)) bodies.push(m[1].slice(1, -1).replace(/[\\\x60](?=[\x22\\\x60$])/g, ''));
   // an unquoted heredoc whose body the reader above does not follow (a quote in the body): #6375's scriptBody takes it when the
   // body holds no $( or backtick, so the shell fills in nothing that runs
