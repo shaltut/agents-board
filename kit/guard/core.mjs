@@ -6059,6 +6059,19 @@ const READBACK_RUNNER = /\b(?:eval|iex|invoke-expression|trap|source|InvokeScrip
 const READBACK_TOOLS = new Set(['cmd', 'fish', 'source', 'eval', 'iex', 'fc', 'trap', 'xargs', 'make', 'gmake', 'sed', 'gsed', 'flock', 'watch', 'script', 'm4', 'dc', 'php', 'rscript', 'lua', 'tclsh', 'expect', 'osascript', 'ps', 'pgrep', 'pstree', 'top', 'nice', 'timeout']);
 const READBACK_REASON = 'a command can read a message back as code: send the message in a separate command';
 
+// A batch made entirely of literal assignments and board notifications has no shell or filter consuming its prose.
+const PS_NOTE_STRING = /'(?:[^'\r\n\u2018-\u201f]|'')*'/g;
+const PS_NOTE_ASSIGN = /^\$(?:env:CB_ACTOR|[a-z_]\w*)[ \t]*=[ \t]*''$/i;
+const PS_NOTE_VALUE = String.raw`(?:''|\$[a-z_]\w*)`;
+const PS_NOTE_SEND = new RegExp(String.raw`^cb[ \t]+(?:tell[ \t]+[\w.@-]+|log[ \t]+\d+)[ \t]+(?:${PS_NOTE_VALUE}|\([ \t]*${PS_NOTE_VALUE}(?:[ \t]*\+[ \t]*${PS_NOTE_VALUE})*[ \t]*\))(?:[ \t]+2>&1[ \t]*\|[ \t]*Select-Object[ \t]+-First[ \t]+1)?$`, 'i');
+function psBoardNotesOnly(command) {
+  if (!/\bcb[ \t]+(?:tell|log)\b/i.test(command) || /[\u2018-\u201f\0]/.test(command)) return false;
+  return command.split(/\r?\n/).every(line => {
+    const code = line.trim().replace(PS_NOTE_STRING, "''");
+    return !code || PS_NOTE_ASSIGN.test(code) || PS_NOTE_SEND.test(code);
+  });
+}
+
 // Inspect the code left outside the messages before judging any removed text. Running this at the
 // verdict boundary keeps scanCommands out of its own stripMessages call chain.
 function messageReadback(command, judge, shell) {
@@ -7327,12 +7340,6 @@ function plainNamesBefore(before, args) {
     }
     before = lines.join('\n');
   }
-  // A pipeline of literal readers supplies stdin and leaves the preceding shell assignments in scope.
-  if (before.trimEnd().endsWith('|')) {
-    const start = Math.max(before.lastIndexOf(';'), before.lastIndexOf('\n')) + 1;
-    const stages = before.slice(start).trimEnd().slice(0, -1).split('|');
-    if (stages.every(stage => /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort)(?:[ \t]+[\w./:-]+)*[ \t]*$/.test(stage))) before = before.slice(0, start);
-  }
   if (/['"|&#\\]/.test(before)) return null;
   const vars = new Map();
   const pieces = before.split(/;|\n/);
@@ -7354,6 +7361,12 @@ function plainNamesBefore(before, args) {
   return vars;
 }
 function fillSedProgram(token, before, args) {
+  // These literal readers can supply stdin or decide whether sed runs. None changes sed's bindings.
+  if (/^(?:-[a-zA-Z]*e|--expression=)?"s[^\w\s\\]/.test(token) && /[|&][ \t]*$/.test(before)) {
+    const start = Math.max(before.lastIndexOf(';'), before.lastIndexOf('\n')) + 1;
+    const stages = before.slice(start).split(/&&|\|\||\|/);
+    if (!stages.pop().trim() && stages.every(stage => /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true)(?:[ \t]+[\w./:-]+)*[ \t]*$/.test(stage))) before = before.slice(0, start);
+  }
   const vars = plainNamesBefore(before, args);
   if (vars === null) return null;
   const inherit = args && /(?:^|[;\n])[ \t]*$/.test(before);
@@ -15981,7 +15994,7 @@ function evaluateOne(req) {
           if (PS_EXPRESSION_NAME.test(body) && !PS_LABEL_VALUES.test(body)) fed.push(body);
         }
       }
-      const filters = filterPayloads(command, freshShell === true && depth === 0 && !fromScript && shell === 'bash' ? [] : null);
+      const filters = depth === 0 && psBoardNotes ? [] : filterPayloads(command, freshShell === true && depth === 0 && !fromScript && shell === 'bash' ? [] : null);
       if (filters === null) return block('input', FILTER_UNREAD);
       for (const payload of filters) fed.push(payload);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
@@ -16028,9 +16041,10 @@ function evaluateOne(req) {
       } finally { inScript--; scriptEnv = envWas; }
       return null;
       };
+      const psBoardNotes = shell === 'powershell' && req.psTool === true && freshShell === true && psBoardNotesOnly(command);
       const verdict = judge(command, 0);
       if (verdict) return verdict;
-      if (role) {
+      if (role && !psBoardNotes) {
         const readback = messageReadback(command, judge, shell);
         if (readback) return readback;
       }
