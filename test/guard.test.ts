@@ -16,6 +16,17 @@ import { PAIRS, cpuNow, machineBudget, loadReference, loadBudget, bestRun, withi
 import { longCommandRows } from './guard-long-command-rows.ts';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+test('#7450: posting a GitHub verdict requires a seat with capabilities', () => {
+  for (const command of ['gh pr comment 1 --body hello', 'gh pr review 1 --approve']) {
+    for (const role of ['watcher', 'reviewer']) {
+      assert.equal(evaluate({ tool: 'shell', command, role, caps: 'none' }).allow, false, command);
+    }
+    for (const role of ['builder', 'reviewer']) {
+      assert.equal(evaluate({ tool: 'shell', command, role }).allow, true, command);
+    }
+  }
+});
+
 test('#7207: piping a board notification to Out-Null preserves its literal message boundary', () => {
   const message = "cb tell lead 'meeting notes'";
   assert.ok(!stripMessages(message).includes('meeting notes'));

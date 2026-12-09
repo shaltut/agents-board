@@ -17,12 +17,12 @@ const PRINTS = [
   '/^function statementWrites/,/^}/p', '/^export function evaluate/,/^}/p', '/e/,/e/p', '/(a|e)/,/^}$/p', '/e/,10p', '5,/e/p', '/e/,$p', '/e/I,/b/Ip', '/e/,/b/!p', '/e/,/b/ ! p', '/e/,/b/ p', '  /e/,/b/p  ', '/e/,+3p', '/e/,~4p', '2~3p;',
   '/e/,/b/=', '/e/,/b/d', '/e/p', '/e/!p', '/e/I p', '$p', '/e/ , /b/ p', '0,/e/p', '/\\/e/,/y\\/z/p', '/e/,/b/!d', '/e/,/b/ !  =', '/e/,/b/Ip', '/e/,/b/Mp', '/^e/,/e$/p', '/[e]/,/[^e]/p', '/e\\+/,/e*/p', '/a\\/e/,/e\\/b/p',
 ].filter((x) => !x.endsWith(';'));
-// what has an e and is no part of that grammar stays refused
+// what has an e and is no part of that grammar stays refused (#7407 reads a list of plain commands, so p;p, a trailing ; and y/// are in that list and left this one)
 const STAYS_REFUSED = [
   '/e/,/b/e date', '/a/,/b/e date', '/a/,/b/e', '/a/e date', '/e/,/e/e date', '/e/,/b/ee date', '/e/,/b/pe', '/e/,/b/ pe', '/e/,/b/e/p', '/e/,/b/\\e', '/e/,/b/s/x/y/e', 's/^/x/e', '/e/,/b/s/x/y/ge', '/e/,/b/s/x/y/w out', '/e/,/b/w out.txt',
-  '/e/,/b/pw out.txt', '/e/,/b/{p}', '/e/,/b/{e date\n}', '/e/,/b/p;e date', '/e/,/b/p\ne date', '/e/,/b/p # e date', '/e/,/b/p;p', '/e/,/b/pp', '/e/,/b/p x', '/e/,/b/p}', '/e/,/b/y/a/b/', '/e/,/b/r f', '/e/,/b/R f', '/e/,/b/W f',
+  '/e/,/b/pw out.txt', '/e/,/b/{p}', '/e/,/b/{e date\n}', '/e/,/b/p;e date', '/e/,/b/p\ne date', '/e/,/b/p # e date', '/e/,/b/pp', '/e/,/b/p x', '/e/,/b/p}', '/e/,/b/r f', '/e/,/b/R f', '/e/,/b/W f',
   '/e/,/b/q', '/e/,/b/Q5', '/e/,/b/a\\ x', '/e/,/b/i x', '/e/,/b/c x', '/e/,/b/l', '/e/,/b/n', '/e/,/b/N;p', '/e/,/b/b', '/e/,/b/t', '/e/,/b/F', '/e/,/b/z', '/e/,/b/ !!p', '/e/,/b/p!', '/e/,/b/!', '/e/,/b/', '/e/,p', '/e/,,/b/p',
-  '/e/,/b/ep', '/e/,/b/p;', '/e/,/b/p ;', '/e/,/b/d;e date', '/e/,/b/=;e date', '/\\\\/,/b/p;e x', '/a\\/,/b/e x', '/e/,/b/;p', ';/e/,/b/p', '{/e/,/b/p}', '/e/,/b/p\\', '/e/,/b/\np', '/e/\n,/b/p',
+  '/e/,/b/ep', '/e/,/b/d;e date', '/e/,/b/=;e date', '/\\\\/,/b/p;e x', '/a\\/,/b/e x', '/e/,/b/;p', '{/e/,/b/p}', '/e/,/b/p\\', '/e/,/b/\np', '/e/\n,/b/p',
   '/e/,/b/!e date', '/e/,/b/! e date', '/e/,/b/I e date', 'e date', 'e', '1e date', '$e date', '/e/,3e date', '/e/I,/b/Ie date',
 ];
 
