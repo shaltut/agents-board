@@ -7003,7 +7003,7 @@ function perlPartEnd(text, from, open) {
 }
 function perlReplacementRuns(program) {
   // Only a whole output-only program can exempt a possible s in its printed text.
-  let i = 0, prints = 0;
+  let i = 0;
   while (i < program.length) {
     while (/\s/.test(program[i] ?? '')) i++;
     if (!program.startsWith('print', i)) break;
@@ -7014,12 +7014,11 @@ function perlReplacementRuns(program) {
     if (quote !== "'" && quote !== '"') break;
     while (i < program.length && program[i] !== quote && !/[$@\\]/.test(program[i])) i++;
     if (program[i++] !== quote) break;
-    prints++;
     while (/\s/.test(program[i] ?? '')) i++;
-    if (i === program.length) return prints > 0;
+    if (i === program.length) return false;
     if (program[i++] !== ';') break;
     while (/\s/.test(program[i] ?? '')) i++;
-    if (i === program.length) return prints > 0;
+    if (i === program.length) return false;
   }
   const subs = /(?:^|[;({=]|\b(?:my|our|local|keys|values)\b)\s*%s\b|[$@%]\w+\{s\}|(?<![$@]|->|::)\bs\s*([^\w\s])/g;
   for (let m; (m = subs.exec(program));) {
