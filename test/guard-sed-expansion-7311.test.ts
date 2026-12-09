@@ -13,23 +13,31 @@ const ask = (command: string, role: string, shell: string | undefined = 'bash') 
   (evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
 const X = "x='a/e touch z #'; ";
 
-test('#7311: typed and scripted sed edits can use a literal, an inherited name, or an absent first argument', () => {
-  const command = 'bash ./s.sh';
-  const read = (body: string, invocation = command) => evaluate({ tool: 'shell', command: invocation,
-    role: 'builder', shell: 'bash', readScript: () => '#!/bin/bash\n' + body + '\n' }).allow;
-  const version = 'sed -i "s/version: .*/version: $VERSION/" chart.yaml';
-  for (const body of [
+const version = 'sed -i "s/version: .*/version: $VERSION/" chart.yaml';
+function scriptAllows(body: string, command = 'bash ./s.sh') {
+  let reads = 0;
+  const result = evaluate({ tool: 'shell', command, role: 'builder', shell: 'bash', readScript: () => {
+    reads++;
+    return '#!/bin/bash\n' + body + '\n';
+  } });
+  assert.ok(reads > 0, 'expected the guard to read the supplied script');
+  return result.allow;
+}
+for (const body of [
     'VERSION=$1\n' + version,
     ['set -e', 'VERSION="$1"', 'echo "$VERSION"', version].join('\n'),
     'sed "s/__HOST__/$HOST/g" tmpl > out',
     'V=1.2\nsed -i "s/v: .*/v: $V/" f',
-  ]) {
+]) {
+  test('#7311: typed sed edit: ' + body, () => {
     assert.equal(evaluate({ tool: 'shell', command: body, role: 'builder', shell: 'bash', freshShell: true }).allow, true, body);
-    assert.equal(read(body), true, body);
-  }
-  assert.equal(read('read VERSION\n' + version), false);
-  assert.equal(read('VERSION=$(printf text)\n' + version), false);
-  assert.equal(read('VERSION="$1"\n' + version, 'bash ./s.sh "$ARG"'), false);
+  });
+  test('#7311: script sed edit: ' + body, () => assert.equal(scriptAllows(body), true, body));
+}
+test('#7311: unresolved script bindings stay unread', () => {
+  assert.equal(scriptAllows('read VERSION\n' + version), false);
+  assert.equal(scriptAllows('VERSION=$(printf text)\n' + version), false);
+  assert.equal(scriptAllows('VERSION="$1"\n' + version, 'bash ./s.sh "$ARG"'), false);
 });
 
 test('#7311: sed treats an even backslash pair before a substitution as live', () => {
