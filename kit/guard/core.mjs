@@ -3035,7 +3035,7 @@ const SUB_COMMAND = /(?:\$\(|[$\x60;]|&&|\|\|?)\s*[\w./-]*/g;
 // the variable rule reads it (cp ${SRC} /tmp/ is a copy of whatever it names)
 const ANY_TEXT = '';
 // A literal array assignment immediately before the copy fixes its source at that statement (#7288).
-const FIRST_ARRAY_COPY = /^([ \t]*([A-Za-z_]\w*)=\(([\w./-]+(?:[ \t]+[\w./-]+)*)\)[ \t]*[;\n][ \t]*cp[ \t]+")\$\{\2\[(\d+)\]\}(?="[ \t])/;
+const FIRST_ARRAY_COPY = /^([ \t]*([A-Za-z_]\w*)=\(([\w./-]+(?:[ \t]+[\w./-]+)*)\)[ \t]*[;\n][ \t]*cp[ \t]+")\$\{\2\[(0|[1-9]\d*)\]\}(?="[ \t])/;
 function markExpansions(text, freshShell) {
   const t = freshShell ? text.replace(FIRST_ARRAY_COPY, (word, prefix, _name, values, index) => {
     const source = values.split(/[ \t]+/)[Number(index)];
