@@ -31,3 +31,16 @@ test('#7473: a report passed through head is still written before a later shell 
   }
   assert.equal(allowed(report + ' | head > report.txt; cat report.txt'), true);
 });
+
+test('#7473: make reads a default build file written earlier in the command', () => {
+  const setup = "target='all:'; recipe='; echo ready'; ";
+  for (const writer of ['echo "$target $recipe"', 'printf "%s %s" "$target" "$recipe"']) {
+    for (const file of ['Makefile', 'makefile', 'GNUmakefile']) {
+      assert.equal(allowed(setup + writer + ' > ' + file + ' && make all'), false);
+    }
+    assert.equal(allowed(setup + writer + ' > Makefile; make'), false);
+    assert.equal(allowed(setup + writer + ' > Makefile; cat Makefile'), true);
+  }
+  assert.equal(allowed('echo ready > report.txt; make'), true);
+  assert.equal(allowed('echo ready > Makefile; make -f other.mk'), true);
+});
