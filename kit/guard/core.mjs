@@ -7266,8 +7266,8 @@ const SED_PRINT = new RegExp(String.raw`^[ \t]*(?:\d+(?:~\d+)?|\$|${SED_PATTERN}
 // the sed must be assignments, or a command known to set no variable: anything else (a function, a loop, a group, read, eval, a prefix assignment of the
 // sed itself) may have changed the names, and the program stays unread. One pass over the text before the sed
 // (the word the scanner hands over has each backtick as " $ ": a $ before a blank is read as an expansion too)
-const SED_EXPANDS = /(?<!\\)(?:\$[A-Za-z_{(@*#?!$0-9 -]|\x60)/;
-const SED_NAME = /(?<!\\)\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g;
+const SED_EXPANDS = /\$[A-Za-z_{(@*#?!$0-9 -]|\x60/;
+const SED_FIELD = /\\[\s\S]|\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))|\$[A-Za-z_{(@*#?!$0-9 -]|\x60/g;
 const SED_PLAIN = /^[\w.-]*$/;
 const SED_LITERAL_VALUE = /^(?:[^\s$\x60\\'"();&|<>]*|'[^'$\x60\\]*'|"[^"$\x60\\]*")$/;
 const SAFE_BEFORE_SED = /^[ \t]*(?:cd|echo|printf|cat|ls|pwd|true|head|tail|grep|wc|sort)(?![\w.-])[^$\x60(){}<>\\]*$/;
@@ -7288,22 +7288,26 @@ function plainNamesBefore(before) {
       for (const w of words) {
         const eq = w.indexOf('='), value = w.slice(eq + 1);
         if (SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, eq), value);
-        else vars.delete(w.slice(0, eq)); // set to something built: unknown from here
+        else vars.set(w.slice(0, eq), null); // a computed binding is distinct from an inherited name
       }
     } else if (!SAFE_BEFORE_SED.test(piece) || /^[ \t]*printf[ \t]+-v/.test(piece)) return null;
   }
   return vars;
 }
-function fillSedProgram(token, before) {
+function fillSedProgram(token, before, freshShell) {
   const vars = plainNamesBefore(before);
   if (vars === null) return null;
-  let bad = false;
-  const filled = token.replace(SED_NAME, (_all, braced, bare) => {
-    const value = vars.get(braced ?? bare);
-    if (value === undefined || !SED_PLAIN.test(value)) { bad = true; return ''; }
+  const inherit = freshShell && /(?:^|[;\n])[ \t]*$/.test(before);
+  let bad = false, inherited = false;
+  const filled = token.replace(SED_FIELD, (field, braced, bare) => {
+    if (field.startsWith('\\')) return field;
+    const name = braced ?? bare;
+    if (name && inherit && !vars.has(name)) { inherited = true; return field; }
+    const value = vars.get(name);
+    if (value == null || !SED_PLAIN.test(value)) { bad = true; return ''; }
     return value;
   });
-  return bad || SED_EXPANDS.test(filled) ? null : filled;
+  return bad ? null : { token: filled, inherited };
 }
 // #7407: a list of plain commands separated by ; or a newline (s/a/b/; s/c/d/): each an optional address, then p, d, = , a y///, or an s with the flags 0-9 g p i I m M
 // only (no e, no w). Nothing in it runs a command, reads or writes a file: what is not exactly that (an e command, a w or e flag, r, a block, a label, a comment, a
@@ -7357,7 +7361,7 @@ function sedWordIsLiteral(word) {
   const m = SED_DOUBLE.exec(word);
   return m !== null && !/\x60|\$(?!\/|$)/.test(m[1].replace(/\\[\s\S]/g, ''));
 }
-function filterPayloads(command) {
+function filterPayloads(command, freshShell) {
   if (!/(?:awk|sed)/i.test(command.replace(/["'\\\x60^]/g, ''))) return [];
   const out = [];
   const unread = scanCommands(command, TEXT_FILTERS, (words, i, raw) => {
@@ -7381,14 +7385,15 @@ function filterPayloads(command) {
         const token = raw?.[i + 1 + at];
         let script = program, literal = token !== undefined && sedWordIsLiteral(token), filled = false;
         if (token !== undefined && !literal) {
-          if (SED_EXPANDS.test(token)) {
+          if (SED_EXPANDS.test(token.replace(/\\[\s\S]/g, '.'))) {
             // (the text before this sed's own segment: a nested or unplaced command has none, and its program stays unread)
-            const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at));
+            const directFresh = freshShell && i === 0 && words.scanned === command;
+            const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at), directFresh);
             if (filledToken === null) return FILTER_UNREAD;
-            script = unquote(filledToken.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
+            script = unquote(filledToken.token.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
+            literal = !filledToken.inherited;
             filled = true;
-          }
-          literal = true; // (no expansion is left in it)
+          } else literal = true;
         }
         if (!sedPayload(script, out, literal, filled)) return FILTER_UNREAD;
         continue;
@@ -15693,7 +15698,7 @@ function evaluateOne(req) {
           if (PS_EXPRESSION_NAME.test(body) && !PS_LABEL_VALUES.test(body)) fed.push(body);
         }
       }
-      const filters = filterPayloads(command);
+      const filters = filterPayloads(command, freshShell === true && depth === 0 && !fromScript && shell === 'bash');
       if (filters === null) return block('input', FILTER_UNREAD);
       for (const payload of filters) fed.push(payload);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
