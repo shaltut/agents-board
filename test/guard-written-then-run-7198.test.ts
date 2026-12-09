@@ -407,3 +407,22 @@ test('#7198: a long command is judged in linear time', () => {
   const [, b, c] = [500, 1000, 2000].map((k) => Math.min(time(k), time(k)));
   assert.ok(c / b < 3.2 || c < 50, `grows: ${b.toFixed(0)} -> ${c.toFixed(0)} ms`);
 });
+
+// found by the typed comparison on 024dd3cc: a short python file written and run with python -I, and sed or awk named in the same command, was refused as
+// "cannot be read as the language it runs in": sed and awk read a file they are given as data, so only -f makes it their program
+test('#7198: sed or awk beside a written python file is no reading of it as a sed or awk program', () => {
+  const py = "import re, sys\npath = r'C:\\w\\x.txt'\nprint(re.sub(r'a', 'b', open(path).read()), sys.argv)";
+  const write = `cat > t.py <<'PY'\n${py}\nPY`;
+  const allowed = [
+    `${write}\npython -I t.py | sed -n 1p`, `${write}\nsed -n 1p t.py; python -I t.py a`, `${write}\nawk 1 t.py; python -I t.py`,
+    `${write}\npython3 -I t.py | awk '{print 1}'`, `${write}\npython -I t.py x | sed 's/a/b/'`,
+  ];
+  const refused = [
+    `${write}\nsed -f t.py x; python -I t.py`, `${write}\npython -I t.py | sed -f t.py`, `${write}\nawk -f t.py x; python -I t.py`,
+    `cat > p.sed <<'E'\n${MERGE}\nE\nsed -f p.sed x`,
+  ];
+  for (const role of ROLES) {
+    for (const c of allowed) assert.equal(run(c, role).allow, true, `${role}: ${c}`);
+    for (const c of refused) assert.equal(run(c, role).allow, false, `${role}: ${c}`);
+  }
+});

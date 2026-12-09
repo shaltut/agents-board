@@ -14875,7 +14875,8 @@ function writtenBodies(command) {
       runner ??= RUN_WORD.test(s) || baseName(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*["']?(\S*)/.exec(s)[1].replace(/["']/g, ''));
       if (runner === true || runner === key) {
         runs.add(key);
-        for (const ops of operandsOf[at]) langsOf(key).add(ops.lang); // the languages of the runners of this statement
+        // the languages of the runners of this statement; sed and awk read a file as data unless -f names it, so a statement that names the file for another runner (python -I t.py | sed -n 1p) gives no sed text
+        for (const ops of operandsOf[at]) if ((ops.lang !== 'sed' && ops.lang !== 'awk') || ops.some((o) => baseName(unquote(o.replace(CLOSE_TAIL, ''))) === key)) langsOf(key).add(ops.lang);
       }
     }
   }
