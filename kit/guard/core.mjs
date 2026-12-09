@@ -14053,6 +14053,12 @@ const SH_BARE_NAME = /(?<![\w$.:{\\/-])[A-Za-z_]\w{0,199}(?![\w.:\\/-])/g;
 // #6946: bash runs a variable's text in command position ($s, after x=1, then, exec ...), through a shell's -c word, a here-string
 // or a pipe into a shell, and through a source of a <( ). SH_VAR_HINT is a cheap first look
 const SH_VAR_HINT = /\$\{?[A-Za-z_@*?#!$0-9-]|<\(/; // (every carrier above reads a variable, or is a source of a <( ))
+// #7489: bash reads a name in an arithmetic context as an expression, and the subscript of a[...] in it is expanded: a text holding $( ) or a
+// backtick that such a name carries runs the command. The contexts: $(( )), $[ ], (( )), let, [[ -eq ]], and every name of a line with declare -i
+const ARITH_HINT = /\$\(\(|\$\[|(?<![\w$.-])\(\(|(?<![\w$.-])let[ \t]|\[\[|(?<![\w$.-])(?:declare|typeset|local)[ \t]+-[A-Za-z]*i/;
+const ARITH_OPEN = /\$\(\(|\$\[|(?<![\w$.-])\(\(|(?<![\w$.-])let(?=[ \t])|(?<![\w$.-])\[\[|(?<![\w$.-])(?:declare|typeset|local)[ \t]+-[A-Za-z]*i/g;
+const ARITH_NAME = /\$\{([A-Za-z_]\w{0,199})\}|\$?([A-Za-z_]\w{0,199})/g;
+const ARITH_CMP = /-(?:eq|ne|lt|le|gt|ge)(?![\w-])/;
 const SH_SHELL = /(?<![\w.$\/\\-])(?:ba|z|da|k|mk)?sh(?:\.exe)?(?![\w.\/\\-])|(?<!\|)(\|)(?!\|)/g;
 const SH_SOURCE = /(?<![\w.$\/\\-])(?:source|\.)[ \t]+(?=<\()/g;
 // #7230: the same for an interpreter's code word (node -e, python3 -c, perl -e, ruby -e, bun --eval), and for a shell or an
@@ -14226,7 +14232,7 @@ const createdIn = new Map();
 // expansion, glob, tilde or escape), matched where the word stands (sticky: no slice, so a long literal is no different from a short one). Its output is fixed text, read as on main
 const ECHO_LITERAL_C = /"?\$\([ \t]*(?:echo|printf)(?:[ \t]+(?:"[^"$\x60\\]*"|'[^']*'|[\w.\/:=,@%+-]+))+[ \t]*\)"?(?![\w$\x60])/y;
 export function psCodeStrings(text, freshShell = false, bash = true, scriptFields = false) {
-  if (!/iex|invoke-expression|eval|trap|::create|newscriptblock|[&.][ \t]*[$("]|[ \t]-[A-Za-z]*c[ \t]+"?(?:\$\(|\x60)/i.test(text) && !SH_VAR_HINT.test(text)) return null; // (#5253: a shell -c word that begins with a substitution too)
+  if (!/iex|invoke-expression|eval|trap|::create|newscriptblock|[&.][ \t]*[$("]|[ \t]-[A-Za-z]*c[ \t]+"?(?:\$\(|\x60)/i.test(text) && !SH_VAR_HINT.test(text) && !ARITH_HINT.test(text)) return null; // (#5253: a shell -c word that begins with a substitution too)
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
   const base = text.includes('<<') ? stripMessages(text) : text;
   // a call of iex by its quoted or module-qualified name is iex (& 'iex' $s, Microsoft.PowerShell.Utility\iex $s)
@@ -14512,7 +14518,22 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     else if (end === undefined && !carried.has(i) && /[ \t]/.test(vars.get(ref[2]) ?? '')) { args++; refs.push([...ref, 'arg']); }
     i = ref[1] - 1;
   }
-  if (!carriers.length && !progs.length && !args) return null;
+  // #7489: the text a variable holds that has a $( ) or a backtick, where an arithmetic context reads the variable: judged as a command line
+  // beside the first reading (the text the variable holds, as typed). A name set twice, or in no literal, is not read here
+  const arithTexts = [];
+  for (const m of bash ? t.matchAll(ARITH_OPEN) : []) { // (t, not unmasked: "$((L))" in double quotes is an arithmetic expansion too)
+    if (inBody[m.index]) continue;
+    const open = m[0], from = m.index + open.length;
+    const stop = open === '$[' ? t.indexOf(']', from) : open === '[[' ? t.indexOf(']]', from) : /^(?:declare|typeset|local|let)/.test(open) ? stmtEnd(from) : t.indexOf('))', from);
+    const region = t.slice(from, stop < 0 ? t.length : stop);
+    if (open === '[[' && !ARITH_CMP.test(region)) continue;
+    for (const n of region.matchAll(ARITH_NAME)) {
+      const value = vars.get(psKey(n[1] ?? n[2]));
+      if (typeof value === 'string' && /\$\(|\x60/.test(value) && !arithTexts.includes(value)) arithTexts.push(value);
+    }
+  }
+  const arithTail = arithTexts.map((v) => `\n${v}`).join('');
+  if (!carriers.length && !progs.length && !args && !arithTail) return null;
   carriers.sort((x, y) => x[0] - y[0]); // (in the order plainLine walks)
   const progCount = new Map();
   for (const p of progs) if (p[3] === 'prog') bump(progCount, p[2]);
@@ -14598,9 +14619,9 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
   }
   if (unread) return PS_UNREAD;
   if (!edits.length) {
-    if (t === base) return null;
-    createdIn.set(t, created);
-    return t;
+    if (t === base && !arithTail) return null;
+    createdIn.set(t + arithTail, created);
+    return t + arithTail;
   }
   // where the Creates stand in the text with the strings put in (each moved by the edits before it)
   const moved = new Set(), at0 = [...created].sort((x, y) => x - y);
@@ -14613,7 +14634,7 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     if (out.length > 4 * text.length + 65536) return PS_UNREAD;
   }
   for (; ci < at0.length; ci++) if (at0[ci] >= at) moved.add(at0[ci] - at + out.length);
-  out += t.slice(at);
+  out += t.slice(at) + arithTail;
   createdIn.set(out, moved);
   return out;
 }
