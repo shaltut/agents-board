@@ -5852,7 +5852,8 @@ const BODY_HEADER_ANY = new RegExp(BODY_HEADER.source.replace(String.raw`([\x22\
 // #6375: for the fresh-environment and git readers (not #4949's taker walk, whose test pins true && python3 as read), a few
 // commands joined by && that can rename nothing (cd, pwd, ls, git, echo, true, date) with literal words may stand before the
 // header (cd x && git branch --show-current && python3 - <<'E')
-const HEADER_LEAD = String.raw`(?:(?:cd|pwd|ls|git|echo|true|date)(?:[ \t]+${LITERAL_PATH})*[ \t]*&&[ \t]*)*`;
+const LITERAL_SETUP = String.raw`(?:cd|pwd|ls|git|echo|true|date)(?:[ \t]+${LITERAL_PATH})*`;
+const HEADER_LEAD = String.raw`(?:${LITERAL_SETUP}[ \t]*&&[ \t]*)*`;
 const BODY_HEADER_LED = new RegExp(String.raw`^[ \t]*${HEADER_LEAD}${SCRIPT_CALL}[ \t]*<<-?[ \t]*([\x22\x27])(\w+)\1[ \t]*$`);
 // the body of such a heredoc and the command without it, or null. unquoted (#6375): an unquoted delimiter counts too when the body
 // holds no $( or backtick, so the shell runs nothing of it. led: the header may follow HEADER_LEAD
@@ -13414,15 +13415,22 @@ function withoutQuotedBodies(text) {
 const PRINTED_VAR = String.raw`\$(?:[a-zA-Z_]\w*|\{[a-zA-Z_]\w*\})`;
 const PRINTED_VARS = new RegExp(`^echo[ \\t]+("?)((?:${PRINTED_VAR}[ \\t]+)+${PRINTED_VAR})\\1[ \\t]*$`);
 const PRINT_BINDING = /[ \t]*([A-Za-z_]\w*)=(?:'([\w./ -]{1,128})'|"([\w./ -]{1,128})"|([\w./-]{1,128}))[ \t]*[;\n][ \t]*/y;
+const BEFORE_PRINT_BINDING = new RegExp(String.raw`[ \t]*${LITERAL_SETUP}[ \t]*[;\n][ \t]*`, 'y');
 
-// Only an uninterrupted prefix of simple literal assignments proves the printed words.
+// Only the uninterrupted literal assignments after the last setup command prove the printed words.
 function printedBindings(text) {
   const values = new Map();
   let end = 0;
   for (;;) {
     PRINT_BINDING.lastIndex = end;
     const m = PRINT_BINDING.exec(text);
-    if (!m) return { end, values };
+    if (!m) {
+      BEFORE_PRINT_BINDING.lastIndex = end;
+      if (!BEFORE_PRINT_BINDING.test(text)) return { end, values };
+      values.clear();
+      end = BEFORE_PRINT_BINDING.lastIndex;
+      continue;
+    }
     values.set(m[1], m[2] ?? m[3] ?? m[4]);
     end = PRINT_BINDING.lastIndex;
   }
