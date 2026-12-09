@@ -15796,6 +15796,24 @@ function suppliesProgram(python, words) {
   return true;
 }
 const ARITH_NUMBER_WORD = /^(?:\$\(\([\s\S]*\)\)|\$(?:\{#[^}]*\}|[#?$!]|RANDOM|SECONDS|LINENO))$/; // as written: a number whatever it holds
+// #7515: a substitution whose output is provably one number: wc -l/-c/-w with no file operand (stdin, or < word), grep -c on one file or stdin, grep -n on
+// one file piped to cut -d: -f1 (and head -1 / tail -1). Nothing else prints only digits by its shape (wc -l f prints a name too, grep on several files prefixes
+// each count, -H, -r, -A and -l change the output, and a pattern that starts with - is an option). The word is the whole substitution, quoted or not, and nothing
+// beside it. One regular expression whose parts cannot be split two ways (a stage starts with a non-blank, the blanks after a pipe are the pipe's), so linear time; a word longer than 2000 characters is not weighed.
+const NUM_RW = String.raw`(?:"(?:[^"\x60$\\\n]|\$\{?\w+\}?)*"|(?:[^\s|\x60()&;<>"'$\\\n]|\$\{?\w+\}?)+)`; // a redirect target: one word, a variable inside it allowed
+const NUM_FILE = String.raw`(?:"(?!-)(?:[^"\x60$\\\n]|\$\{?\w+\}?)*"|[^\s|\x60()&;<>"'$*?\[\]{}\\\n~-][^\s|\x60()&;<>"'$*?\[\]{}\\\n]*)`; // a grep operand: one file, no glob or word splitting
+const NUM_PAT = String.raw`(?:"(?!-)[^"\x60$\\\n]*"|'(?!-)[^'\n]*'|[^\s|\x60()&;<>"'$*?\[\]{}\\\n-][^\s|\x60()&;<>"'$*?\[\]{}\\\n]*)`; // a pattern: never an option
+const NUM_ERR = String.raw`(?:[ \t]*2>[ \t]*\/dev\/null)?`;
+const NUM_WC = String.raw`wc[ \t]+-[lcw](?:[ \t]*<[ \t]*${NUM_RW})?`;
+const NUM_GREPC = String.raw`grep[ \t]+(?=(?:-[A-Za-z]+[ \t]+)*-[A-Za-z]*c)(?:-[cEFGiPvwxaIs]+[ \t]+)*${NUM_PAT}(?:[ \t]+${NUM_FILE}|[ \t]*<[ \t]*${NUM_RW})?`;
+const NUM_GREPN = String.raw`grep[ \t]+(?=(?:-[A-Za-z]+[ \t]+)*-[A-Za-z]*n)(?:-[nEFGiPvwxaIs]+[ \t]+)*${NUM_PAT}[ \t]+${NUM_FILE}${NUM_ERR}[ \t]*\|[ \t]*cut[ \t]+-d[ \t]*(?::|":"|':')[ \t]+-f[ \t]*1(?:[ \t]*\|[ \t]*(?:head|tail)[ \t]+-(?:n[ \t]*)?1)?`;
+const NUM_INNER = String.raw`[ \t]*(?:(?:[^|$\x60()&;<>\\\n \t][^|$\x60()&;<>\\\n]*\|[ \t]*)*(?:${NUM_WC}|${NUM_GREPC})${NUM_ERR}|${NUM_GREPN})[ \t]*`;
+const NUM_SUBST = String.raw`(?:"\$\(${NUM_INNER}\)"|\$\(${NUM_INNER}\)|"\x60${NUM_INNER}\x60"|\x60${NUM_INNER}\x60)`; // quotes balanced: "$(a) $(b)" is not one number
+const ARITH_NUMBER_SUBST = new RegExp(String.raw`^${NUM_SUBST}$`);
+const ARITH_NUMBER_AT = new RegExp(String.raw`${NUM_SUBST}(?=[ \t\n;&|)]|$)`, 'y'); // the word at an index (decodeWord stops at the ( of $( )
+const numberSubstAt = (text, i) => { ARITH_NUMBER_AT.lastIndex = i; const m = ARITH_NUMBER_AT.exec(text); return m && m[0].length <= 2000 ? m[0] : null; };
+// a word that is a number whatever it holds: $(( )), ${#x}, $#, $?, $$, $!, RANDOM, SECONDS, LINENO, or a substitution that prints only one
+const numberWord = (raw) => ARITH_NUMBER_WORD.test(raw) || (raw.length <= 2000 && ARITH_NUMBER_SUBST.test(raw));
 const ARITH_PLAIN = /^[\w\s+\-*\/%()<>=!&|^~?:,]*$/; // an expression of words and operators: no $, backtick, quote, bracket or backslash
 // the text with the inside of each single-quoted string blanked (same length): nothing there is read, and $'..' is skipped with its escapes. A quote inside
 // double quotes opens nothing; an unclosed one is left as written. Where this is unsure it blanks less, which only adds refusals.
@@ -15836,6 +15854,8 @@ function arithRefusal(source) {
   // the word at i as bash reads it: [value, end, as written]; a $(( )) is kept whole (it is a number)
   const wordAt = (i) => {
     if (text.startsWith('$((', i)) { let d = 0, e = i + 1; for (; e < text.length; e++) { if (text[e] === '(') d++; else if (text[e] === ')' && --d === 0) break; } const raw = text.slice(i, e + 1); return [raw, Math.min(e + 1, text.length), raw]; }
+    const num = numberSubstAt(text, i); // #7515: a substitution that prints one number is that number's word
+    if (num) return [num, i + num.length, num];
     const [v, e] = decodeWord(text, i, false);
     return [v, e, text.slice(i, e)];
   };
@@ -15862,8 +15882,8 @@ function arithRefusal(source) {
   // a name is unsafe when one of its assignments is not a plain number; names that name others settle in three passes
   const unsafe = new Set();
   const plain = (a) => {
+    if (a.raw != null && numberWord(a.raw)) return true; // (before the null check: a substitution has no value, a number's one is read from its shape)
     if (a.value === null) return false;
-    if (a.raw != null && ARITH_NUMBER_WORD.test(a.raw)) return true;
     // n=$x, n="${x}": a read of another name is as safe as that name (a never-assigned one is the environment's, as before this rule)
     const ref = a.raw != null && /^"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?$/.exec(a.raw);
     if (ref) return !unsafe.has(ref[1] ?? ref[2]);
@@ -15875,8 +15895,8 @@ function arithRefusal(source) {
   // the names an assignment reads, so the work is the words of the assignments
   const reads = new Map(), queue = [];
   for (const a of assigns) {
+    if (a.raw != null && numberWord(a.raw)) continue;
     if (a.value === null) { if (!unsafe.has(a.name)) { unsafe.add(a.name); queue.push(a.name); } continue; }
-    if (a.raw != null && ARITH_NUMBER_WORD.test(a.raw)) continue;
     const ref = a.raw != null && /^"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?$/.exec(a.raw);
     const words = ref ? [ref[1] ?? ref[2]] : ARITH_PLAIN.test(a.value) ? a.value.match(/[A-Za-z_]\w*/g) ?? [] : null;
     if (words === null) { if (!unsafe.has(a.name)) { unsafe.add(a.name); queue.push(a.name); } continue; }
