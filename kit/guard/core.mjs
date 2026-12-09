@@ -6094,6 +6094,8 @@ const READBACK_REASON = 'a command can read a message back as code: send the mes
 
 // A batch made entirely of literal assignments and board notifications has no shell or filter consuming its prose.
 const PS_NOTE_STRING = /'(?:[^'\r\n\u2018-\u201f]|'')*'/g;
+const PS_LAST_RESULT = String.raw`\$[a-z_]\w*[ \t]*\|[ \t]*Select-Object[ \t]+-Last[ \t]+1`;
+const PS_PRINT_RESULT = new RegExp(String.raw`((?:^|;)[ \t]*(?:cb[ \t]+tell[ \t]+[\w.@-]+|Write-Output)[ \t]+"[\w .,:()!-]*)\$\((?:\(${PS_LAST_RESULT}\)|${PS_LAST_RESULT})\)(?=[\w .,:()!-]*"[ \t]*(?:;|$))`, 'gim');
 const PS_NOTE_ASSIGN = /^\$(?:env:CB_ACTOR|[a-z_]\w*)[ \t]*=[ \t]*''$/i;
 const PS_NOTE_VALUE = String.raw`(?:''|\$[a-z_]\w*(?:\.Substring\((?:\d+|\$[a-z_]\w*\.IndexOf\(''\))\))?)`;
 const PS_NOTE_SEND = new RegExp(String.raw`^cb[ \t]+(?:tell[ \t]+[\w.@-]+|log[ \t]+\d+)[ \t]+(?:${PS_NOTE_VALUE}|\([ \t]*${PS_NOTE_VALUE}(?:[ \t]*\+[ \t]*${PS_NOTE_VALUE})*[ \t]*\))(?:[ \t]+2>&1[ \t]*\|[ \t]*Select-Object[ \t]+-First[ \t]+1)?$`, 'i');
@@ -6128,6 +6130,7 @@ function messageReadback(command, judge, shell) {
   // An assignment target isn't a program. Keep its value and all other words visible to the runner check.
   const runnerStages = shell === 'powershell'
     ? stages.replace(/(^|;)([ \t]*)\$[a-z_]\w*[ \t]*=[ \t]*(?=cb[ \t])/gim, '$1$2')
+      .replace(PS_PRINT_RESULT, '$1')
       .replace(/^([ \t]*)\$(?=(?:env:)?[a-z_]\w*[ \t]*=(?!=))/gim, '$1')
       // A bare variable outputs its value. Leave selectors and later statements visible to every check.
       .replace(/(^|;)([ \t]*)\$[a-z_]\w*(?=(?:[ \t]*\|[ \t]*Select-Object[ \t]+-Last[ \t]+1)?[ \t]*(?:;|$))/gim, '$1$2')
