@@ -1037,11 +1037,11 @@ async function followPane(): Promise<boolean> {
   }
   keepCopies();
   if (next !== PANE) try { renameSync(HELD, join(tmpdir(), `cb-relay-${seatKey(M, next)}.held`)); } catch {} // none held: no file
-  const to = restartAgent(RESTART, process.pid, adapter.kind); // a restart that asked for another kind hands over as it (#7507)
+  const asked = restartAgent(RESTART, process.pid, adapter.kind); // a restart that asked for another kind hands over as it (#7507)
   clearRestart(RESTART, process.pid);
   release();
   await unbridge();
-  relaunch(next, to);
+  relaunch(next, asked);
   process.exit(0);
 }
 /** A relay that never found its agent, in a pane herdr no longer has (moved or closed): says so on its row (cb sessions
@@ -1131,10 +1131,10 @@ async function watchdog() {
         return;
       }
       keepCopies();
-      const to = restartAgent(RESTART, process.pid, adapter.kind); // a restart that asked for another kind hands over as it (#7507)
+      const asked = restartAgent(RESTART, process.pid, adapter.kind); // a restart that asked for another kind hands over as it (#7507)
       clearRestart(RESTART, process.pid);
       release(); leaving = true;
-      unbridge().finally(() => { relaunch(PANE, to); process.exit(0); });
+      unbridge().finally(() => { relaunch(PANE, asked); process.exit(0); });
       return;
     }
   } finally { ticking = false; }
