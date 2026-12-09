@@ -6060,7 +6060,7 @@ const READBACK_REASON = 'a command can read a message back as code: send the mes
 
 // Inspect the code left outside the messages before judging any removed text. Running this at the
 // verdict boundary keeps scanCommands out of its own stripMessages call chain.
-function messageReadback(command, judge) {
+function messageReadback(command, judge, shell) {
   if (!/[;\n&|()]/.test(command) || !READBACK_MESSAGE.test(command)) return null;
   const bodies = new Set(), docs = [];
   const text = command.includes('<<') ? replaceHeredocs(command, (all, line, id, startsAt) => {
@@ -6078,7 +6078,9 @@ function messageReadback(command, judge) {
   const stages = STAND_IN.test(outside) ? outside : outside
     .replace(/^[ \t]*env[ \t]*\|[ \t]*sh[ \t]+-c[ \t]+'cat[ \t]*>[ \t]*\/dev\/null'[ \t]*;/, ';')
     .replace(/&&[ \t]*true[ \t]*\|[ \t]*sh[ \t]*(?![\s\S])/, '&& true');
-  const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(stages) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
+  // The leading literal actor assignment selects the board identity. Only its following statements can run the message.
+  const runnerStages = shell === 'powershell' ? stages.replace(/^[ \t]*\$env:CB_ACTOR[ \t]*=[ \t]*'[\w.@-]+'[ \t]*(?=\r?\n)/i, '') : stages;
+  const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(runnerStages) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
     // node is the board CLI launcher here; arguments and subsequent commands remain visible.
     if (i === 0 && raw?.[0] === 'node' && /^(?:\.\/)?cli\/cb\.ts$/.test(raw[1] ?? '') && READBACK_MESSAGE.test(words.seg)) return null;
     return true;
@@ -16020,7 +16022,7 @@ function evaluateOne(req) {
       const verdict = judge(command, 0);
       if (verdict) return verdict;
       if (role) {
-        const readback = messageReadback(command, judge);
+        const readback = messageReadback(command, judge, shell);
         if (readback) return readback;
       }
       stripShell = typedShell;
