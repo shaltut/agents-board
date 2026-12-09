@@ -7132,7 +7132,12 @@ const codeEscapes = (s) => decodeEscapes(s.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g,
 const INTERPOLATION = /\$\{[^}\n]{0,200}\}|#\{[^}\n]{0,200}\}/g;
 const F_FIELD = /\{[^{}\n]{0,200}\}/g;
 // a format's fields ("git push {} origin x".format("-f"), "%s push" % g) read as filled words too
+// (#7404, fresh shell only, as the installed guard reads it: {{ and }} are literal braces, and a { } is a field only where the command calls a format:
+// an awk program, a Go template or JS text is not one)
 const FORMAT_FIELD = /\{[^{}\n]{0,200}\}|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
+const FORMAT_CALL = /format|\b[rR]?[fF][rR]?["']/; // (or an f-string, whose same-quote fields the fence rules read: #5123)
+// #7404 (R2 on 815): a script that sets its own environment may run a name it set, which no fresh shell's allowance covers
+const SETS_ENV = /process\.env|os\.environ|\$ENV\s*\{|\benv\s*[\[:,}]|putenv|setenv|SetEnvironmentVariable/i;
 const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
 function emitArgList(list, executables, out) {
   if (list.some((r) => r.words)) list = list.flatMap((r) => r.words ? r.words.map((decoded) => ({ decoded })) : [r]);
@@ -7388,7 +7393,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
   for (const args of argLists) emitArgList(args, executables, out);
   if (line && groups.filter((g) => !g.code).length > 1) out.add(groups.filter((g) => !g.code).map((g) => g.decoded).join(' '));
   for (const g of groups) {
-    if (!g.code) for (const s of new Set([g.raw, g.decoded, g.decoded.replace(FORMAT_FIELD, '$X')])) if (/\S/.test(s)) out.add(s);
+    if (!g.code) for (const s of new Set([g.raw, g.decoded, g.decoded.replace(FORMAT_FIELD, (f, at, all) => room.fresh && f[0] === '{' && (!FORMAT_CALL.test(text) || (all[at - 1] === '{' && all[at + f.length] === '}')) ? f : '$X')])) if (/\S/.test(s)) out.add(s);
     // the strings inside it, once: from the decoded text, which holds what the raw one does
     // (a code argument always: its quote operators and here-documents hold strings with no quote character)
     if (depth > 0 && (g.code || /[\x22\x27\x60]|<</.test(g.decoded)) && !scriptStringsOf(g.decoded, depth - 1, out, room)) return false;
@@ -7399,13 +7404,13 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
 const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1)[^\\\n]|\\.)*)\1/g;
 // the strings a command's scripts may hand to a shell, each to be judged as typed; [] when the command runs no script that can
 // start a process; null when there are too many to judge
-function scriptPayloads(command, shell) {
+function scriptPayloads(command, shell, fresh = false) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
   const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
-  const out = new Set(), room = { left: 16 * text.length + 4000 };
+  const out = new Set(), room = { left: 16 * text.length + 4000, fresh };
   const js = jsBody(text);
   if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js)) return null;
   let at = 0;
@@ -13800,7 +13805,7 @@ const createdIn = new Map();
 // #5253 (R3): a -c word that is one substitution of a plain echo or printf whose every word is a literal (quoted, or plain letters, digits and . / : = , @ % + -: no
 // expansion, glob, tilde or escape), matched where the word stands (sticky: no slice, so a long literal is no different from a short one). Its output is fixed text, read as on main
 const ECHO_LITERAL_C = /"?\$\([ \t]*(?:echo|printf)(?:[ \t]+(?:"[^"$\x60\\]*"|'[^']*'|[\w.\/:=,@%+-]+))+[ \t]*\)"?(?![\w$\x60])/y;
-export function psCodeStrings(text, freshShell = false, bash = true) {
+export function psCodeStrings(text, freshShell = false, bash = true, scriptFields = false) {
   if (!/iex|invoke-expression|eval|trap|::create|newscriptblock|[&.][ \t]*[$("]|[ \t]-[A-Za-z]*c[ \t]+"?(?:\$\(|\x60)/i.test(text) && !SH_VAR_HINT.test(text)) return null; // (#5253: a shell -c word that begins with a substitution too)
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
   const base = text.includes('<<') ? stripMessages(text) : text;
@@ -14151,7 +14156,7 @@ export function psCodeStrings(text, freshShell = false, bash = true) {
     // #6946: a command-position variable the line never binds ($EDITOR, $GIT) is the seat's own environment, where every tool
     // call starts a fresh shell (freshShell, from the shim); anything in the line that can bind a name makes it unread
     // (a positional parameter is not the environment's: set -- can fill it in the line, so "$1" stays unread)
-    if ((kind === 'cmd' || kind === 'src' || shellRefs.has(a)) && /^[a-z_]/.test(key) && !vars.has(key) && freshShell && !setsNames && !setsAny && !bare.get(key)) continue;
+    if ((kind === 'cmd' || kind === 'src' || shellRefs.has(a)) && /^[a-z_]/.test(key) && !vars.has(key) && freshShell && !(scriptFields && (scriptFields === 'env' || (key === 'x' && kind !== 'inner'))) && !setsNames && !setsAny && !bare.get(key)) continue; // #7404: only the field a script fills ($X) is not the seat's
     // (an argument's statement runs no text: what may write the variable is any other binding of its name, read below)
     // a command that names IFS anywhere may change how the value splits where it runs (IFS=x; s=gitxpush..; eval $s): R2 round 2
     if (mentionsIFS) return PS_UNREAD;
@@ -14582,6 +14587,7 @@ function evaluateOne(req) {
       const budget = { left: 32 };
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
       let inScript = 0; // #7101: judging a string a script hands to a shell (every reading below it too)
+      let scriptEnv = false; // #7404: ... of a script that sets its own environment
       const parameterCommands = new Set();
       const judge = (command, depth, fromScript = false) => {
       const literalExecMention = depth === 0 && command === req.command && literalExecPathMention(command, shell);
@@ -14622,7 +14628,7 @@ function evaluateOne(req) {
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
         // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
         if (role) {
-          const ps = psCodeStrings(written, freshShell === true && !inScript, shell !== 'powershell');
+          const ps = psCodeStrings(written, freshShell === true, shell !== 'powershell', inScript > 0 && (scriptEnv ? 'env' : 'fields'));
           if (ps === PS_UNREAD || ps === PS_CALLED) unreadVar = ps;
           else if (ps !== null && !psJudged.has(ps)) {
             psJudged.add(ps);
@@ -14657,7 +14663,7 @@ function evaluateOne(req) {
       // string is judged without reading its own strings again
       if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(stripMessages(command))) return block('role', REFLECTION_REASON);
       if (fromScript) return null;
-      const scripted = scriptPayloads(command, shell);
+      const scripted = scriptPayloads(command, shell, freshShell === true);
       if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
       // #7077: a JS template's field that is the program word of the string (it starts it) is the script's own program, as
@@ -14669,6 +14675,8 @@ function evaluateOne(req) {
       // #7101: the script fills its fields and may set its own environment, so what it hands a shell is never read as a fresh
       // shell's (where a variable the line does not set is the seat's own)
       inScript++;
+      const envWas = scriptEnv;
+      scriptEnv ||= SETS_ENV.test(command);
       try {
       for (const [list, unread] of [[scripted.map((s) => lead(s, 'x')), true], [led.map((s) => lead(s, '$X')), false]]) {
         if (!list.length) continue;
@@ -14685,7 +14693,7 @@ function evaluateOne(req) {
           return { ...why, reason: `${why.reason} (a string the script here may hand to a shell: ${JSON.stringify(named.slice(0, 80))})` };
         }
       }
-      } finally { inScript--; }
+      } finally { inScript--; scriptEnv = envWas; }
       return null;
       };
       const verdict = judge(command, 0);
