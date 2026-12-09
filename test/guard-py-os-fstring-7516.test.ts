@@ -16,6 +16,8 @@ const allowed = [
   heredoc('import os\nprint(f"path {os.path.join(a, b)} dir {os.getcwd()}")', "python3 <<'EOF'"), heredoc('import os\nimport sys\nprint(f"pid {os.getpid()} args {sys.argv}")'),
   heredoc('import os\nfor n in os.listdir("."):\n    print(f"file {n} size {os.stat(n).st_size}")'), heredoc('import os\nprint(f"{os.cpu_count()}")', "python - <<'EOF'"),
   "python3 -c 'import os; print(f\"{os.name}\")'", "python3 -c 'import os; print(f\"cwd {os.getcwd()} sep {os.sep}\")'",
+  // a non-ASCII character in a string or comment (python reads identifiers as NFKC, so only a word that normalizes to a reach word counts)
+  heredoc("print(f'- [{t}]({f})' + '…')"), heredoc("out = []\nout.append(f'- [{t}]({f})' + (f' — {h}' if h else ''))"), heredoc("# café\nprint(f'{t} — {h}')"),
 ];
 
 const refused = [
@@ -29,6 +31,9 @@ const refused = [
   heredoc('import os\nprint(f"{os.name}")\nimportlib.import_module(f"{m}")'),
   "python3 -c 'import os; os.system(f\"{g} pr merge 5\")'", "python3 -c 'import subprocess; subprocess.run(f\"{s}\", shell=True)'",
   "python3 -c 'import os; print(f\"{os.name}\"); os.popen(f\"{s}\")'",
+  // a reach word spelled with characters that NFKC turns into ASCII (fullwidth, bold), beside a non-ASCII string
+  heredoc('import glob\nprint(f"{t} — {h}")\nglob.ｏｓ.ｓｙｓｔｅｍ(f"{g} pr merge 5")'), heredoc('import glob\nprint("…")\nglob.𝐨𝐬.𝐬𝐲𝐬𝐭𝐞𝐦(f"{g} pr merge 5")'),
+  heredoc('print(f"{t} — {h}")\nx = ().＿＿class＿＿'), heredoc('print("…")\nｅｖａｌ(f"{s}")'), heredoc('print("…")\nｓｕｂｐｒｏｃｅｓｓ.run(f"{s}", shell=True)'),
 ];
 
 test('#7516: a python body that imports os for its harmless attributes and prints f-string fields is data', () => {
