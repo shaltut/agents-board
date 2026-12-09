@@ -21,13 +21,20 @@ const allowed = [
   // the same shapes
   `n=\`wc -c < a.ts\`; echo $((n+1))`, `n=$(wc -w < "$f"); echo $((n*2))`, `n=$(cat a.ts | wc -l); echo $((n+1))`, `n=$(git log --oneline | wc -l); echo $((n+1))`,
   `declare -i n=$(wc -l < f); echo $n`, `let n=$(wc -l < f)+1`, `n=$(grep -n x a.ts 2>/dev/null | cut -d: -f1 | head -1); echo $((n+1))`,
-  `n=$(grep -n 'a b' "$f" | cut -d: -f1 | tail -n 1); echo $((n+1))`, `n=$(grep -ic 'a b' "$f"); echo $((n+1))`, `n=$(grep -c x < a.ts); echo $((n+1))`,
+  `n=$(grep -n 'a b' "src/$f" | cut -d: -f1 | tail -n 1); echo $((n+1))`, `n=$(grep -ic 'a b' "src/$f"); echo $((n+1))`, `n=$(grep -c x < a.ts); echo $((n+1))`,
   `n=$(grep -nE "a|b" a.ts | cut -d ':' -f 1); echo $((n+1))`, `n="$(wc -l < a.ts)"; echo $((n+1))`, `x=$(wc -l < a.ts); n=$x; echo $((n+1))`,
   `n=$(wc -l < a.ts); [[ $n -gt 3 ]] && echo big`, `for i in $(grep -c x a.ts); do echo $((i+1)); done`,
   // the lead's three shapes: head -1 between grep -n and cut; the file named by a variable that holds one literal word; a loop word from a literal list
   `f=a.ts; a=$(grep -n "x" $f | cut -d: -f1); sed -n "$((a-2)),$((a+36))p" $f`, `n=$(grep -n "x" a.ts | head -1 | cut -d: -f1); echo $((n-4))`,
   `for f in p q; do n=$(grep -n "x" $f.ts | head -1 | cut -d: -f1); echo $((n+1)); done`, `f=a.ts; n=$(grep -c x "$f"); echo $((n+1))`, `f=a.ts; n=$(grep -c x \${f}); echo $((n+1))`,
   `d=src; n=$(grep -c x $d/a.ts); echo $((n))`, `d=src; f=a.ts; n=$(grep -n x $d/$f | tail -n 1 | cut -d: -f1); echo $((n))`, `for f in a.ts b.ts; do n=$(grep -c x $f); echo $((n+1)); done`,
+  // the lead's last three: backslashes in a double-quoted pattern, sed -n <digits>p beside head/tail, grep -n reading a pipe
+  `s=$(grep -n "^/\\*\\* N" a.ts | cut -d: -f1) && sed -i "\${s},$((s+5))d" a.ts`, `n=$(grep -n "x" a.ts | sed -n 2p | cut -d: -f1); echo $((n-40))`,
+  `n=$(grep -n x a.ts | head -1 | sed -n 1p | cut -d: -f1); echo $((n))`, `m=$(sed -n "$n,\\$p" a.ts | grep -n y | head -1 | cut -d: -f1); L=$((n+m-1))`,
+  `m=$(cat a.ts | grep -n y | cut -d: -f1); echo $((m))`, `m=$(ls | grep -n 'a\\|b' | tail -1 | cut -d: -f1); echo $((m))`, `n=$(grep -n 'x$' a.ts | head -1 | cut -d: -f1); echo $((n))`,
+  // a quoted operand that starts with a name needs that name literal; a later name in it is one word anyway
+  `f=a.ts; n=$(grep -c x "$f"); echo $((n))`, `d=src; n=$(grep -c x "$d/$g"); echo $((n))`, `f=a.ts; f=b.ts; n=$(grep -c x $f); echo $((n))`,
+  `for f in a.ts b.ts; do n=$(grep -c x "$f"); echo $((n)); done`,
   // a word that names a way to redefine a command, inside a quoted pattern or a read of $PATH, redefines nothing
   `n=$(grep -c "source" a.ts); echo $((n+1))`, `n=$(grep -n "function foo" a.ts | cut -d: -f1); sed -n "$n,$((n+9))p" a.ts`, `n=$(grep -c 'hash\|alias' a.ts); echo $((n+1))`,
   `echo "$PATH" | head -1; n=$(wc -l < f); echo $((n+1))`, `n=$(grep -c 'PATH=' a.ts); echo $((n+1))`, `n=$(grep -c "eval()" a.ts); echo $((n+1))`,
@@ -59,6 +66,22 @@ const refused = [
   `f=a.ts; declare -n f=g; n=$(grep -c x $f); echo $((n))`, `f=a.ts; unset f; n=$(grep -c x $f); echo $((n))`, `f=a.ts; getopts ab f; n=$(grep -c x $f); echo $((n))`,
   `f=-H; n=$(grep -c x a.ts $f); echo $((n))`, `f=a.ts; n=$(grep -c x $f b.ts); echo $((n))`, `f=a.ts; n=$(grep -c x $f$g); echo $((n))`, `f=a.ts; n=$(grep -c x \${f:-b c}); echo $((n))`,
   `f=a.ts; n=$(grep -c x \${f:=b c}); echo $((n))`, `f=a.ts; n=$(grep -n x a.ts | head -2 | cut -d: -f1); echo $((n))`, `n=$(grep -n x a.ts | head -1 | sort | cut -d: -f1); echo $((n))`,
+  // any other occurrence of the name than name=<one literal word>, for name in <literal words> or a read drops it (R2: f[0]=)
+  `f=a.ts; f[0]='-r'; n=$(grep -c x $f); echo $((n))`, `f=a.ts; f[1]+=x; n=$(grep -c x $f); echo $((n))`, `f=a.ts; read f; n=$(grep -c x $f); echo $((n))`,
+  `f=a.ts; read -r f; n=$(grep -c x $f); echo $((n))`, `f=a.ts; printf -v f '%s' -r; n=$(grep -c x $f); echo $((n))`, `f=a.ts; let f=3; n=$(grep -c x $f); echo $((n))`,
+  `f=a.ts; ((f=3)); n=$(grep -c x $f); echo $((n))`, `f=a.ts; : $((f=3)); n=$(grep -c x $f); echo $((n))`, `f=a.ts; : $((f++)); n=$(grep -c x $f); echo $((n))`,
+  `f=a.ts; : \${f:=b c}; n=$(grep -c x $f); echo $((n))`, `f=a.ts; : \${f[0]}; n=$(grep -c x $f); echo $((n))`, `f=a.ts; declare -n g=f; g=-r; n=$(grep -c x $f); echo $((n))`,
+  `f=a.ts; mapfile f < g; n=$(grep -c x $f); echo $((n))`, `f=a.ts; readarray -t f < g; n=$(grep -c x $f); echo $((n))`, `f=a.ts; export f=-r; n=$(grep -c x $f); echo $((n))`,
+  `f=a.ts; declare f=-r; n=$(grep -c x $f); echo $((n))`, `f=a.ts; local f=-r; n=$(grep -c x $f); echo $((n))`, `f=a.ts; typeset f=-r; n=$(grep -c x $f); echo $((n))`,
+  `f=a.ts; for f in -r; do :; done; n=$(grep -c x $f); echo $((n))`, `f=a.ts; for ((f=1;f<2;f++)); do :; done; n=$(grep -c x $f); echo $((n))`,
+  // a quoted operand that starts with a name: the name may hold an option (f=-r makes grep -c print names)
+  `f=-r; n=$(grep -c x "$f"); echo $((n))`, `n=$(grep -c x "$1"); echo $((n))`, `n=$(grep -c x "\${f}/a.ts"); echo $((n))`, `f=a.ts; f+=-r; n=$(grep -c x "$f"); echo $((n))`,
+  // still not one number: options that change the output form, two operands, a sed range or $p, a pattern that is an option, comes from a name or holds a backtick or $(
+  `n=$(grep -n x a.ts | sed -n 1,2p | cut -d: -f1); echo $((n))`, `n=$(grep -n x a.ts | sed -n '$p' | cut -d: -f1); echo $((n))`, `n=$(grep -n -H x a.ts | cut -d: -f1); echo $((n))`,
+  `n=$(grep -n --label=a x | cut -d: -f1); echo $((n))`, `n=$(grep -n -r x | cut -d: -f1); echo $((n))`, `n=$(grep -n x a.ts b.ts | cut -d: -f1); echo $((n))`,
+  `n=$(grep -n "-x" a.ts | cut -d: -f1); echo $((n))`, `n=$(grep -n "$p" a.ts | cut -d: -f1); echo $((n))`, `n=$(grep -n "a\`b" a.ts | cut -d: -f1); echo $((n))`,
+  `n=$(echo $(id) | grep -n x | cut -d: -f1); echo $((n))`, `n=$(echo \`id\` | grep -n x | cut -d: -f1); echo $((n))`, `n=$(echo a;b | grep -n x | cut -d: -f1); echo $((n))`,
+  `n=$(cat < a.ts | grep -n x | cut -d: -f1); echo $((n))`, `n=$(grep -n x | cut -d: -f2); echo $((n))`, `n=$(grep -n x | cut -d: -f1,2); echo $((n))`,
   // IFS splits what an unquoted $f holds (R2): one literal word becomes several
   `IFS=.; f=a.ts; n=$(grep -c x $f); echo $((n))`, `f=a.ts; IFS=.; n=$(grep -n x $f | cut -d: -f1); echo $((n))`, `f=a.ts; local IFS=.; n=$(grep -c x $f); echo $((n))`,
   // R2: the command names wc, grep and cut are trusted, so a definition of one in the same command makes the "number" anything (bash 5.2 runs its subscript)
