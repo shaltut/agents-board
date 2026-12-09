@@ -915,6 +915,62 @@ function substitutionsOf(q) {
 // a payload fed to another shell and check() or stripMessages() called alone read as before
 let stripShell = null;
 let psToolStrings = false;
+let psTypedRuns = true; // #7455: the typed PowerShell command is not made only of harmless commands (psSafeLine)
+// #7455: a typed PowerShell line whose every command is a harmless one (a short list) may read its double-quoted strings as values: a string
+// with two $( ) is no command and its first argument. Any other command (a shell, an interpreter, Start-Process, a COM or process object, a
+// file written and then loaded, & or . on anything) may hand the string it is given to something that runs it, so the line is read as before.
+// The line is read as code only: a string's text is dropped, the text of each $( ) in it stays, as a statement of its own.
+const PS_SAFE_COMMAND = /^(?:write-\w+|select-object|foreach-object|where-object|sort-object|measure-object|group-object|get-\w+|convertto-\w+|convertfrom-\w+|format-\w+|out-host|out-string|out-null|test-path|join-path|split-path|%|\?|select|where|sort|echo)$/i;
+const PS_KEYWORD = /^(?:if|elseif|else|foreach|for|while|do|until|switch|default|throw|return|param|try|catch|finally|break|continue|in)$/i;
+const PS_SAFE_METHOD = /^(?:ToString|Trim|TrimStart|TrimEnd|Replace|Substring|Split|Contains|StartsWith|EndsWith|ToUpper|ToLower|ToUniversalTime|ToLocalTime|IndexOf|PadLeft|PadRight)$/i;
+function psCodeText(t) {
+  let out = '', k = 0, depth = 0;
+  const str = () => {
+    while (k < t.length) {
+      const c = t[k];
+      if (c === '`') k += 2;
+      else if (c === '"') { k++; return; }
+      else if (c === '$' && t[k + 1] === '(') { k += 2; out += ' ; ( '; code(true); out += ' ) ; '; }
+      else k++;
+    }
+  };
+  const code = (inGroup) => {
+    if (++depth > 16) throw new RangeError('deep');
+    let parens = 0;
+    while (k < t.length) {
+      const c = t[k];
+      if (c === "'") { const e = t.indexOf("'", k + 1); k = e < 0 ? t.length : e + 1; out += ' _ '; }
+      else if (c === '"') { k++; str(); out += ' _ '; }
+      else if (c === '`') { k += 2; out += ' '; }
+      else if (inGroup && c === ')' && parens === 0) { k++; depth--; return; }
+      else { if (c === '(') parens++; else if (c === ')') parens--; out += c; k++; }
+    }
+    depth--;
+  };
+  try { code(false); } catch { return null; }
+  return out;
+}
+function psSafeLine(command) {
+  // PowerShell opens and closes strings with the typographic quotes U+2018-U+201E too (U+201F as well here): psCodeText reads only ' and ", so
+  // a string closed by one could hide a statement as string text. Not read: the line is read as before
+  if (/[‘-‟]/.test(command)) return false;
+  const code = psCodeText(command);
+  if (code === null || /::|(?<![&>])&(?![&\d])|<\(/.test(code)) return false;
+  for (const m of code.matchAll(/\.([A-Za-z_]\w*)[ \t]*\(/g)) if (!PS_SAFE_METHOD.test(m[1])) return false;
+  for (let stmt of code.split(/[;\n|{}()]|&&|\|\|/)) {
+    for (let n = 0; n < 4; n++) stmt = stmt.replace(/^\s*\$[^\s=]+\s*(?:[-+*\/%]|\?\?)?=\s*/, '');
+    const first = stmt.trim().split(/\s+/)[0];
+    // % and ForEach-Object (and the filters) followed by a bare word call that member on each object, with the words after it as arguments
+    // (% InvokeScript "..."): safe only before a script block, which the split above has already cut off
+    if (/^(?:%|\?|foreach-object|where-object|foreach|where)$/i.test(first) && !/^(?:-(?:process|begin|end)\s*)*$/i.test(stmt.trim().slice(first.length).trim())) return false;
+    if (!first || first === '_' || first[0] === '$' || /^-?[\d.]+$/.test(first) || /^-[a-z]+$/i.test(first) || PS_KEYWORD.test(first) || PS_SAFE_COMMAND.test(first)) continue;
+    return false;
+  }
+  return true;
+}
+// the string rules of #7455 may read this text: the typed line of a PowerShell tool that is made only of harmless commands (a script file is
+// read as before: what a file may do with a string it builds is #7461)
+const psValueReading = () => psToolStrings && stripShell === 'powershell' && !scriptText && !psTypedRuns;
 // A PowerShell here-string (pwsh 7.6, by its parser): @' or @" that starts a word (a blank before the @) and ends its line
 // (blanks allowed), up to the first line starting with ' then @ (" then @), at its very start. Where it ends, the
 // position after its @; -1 to read the text as before. Fail closed: the first line that starts, after any blanks, with
@@ -2179,6 +2235,27 @@ function scriptPart(read, text) {
   if (cache.size < 1024) cache.set(text, result);
   return result;
 }
+// #7455: word i of a PowerShell segment is a string that holds a value, not a command: the right side of an =, or the first word of a
+// statement with no call operator & before it (the words drop the &, so the text before the segment is read)
+const PS_RUNS_STRING = new Set(['.', 'iex', 'invoke-expression', 'icm', 'invoke-command', 'start-process', 'saps', 'start', 'ssh', ...SHELLS]);
+const psValueWord = (w, i, text, at) => w[i - 1] === '=' || (i === 0 ? !/(?:^|[^&])&[ \t]*$/.test(text.slice(Math.max(0, at - 16), at))
+  : !w.slice(0, i).some((x) => PS_RUNS_STRING.has(cmdName(x).toLowerCase())));
+// (the text of that string with each $( ) read as a ( ) group, a plain word _ after its ) so the words past it are no argument of the command
+// inside it; null when it holds none)
+function psGroups(raw) {
+  let out = '', from = 1, any = false;
+  for (let k = 1; k < raw.length - 1; k++) {
+    if (raw[k] === '`') k++;
+    else if (raw[k] === '$' && raw[k + 1] === '(') {
+      const e = substEnd(raw, k + 2, 1);
+      out += raw.slice(from, k) + raw.slice(k + 1, e) + ' _ ';
+      from = e;
+      k = e - 1;
+      any = true;
+    }
+  }
+  return any ? out + raw.slice(from, -1) : null;
+}
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false, checkedSegments, hitCache) {
   const typed = dropEmptyTicks(dotTargets(stripMessages(String(cmd ?? ''), nested)));
   // Only runnerArg's double-quoted operand check uses quiet. Read before backticks become $.
@@ -2294,6 +2371,10 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         // command, no export, no child's environment), is read for its substitutions alone (the same walk as #7187's, from the word as written)
         // (not in a nested read: there the output of a print can be captured, and a variable can leave an eval)
         if (!nested && (kind === 'expands' ? (terminal ??= printsToTerminal(text) && !REDEFINES_PRINT.test(cmd) && onlyPrints(String(cmd))) : kind === true && storedText(raw, i, text, String(cmd)))) runs = wordSubstitutions(raw[i]) ?? runs;
+        // #7455: a whole double-quoted PowerShell string that is assigned, printed or starts a statement without & is a value: only the
+        // text of each $( ) is read, as a group of its own, so the words after one ) are no argument of the command inside the one before
+        if (psValueReading() && /^"(?:`[\s\S]|[^"`])*"$/.test(raw[i])
+          && (kind === 'expands' || (kind === true && psValueWord(w, i, text, active[k].index)))) runs = psGroups(raw[i]) ?? runs;
         const innerFed = piped[k] || fed || feeds(k);
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
         const missed = misses[innerFed ? 1 : 0];
@@ -14619,6 +14700,8 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
   const once = (r) => {
     bashOnly = r?.shell === 'bash';
     psToolStrings = ps;
+    // (a fresh shell only: in a kept shell a function or alias made by an earlier command may stand behind a name on the list)
+    psTypedRuns = !(ps && r.freshShell === true && psSafeLine(r.command));
     nameCache = new Map();
     unquoteCache = new Map();
     stripLong = new Map();
@@ -14629,7 +14712,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
       return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
     } finally {
       lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = scriptGitSegments = scriptParts = null;
-      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; createdIn.clear();
+      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; psTypedRuns = true; createdIn.clear();
     }
   };
   const first = once(req);
