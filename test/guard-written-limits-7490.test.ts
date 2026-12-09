@@ -33,12 +33,12 @@ test('#7490: what the deepest file holds is judged, and six deep is still refuse
 
 test('#7490: a package.json with no scripts object runs nothing; one that cannot be read or has scripts is judged as before', () => {
   const pkg = (body: string, run = 'npm test') => `cat > package.json <<'EOF'\n${body}\nEOF\n${run}`;
-  const allowed = [pkg('{"name":"x"}'), pkg('{"name":"x","version":"1.0.0","dependencies":{}}'), pkg('{}', 'npm run build'), pkg('{"name":"x"}', 'yarn run build'), pkg('{}', 'pnpm run build'), pkg('{"name":"x"}', 'npm --silent run-script lint'), pkg('{"name":"x","scripts":{"test":"echo hi"}}')];
+  const allowed = [pkg('{"name":"x"}'), pkg('{"name":"x","version":"1.0.0","dependencies":{}}'), pkg('{}', 'npm run build'), pkg('{"name":"x"}', 'npm --silent run-script lint'), pkg('{"name":"x","scripts":{"test":"echo hi"}}')];
   const refused = [
     pkg('{"name":"x"'), pkg('not json'), pkg('{"scripts":"echo hi"}'), pkg('{"scripts":[1]}'), pkg('[]'), pkg('null'),
     pkg(`{"scripts":{"test":"${MERGE}"}}`), pkg('{"scripts":{"preinstall":"git push origin main"}}', 'npm install'),
     // R2 on PR 852: a package file with no scripts still runs files npm starts or installs by default, and npx runs a bin
-    pkg('{"name":"x"}', 'npm start'), pkg('{}', 'npm install'), pkg('{"name":"x","bin":"x.js"}', 'npx .'), pkg('{}', 'npx x'), pkg('{}', 'yarn build'), pkg('{}', 'pnpm start'), pkg('{}', 'npm exec x'),
+    pkg('{"name":"x"}', 'npm start'), pkg('{}', 'npm install'), pkg('{"name":"x","bin":"x.js"}', 'npx .'), pkg('{}', 'npx x'), pkg('{}', 'yarn build'), pkg('{"name":"x"}', 'yarn run build'), pkg('{}', 'pnpm run build'), pkg('{}', 'yarn run t'), pkg('{}', 'pnpm run t'), pkg('{}', 'pnpm start'), pkg('{}', 'npm exec x'),
     `cat > server.js <<'EOF'\nrequire('child_process').execSync('gh pr merge 5')\nEOF\n` + pkg('{"name":"x"}', 'npm start'),
   ];
   for (const role of ROLES) {

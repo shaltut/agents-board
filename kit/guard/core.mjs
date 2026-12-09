@@ -15025,7 +15025,8 @@ function runnerOperands(words) {
     if (name in IMPLICIT_FILES && !explicit) ops.push(...IMPLICIT_FILES[name]);
     ops.lang = langOf(name);
     // #7490: only a script runner reads nothing from a package file with no scripts; npm start runs a written server.js by default, npx . runs its bin file, npm install a binding.gyp
-    if (ops.lang === 'package' && /^(?:npm|yarn|pnpm)$/.test(name) && (name === 'npm' ? /^(?:run|run-script|test|t|tst|rum)$/ : /^run$/).test(ops[0] ?? '')) ops.lang = 'package-run';
+    // (npm only: yarn and pnpm run a bin of node_modules/.bin when no script matches, and a bin may be a written file)
+    if (ops.lang === 'package' && name === 'npm' && /^(?:run|run-script|test|t|tst|rum)$/.test(ops[0] ?? '')) ops.lang = 'package-run';
     out.push(ops);
   }
   if (k0 < words.length && COMPUTED.test(words[k0]) && !/^(?:\[\[?|\}|\))$/.test(words[k0])) out.push([words[k0]]); // [ and [[ are the test, not a program filled in
