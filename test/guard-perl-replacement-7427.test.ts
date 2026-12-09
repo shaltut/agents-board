@@ -30,12 +30,14 @@ for (const freshShell of [false, true]) {
   test(`#7427: Perl variables, keys and methods named s (freshShell=${freshShell})`, () => {
     for (const program of [
       '$s = 1; print $s', 'my @s = (); print scalar @s', 'my %s = (); print scalar keys %s',
-      'print $h{s}', '$item->s()', 'Foo::s()', 'print "s"', 'my @a = (1, 2); print $#a',
+      'print $h{s}', '$item->s()', 'Foo::s()', 'print "s"', 'print "s";', 'print "s"; print "ok"',
+      'my @a = (1, 2); print $#a',
     ]) assert.equal(allows(`perl -e '${program}'`), true, program);
     for (const program of [
       '$s =~ s/(old)/$1/e', 'if (1) {s/(old)/$1/e}', '$#a; s/a/system("x")/e',
       '/"/ && s/a/system(1)/e', 'm/"/; s/a/system(1)/e',
       'eval "s/a/system(1)/e"', 'my @a = (); print $#a; s/a/system(1)/e',
+      'print "s"; s/a/system(1)/e',
     ]) {
       assert.equal(allows(`perl -e '${program}'`), false, program);
     }
