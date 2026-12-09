@@ -23,6 +23,19 @@ const allowed = [
 ];
 
 // a payload beside the substitution is still read: the exemption is the echo's quoted variable only
+// the card's third row: a print-only sed -n whose address string is braced names and arithmetic (the same rule as echo's quoted variable)
+const sedAllowed = [
+  `d=$(dirname $(node -e "console.log(require.resolve('x/package.json',{paths:['p']}))")); sed -n "\${n},$((n+32))p" $f;`,
+  `node -e "console.log(1)"; sed -n "\${n},$((n+32))p" $f;`, `node x.mjs; sed -n "\${a},\${b}p" f`, `node x.mjs; sed -n "$((n-5)),$((n+5))p" "$f" | head -3`,
+  `node x.mjs && sed -n "$a,\${b}p" f; echo done`, `d=$(node -e "console.log(1)"); sed -n "\${n},$((n+32))p" $f`,
+];
+// a sed script that can do more than print (e, w, r write or run), a substitution inside the address, a variable as the whole script, other flags
+const sedRefused = [
+  `node x.mjs; sed -n "\${n}e id" f`, `node x.mjs; sed -n "\${n},\${m}p;1e id" f`, `node x.mjs; sed -n "\${n},$(id)p" f`,
+  `node x.mjs; sed -n "\${n},$((n+32))p" f; "\${n}" pr merge 5`, `node x.mjs; sed -n "$x" f`, `node x.mjs; sed -n "\${n},\${m}pe" f`,
+  `node -e 'require("child_process").execSync(\`\${g} pr merge 5\`)'; sed -n "\${n},$((n+32))p" $f`,
+];
+
 const refused = [
   // a program that starts a process, its template a shell command
   `node -e 'require("child_process").execSync(\`\${g} pr merge 5\`)'; F=$(echo a | awk '{print}'); echo "$F"`,
@@ -41,6 +54,18 @@ test('#7518: echo "$F" beside a $( ) substitution in a command that names node i
   const shut: string[] = [];
   for (const role of ROLES) for (const c of allowed) { const r = ask(c, role); if (!r.allow) shut.push(`${role}: ${c} -> ${r.reason?.slice(0, 80)}`); }
   assert.deepEqual(shut, []);
+});
+
+test('#7518: a print-only sed -n address string with braced names and arithmetic is data', () => {
+  const shut: string[] = [];
+  for (const role of ROLES) for (const c of sedAllowed) { const r = ask(c, role); if (!r.allow) shut.push(`${role}: ${c} -> ${r.reason?.slice(0, 80)}`); }
+  assert.deepEqual(shut, []);
+});
+
+test('#7518: a sed script that can run or write, and a payload beside it, stay refused', () => {
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of sedRefused) if (ask(c, role).allow) open.push(`${role}: ${c}`);
+  assert.deepEqual(open, []);
 });
 
 test('#7518: a payload beside the substitution, the variable as a command, and merges stay refused', () => {
