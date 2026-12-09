@@ -14370,6 +14370,18 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
   const functions = new Set();
   if (!bash && PS_EXPRESSION_NAME.test(unmasked)) {
     for (const m of unmasked.matchAll(/\bfunction[ \t]+([\w-]+)[ \t]*(?=[({])/gi)) functions.add(m[1].toLowerCase());
+    // Board output stays untrusted when PowerShell selects or formats it on its way to an expression runner.
+    let boardOutput = false, expressionArgument = false, start = 0;
+    for (const sep of unmasked.matchAll(/\|\||[|;\r\n{}()]|$/g)) {
+      const stage = t.slice(start, sep.index).trimStart();
+      if (boardOutput && /^(?:iex|invoke-expression)(?=\s|$)/i.test(stage)) return PS_UNREAD;
+      const producesBoardText = /^cb(?=\s|$)/i.test(stage)
+        || (boardOutput && /^(?:select-object|select|out-string)(?=\s|$)/i.test(stage));
+      if (expressionArgument && sep[0] === ')' && producesBoardText) return PS_UNREAD;
+      if (sep[0] !== '|') expressionArgument = sep[0] === '(' && /^(?:iex|invoke-expression)[ \t]*$/i.test(stage);
+      boardOutput = sep[0] === '|' && producesBoardText;
+      start = sep.index + 1;
+    }
   }
   for (const m of unmasked.matchAll(PS_CARRIER)) {
     carriers.push([m.index, m.index + m[0].length]);
