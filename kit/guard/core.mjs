@@ -7287,15 +7287,34 @@ const STANDS_ALONE = (s) => !/[\x22\x27\x60\\\n]|<<|\$\(/.test(s) && (s.match(/\
 // after a word opens too (ruby and perl take system"..." and system'...')
 // #7471: what an echo's quoted argument may hold to be no payload: variables and name=$var labels, blanks between
 const ECHO_VARIABLES = /^[ \t]*(?:(?:[\w.-]+=)?\$(?:\w+|\{\w+\}|[?#])(?:[ \t]+|$))+$/;
-const ECHO_WORD = /[;&|\n(][ \t]*echo(?:[ \t]+-[neE]+)*[ \t]+$/;
-function echoBeforeQuote(text, at) {
-  // Only the real start of the input supplies an implicit statement boundary.
-  return ECHO_WORD.test(at <= 24 ? ';' + text.slice(0, at) : text.slice(at - 25, at));
+const ECHO_PREFIX = /echo(?:[ \t]+-[neE]+)*[ \t]+(?=")/y;
+const ECHO_END = /[ \t]*(?:[;&\n]|\|\||(?![\s\S])|>(?!\())/y;
+// Record offsets in the whole Bash input. A line rescan cannot establish a new command boundary.
+function bashEchoQuotes(text) {
+  if (!text.includes('echo') || /\$\(|\x60|\\\r?\n|<</.test(text)) return null;
+  const quotes = new Set();
+  let start = true;
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === ' ' || c === '\t') { i++; continue; }
+    if (';&|\n'.includes(c)) { start = true; i++; continue; }
+    if ('(){}#'.includes(c) || text.startsWith('>(', i) || text.startsWith('<(', i)) return null;
+    ECHO_PREFIX.lastIndex = i;
+    if (start && ECHO_PREFIX.test(text)) {
+      const at = ECHO_PREFIX.lastIndex;
+      const end = wordEnd(text, at, false);
+      if (end < 0) return null;
+      ECHO_END.lastIndex = end;
+      if (at - i <= 24 && text[end - 1] === '"' && ECHO_VARIABLES.test(text.slice(at + 1, end - 1)) && ECHO_END.test(text)) quotes.add(at);
+    }
+    start = false;
+    if (c === '>' || c === '<') { i++; continue; }
+    const end = wordEnd(text, i, false);
+    if (end <= i) return null;
+    i = end;
+  }
+  return quotes;
 }
-// after the closing quote: the end of the statement (a blank, then ; & ) newline || the end of the text, or a redirect >). No pipe is freed, into any program: a pipe into an interpreter feeds it the
-// string, and a reader's own arguments hold quotes and escapes that a scan for the end of the statement would have to read (R2 on #7471, four rounds). A text with a $( or a backtick before the
-// echo is never freed: the echo may be a command substitution whose output is a command
-const ECHO_END = /[ \t]*(?:[;&)\n]|\|\||(?![\s\S])|>(?!\())/y; // sticky, read from the closing quote: a cut window would end a long blank run at a false end
 const LITERAL_OPEN = /(?:(?<![A-Za-z0-9_])([rRbBuUfF]{1,2}))?(\x22\x22\x22|\x27\x27\x27|\x22|\x27|\x60)/g;
 // printf's escapes (#4859), and JS's \u{...}
 const codeEscapes = (s) => decodeEscapes(s.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_all, h) => `\\U${h.padStart(8, '0')}`));
@@ -7439,10 +7458,9 @@ function splitWords(value, method, separator) {
 // each comma list of them as a command of quoted words. Calls itself on each string, depth levels down; room bounds the work.
 // line: the reading is one line, whose strings are also read joined by blanks (os.system("git push" + chr(32) + "-f ..."))
 // js: [from, to) of this text that is a node, deno or bun body read as written (#7077), or null
-function scriptStringsOf(text, depth, out, room, line = false, js = null) {
+function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQuotes = null, offset = 0) {
   room.left -= text.length;
   if (room.left < 0) return false;
-  const firstSubstitution = depth === 3 ? text.search(/\$\(|\x60/) : -1;
   const groups = []; // a list: { strings: [..] } per comma-separated run
   const execPaths = new Set();
   for (const m of text.matchAll(/\b(?:exec[lv]p?e?\s*\(|spawn[lv]p?e?\s*\(\s*[\w.]+\s*,|(?:exec|system)\s*\{)\s*(?=["'])/g)) {
@@ -7521,8 +7539,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
     }
     // #7471: the quoted argument of the shell's own echo (at the start of a statement, at the top of the text, not inside a script's code) that holds only variables, blanks and
     // name=$var labels (echo "$h conflicts=$?") is data the shell prints: no string a script hands to a shell, and judged alone as two filled words ($a $b) it was refused
-    if (depth === 3 && quote === '"' && !prefix && (firstSubstitution < 0 || firstSubstitution >= m.index)
-        && ECHO_VARIABLES.test(raw) && echoBeforeQuote(text, m.index) && ((ECHO_END.lastIndex = end), ECHO_END.test(text))) {
+    if (echoQuotes?.has(offset + m.index) && quote === '"' && !prefix) {
       LITERAL_OPEN.lastIndex = end;
       continue;
     }
@@ -7591,10 +7608,11 @@ function scriptPayloads(command, shell, fresh = false) {
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000, fresh };
   const js = jsBody(text);
-  if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js)) return null;
+  const echoQuotes = shell === 'bash' ? bashEchoQuotes(text) : null;
+  if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js, echoQuotes)) return null;
   let at = 0;
   if (text.includes('\n')) for (const r of text.split('\n')) {
-    if (!scriptStringsOf(r, 3, out, room, true, js && [js[0] - at, js[1] - at])) return null;
+    if (!scriptStringsOf(r, 3, out, room, true, js && [js[0] - at, js[1] - at], echoQuotes, at)) return null;
     at += r.length + 1;
   }
   if ((room.nonLiteralExe || room.filledExe) && room.longList) return EXE_UNREAD;
