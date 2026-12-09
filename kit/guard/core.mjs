@@ -6092,9 +6092,11 @@ function messageReadback(command, judge, shell) {
     .replace(/&&[ \t]*true[ \t]*\|[ \t]*sh[ \t]*(?![\s\S])/, '&& true');
   // An assignment target isn't a program. Keep its value and all other words visible to the runner check.
   const runnerStages = shell === 'powershell'
-    ? stages.replace(/^([ \t]*)\$(?=(?:env:)?[a-z_]\w*[ \t]*=(?!=))/gim, '$1')
+    ? stages.replace(/^([ \t]*)\$[a-z_]\w*[ \t]*=[ \t]*(?=cb[ \t])/gim, '$1')
+      .replace(/^([ \t]*)\$(?=(?:env:)?[a-z_]\w*[ \t]*=(?!=))/gim, '$1')
     : stages;
-  const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(runnerStages.replace(/(^|[;\n])([ \t]*herdr[ \t]+agent[ \t]+read[ \t]+[\w:.-]+[ \t]+)--source(?=[ \t]+visible[ \t]*(?:$|[;\n]))/g, '$1$2')) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
+  const visibleRead = /(^|[;\n])([ \t]*herdr[ \t]+agent[ \t]+read[ \t]+[\w:.-]+[ \t]+)--source(?=[ \t]+visible(?:[ \t]+2>&1[ \t]*\|[ \t]*tail[ \t]+-\d+)?[ \t]*(?:$|[;\n]))/g;
+  const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(runnerStages.replace(visibleRead, '$1$2')) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
     // node is the board CLI launcher here; arguments and subsequent commands remain visible.
     if (i === 0 && raw?.[0] === 'node' && /^(?:\.\/)?cli\/cb\.ts$/.test(raw[1] ?? '') && READBACK_MESSAGE.test(words.seg)) return null;
     return true;
