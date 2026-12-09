@@ -23,9 +23,9 @@ test('#7334: escaped Markdown in a Bash message precedes a quoted Python heredoc
   const command = [
     'gh pr comment 1 --body "Document \\`names\\`" | tail -1',
     'cd "demo"; python - <<\'EOF\'',
-    'text = """Examples',
+    "text = '''It\\'s an example",
     '`label` (example)',
-    'Résumé"""',
+    "Résumé'''",
     'print(text)',
     'EOF',
     'echo done',
