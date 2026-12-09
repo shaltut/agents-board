@@ -15023,7 +15023,65 @@ function psHereStrings(text) {
 }
 // #6932: bash 5.3's ${ cmd; } group runs cmd: an allowed text holding one is judged again with each read as $( cmd; ), and a
 // refusal of either reading stands
+// #7489: bash reads a variable named in an arithmetic context ($(( )), $[ ], (( )), let, declare -i, [[ ]], a subscript, ${!name}) as an
+// expression, and the subscript of a[...] is expanded there, so a command substitution held in the variable (in quotes, as data) runs:
+// L='a[$(cmd)]'; echo $((L)). The text is read once more with each such name written as what it holds, and a refusal of that reading
+// stands. A name holds a substitution when a quoted value has $( or a backtick, or names another that does (N=L, N='1+L'). It adds
+// refusals only where the substitution itself is refused. Linear: one pass per pattern, at most 64 assignments and 64 contexts.
+const ARITH_ASSIGN = /(?<![\w$.\/-])([A-Za-z_]\w*)=(?:'([^']*)'|"((?:[^"\\]|\\[\s\S])*)"|([A-Za-z_]\w*)(?![\w=]))/g;
+const ARITH_OPEN = /\$\(\(|\$\[|(?<![\w$(])\(\(/g;
+const ARITH_WORDS = /(?<![\w.\/-])let[ \t]+[^\n;&|]*|(?<![\w.\/-])(?:declare|typeset|local)[ \t]+-[a-zA-Z]*i[a-zA-Z]*[ \t]+[^\n;&|]*|\[\[[\s\S]*?\]\]/g;
+const ARITH_INDEX = /(?<![\w$])(\$\{!?[A-Za-z_]\w*|[A-Za-z_]\w*)\[([^\]\n]*)\]/g;
+function arithRead(text) {
+  if (!/\$\(|\x60/.test(text) || !/\$\(\(|\$\[|\(\(|\blet\b|\b(?:declare|typeset|local)\b|\[\[|\w\[|\$\{!/.test(text)) return text;
+  const held = new Map(); // name -> the text it holds
+  const assigns = [...text.matchAll(ARITH_ASSIGN)].slice(0, 64);
+  for (let pass = 0; pass < 3; pass++) {
+    for (const m of assigns) {
+      let value = m[2] ?? (m[3] !== undefined ? m[3].replace(/\\([$`"\\])/g, '$1') : (held.get(m[4]) ?? ''));
+      if (!/\$\(|\x60/.test(value)) {
+        if (!held.size) continue;
+        const names = new RegExp(String.raw`(?<![\w$])(?:${[...held.keys()].join('|')})(?!\w)`, 'g');
+        if (!names.test(value)) continue;
+        value = value.replace(names, (n) => held.get(n));
+      }
+      held.set(m[1], value);
+    }
+  }
+  if (!held.size) return text;
+  const names = new RegExp(String.raw`(?<![\w$.\/-])(?:${[...held.keys()].join('|')})(?!\w)(?!\s*=(?!=))`, 'g');
+  const fill = (s) => s.replace(names, (n) => held.get(n));
+  const spans = [];
+  let opened = 0;
+  for (const m of text.matchAll(ARITH_OPEN)) {
+    if (++opened > 64) return fill(text); // too many to place: every use of a name reads as its text
+    const open = m[0] === '$[' ? '[' : '(', shut = open === '[' ? ']' : ')';
+    let depth = m[0].replace('$', '').length, end = m.index + m[0].length;
+    for (; end < text.length && depth > 0; end++) { if (text[end] === open) depth++; else if (text[end] === shut) depth--; }
+    spans.push([m.index + m[0].length, end]);
+  }
+  for (const m of text.matchAll(ARITH_WORDS)) spans.push([m.index, m.index + m[0].length]);
+  for (const m of text.matchAll(ARITH_INDEX)) spans.push([m.index + m[1].length + 1, m.index + m[1].length + 1 + m[2].length]);
+  let out = '', done = 0; // the spans in order, overlaps joined, so the text is built once
+  for (const [from, to] of spans.sort((a, b) => a[0] - b[0])) {
+    if (to <= done) continue;
+    const start = Math.max(from, done);
+    out += text.slice(done, start) + fill(text.slice(start, to));
+    done = to;
+  }
+  out += text.slice(done);
+  // ${!name}: the name's text is the variable that is read
+  return out.replace(/\$\{!([A-Za-z_]\w*)\}/g, (all, n) => (held.has(n) ? `\${${held.get(n)}}` : all));
+}
 function evaluateFunsub(req) {
+  const first = evaluateFunsubText(req);
+  if (!first.allow || req?.tool !== 'shell' || typeof req.command !== 'string' || req.shell === 'powershell') return first;
+  const read = arithRead(req.command);
+  if (read === req.command) return first;
+  const second = evaluateOne({ ...req, command: read });
+  return second.allow ? first : { ...second, reason: `${second.reason} (a variable that holds a command substitution is read by arithmetic here, which runs it)` };
+}
+function evaluateFunsubText(req) {
   // #6914: a python heredoc body that can start no process is read with its backticks as blanks (PowerShell has no heredoc)
   const inert = req?.tool === 'shell' && typeof req.command === 'string' && req.shell !== 'powershell' ? inertScript(req.command) : null;
   if (inert !== null && inert !== req.command) req = { ...req, command: inert };
