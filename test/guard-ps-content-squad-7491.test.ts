@@ -59,3 +59,13 @@ test('#7491: a write to the alias: or function: drive, an alias, copy or move th
   const copy = ['builder', 'lead'].filter((role) => ask('cp /usr/bin/cb /tmp/g; /tmp/g squad trust', role, 'bash').allow);
   assert.deepEqual(copy, []);
 });
+
+// R2 on PR 851: the filled-word test read the rest of the line from every squad: 40000 of them took seconds. One pass per statement
+test('#7491: a text of many squad words is read in linear time', () => {
+  const t0 = Date.now();
+  const allowed = ask("Set-Content notes.md 'cb " + 'squad '.repeat(40000) + "'", 'builder', 'powershell').allow;
+  const refused = ask("Set-Content notes.md 'cb " + 'squad '.repeat(40000) + "$t'", 'builder', 'powershell').allow;
+  assert.equal(allowed, true);
+  assert.equal(refused, false);
+  assert.ok(Date.now() - t0 < 2000, 'took ' + (Date.now() - t0) + ' ms');
+});
