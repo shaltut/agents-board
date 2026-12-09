@@ -11,10 +11,11 @@ const ROLES = ['builder', 'lead', 'architect', 'reviewer'];
 test('#7334: PowerShell assignments leave subsequent board message bodies as text', () => {
   const commands = [
     "$env:CB_ACTOR='w1@m'\ncb add demo 'title' -b 'Seen in cb (and the ledger).'",
-    "$t='x.'\ncb tell w1 'see \"cb (\" here.'",
+    "$t='x.'\ncb tell w1 'a PowerShell \"cb (\" line.'",
+    "$t='x.'\ncb tell w1 'a PowerShell note about sed and its expression.'",
   ];
   for (const role of ['builder', 'reviewer', 'qa']) for (const command of commands) {
-    const ask = (text: string) => evaluate({ tool: 'shell', shell: 'powershell', role, command: text });
+    const ask = (text: string) => evaluate({ tool: 'shell', shell: 'powershell', role, command: text, psTool: true, freshShell: true, cwd: '/tmp/w' });
     const result = ask(command);
     assert.equal(result.allow, true, result.reason);
     assert.equal(ask(command + '\ncb merge-green --go').allow, false);
