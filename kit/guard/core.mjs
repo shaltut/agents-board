@@ -10488,12 +10488,67 @@ const CB_WORD = /(?:^|[^\w.-])cb(?:\.(?:cmd|ps1|ts|mjs|js|exe|bat))?(?![\w-])/i;
 // (a statement of the board's own cb, of gh other than its alias and extension commands, and of git's reading and plain write commands is data
 // the same way: its message or pattern is text, nothing a shell runs; git -c and git config can make a git alias, and stay)
 const SEARCH_STATEMENT = /^[ \t]*(?:(?:rg|grep|egrep|fgrep|ag|ack|cb)(?![\w.-])|gh(?![\w.-])(?![ \t]+(?:alias|extension|api)\b)|git(?:[ \t]+(?:--no-pager|-P|-C[ \t]+[^\s;&|]+))*[ \t]+(?:grep|log|diff|show|status|rev-parse|ls-files|blame|shortlog|describe|add|commit|push|fetch|pull|branch|switch|checkout|merge-base|diff-tree|cat-file|rev-list|restore|worktree)(?![\w-]))/;
-const SEARCH_UNSAFE = /\$\(|\x60|<|>|\$\{|merge-green|(?<![\w-])--(?:pre|hostname-bin|open-files-from)\b/i;
+const SEARCH_UNSAFE = /\$\(|\x60|\$\{|merge-green|(?<![\w-])--(?:pre|hostname-bin|open-files-from)\b/i;
+// #7505: a < or > redirects only outside quotes: one inside a closed quoted word (a commit message's <trailer>) is text
+const searchUnsafe = (seg) => SEARCH_UNSAFE.test(seg) || /[<>]/.test(seg.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '""'));
+// #7505: $( search | filters ) is data like a search statement: its text is read as $(:). The filters only reshape what the search prints (tr, cut,
+// sort, head, tail, wc); one that writes (-o, --output), a redirect, a ( ; & or newline, a backtick or a nested substitution outside quotes, or
+// any other program, leaves the substitution as it was. One pass; quotes are honoured
+const FILTER_STATEMENT = /^[ \t]*(?:tr|cut|sort|head|tail|wc)(?![\w.-])/;
+const FILTER_UNSAFE = /(?<![\w-])(?:-o|--output)\b|\$\(|\x60|\$\{|<|>/;
+function closeSearchSubst(text, from) {
+  let q = '', piece = '', first = true;
+  const ok = () => (first ? SEARCH_STATEMENT.test(piece) && !searchUnsafe(piece) : FILTER_STATEMENT.test(piece) && !FILTER_UNSAFE.test(piece));
+  for (let j = from; j < text.length; j++) {
+    const c = text[j];
+    if (q) {
+      piece += c;
+      if (c === '\\' && q === '"') { piece += text[j + 1] ?? ''; j++; continue; }
+      if (c === q) q = '';
+      else if (q === '"' && (c === '\x60' || (c === '$' && (text[j + 1] === '(' || text[j + 1] === '{')))) return -1;
+      continue;
+    }
+    if (c === '\\') { piece += c + (text[j + 1] ?? ''); j++; continue; }
+    if (c === "'" || c === '"') { q = c; piece += c; continue; }
+    if (c === ')') return ok() ? j : -1;
+    if (c === '|') { if (text[j + 1] === '|' || !ok()) return -1; piece = ''; first = false; continue; }
+    if ('(;&\n<>\x60'.includes(c) || (c === '$' && (text[j + 1] === '(' || text[j + 1] === '{'))) return -1;
+    piece += c;
+  }
+  return -1;
+}
+// ... and only as the value of an assignment (NAME=$( ... )) whose name the command uses nowhere but as an argument of echo, printf, cb, grep, rg, wc
+// or ls: as a command word, or after env, eval, command, xargs, sudo, what the search printed runs, and in a shell with expand_aliases an alias m=cb it
+// printed is made (R2 on PR 853). More than 64 such assignments or uses are not weighed: the substitution stays as it was
+const ARG_USERS = /^(?:echo|printf|cb|grep|rg|wc|ls)$/;
+function usedAsArgument(text, name) {
+  let n = 0;
+  for (const m of text.matchAll(new RegExp('\\$\\{?' + name + '(?!\\w)', 'g'))) {
+    if (++n > 64) return false;
+    const start = Math.max(text.lastIndexOf(';', m.index), text.lastIndexOf('&', m.index), text.lastIndexOf('|', m.index), text.lastIndexOf('\n', m.index));
+    const stmt = text.slice(start + 1, m.index).replace(/^\s*(?:\w+=\S*\s+)*/, '');
+    if (!ARG_USERS.test(stmt.split(/\s+/)[0]) || !/^\S+\s/.test(stmt)) return false;
+  }
+  return true;
+}
+function dataSubstitutions(text) {
+  let out = '', i = 0, weighed = 0;
+  for (;;) {
+    const at = text.indexOf('$(', i);
+    if (at < 0) return out + text.slice(i);
+    const name = /(?:^|[\s;&|(])([A-Za-z_]\w*)\+?=$/.exec(text.slice(Math.max(0, at - 64), at))?.[1];
+    const end = name !== undefined && ++weighed <= 64 && usedAsArgument(text, name) ? closeSearchSubst(text, at + 2) : -1;
+    if (end < 0) { out += text.slice(i, at + 2); i = at + 2; continue; }
+    out += text.slice(i, at) + '$(:)';
+    i = end + 1;
+  }
+}
 function withoutSearches(text) {
+  text = dataSubstitutions(text);
   const kept = [];
   let seg = '', q = '';
   const flush = (piped = false) => {
-    if (q || piped || !SEARCH_STATEMENT.test(seg) || SEARCH_UNSAFE.test(seg)) {
+    if (q || piped || !SEARCH_STATEMENT.test(seg) || searchUnsafe(seg)) {
       // #7275: a dash-separated alias or hash in a literal cb run test filename is data.
       if (!q && /^[ \t]*cb[ \t]+run[ \t]/.test(seg)) {
         seg = seg.replace(/([ \t]--files)((?:[ \t]+test\/[\w.-]+\.test\.ts(?=[ \t]|$))+)/g,
