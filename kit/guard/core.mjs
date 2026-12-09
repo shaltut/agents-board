@@ -14376,6 +14376,19 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     if (p > 0 && unmasked[p] === '|' && unmasked[p - 1] !== '|') {
       let s = p - 1;
       while (s >= done && !/[;\r\n|{]/.test(unmasked[s])) s--;
+      // Select-Object passes selected input downstream. A computed variable still supplies the expression text.
+      if (!bash && PS_EXPRESSION_NAME.test(m[0])) {
+        let start = s, end = p;
+        while (start >= done && unmasked[start] === '|' && unmasked[start - 1] !== '|'
+            && /^[ \t]*(?:select-object|select)(?=[ \t]|$)/i.test(t.slice(start + 1, end))) {
+          end = start--;
+          while (start >= done && !/[;\r\n|{}&]/.test(unmasked[start])) start--;
+        }
+        if (end !== p) {
+          const input = /^[ \t]*\$(?:\{([\w:]+)\}|([\w:]+))[ \t]*$/.exec(t.slice(start + 1, end));
+          if (input && vars.get(psKey(input[1] ?? input[2])) === null) return PS_UNREAD;
+        }
+      }
       if (functions.size && PS_EXPRESSION_NAME.test(m[0])) {
         const producer = /^[ \t]*(?:&[ \t]+)?([\w-]+)/.exec(unmasked.slice(s + 1, p));
         if (producer && functions.has(producer[1].toLowerCase())) return PS_UNREAD;

@@ -15,5 +15,6 @@ for (const role of ['builder', 'lead']) {
     assert.equal(allowed(selected + '; Write-Output done'), true);
     assert.equal(allowed('$result | iex'), false);
     assert.equal(allowed(selected + ' | iex'), false);
+    assert.equal(allowed(selected + ' | select -First 1 | Invoke-Expression'), false);
   });
 }
