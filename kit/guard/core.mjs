@@ -971,7 +971,6 @@ function psSafeLine(command) {
   return true;
 }
 const PS_VALUE_WORD = /^"(?:`[\s\S]|[^"`])*"$/;
-const PS_FOREACH_OUTPUT = /(?:^|[;\r\n])[ \t]*(?<pipeline>[^;\r\n]*\|\s*(?:%|foreach-object)\b[^{}]*\{\s*(?:(?:[^;{}\r\n]+[;\r\n][ \t]*)*)(?<value>"(?:`[\s\S]|[^"`])*"))[ \t]*\}(?:[ \t]*)(?=$|[;\r\n])/gi;
 function psPrintedValues(text) {
   const found = new Map();
   for (const m of text.matchAll(/[^;&|\r\n]+/g)) {
@@ -984,11 +983,6 @@ function psPrintedValues(text) {
       found.set(m.index + m[0].indexOf(value), value.length);
     }
   }
-  for (const m of text.matchAll(PS_FOREACH_OUTPUT)) {
-    if (!psSafeLine(m.groups.pipeline) || !psSafeLine(m.groups.value)) continue;
-    found.set(m.index + m[0].lastIndexOf(m.groups.value), m.groups.value.length);
-  }
-  if (text.includes('git status; $rows')) console.error('debug foreach map', [...found]);
   return found;
 }
 // the string rules of #7455 may read this text: the typed line of a PowerShell tool that is made only of harmless commands (a script file is
@@ -2345,7 +2339,6 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   for (const [k, segment] of segs.entries()) {
     if (checkedSegments?.has(active[k][0])) continue;
     const { raw, plain, quotes, name, grouped, offsets } = segment;
-      if (text.includes('git status; $rows') && raw.some((x) => x.includes('$_'))) console.error('debug foreach segment', active[k].index, offsets, raw, [...printedValues]);
     let found = hitCache?.get(segment);
     if (found?.length === 0 && !quotes.length) continue;
     const w = plain.slice();
