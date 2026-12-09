@@ -40,6 +40,16 @@ test('#7311: unresolved script bindings stay unread', () => {
   assert.equal(scriptAllows('VERSION="$1"\n' + version, 'bash ./s.sh "$ARG"'), false);
 });
 
+test('#7311: a version edit reads literal caller arguments and defaults', () => {
+  const body = ['set -euo pipefail', 'VERSION="${1:-0.1.0}"', 'echo "bump to $VERSION"', version].join('\n');
+  for (const call of ['bash ./bump.sh 1.2.3', 'sh ./bump.sh 1.2.3', './bump.sh 1.2.3', './bump.sh']) {
+    assert.equal(scriptAllows(body, call), true, call);
+  }
+  assert.equal(scriptAllows('VERSION="${2}"\n' + version, 'bash ./bump.sh unused "1.2.3"'), true);
+  assert.equal(scriptAllows(body, "bash ./bump.sh '/e'"), false);
+  assert.equal(scriptAllows('set -- /e\nVERSION=$1\n' + version), false);
+});
+
 test('#7311: sed treats an even backslash pair before a substitution as live', () => {
   for (const freshShell of [false, true]) {
     const command = 'sed "s/e/x/; s/a/' + '\\'.repeat(2) + '$(printf text)/" f.txt';
