@@ -164,20 +164,24 @@ test('#7489: a quoted argument on the header line does not change the recipient 
 });
 
 // the typed comparison on 4401fc5b: a python file written with cat > tab.py <<'EOF' and run by python in the same command was refused (k=(p[1],p[4]); t[k]+=1).
-// The body only goes into a file: to a file a shell does not run (.py .json .txt ...) it is that file's text; to a file bash may run (.sh, no extension, $f,
-// a second target) or to cat on its own it stays read as bash. The body is refused when bash reads it (the first rows).
-test('#7489: a quoted heredoc body written to a data file is that file\'s text, written to a file bash may run it is read', () => {
+// R4's ruling: the extension decides nothing. The body of a heredoc that cat or tee writes to one literal path is python's text only when the same command runs
+// that path with python and with nothing else (no shell, no ./path, no chmod or cp of it); a shell consumer, an unknown one or no run keeps it read as bash.
+// The body is refused when bash reads it (the first rows).
+test('#7489: a quoted heredoc body written to one file that only python runs in the same command is python text; any other consumer reads it as bash', () => {
   const Y = `\nimport collections\nt=collections.Counter()\nfor line in open("f"):\n    p=line.split("|")\n    k=(p[1],p[4]); t[k]+=1\nfor k in sorted(t): print("  ",k,"shown",t[k])\n`;
-  const data = [
-    `cat > tab.py <<'EOF'${Y}EOF\npython -I tab.py`, `cat <<'EOF' > tab.py${Y}EOF\npython -I tab.py`, `cat >> a.json <<'EOF'${Y}EOF`, `cat 2>/dev/null > a.js <<'EOF'${Y}EOF`,
-    `cat <<'EOF' > "a.txt"${Y}EOF`, `tee a.py <<'EOF' >/dev/null${Y}EOF`,
+  const python = [
+    `cat > tab.py <<'EOF'${Y}EOF\npython -I tab.py`, `cat <<'EOF' > tab.py${Y}EOF\npython3 tab.py`, `cat > tab.txt <<'EOF'${Y}EOF\npython tab.txt`, `cat > tab <<'EOF'${Y}EOF\npython ./tab`,
+    `cat > /tmp/t.py <<'EOF'${Y}EOF\npython /tmp/t.py`, `tee tab.py <<'EOF' >/dev/null${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; python tab.py`,
+    `cd /x && cat > "tab.py" <<'EOF'${Y}EOF\npython -I "tab.py" arg`,
   ];
   const shell = [
-    `bash <<'EOF'${Y}EOF`, `cat <<'EOF'${Y}EOF`, `cat > tab.sh <<'EOF'${Y}EOF\nbash tab.sh`, `cat > tab <<'EOF'${Y}EOF`, `cat > a.py > b.sh <<'EOF'${Y}EOF`, `cat > a.py <<'EOF' | bash${Y}EOF`,
-    `tee a.py b.sh <<'EOF' >/dev/null${Y}EOF`, `cat > a.py.sh <<'EOF'${Y}EOF`, `cat > "$f" <<'EOF'${Y}EOF`, `cat - <<'EOF'${Y}EOF`,
+    `bash <<'EOF'${Y}EOF`, `cat <<'EOF'${Y}EOF`, `cat > tab.py <<'EOF'${Y}EOF`, `cat > tab.py <<'EOF'${Y}EOF\nbash tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nchmod +x tab.py; ./tab.py`,
+    `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; bash tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; cp tab.py x.sh`, `cat > tab.py <<'EOF'${Y}EOF\npython other.py`,
+    `cat > tab.sh <<'EOF'${Y}EOF\nbash tab.sh`, `cat > $f <<'EOF'${Y}EOF\npython $f`, `cat > tab.py > b.sh <<'EOF'${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nsource tab.py`,
+    `cat > tab.py <<'EOF'${Y}EOF\nnode tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nsh < tab.py`, `cat > tab.py <<'EOF' | bash${Y}EOF\npython tab.py`,
   ];
   for (const role of ROLES) {
-    for (const c of data) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
+    for (const c of python) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
     for (const c of shell) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
   }
 });
