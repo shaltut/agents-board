@@ -163,45 +163,19 @@ test('#7489: a quoted argument on the header line does not change the recipient 
   }
 });
 
-// the typed comparison on 4401fc5b: a python file written with cat > tab.py <<'EOF' and run by python in the same command was refused (k=(p[1],p[4]); t[k]+=1).
-// R4's ruling: the extension decides nothing. The body of a heredoc that cat or tee writes to one literal path is python's text only when the same command runs
-// that path with python and with nothing else (no shell, no ./path, no chmod or cp of it); a shell consumer, an unknown one or no run keeps it read as bash.
-// The body is refused when bash reads it (the first rows).
-test('#7489: a quoted heredoc body written to one file that only python runs in the same command is python text; any other consumer reads it as bash', () => {
+// the lead's scope ruling (845): only a body given to the interpreter's own stdin (python3 - <<'EOF') is program text. A body that cat or tee writes to a file is
+// read as shell text, even when python runs the file later (one real command in about 2,000 typed ones): the refusal says what to do instead.
+test('#7489: a quoted heredoc body that cat or tee writes to a file is read as shell text, and the refusal says what to do', () => {
   const Y = `\nimport collections\nt=collections.Counter()\nfor line in open("f"):\n    p=line.split("|")\n    k=(p[1],p[4]); t[k]+=1\nfor k in sorted(t): print("  ",k,"shown",t[k])\n`;
-  const python = [
-    `cat > tab.py <<'EOF'${Y}EOF\npython -I tab.py`, `cat <<'EOF' > tab.py${Y}EOF\npython3 tab.py`, `cat > tab.txt <<'EOF'${Y}EOF\npython tab.txt`, `cat > tab <<'EOF'${Y}EOF\npython ./tab`,
-    `cat > /tmp/t.py <<'EOF'${Y}EOF\npython /tmp/t.py`, `tee tab.py <<'EOF' >/dev/null${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; python tab.py`,
-    `cd /x && cat > "tab.py" <<'EOF'${Y}EOF\npython -I "tab.py" arg`,
-    `cat > tab.py <<'EOF'${Y}EOF\npython -I -u tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nFOO=1 python tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython tab.py < data.txt`,
-    // the program is the first operand of the run: the written path in that position is read by python, in any other position it is an argument (NO-GO #2418)
-    `cat > tab.py <<'EOF'${Y}EOF\npython tab.py other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -u tab.py -x`,
-    `cat >tab.py <<'EOF'${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython <tab.py`, `cat > a.py <<'EOF'${Y}EOF\ncat > b.py <<'EOF'${Y}EOF\npython a.py; python b.py`,
-    `cat > tab.py <<'EOF'${Y}EOF\npython tab.py\ncat > tab.py <<'EOF'${Y}EOF\npython tab.py`,
-  ];
-  const shell = [
-    `bash <<'EOF'${Y}EOF`, `cat <<'EOF'${Y}EOF`, `cat > tab.py <<'EOF'${Y}EOF`, `cat > tab.py <<'EOF'${Y}EOF\nbash tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nchmod +x tab.py; ./tab.py`,
-    `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; bash tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; cp tab.py x.sh`, `cat > tab.py <<'EOF'${Y}EOF\npython other.py`,
-    `cat > tab.sh <<'EOF'${Y}EOF\nbash tab.sh`, `cat > $f <<'EOF'${Y}EOF\npython $f`, `cat > tab.py > b.sh <<'EOF'${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nsource tab.py`,
-    `cat > tab.py <<'EOF'${Y}EOF\nnode tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nsh < tab.py`, `cat > tab.py <<'EOF' | bash${Y}EOF\npython tab.py`,
-    // a python run before the writer reads an earlier file (NO-GO #2413), also when a later one follows only the first of two writes
-    `python tab.py\ncat > tab.py <<'EOF'${Y}EOF`, `python tab.py; cat > tab.py <<'EOF'${Y}EOF`, `python tab.py && cat > tab.py <<'EOF'${Y}EOF`, `python tab.py\ncat > tab.py <<'EOF'${Y}EOF\nbash tab.py`,
-    `cat > tab.py <<'EOF'${Y}EOF\npython tab.py\ncat > tab.py <<'EOF'${Y}EOF`, `cat > a.py <<'EOF'${Y}EOF\ncat > b.py <<'EOF'${Y}EOF\npython a.py; bash b.py`,
-    `cat > tab.py <<'EOF'${Y}EOF\npython other.py tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -u other.py tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython other.py < tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -m mod tab.py`,
-    // python's execution mode decides (NO-GO #2421): -c runs its own code, tab.py is only data; ambiguous switches (-W v, -Wv, -m, -) and a redirect before a named script stay read
-    `cat > tab.py <<'EOF'${Y}EOF\npython -c pass tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -c 'pass' tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -W ignore tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -Wignore tab.py`,
-    `cat > tab.py <<'EOF'${Y}EOF\npython - tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython < tab.py other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython <tab.py other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython tab.py tab.py`,
-    // stdin: redirects apply left to right, so with two the first file is never read (NO-GO #2424); the single-input form above stays allowed
-    `cat > tab.py <<'EOF'${Y}EOF\npython < tab.py < other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython <tab.py <other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython < tab.py 0< other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython < other.py < tab.py`,
-    `cat > tab.py <<'EOF'${Y}EOF\npython < tab.py <<< 'pass'`, `cat > tab.py <<'EOF'${Y}EOF\npython <tab.py <&3`,
-    // two writes then one run: the first version was never read by python (R4's point 3)
-    `cat > tab.py <<'EOF'${Y}EOF\ncat > tab.py <<'EOF'${Y}EOF\npython tab.py`,
-    // an append is no whole-file write: the file holds earlier text this body does not describe (NO-GO #2411)
-    `cat >> tab.py <<'EOF'${Y}EOF\npython tab.py`, `cat <<'EOF' >> tab.py${Y}EOF\npython tab.py`, `tee -a tab.py <<'EOF' >/dev/null${Y}EOF\npython tab.py`, `tee --append tab.py <<'EOF'${Y}EOF\npython tab.py`,
-    `tee tab.py <<'EOF' >> log.txt${Y}EOF\npython tab.py`,
+  const stdin = [`python3 - <<'EOF'${Y}EOF`, `python - <<'EOF'${Y}EOF`, `python3 <<'EOF'${Y}EOF`, `cd /x && python3 - <<'EOF'${Y}EOF`];
+  const file = [
+    `cat > tab.py <<'EOF'${Y}EOF\npython -I tab.py`, `cat <<'EOF' > tab.py${Y}EOF\npython3 tab.py`, `cat > tab.py <<'EOF'${Y}EOF`, `tee tab.py <<'EOF' >/dev/null${Y}EOF\npython tab.py`,
+    `cat >> tab.py <<'EOF'${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\nbash tab.py`, `cat <<'EOF'${Y}EOF`, `bash <<'EOF'${Y}EOF`,
   ];
   for (const role of ROLES) {
-    for (const c of python) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
-    for (const c of shell) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
+    for (const c of stdin) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
+    for (const c of file) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
+    const r = ask(`cat > tab.py <<'EOF'${Y}EOF\npython tab.py`, role);
+    assert.match(r.reason, /cat or tee writes to a file is read as shell text.*python3 - <<'EOF'.*Write tool/, role);
   }
 });
