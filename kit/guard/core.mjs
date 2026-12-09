@@ -10403,11 +10403,14 @@ function squadTrustRun(command) {
   if (run) return run;
   // an alias or a hash table entry for cb runs it under another name, past this rule
   if (!named) return null;
+  // asked once of the whole command, not per writer: 8000 content statements would each read it all again (R2)
+  const noTick = flat.replace(/`/g, '');
+  const contentIsData = !CONTENT_RUNS.test(text) && !(/squad/i.test(noTick) && /trust/i.test(noTick)) && !squadFilled(text);
   return scanCommands(text, ALIAS_MAKERS, (w, i) => {
     // #7491: Set-Content and Add-Content write their text to a file: a word cb in it is data (a write to the alias: or function: drive is the drive rule's).
     // The skip stays off where the file may run in the same command (a dot-source, a call, pwsh, iex ...: R2 on PR 851 built the word trust after writing it),
     // where a name both squad and trust stands in the text, or where the shell fills a word in after squad
-    if (CONTENT_WRITERS.has(w.names[i]) && !CONTENT_RUNS.test(text) && !(/squad/i.test(flat.replace(/`/g, '')) && /trust/i.test(flat.replace(/`/g, ''))) && !squadFilled(text)) return null;
+    if (contentIsData && CONTENT_WRITERS.has(w.names[i])) return null;
     const args = w.slice(i + 1, i + 1 + ARGS);
     return args.some((x, k) => w.names[i + 1 + k] === 'cb' || CB_ALIASED.test(x)) ? `${SQUAD_TRUST}. ${w[i].slice(0, 20)} makes an alias for cb, which runs it under another name past the squad trust rule: run cb by its own name` : null;
   }, runnerArg, aliasMaker);

@@ -69,3 +69,12 @@ test('#7491: a text of many squad words is read in linear time', () => {
   assert.equal(refused, false);
   assert.ok(Date.now() - t0 < 2000, 'took ' + (Date.now() - t0) + ' ms');
 });
+
+// R2 on PR 851: the skip's tests ran per writer, each over the whole command: 8000 statements took 7.7 s (117 ms on main)
+test('#7491: many content statements are read in linear time', () => {
+  const t0 = Date.now();
+  const many = Array.from({ length: 8000 }, () => 'sc n.md "cb squad up"').join('; ');
+  assert.equal(ask(many, 'builder', 'powershell').allow, true);
+  assert.equal(ask(many + '; . ./n.ps1', 'builder', 'powershell').allow, false);
+  assert.ok(Date.now() - t0 < 3000, 'took ' + (Date.now() - t0) + ' ms');
+});
