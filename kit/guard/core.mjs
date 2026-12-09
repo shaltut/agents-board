@@ -15527,9 +15527,22 @@ const HEREDOC_WRAPPERS = new Set(['time', 'nohup', 'exec', 'command', 'env', 'su
 // whether the command that receives the heredoc on this header line is a non-shell interpreter: its own first word (after VAR=x, time, env, uv run ...),
 // never an argument or the delimiter; a pipe after the header, an empty or unclear command, anything else is unknown, and unknown is read as bash
 function heredocToInterpreter(line) {
-  const at = line.lastIndexOf('<<');
-  if (at < 0 || line.slice(at).includes('|')) return false;
-  const words = line.slice(0, at).split(/(?:&&|\|\||[;&|(])/).at(-1).trim().split(/[ \t]+/);
+  // one pass outside quotes: where the command holding the heredoc starts (after the last ; & | ( before it) and whether a pipe follows it
+  let q = '', at = -1, cut = 0, piped = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (c === q) q = ''; else if (q === '"' && c === '\\') i++; continue; }
+    if (c === '\\') i++;
+    else if (c === "'" || c === '"') q = c;
+    else if (c === '<' && line[i + 1] === '<') {
+      if (at >= 0 || line[i + 2] === '<') return false; // two heredocs or a here-string: the recipient is unclear
+      at = i++;
+    } else if (/[;&|(]/.test(c) && !(c === '&' && (/[<>]/.test(line[i - 1] ?? '') || line[i + 1] === '>'))) {
+      if (at < 0) cut = i + 1; else if (c === '|') piped = true;
+    }
+  }
+  if (at < 0 || piped || q) return false;
+  const words = line.slice(cut, at).trim().split(/[ \t]+/);
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
     if (/^[A-Za-z_]\w*=/.test(w) || HEREDOC_WRAPPERS.has(w) || (/^-/.test(w) && i)) continue;

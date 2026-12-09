@@ -144,3 +144,21 @@ test('#7489: the recipient of a quoted heredoc decides, not the words around it'
     for (const c of shell) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
   }
 });
+
+// R4's finding on 945a690c: the header was split at ; & | ( even inside quotes, so a quoted argument changed the recipient. The body here (k=x[0]; d[k]=1) is
+// refused when it is scanned as bash (the first and last rows), so each allowed row passes only because the python body is left out.
+test('#7489: a quoted argument on the header line does not change the recipient of a heredoc', () => {
+  const Y = `\nx=[3,4]\nk=x[0]\nd={}\nd[k]=1\nprint(d)\n`;
+  const python = [
+    `python3 - <<'EOF'${Y}EOF`, `python3 -c 'a;b' <<'EOF'${Y}EOF`, `python3 - 'a|b' <<'EOF'${Y}EOF`, `python3 - "x && y" <<'EOF'${Y}EOF`, `python3 - '(' <<'EOF'${Y}EOF`,
+    `python3 - 'a;b' <<'EOF' 'c|d'${Y}EOF`, `python3 - 2>&1 <<'EOF'${Y}EOF`, `python3 - 'a<<b' <<'EOF'${Y}EOF`, `echo 'x;y' && python3 - <<'EOF'${Y}EOF`,
+  ];
+  const shell = [
+    `bash <<'EOF'${Y}EOF`, `bash -c 'a;b' <<'EOF'${Y}EOF`, `bash 'x; python3' <<'EOF'${Y}EOF`, `bash 'python3;' <<'EOF'${Y}EOF`, `bash 'a<<b' <<'EOF'${Y}EOF`,
+    `python3 - <<'EOF' | bash${Y}EOF`, `python3 - <<'EOF' 'a|b' | bash${Y}EOF`, `cat <<'A' | python3 <<'B'${Y}A\nB`, `python3 - <<< "x" <<'EOF'${Y}EOF`, `cat <<'EOF'${Y}EOF`,
+  ];
+  for (const role of ROLES) {
+    for (const c of python) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
+    for (const c of shell) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
+  }
+});
