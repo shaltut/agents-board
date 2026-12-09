@@ -6,6 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { timeFreshGuard } from './guard-timing.ts';
 
 const ROLES = ['builder', 'reviewer', 'qa', 'investigator', 'architect', 'lead'];
 const ask = (command: string, role: string, shell: string | undefined = 'bash') =>
@@ -39,4 +40,15 @@ test('#7471: a string a script hands to a shell stays refused, for every role (b
   const open: string[] = [];
   for (const role of ROLES) for (const c of REFUSED) if (ask(c, role)) open.push(`${role}: ${JSON.stringify(c)}`);
   assert.deepEqual(open, []);
+});
+
+test('#7471: the start of the echo lookbehind must be a command boundary', () => {
+  const suffix = 'echo' + ' '.repeat(20) + '"$a $b"';
+  assert.equal(ask('node -e 1 ' + suffix, 'builder'), false);
+  assert.equal(ask(suffix + '; node -e 1', 'builder'), true);
+});
+
+test('#7471: repeated echo statements have bounded growth', () => {
+  const line = (n: number) => 'echo "$a $b"; '.repeat(n) + 'node -e 1';
+  timeFreshGuard('repeated echo statements', line(2048), line(512), 'main', 1000);
 });
