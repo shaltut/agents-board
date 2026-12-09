@@ -23,7 +23,7 @@ import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, busyGat
 import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
-import { HERDR_NAMED, herdrNameForPane, nameForUnnamed, namelessDead, otherAgentInPane, readRunningModel, unnamedAgentInPane, watchdogStep, type Watch } from './relay-seat.ts';
+import { HERDR_NAMED, herdrNameForPane, nameForUnnamed, namelessDead, kindMismatchWords, readRunningModel, unnamedAgentInPane, watchdogStep, type Watch } from './relay-seat.ts';
 import { launcherPane, locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
 import { herdrName, realRun } from './squad-up.ts';
 import { asAgentSource, clearRefusal, refusalWords, tellRefusal, type AgentSource } from './relay-refusal.ts';
@@ -142,6 +142,15 @@ const touch = () => { if (lockPid() !== process.pid) return; const now = new Dat
 // #4610: codex and agy read liveness and deliver through herdr by the seat's agent name, which this relay learns from this
 // machine's herdr by its pane (the relay runs where the seat runs). Until herdr lists an agent in the pane, it stays unset.
 let unnamedFound = false, unnamedSaid = false, actorTried = false, kindSaid = false; // #6177: herdr lists the seat's agent with no name
+/** #7507: herdr lists another kind of agent in this pane than the seat is bound with: the relay's log and a relay fault say so, once. */
+const sayKindMismatch = (list: unknown, now?: string) => {
+  if (kindSaid) return;
+  const msg = kindMismatchWords(list, PANE, adapter.kind, seat.actor) ?? (now ? kindMismatchWords(list, now, adapter.kind, seat.actor) : null);
+  if (!msg) return;
+  kindSaid = true;
+  log(msg);
+  writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'AGENT_KIND_MISMATCH', msg, machine: M, pane: PANE, actor: seat.actor ?? null, agent: adapter.kind, release: codeNow()?.slice(0, 10), exit: 0 });
+};
 const learnHerdrName = () => {
   if (!HERDR_NAMED.has(adapter.kind) || seat.herdrName) return;
   try {
@@ -165,13 +174,7 @@ const learnHerdrName = () => {
           if (r.status === 0) { seat.herdrName = want; log(`named the unnamed ${adapter.kind} agent in this pane ${want}`); }
           else if (!unnamedSaid) { unnamedSaid = true; log(`unnamed ${adapter.kind} agent in this pane: herdr agent rename ${want} failed (exit ${r.status})`); }
         } else if (!at && !kindSaid) { // #7507: no agent of this seat's kind, but another kind in the pane: the seat is bound as the wrong agent
-          const other = otherAgentInPane(list, PANE, adapter.kind) ?? (now ? otherAgentInPane(list, now, adapter.kind) : null);
-          if (other) {
-            kindSaid = true;
-            const msg = `pane runs ${other}, seat bound as ${adapter.kind}: cb iam ${seat.actor ?? '<name>'} --agent ${other}, then cb relay --agent ${other} --restart`;
-            log(msg);
-            writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'AGENT_KIND_MISMATCH', msg, machine: M, pane: PANE, actor: seat.actor ?? null, agent: adapter.kind, release: codeNow()?.slice(0, 10), exit: 0 });
-          }
+          sayKindMismatch(list, now);
         } else if (at && !unnamedSaid && (seat.actor || actorTried)) { unnamedSaid = true; log(`unnamed ${adapter.kind} agent in this pane: no free herdr name for it (the seat's name is not known or is taken): herdr agent rename <pane> <name>`); }
       }
     }
@@ -699,7 +702,14 @@ async function check(repairReceipt = false) {
       // a dead agent gets no heartbeat and no delivery; the watchdog (below) decides when the relay leaves
       const alive = await agentAlive();
       requireSeat();
-      if (!alive) { if (!deadLogged) log('check: agent not alive; no heartbeat'); deadLogged = true; break; }
+      if (!alive) {
+        if (!deadLogged) {
+          log('check: agent not alive; no heartbeat');
+          // #7507: a Claude seat is never read through herdr's list (learnHerdrName), so a pane that now runs another agent is looked up here, once
+          if (!HERDR_NAMED.has(adapter.kind) && !kindSaid) try { const r = realRun(null, ['agent', 'list'], 10_000); if (r.status === 0) sayKindMismatch(JSON.parse(r.stdout ?? '')); } catch {}
+        }
+        deadLogged = true; break;
+      }
       deadLogged = false;
       // the ping cb.inbox_ping sends is built on the board from the same pane and number
       const gen = bindGen, n = ++pings, sid = sessionNow();
