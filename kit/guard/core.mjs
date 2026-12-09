@@ -15580,16 +15580,15 @@ function classifyStages(source) {
   });
   return { events, verdicts };
 }
-// whether the body written to `file` is run by python alone: its events are writes and python runs only, every run after the first write and one after the
-// last. A shell, ./x.py, chmod, cp or any other use is a consumer that may read it as shell, a run before the write reads an earlier file, and python
+// whether the body written to `file` is run by python alone: its events are writes and python runs only, each write followed by a run before the next
+// write (w p w p, never w w p or p w). A shell, ./x.py, chmod, cp or any other use is a consumer that may read it as shell, a run before the write reads an earlier file, and python
 // stays unproven. Once per file
 function runsOnlyAsPython(file, ix) {
   const key = stageName(file);
   if (COMPUTED.test(file) || file.startsWith('-')) return false;
   if (ix.verdicts.has(key)) return ix.verdicts.get(key);
   const ev = ix.events.get(key) ?? [];
-  const first = ev.indexOf('w'), last = ev.lastIndexOf('w');
-  const result = !ev.includes('o') && first >= 0 && ev.lastIndexOf('p') > last && ev.indexOf('p') > first;
+  const result = /^(?:wp+)+$/.test(ev.join('')); // each version written is read by python before the next write (no other use, no run first)
   ix.verdicts.set(key, result);
   return result;
 }

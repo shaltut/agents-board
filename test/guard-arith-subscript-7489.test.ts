@@ -184,6 +184,8 @@ test('#7489: a quoted heredoc body written to one file that only python runs in 
     // a python run before the writer reads an earlier file (NO-GO #2413), also when a later one follows only the first of two writes
     `python tab.py\ncat > tab.py <<'EOF'${Y}EOF`, `python tab.py; cat > tab.py <<'EOF'${Y}EOF`, `python tab.py && cat > tab.py <<'EOF'${Y}EOF`, `python tab.py\ncat > tab.py <<'EOF'${Y}EOF\nbash tab.py`,
     `cat > tab.py <<'EOF'${Y}EOF\npython tab.py\ncat > tab.py <<'EOF'${Y}EOF`, `cat > a.py <<'EOF'${Y}EOF\ncat > b.py <<'EOF'${Y}EOF\npython a.py; bash b.py`,
+    // two writes then one run: the first version was never read by python (R4's point 3)
+    `cat > tab.py <<'EOF'${Y}EOF\ncat > tab.py <<'EOF'${Y}EOF\npython tab.py`,
     // an append is no whole-file write: the file holds earlier text this body does not describe (NO-GO #2411)
     `cat >> tab.py <<'EOF'${Y}EOF\npython tab.py`, `cat <<'EOF' >> tab.py${Y}EOF\npython tab.py`, `tee -a tab.py <<'EOF' >/dev/null${Y}EOF\npython tab.py`, `tee --append tab.py <<'EOF'${Y}EOF\npython tab.py`,
     `tee tab.py <<'EOF' >> log.txt${Y}EOF\npython tab.py`,
