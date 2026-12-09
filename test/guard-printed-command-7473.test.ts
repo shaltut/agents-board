@@ -18,3 +18,16 @@ test('#7473: literal paths, ordinary commands and printed data stay allowed', ()
     'a=ls; b=-l; echo "$(echo "$a $b")"',
   ]) assert.equal(allowed(command), true, command);
 });
+
+test('#7473: a report passed through head is still written before a later shell reads it', () => {
+  const report = 'a=echo; b=status; echo "$a $b"';
+  for (const command of [
+    report + ' | head -1 > report.sh; sh report.sh',
+    report + ' | head > report.sh && source report.sh',
+  ]) {
+    const result = evaluate({ tool: 'shell', role: 'builder', shell: 'bash', freshShell: true, command });
+    assert.equal(result.allow, false);
+    assert.match(result.reason, /written and run/);
+  }
+  assert.equal(allowed(report + ' | head > report.txt; cat report.txt'), true);
+});
