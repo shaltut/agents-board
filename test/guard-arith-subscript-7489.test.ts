@@ -150,11 +150,11 @@ test('#7489: the recipient of a quoted heredoc decides, not the words around it'
 test('#7489: a quoted argument on the header line does not change the recipient of a heredoc', () => {
   const Y = `\nx=[3,4]\nk=x[0]\nd={}\nd[k]=1\nprint(d)\n`;
   const python = [
-    `python3 - <<'EOF'${Y}EOF`, `python3 -c 'a;b' <<'EOF'${Y}EOF`, `python3 - 'a|b' <<'EOF'${Y}EOF`, `python3 - "x && y" <<'EOF'${Y}EOF`, `python3 - '(' <<'EOF'${Y}EOF`,
+    `python3 - <<'EOF'${Y}EOF`, `python3 - 'a|b' <<'EOF'${Y}EOF`, `python3 - "x && y" <<'EOF'${Y}EOF`, `python3 - '(' <<'EOF'${Y}EOF`,
     `python3 - 'a;b' <<'EOF' 'c|d'${Y}EOF`, `python3 - 2>&1 <<'EOF'${Y}EOF`, `python3 - 'a<<b' <<'EOF'${Y}EOF`, `echo 'x;y' && python3 - <<'EOF'${Y}EOF`,
   ];
   const shell = [
-    `bash <<'EOF'${Y}EOF`, `bash -c 'a;b' <<'EOF'${Y}EOF`, `bash 'x; python3' <<'EOF'${Y}EOF`, `bash 'python3;' <<'EOF'${Y}EOF`, `bash 'a<<b' <<'EOF'${Y}EOF`,
+    `bash <<'EOF'${Y}EOF`, `python3 -c 'a;b' <<'EOF'${Y}EOF`, `bash -c 'a;b' <<'EOF'${Y}EOF`, `bash 'x; python3' <<'EOF'${Y}EOF`, `bash 'python3;' <<'EOF'${Y}EOF`, `bash 'a<<b' <<'EOF'${Y}EOF`,
     `python3 - <<'EOF' | bash${Y}EOF`, `python3 - <<'EOF' 'a|b' | bash${Y}EOF`, `cat <<'A' | python3 <<'B'${Y}A\nB`, `python3 - <<< "x" <<'EOF'${Y}EOF`, `cat <<'EOF'${Y}EOF`,
   ];
   for (const role of ROLES) {
@@ -177,5 +177,24 @@ test('#7489: a quoted heredoc body that cat or tee writes to a file is read as s
     for (const c of file) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
     const r = ask(`cat > tab.py <<'EOF'${Y}EOF\npython tab.py`, role);
     assert.match(r.reason, /cat or tee writes to a file is read as shell text.*python3 - <<'EOF'.*Write tool/, role);
+  }
+});
+
+// R4 on 73e228b4: the heredoc must really be python's program. A script name, -c, -m or another switch makes it only stdin data; a second fd-0 redirect replaces it
+// (the last one wins); words after a bare - are the program's own arguments. The first rows are allowed, the others read the body as bash.
+test('#7489: a quoted heredoc is program text only when it is the interpreter\'s program on stdin and no other input redirect competes', () => {
+  const Y = `\nimport collections\nt=collections.Counter()\nfor line in open("f"):\n    p=line.split("|")\n    k=(p[1],p[4]); t[k]+=1\nfor k in sorted(t): print("  ",k,"shown",t[k])\n`;
+  const program = [
+    `python3 - <<'EOF'${Y}EOF`, `python3 <<'EOF'${Y}EOF`, `python3 -I - <<'EOF'${Y}EOF`, `python3 -u <<'EOF'${Y}EOF`, `python3 - 'a;b' <<'EOF'${Y}EOF`, `python3 - <<'EOF' 'c|d'${Y}EOF`,
+    `python3 - 2>&1 <<'EOF'${Y}EOF`, `python3 - <<'EOF' > out.txt${Y}EOF`, `python3 - <<'EOF' 2>&1${Y}EOF`, `cd /x && FOO=1 python3 - <<'EOF'${Y}EOF`,
+  ];
+  const data = [
+    `python3 script.py <<'EOF'${Y}EOF`, `python3 -c 'a;b' <<'EOF'${Y}EOF`, `python3 -c pass <<'EOF'${Y}EOF`, `python3 -m mod <<'EOF'${Y}EOF`, `python3 -W ignore - <<'EOF'${Y}EOF`,
+    `python3 - < other.py <<'EOF'${Y}EOF`, `python3 - <<'EOF' < other.py${Y}EOF`, `python3 - <<'EOF' <other.py${Y}EOF`, `python3 - 0<other.py <<'EOF'${Y}EOF`, `python3 - <<'EOF' <&3${Y}EOF`,
+    `python3 - <<< x <<'EOF'${Y}EOF`,
+  ];
+  for (const role of ROLES) {
+    for (const c of program) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
+    for (const c of data) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
   }
 });

@@ -15587,9 +15587,28 @@ function heredocToInterpreter(line) {
     const w = words[i];
     if (/^[A-Za-z_]\w*=/.test(w) || HEREDOC_WRAPPERS.has(w) || (/^-/.test(w) && i)) continue;
     if ((w === 'uv' || w === 'poetry') && words[i + 1] === 'run') { i++; continue; }
-    return HEREDOC_INTERPRETER.test(w.replace(/^.*\//, ''));
+    const name = w.replace(/^.*\//, '');
+    if (!HEREDOC_INTERPRETER.test(name)) return false;
+    // the rest of the header line after the delimiter: more words and redirects of the same command
+    const rest = line.slice(at).replace(/^<<-?[ \t]*(?:'[^']*'|"[^"]*"|\\?\w+)/, '').split(/;|&&/)[0].trim().split(/[ \t]+/).filter(Boolean);
+    return suppliesProgram(/^(?:python[\d.]*|py)$/.test(name), [...words.slice(i + 1), ...rest]);
   }
   return false;
+}
+// whether the heredoc is the interpreter's program: no other input redirect competes for fd 0 (the last one wins), and the words before any bare - are only
+// value-less switches (python: -I -u -B -E -s -S -O -b -q -v -x; others none); a script name, -c, -m or any other switch means stdin is only data. After a bare -
+// the words are the program's own arguments. A redirect of output (> f, 2>&1) is skipped
+function suppliesProgram(python, words) {
+  if (words.some((w) => /^\d*<(?!<)/.test(w))) return false;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (/^(?:\d*>>?|&>>?|>\|)$/.test(w)) { i++; continue; }
+    if (/^(?:\d*>>?|&>>?|>\|)./.test(w)) continue;
+    if (w === '-') return true;
+    if (python && /^-[IuBEsSOqbvx]+$/.test(w)) continue;
+    return false;
+  }
+  return true;
 }
 const ARITH_NUMBER_WORD = /^(?:\$\(\([\s\S]*\)\)|\$(?:\{#[^}]*\}|[#?$!]|RANDOM|SECONDS|LINENO))$/; // as written: a number whatever it holds
 const ARITH_PLAIN = /^[\w\s+\-*\/%()<>=!&|^~?:,]*$/; // an expression of words and operators: no $, backtick, quote, bracket or backslash
