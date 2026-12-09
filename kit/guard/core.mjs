@@ -972,11 +972,48 @@ function psSafeLine(command) {
 }
 const PS_VALUE_WORD = /^"(?:`[\s\S]|[^"`])*"$/;
 const PS_FOREACH_OUTPUT = /(?:^|[;\r\n])[ \t]*(?<pipeline>[^;\r\n]*\|[ \t]*(?:%(?=[ \t])|foreach-object\b)[^{}]*\{[ \t]*(?:(?:[^;{}\r\n]+[;\r\n][ \t]*)*)(?<value>"(?:`[\s\S]|[^"`])*"))[ \t]*\}[ \t]*(?=$|[;\r\n])/gi;
+function psTopLevel(text) {
+  const top = new Uint8Array(text.length);
+  let braces = 0, parens = 0, quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (quote === '"' && c === '`') i++;
+      else if (c === quote && quote === "'" && text[i + 1] === "'") i++;
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '#') { while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++; continue; }
+    if (text.startsWith('<#', i)) {
+      const end = text.indexOf('#>', i + 2);
+      if (end < 0) return new Uint8Array(text.length);
+      i = end + 1;
+      continue;
+    }
+    if (c === '@' && (text[i + 1] === '"' || text[i + 1] === "'")) {
+      const end = hereStringEnd(text, i + 1);
+      if (end < 0) return new Uint8Array(text.length);
+      i = end - 1;
+      continue;
+    }
+    top[i] = braces === 0 && parens === 0 ? 1 : 0;
+    if (c === '`') i++;
+    else if (c === '"' || c === "'") quote = c;
+    else if (c === '{') braces++;
+    else if (c === '}' && --braces < 0) return new Uint8Array(text.length);
+    else if (c === '(') parens++;
+    else if (c === ')' && --parens < 0) return new Uint8Array(text.length);
+  }
+  return braces || parens || quote ? new Uint8Array(text.length) : top;
+}
 function psPrintedValues(text) {
   const found = new Map();
+  const top = psTopLevel(text);
   for (const m of text.matchAll(/[^;&|\r\n]+/g)) {
     const value = m[0].trim();
     if (!PS_VALUE_WORD.test(value) || !psSafeLine(value)) continue;
+    const at = m.index + m[0].indexOf(value);
+    if (!top[at]) continue;
     let left = m.index - 1, right = m.index + m[0].length;
     while (left >= 0 && /[ \t]/.test(text[left])) left--;
     while (right < text.length && /[ \t]/.test(text[right])) right++;
@@ -985,7 +1022,9 @@ function psPrintedValues(text) {
     }
   }
   for (const m of text.matchAll(PS_FOREACH_OUTPUT)) {
-    if (psSafeLine(m.groups.pipeline) && psSafeLine(m.groups.value)) {
+    const pipelineAt = m.index + m[0].indexOf(m.groups.pipeline);
+    if (top[pipelineAt] && !/^\s*\$\S+\s*=/.test(m.groups.pipeline)
+      && psSafeLine(m.groups.pipeline) && psSafeLine(m.groups.value)) {
       found.set(m.index + m[0].lastIndexOf(m.groups.value), m.groups.value.length);
     }
   }
