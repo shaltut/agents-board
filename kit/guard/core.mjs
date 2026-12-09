@@ -7415,7 +7415,8 @@ function scriptsMayStart(text) {
   if (other || SCRIPT_LANG.test(text.replace(new RegExp(PY_WORD.source, 'gi'), ' '))) return true;
   // the whole text too: a body cut wrongly from a quoting the guard misreads must not pass for one that starts nothing
   // (an import line's own names are checked by pyStartsNothing: import pathlib, sys names sys as a module, not its reach)
-  if (PY_REACH.test(pyOsPlain(text).replace(/^[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])[^\n;]*/gm, '')) || PY_COOKIE.test(text)) return true;
+  // (#7529: a word followed by a slash is a folder of a path (cd ~/p/Platform/x), never a call or an attribute, so it is no reach word here)
+  if (PY_REACH.test(pyOsPlain(text).replace(/^[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])[^\n;]*/gm, '').replace(/(?<![A-Za-z0-9])[A-Za-z]+(?=\/)/g, ' ')) || PY_COOKIE.test(text)) return true;
   for (const m of text.matchAll(PY_C_ARG)) bodies.push(m[1].slice(1, -1).replace(/[\\\x60](?=[\x22\\\x60$])/g, ''));
   // an unquoted heredoc whose body the reader above does not follow (a quote in the body): #6375's scriptBody takes it when the
   // body holds no $( or backtick, so the shell fills in nothing that runs
@@ -15109,7 +15110,8 @@ function runnerOperands(words) {
   }
   // a lone . is source only where a command starts (jq . f, find . are not); each runner reads up to the next one, so the pass is linear
   const at = [];
-  for (let i = 0; i < words.length; i++) if (isRunName(words[i]) && (i === k0 || unquote(words[i]) !== '.')) at.push(i);
+  // (#7529: exec is the shell builtin only where a command starts; pnpm exec, yarn exec, npm exec name a subcommand of their own, and the file they name is no shell's)
+  for (let i = 0; i < words.length; i++) if (isRunName(words[i]) && (i === k0 || (unquote(words[i]) !== '.' && runName(words[i]) !== 'exec'))) at.push(i);
   for (let n = 0; n < at.length; n++) {
     const i = at[n], end = n + 1 < at.length ? at[n + 1] : words.length;
     const name = runName(words[i]);
@@ -15365,9 +15367,11 @@ function writtenBodies(command) {
     if (![...computedAt.keys()].some((j) => e.stmts.size > 1 || !e.stmts.has(j) || !ownOutput(j, key))) continue;
     runs.add(key);
     // the languages of the runners in the statements with a computed operand, not of every runner in the command; a computed program word is a shell
-    const had = langsOf(key).size;
-    for (const j of computedAt.keys()) for (const stage of stageOps[j]) for (const ops of stage) langsOf(key).add(ops.lang);
-    if (langsOf(key).size === had) langsOf(key).add('shell');
+    // (#7529: counted by runners, not by languages: a runner that named the file by its base name had given its language already, so a node
+    // program run through $S/x.ts grew no set and was read as a shell script too)
+    let gave = false;
+    for (const j of computedAt.keys()) for (const stage of stageOps[j]) for (const ops of stage) { gave = true; langsOf(key).add(ops.lang); }
+    if (!gave) langsOf(key).add('shell');
   }
   // #7209: a program that is not a plain reader or writer, run after a file is written, may load it (pytest reads conftest.py, python setup.py,
   // nox, tox, make, a git commit hook): the body of every file written before the last such statement is judged in each language a loader reads
@@ -15864,7 +15868,9 @@ const ARITH_NUMBER_AT = new RegExp(String.raw`${NUM_SUBST}(?=[ \t\n;&|)]|$)`, 'y
 const ARITH_REDEFINES = /(?<![\w.\/$-])(?:alias|unalias|hash|enable|source|eval|function|command_not_found_handle|BASH_ENV|PATH|IFS)(?![\w.\/-])|(?<![^\s;&|(){}<>$"'\x60=])[^\s;&|(){}<>$"'\x60=]{1,64}[ \t]*\([ \t]*\)|(?:^|[;&|\n({])[ \t]*\.[ \t]+\S/m;
 const ARITH_SHELL_C = /(?:\b(?:ba|z|da|k|a|c|t)?sh|\bsu|\bpwsh)\b[^;&|\n]*[ \t]-[A-Za-z]*c\b/;
 const redefinesNames = (source) => {
-  const view = ARITH_SHELL_C.test(source) ? source : blankSingles(source).replace(/"(?:[^"\\$\x60]|\\[\s\S])*"/g, '""');
+  // #7529: each whole double-quoted string is matched, and blanked when it holds no $ or backtick; a pattern that skipped a string holding a $ paired its
+  // closing quote with the next string's opening one, which showed the word function of a later string and hid a real definition between the two
+  const view = ARITH_SHELL_C.test(source) ? source : blankSingles(source).replace(/"(?:[^"\\]|\\[\s\S])*"/g, (s) => (/[$\x60]/.test(s) ? s : '""'));
   return ARITH_REDEFINES.test(view);
 };
 // literal: what literalNames returns, ok(name, at): the command binds name only to one plain literal word and names it in no other way (below). A $name in a grep operand
