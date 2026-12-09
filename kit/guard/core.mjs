@@ -14571,6 +14571,16 @@ function cutAt(text, seps, comments = false) {
 }
 const wordsOf = (stage) => cutAt(stage, ' \t\r').filter(Boolean);
 const IS_ASSIGN = /^[A-Za-z_]\w*=/;
+// bash -lc 'prog' / sh -c "prog": [the statement with the program blanked, then the program's own statements], three levels deep. A program with an expansion
+// inside double quotes, or one that is not quoted, is left whole (read as before)
+const SHELL_PROGRAM = /\b(?:ba|z|da|k|)sh[ \t]+(?:-[A-Za-z]+[ \t]+)*?-[A-Za-z]*c[A-Za-z]*[ \t]+(?:'([^']*)'|"([^"\\$`]*)")/;
+function programParts(s, depth = 0) {
+  const m = depth < 3 ? SHELL_PROGRAM.exec(s) : null;
+  if (!m) return [s];
+  const program = m[1] ?? m[2];
+  const outer = `${s.slice(0, m.index + m[0].length - program.length - 2)}""${s.slice(m.index + m[0].length)}`; // the program's quotes stay, its text goes
+  return [outer, ...cutAt(program, ';&\n', true).filter((x) => x.trim()).flatMap((x) => programParts(x, depth + 1))];
+}
 const WRITE_REDIRECT = /^(?:\d*|&)(?:>\||>>?|<>)(.*)$/;
 // what one stage of a statement writes: the files (a redirect of any kind, tee, the destination of cp mv ln install rsync, dd of=, curl -o,
 // wget -O, sed -i), its command word, and its plain words (redirects and heredoc marks left out)
@@ -14864,19 +14874,22 @@ function writtenBodies(command) {
   if (!written.size) return none;
   const runs = new Set(named);
   for (const [at, s0] of statements.entries()) {
-    let runner = null;
-    const s = blankMessages(s0); // a commit message or an echo is text: the words in it run nothing
-    const own = new Set(cutAt(s, '|').flatMap((st) => stageWrites(wordsOf(st)).files.map((f) => baseName(unquote(f))))); // what the statement writes it does not run (sed -i f)
-    for (const m of s.matchAll(NAME_TOKEN)) {
-      const key = baseName(m[0]);
-      if (!written.has(key) || own.has(key)) continue;
-      // where it is written: after a redirect or tee, or the destination word of cp mv ln install
-      if (/(?:>>?|>\||&>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?$/.test(s.slice(Math.max(0, m.index - 40), m.index))) continue;
-      runner ??= RUN_WORD.test(s) || baseName(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*["']?(\S*)/.exec(s)[1].replace(/["']/g, ''));
-      if (runner === true || runner === key) {
-        runs.add(key);
-        // the languages of the runners of this statement; sed and awk read a file as data unless -f names it, so a statement that names the file for another runner (python -I t.py | sed -n 1p) gives no sed text
-        for (const ops of operandsOf[at]) if ((ops.lang !== 'sed' && ops.lang !== 'awk') || ops.some((o) => baseName(unquote(o.replace(CLOSE_TAIL, ''))) === key)) langsOf(key).add(ops.lang);
+    // #7390: the program of bash -c 'prog' is read as statements of its own: a word of it is judged by the command it stands in (cb log 7 - < note.md
+    // reads the file for cb), where the shell word before the quotes made every file named inside a program run
+    for (const s of programParts(blankMessages(s0))) { // a commit message or an echo is text: the words in it run nothing
+      let runner = null;
+      const own = new Set(cutAt(s, '|').flatMap((st) => stageWrites(wordsOf(st)).files.map((f) => baseName(unquote(f))))); // what the statement writes it does not run (sed -i f)
+      for (const m of s.matchAll(NAME_TOKEN)) {
+        const key = baseName(m[0]);
+        if (!written.has(key) || own.has(key)) continue;
+        // where it is written: after a redirect or tee, or the destination word of cp mv ln install
+        if (/(?:>>?|>\||&>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?$/.test(s.slice(Math.max(0, m.index - 40), m.index))) continue;
+        runner ??= RUN_WORD.test(s) || baseName(/^\s*(?:[A-Za-z_]\w*=\S*\s+)*["']?(\S*)/.exec(s)[1].replace(/["']/g, ''));
+        if (runner === true || runner === key) {
+          runs.add(key);
+          // the languages of the runners of this statement; sed and awk read a file as data unless -f names it, so a statement that names the file for another runner (python -I t.py | sed -n 1p) gives no sed text
+          for (const ops of operandsOf[at]) if ((ops.lang !== 'sed' && ops.lang !== 'awk') || ops.some((o) => baseName(unquote(o.replace(CLOSE_TAIL, ''))) === key)) langsOf(key).add(ops.lang);
+        }
       }
     }
   }
