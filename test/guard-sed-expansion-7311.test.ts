@@ -51,16 +51,19 @@ test('#7334: sed prints the line selected by a literal loop index', () => {
   assert.equal(scriptAllows(command), true);
 });
 
-for (const command of [
-  'L=5; git show HEAD:f.txt | sed -n "$((L)),$((L+60))p"',
-  'L=$(grep -n x f.txt | head -1 | cut -d: -f1); sed -n "$L,$((L+40))p" f.txt',
-]) test('#7334: numeric sed range: ' + command, () => {
-  for (const role of ROLES) assert.equal(ask(command, role), true, role);
+test('#7334: a sed range needs known integer operands', () => {
+  for (const role of ROLES) {
+    assert.equal(ask('L=5; git show HEAD:f.txt | sed -n "$((L)),$((L+60))p"', role), true, role);
+    assert.equal(ask('L=$(grep -n x f.txt | head -1 | cut -d: -f1); sed -n "$L,$((L+40))p" f.txt', role), false, role);
+    assert.equal(ask('L="a[1]"; sed -n "$((L))p" f.txt', role), false, role);
+  }
 });
 
 test('#7334: literal script arguments can select a sed pattern', () => {
   assert.equal(scriptAllows('p=$1; echo a | sed "s#^refs/x/$p:##"', 'bash ./s.sh topic'), true);
   assert.equal(scriptAllows('d=$2; grep "^$d" list.txt | sed "s#^$d##"', 'bash ./s.sh first topic'), true);
+  assert.equal(scriptAllows('p=$1; echo a | sed "s#^refs/x/$p:##"'), true);
+  assert.equal(scriptAllows('p=$1; echo a | sed "s#^refs/x/$p:##"', 'bash ./s.sh "$ARG"'), false);
 });
 
 test('#7311: a version edit reads literal caller arguments and defaults', () => {

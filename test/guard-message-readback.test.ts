@@ -22,6 +22,14 @@ test('#7334: PowerShell assignments leave subsequent board message bodies as tex
   }
 });
 
+test('#7334: PowerShell message substring and following single-quoted prose are data', () => {
+  const command = "cb tell wB6 ('795 at 14d9c71a, my typed comparison (details on #7334): 3 new false blocks against main. ' + $t.Substring($t.IndexOf('(1)')) + ' Please add the neutral PowerShell row (red now) and fix it; I re-check (3) at your next head.') 2>&1 | Select-Object -First 1\ncb tell wR2 '795 at 14d9c71a: my typed comparison found 3 new false blocks against main (on #7334): a two-line PowerShell $env:CB_ACTOR then cb add with \"cb (\" in its text, read as cb merge-green --go; and one private bash+Python line with Markdown backticks, read as a program name built by substitution. B6 has it.' 2>&1 | Select-Object -First 1";
+  for (const role of ['builder', 'reviewer', 'qa', 'lead']) {
+    const result = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, cwd: '/tmp/w', role, command });
+    assert.equal(result.allow, true, result.reason);
+  }
+});
+
 test('#7334: PowerShell sends literal notes from variables to board recipients', () => {
   const command = [
     "$env:CB_ACTOR='w1@m'",
