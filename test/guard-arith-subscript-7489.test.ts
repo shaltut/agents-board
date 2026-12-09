@@ -187,11 +187,16 @@ test('#7489: a quoted heredoc is program text only when it is the interpreter\'s
   const program = [
     `python3 - <<'EOF'${Y}EOF`, `python3 <<'EOF'${Y}EOF`, `python3 -I - <<'EOF'${Y}EOF`, `python3 -u <<'EOF'${Y}EOF`, `python3 - 'a;b' <<'EOF'${Y}EOF`, `python3 - <<'EOF' 'c|d'${Y}EOF`,
     `python3 - 2>&1 <<'EOF'${Y}EOF`, `python3 - <<'EOF' > out.txt${Y}EOF`, `python3 - <<'EOF' 2>&1${Y}EOF`, `cd /x && FOO=1 python3 - <<'EOF'${Y}EOF`,
+    // a separator or < inside a quoted argument is no operator (NO-GO #2427)
+    `python3 - <<'EOF' 'c;d' 'e&&f'${Y}EOF`, `python3 - "a < b" <<'EOF'${Y}EOF`, `python3 - <<'EOF' "x <y"${Y}EOF`, `python3 - <<'EOF'; echo hi${Y}EOF`,
   ];
   const data = [
     `python3 script.py <<'EOF'${Y}EOF`, `python3 -c 'a;b' <<'EOF'${Y}EOF`, `python3 -c pass <<'EOF'${Y}EOF`, `python3 -m mod <<'EOF'${Y}EOF`, `python3 -W ignore - <<'EOF'${Y}EOF`,
     `python3 - < other.py <<'EOF'${Y}EOF`, `python3 - <<'EOF' < other.py${Y}EOF`, `python3 - <<'EOF' <other.py${Y}EOF`, `python3 - 0<other.py <<'EOF'${Y}EOF`, `python3 - <<'EOF' <&3${Y}EOF`,
     `python3 - <<< x <<'EOF'${Y}EOF`,
+    // the same competing redirect after a quoted separator, and a heredoc that is not for fd 0
+    `python3 - <<'EOF' 'a;b' < other.py${Y}EOF`, `python3 - <<'EOF' 'a&&b' <other.py${Y}EOF`, `python3 - <<'EOF' "x;y" 0< other.py${Y}EOF`, `python3 - 'a;b' < other.py <<'EOF'${Y}EOF`,
+    `python3 - <<'EOF' 'a|b' < other.py${Y}EOF`, `python3 - 3<<'EOF'${Y}EOF`, `python3 3<<'EOF'${Y}EOF`, `python3 - 2<<'EOF'${Y}EOF`, `python3 - 1<<'EOF'${Y}EOF`,
   ];
   for (const role of ROLES) {
     for (const c of program) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }

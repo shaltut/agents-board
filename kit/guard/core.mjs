@@ -15564,6 +15564,23 @@ const ARITH_INDEX = /(\$\{!?[A-Za-z_]\w*|(?<![\w$])(?:(?<=^|[;&|\n({])|(?<=[;&|\
 const HEREDOC_QUOTED = /<<-?[ \t]*['"\\]/;
 const HEREDOC_INTERPRETER = /^(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|php|lua)$/;
 const HEREDOC_WRAPPERS =new Set(['time', 'nohup', 'exec', 'command', 'env', 'sudo']);
+// the words of a header text, split on blanks outside quotes (a quoted word stays one word, so a < or ; inside it is no operator); with `stop`, at the first
+// unquoted ; & | ( (but not the & of 2>&1 or &>): what follows is another command
+function headerWords(text, stop = false) {
+  const words = [];
+  let word = '', q = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { word += c; if (c === q) q = ''; else if (q === '"' && c === '\\' && i + 1 < text.length) word += text[++i]; continue; }
+    if (c === '\\' && i + 1 < text.length) { word += c + text[++i]; continue; }
+    if (c === "'" || c === '"') { q = c; word += c; continue; }
+    if (stop && /[;|(]/.test(c)) break;
+    if (stop && c === '&' && !(/[<>]/.test(text[i - 1] ?? '') || text[i + 1] === '>')) break;
+    if (c === ' ' || c === '\t') { if (word) words.push(word); word = ''; } else word += c;
+  }
+  if (word) words.push(word);
+  return words;
+}
 // whether the command that receives the heredoc on this header line is a non-shell interpreter: its own first word (after VAR=x, time, env, uv run ...),
 // never an argument or the delimiter; a pipe after the header, an empty or unclear command, anything else is unknown, and unknown is read as bash
 function heredocToInterpreter(line) {
@@ -15582,7 +15599,10 @@ function heredocToInterpreter(line) {
     }
   }
   if (at < 0 || piped || q) return false;
-  const words = line.slice(cut, at).trim().split(/[ \t]+/);
+  // a digit-only word glued to << is the descriptor the heredoc is for (3<<'EOF'): only fd 0 is the program's stdin
+  const fd = /(?:^|[ \t])(\d+)$/.exec(line.slice(cut, at));
+  if (fd && fd[1] !== '0') return false;
+  const words = headerWords(line.slice(cut, at));
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
     if (/^[A-Za-z_]\w*=/.test(w) || HEREDOC_WRAPPERS.has(w) || (/^-/.test(w) && i)) continue;
@@ -15590,7 +15610,7 @@ function heredocToInterpreter(line) {
     const name = w.replace(/^.*\//, '');
     if (!HEREDOC_INTERPRETER.test(name)) return false;
     // the rest of the header line after the delimiter: more words and redirects of the same command
-    const rest = line.slice(at).replace(/^<<-?[ \t]*(?:'[^']*'|"[^"]*"|\\?\w+)/, '').split(/;|&&/)[0].trim().split(/[ \t]+/).filter(Boolean);
+    const rest = headerWords(line.slice(at).replace(/^<<-?[ \t]*(?:'[^']*'|"[^"]*"|\\?\w+)/, ''), true);
     return suppliesProgram(/^(?:python[\d.]*|py)$/.test(name), [...words.slice(i + 1), ...rest]);
   }
   return false;
