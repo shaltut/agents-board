@@ -32,6 +32,29 @@ const computedRefused = [
   write('m.sh', 'eval "$x"', 'node $S/m.sh; bash $S/m.sh'),
 ];
 
+// 2. pnpm exec, yarn exec, npm exec: the word exec is the shell builtin only where a command starts; after a package runner it is that runner's own
+//    subcommand, and the file it names was read as a shell script.
+const FILE_TEXT = 'const e = "q";\nconsole.log(`${e} a`);';
+const wrote = (run: string) => `cat > t.test.ts <<'EOF'\n${FILE_TEXT}\nEOF\n${run}`;
+const execAllowed = [
+  wrote('pnpm --filter @a/b check 2>&1 | tail -8; pnpm exec prettier --write t.test.ts'), wrote('pnpm exec prettier --write t.test.ts'),
+  wrote('yarn exec prettier --write t.test.ts'), wrote('npm exec -- prettier --write t.test.ts'), wrote('pnpm --filter @a/b exec tsx t.test.ts'),
+];
+const execRefused = [
+  // the builtin exec starts a command and runs the file as the shell reads it
+  `cat > x.sh <<'EOF'\neval "$x"\nEOF\nexec ./x.sh`, `cat > x.sh <<'EOF'\neval "$x"\nEOF\nexec bash x.sh`, `cat > x.sh <<'EOF'\neval "$x"\nEOF\ncd d && exec ./x.sh`,
+  // a package runner that runs a shell on it
+  `cat > x.sh <<'EOF'\neval "$x"\nEOF\npnpm exec bash x.sh`, `cat > x.sh <<'EOF'\neval "$x"\nEOF\npnpm exec sh x.sh; echo done`,
+];
+
+test('#7529 2: a file named after a package runner\'s exec is not read as the shell builtin\'s', () => {
+  assert.deepEqual(misjudged(execAllowed, true), []);
+});
+
+test('#7529 2: the builtin exec, and a shell a package runner runs, still read the file as shell', () => {
+  assert.deepEqual(misjudged(execRefused, false), []);
+});
+
 test('#7529 1: a node or python file written and run through a computed path is judged as its own language', () => {
   assert.deepEqual(misjudged(computedAllowed, true), []);
 });

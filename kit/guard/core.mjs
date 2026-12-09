@@ -15109,7 +15109,8 @@ function runnerOperands(words) {
   }
   // a lone . is source only where a command starts (jq . f, find . are not); each runner reads up to the next one, so the pass is linear
   const at = [];
-  for (let i = 0; i < words.length; i++) if (isRunName(words[i]) && (i === k0 || unquote(words[i]) !== '.')) at.push(i);
+  // (#7529: exec is the shell builtin only where a command starts; pnpm exec, yarn exec, npm exec name a subcommand of their own, and the file they name is no shell's)
+  for (let i = 0; i < words.length; i++) if (isRunName(words[i]) && (i === k0 || (unquote(words[i]) !== '.' && runName(words[i]) !== 'exec'))) at.push(i);
   for (let n = 0; n < at.length; n++) {
     const i = at[n], end = n + 1 < at.length ? at[n + 1] : words.length;
     const name = runName(words[i]);
