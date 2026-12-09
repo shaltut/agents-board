@@ -13738,7 +13738,7 @@ function redirectsOf(seg) {
 function statementOf(seg, pipedText) {
   const { targets, rest } = redirectsOf(seg);
   const words = rest.trim().split(/[ \t]+/).filter(Boolean);
-  const out = { writes: [], runs: [], producesText: false };
+  const out = { writes: [], runs: [], producesText: false, usesDefaultMakefile: false, changesDirectory: false };
   // command position, past assignments and wrappers with their option values
   let i = 0, wrapped = false;
   for (; i < words.length; i++) {
@@ -13755,10 +13755,8 @@ function statementOf(seg, pipedText) {
   const name = first.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
   const lower = name.toLowerCase();
   // With only goals or variable assignments, make chooses its build file implicitly.
-  if ((lower === 'make' || lower === 'gmake') && words.slice(i + 1).every((w) => !FILE_WORD(w).startsWith('-'))) {
-    out.runs.push('GNUmakefile', 'Makefile'); // BASE_OF folds makefile and Makefile together
-    return out;
-  }
+  out.usesDefaultMakefile = (lower === 'make' || lower === 'gmake') && words.slice(i + 1).every((w) => !FILE_WORD(w).startsWith('-'));
+  out.changesDirectory = CD_VERB.test(lower) || lower === 'popd' || lower === 'pop-location';
   const isShell = SHELL_WORDS.test(name), isRun = RUN_WORDS.test(first) || RUN_WORDS.test(lower);
   const scriptPath = /\.(?:sh|bash|zsh|ksh|ps1|cmd|bat)$/i.test(first) || /^\.{1,2}[\\/]/.test(first);
   // find ... -exec bash {} runs what it finds: the names in the statement are what it may run
@@ -13820,16 +13818,22 @@ function writtenAndRun(command) {
   // the body judged, and counts as written)
   const written = new Set();
   const segments = quotedBlank(outside.join('\n')).replace(/>\|/g, '> ').replace(/&>/g, '> ').split(/(&&|\|\||\|&|[;&|\n])/);
-  let pipedText = false;
+  let pipedText = false, localMakefile;
   for (let i = 0; i < segments.length; i += 2) {
     if (pipedText && !segments[i].trim() && segments[i + 1] === '\n') continue;
     const st = statementOf(segments[i], pipedText);
     pipedText = st.producesText && (segments[i + 1] === '|' || segments[i + 1] === '|&');
-    const ran = st.runs.find((r) => written.has(BASE_OF(r)));
+    // Across a directory change keep the existing conservative basename match.
+    if (st.changesDirectory && !localMakefile) localMakefile = ['makefile', 'gnumakefile'].find((name) => written.has(name));
+    const ran = st.runs.find((r) => written.has(BASE_OF(r))) ?? (st.usesDefaultMakefile ? localMakefile : undefined);
     if (ran !== undefined) {
       return { bodies, refuse: `${ran.slice(0, 120)} is written and run by the same command: the guard reads a script before the command runs, so it cannot see this one's text. Write the file in one command and run it in the next, or use your file editing tool` };
     }
-    for (const w of st.writes) written.add(BASE_OF(w));
+    for (const w of st.writes) {
+      const base = BASE_OF(w);
+      written.add(base);
+      if ((base === 'makefile' || base === 'gnumakefile') && normalPath(FILE_WORD(w)).toLowerCase() === base) localMakefile = w;
+    }
   }
   return { bodies, refuse: null };
 }
