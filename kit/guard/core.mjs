@@ -985,10 +985,12 @@ function psPrintedValues(text) {
     }
   }
   for (const m of text.matchAll(PS_FOREACH_OUTPUT)) {
+    if (text.includes('Get-ChildItem')) console.error('PS_FOREACH_OUTPUT', m.index, m.groups, psSafeLine(m.groups.pipeline), psSafeLine(m.groups.value));
     if (psSafeLine(m.groups.pipeline) && psSafeLine(m.groups.value)) {
       found.set(m.index + m[0].lastIndexOf(m.groups.value), m.groups.value.length);
     }
   }
+  if (text.includes('Get-ChildItem')) console.error('PRINTED', text, [...found]);
   return found;
 }
 // the string rules of #7455 may read this text: the typed line of a PowerShell tool that is made only of harmless commands (a script file is
