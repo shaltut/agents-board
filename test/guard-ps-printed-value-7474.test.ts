@@ -41,6 +41,21 @@ test('#7474: a printed value remains under the kept-shell reading', () => {
   for (const role of roles) assert.equal(ask('git status; "a $($x.y) $z"', role, false).allow, false, role);
 });
 
+test('#7474: values returned from blocks and assigned pipelines are not printed output', () => {
+  const value = '"$(Get-Content c.txt) $(Get-Date)"';
+  const refused = [
+    `$s = {\n${value}\n}; iex (& $s)`,
+    `function f {\n${value}\n}; f | iex`,
+    `$x = Get-Item a | % { ${value} }; iex $x`,
+    `$x = Get-Item a | % { ${value} }; & $x`,
+    `$x = Get-Item a | % { ${value} }; powershell -c $x`,
+    `$x = Get-Item a | % { ${value} }; Invoke-Expression $x`,
+  ];
+  for (const role of roles) for (const command of refused) {
+    assert.equal(ask(command, role).allow, false, `${role}: ${command}`);
+  }
+});
+
 test('#7474: only PowerShell treats the standalone string as printed output', () => {
   assert.equal(evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true, command: 'git status; "a $(git push origin main) $z"' }).allow, false);
 });
