@@ -13205,8 +13205,46 @@ function withoutQuotedBodies(text) {
   }
   return changed ? [text, out.join('\n')] : [text];
 }
+const PRINTED_VAR = String.raw`\$(?:[a-zA-Z_]\w*|\{[a-zA-Z_]\w*\})`;
+const PRINTED_VARS = new RegExp(`^echo[ \\t]+("?)((?:${PRINTED_VAR}[ \\t]+)+${PRINTED_VAR})\\1[ \\t]*$`);
+
+// An unquoted substitution in command position splits echo's output into command words.
+// Keep the assignments in place so the ordinary variable-command rules resolve them.
+function printedCommandWords(text) {
+  if (!/(?:\$\(|\x60)[ \t]*echo[ \t]+"?\$/.test(text)) return text;
+  const parts = [];
+  let start = true, from = 0;
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (';&|\n()'.includes(c)) { start = true; i++; continue; }
+    if (c === ' ' || c === '\t') { i++; continue; }
+    if (c === '#') {
+      const newline = text.indexOf('\n', i);
+      i = newline < 0 ? text.length : newline;
+      continue;
+    }
+    const end = wordEnd(text, i, false);
+    if (end < 0) break;
+    if (end === i) { start = false; i++; continue; }
+    if (start && (text.startsWith('$(', i) || c === '`')) {
+      const open = c === '`' ? 1 : 2;
+      if (text[end - 1] === (open === 1 ? '`' : ')')) {
+        const words = PRINTED_VARS.exec(text.slice(i + open, end - 1).trimStart());
+        if (words) { parts.push(text.slice(from, i), words[2]); from = end; }
+      }
+    }
+    start = start && ASSIGNMENT.test(text.slice(i, end));
+    i = end;
+  }
+  return parts.length ? parts.join('') + text.slice(from) : text;
+}
+
 function readings(text, shell, smart = shell === 'powershell') {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
+  if (shell !== 'powershell') {
+    const printed = printedCommandWords(text);
+    if (printed !== text) read.push(printed);
+  }
   // #5250, #5252: and with each heredoc body that holds a quote left out (PowerShell has no heredoc: its line is read as written)
   if (shell !== 'powershell' && text.includes('<<')) read.push(...read.flatMap((r) => withoutQuotedBodies(r).slice(1)));
   // #6919: PowerShell takes a smart quote for a plain one of its kind, to open and to close, so its line is also judged with
