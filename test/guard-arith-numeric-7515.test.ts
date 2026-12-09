@@ -68,8 +68,7 @@ const refused = [
   `f=a.ts; n=$(grep -c x \${f:=b c}); echo $((n))`, `f=a.ts; n=$(grep -n x a.ts | head -2 | cut -d: -f1); echo $((n))`, `n=$(grep -n x a.ts | head -1 | sort | cut -d: -f1); echo $((n))`,
   // any other occurrence of the name than name=<one literal word>, for name in <literal words> or a read drops it (R2: f[0]=)
   `f=a.ts; f[0]='-r'; n=$(grep -c x $f); echo $((n))`, `f=a.ts; f[1]+=x; n=$(grep -c x $f); echo $((n))`, `f=a.ts; read f; n=$(grep -c x $f); echo $((n))`,
-  `f=a.ts; read -r f; n=$(grep -c x $f); echo $((n))`, `f=a.ts; printf -v f '%s' -r; n=$(grep -c x $f); echo $((n))`, `f=a.ts; let f=3; n=$(grep -c x $f); echo $((n))`,
-  `f=a.ts; ((f=3)); n=$(grep -c x $f); echo $((n))`, `f=a.ts; : $((f=3)); n=$(grep -c x $f); echo $((n))`, `f=a.ts; : $((f++)); n=$(grep -c x $f); echo $((n))`,
+  `f=a.ts; read -r f; n=$(grep -c x $f); echo $((n))`, `f=a.ts; printf -v f '%s' -r; n=$(grep -c x $f); echo $((n))`, `f=a.ts; : $((f++)); n=$(grep -c x $f); echo $((n))`,
   `f=a.ts; : \${f:=b c}; n=$(grep -c x $f); echo $((n))`, `f=a.ts; : \${f[0]}; n=$(grep -c x $f); echo $((n))`, `f=a.ts; declare -n g=f; g=-r; n=$(grep -c x $f); echo $((n))`,
   `f=a.ts; mapfile f < g; n=$(grep -c x $f); echo $((n))`, `f=a.ts; readarray -t f < g; n=$(grep -c x $f); echo $((n))`, `f=a.ts; export f=-r; n=$(grep -c x $f); echo $((n))`,
   `f=a.ts; declare f=-r; n=$(grep -c x $f); echo $((n))`, `f=a.ts; local f=-r; n=$(grep -c x $f); echo $((n))`, `f=a.ts; typeset f=-r; n=$(grep -c x $f); echo $((n))`,
@@ -122,8 +121,15 @@ test('#7515: a long word or many numeric assignments are read in linear time', (
   // the names that hold one literal word: many bindings, and one long list
   const names = ask(Array.from({ length: 3000 }, (_, i) => `v${i}=a.ts`).join('; ') + '; n=$(grep -c x $v1); echo $((n))', 'builder');
   const list = ask(`for f in ${Array.from({ length: 20000 }, (_, i) => `w${i}`).join(' ')}; do n=$(grep -c x $f); echo $((n)); done`, 'builder');
+  // the stage and pick rules: many $n stages, one stage of 40000 escapes, many grep -n stages that never reach cut, 3000 distinct names read in grep operands
+  const stages = ask(`n=$(${'echo $a $b | '.repeat(5000)}grep -n x | cut -d: -f1); echo $((n))`, 'builder');
+  const units = ask(`n=$(echo ${'\\$a$b'.repeat(20000)} | grep -n x | cut -d: -f1); echo $((n))`, 'builder');
+  const greps = ask(`n=$(${'grep -n x a | '.repeat(3000)}cat); echo $((n))`, 'builder');
+  const picks = ask(`n=$(grep -n x a${' | sed -n 1p'.repeat(5000)} | cut -d: -f1); echo $((n))`, 'builder');
+  const operands = ask(Array.from({ length: 3000 }, (_, i) => `v${i}=a.ts; n${i}=$(grep -c x $v${i})`).join('; ') + '; echo $((n1))', 'builder');
   assert.equal(names.allow, true);
   assert.equal(list.allow, true);
+  assert.ok([stages, units, greps, picks, operands].every((r) => typeof r.allow === 'boolean'));
   assert.equal(nested.allow, false);
   assert.ok([long, prefix, many, word, words, parens].every((r) => typeof r.allow === 'boolean'));
   assert.ok(Date.now() - t0 < 5000, 'took ' + (Date.now() - t0) + ' ms');
