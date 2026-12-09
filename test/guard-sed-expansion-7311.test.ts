@@ -13,6 +13,19 @@ const ask = (command: string, role: string, shell: string | undefined = 'bash') 
   (evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
 const X = "x='a/e touch z #'; ";
 
+test('#7311: bash script edits can use a literal, an inherited name, or an absent first argument', () => {
+  const command = 'bash ./s.sh';
+  const read = (body: string, invocation = command) => evaluate({ tool: 'shell', command: invocation,
+    role: 'builder', shell: 'bash', readScript: () => '#!/bin/bash\n' + body + '\n' }).allow;
+  const version = 'sed -i "s/version: .*/version: $VERSION/" chart.yaml';
+  assert.equal(read(['set -e', 'VERSION="$1"', 'echo "$VERSION"', version].join('\n')), true);
+  assert.equal(read('sed "s/__HOST__/$HOST/g" tmpl > out'), true);
+  assert.equal(read('V=1.2\nsed -i "s/v: .*/v: $V/" f'), true);
+  assert.equal(read('read VERSION\n' + version), false);
+  assert.equal(read('VERSION=$(printf text)\n' + version), false);
+  assert.equal(read('VERSION="$1"\n' + version, 'bash ./s.sh "$ARG"'), false);
+});
+
 test('#7311: sed treats an even backslash pair before a substitution as live', () => {
   for (const freshShell of [false, true]) {
     const command = 'sed "s/e/x/; s/a/' + '\\'.repeat(2) + '$(printf text)/" f.txt';
