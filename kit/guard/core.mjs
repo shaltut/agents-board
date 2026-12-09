@@ -6062,7 +6062,7 @@ const READBACK_REASON = 'a command can read a message back as code: send the mes
 // A batch made entirely of literal assignments and board notifications has no shell or filter consuming its prose.
 const PS_NOTE_STRING = /'(?:[^'\r\n\u2018-\u201f]|'')*'/g;
 const PS_NOTE_ASSIGN = /^\$(?:env:CB_ACTOR|[a-z_]\w*)[ \t]*=[ \t]*''$/i;
-const PS_NOTE_VALUE = String.raw`(?:''|\$[a-z_]\w*)`;
+const PS_NOTE_VALUE = String.raw`(?:''|\$[a-z_]\w*(?:\.Substring\((?:\d+|\$[a-z_]\w*\.IndexOf\(''\))\))?)`;
 const PS_NOTE_SEND = new RegExp(String.raw`^cb[ \t]+(?:tell[ \t]+[\w.@-]+|log[ \t]+\d+)[ \t]+(?:${PS_NOTE_VALUE}|\([ \t]*${PS_NOTE_VALUE}(?:[ \t]*\+[ \t]*${PS_NOTE_VALUE})*[ \t]*\))(?:[ \t]+2>&1[ \t]*\|[ \t]*Select-Object[ \t]+-First[ \t]+1)?$`, 'i');
 function psBoardNotesOnly(command) {
   if (!/\bcb[ \t]+(?:tell|log)\b/i.test(command) || /[\u2018-\u201f\0]/.test(command)) return false;
@@ -6096,7 +6096,7 @@ function messageReadback(command, judge, shell) {
   const runnerStages = shell === 'powershell'
     ? stages.replace(/^([ \t]*)\$(?=(?:env:)?[a-z_]\w*[ \t]*=(?!=))/gim, '$1')
     : stages;
-  const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(runnerStages) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
+  const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(runnerStages.replace(/(^|[;\n])([ \t]*herdr[ \t]+agent[ \t]+read[ \t]+[\w:.-]+[ \t]+)--source(?=[ \t]+visible[ \t]*(?:$|[;\n]))/g, '$1$2')) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
     // node is the board CLI launcher here; arguments and subsequent commands remain visible.
     if (i === 0 && raw?.[0] === 'node' && /^(?:\.\/)?cli\/cb\.ts$/.test(raw[1] ?? '') && READBACK_MESSAGE.test(words.seg)) return null;
     return true;
@@ -7353,22 +7353,39 @@ function plainNamesBefore(before, args) {
     if (words.every((w) => /^[A-Za-z_]\w*=/.test(w))) {
       for (const w of words) {
         const eq = w.indexOf('='), value = w.slice(eq + 1);
-        if (SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, eq), value);
+        const positional = args && SED_POSITIONAL_SET.exec(w);
+        if (positional) vars.set(positional[1], args[Number(positional[3] ?? positional[4]) - 1] || positional[5] || '');
+        else if (SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, eq), value);
         else vars.set(w.slice(0, eq), null); // a computed binding is distinct from an inherited name
       }
     } else if (!SAFE_BEFORE_SED.test(piece) || /^[ \t]*printf[ \t]+-v/.test(piece)) return null;
   }
   return vars;
 }
-function fillSedProgram(token, before, args) {
+function fillSedProgram(token, before, args, loopBody) {
+  // Every iteration supplies a decimal address; no word from the list can change sed's command.
+  if (loopBody) {
+    const header = /(?:^|[;\n])[ \t]*for[ \t]+([a-zA-Z_]\w*)[ \t]+in(?:[ \t]+\d+)+[ \t]*[;\n][ \t]*$/.exec(before);
+    if (header && token === '"${' + header[1] + '}p"') {
+      if (plainNamesBefore(before.slice(0, header.index) + '\n', args) !== null) return { token: '"1p"', inherited: false };
+    }
+  }
+  const arithmetic = /^"\$\(\([^()]+\)\)(?:,\$\(\([^()]+\)\))?p"$/.test(token);
   // These literal readers can supply stdin or decide whether sed runs. None changes sed's bindings.
-  if (/^(?:-[a-zA-Z]*e|--expression=)?"s[^\w\s\\]/.test(token) && /[|&][ \t]*$/.test(before)) {
+  if ((arithmetic || /^(?:-[a-zA-Z]*e|--expression=)?"s[^\w\s\\]/.test(token)) && /[|&][ \t]*$/.test(before)) {
     const start = Math.max(before.lastIndexOf(';'), before.lastIndexOf('\n')) + 1;
     const stages = before.slice(start).split(/&&|\|\||\|/);
-    if (!stages.pop().trim() && stages.every(stage => /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true)(?:[ \t]+[\w./:-]+)*[ \t]*$/.test(stage))) before = before.slice(0, start);
+    if (!stages.pop().trim() && stages.every(stage => /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true|git[ \t]+show)(?:[ \t]+(?:[\w./:-]+|"\^?\$[a-zA-Z_]\w*"))*[ \t]*$/.test(stage))) before = before.slice(0, start);
   }
   const vars = plainNamesBefore(before, args);
   if (vars === null) return null;
+  if (arithmetic) {
+    for (const [, expression] of token.matchAll(/\$\(\(([^()]+)\)\)/g)) {
+      if (!/^[ \t]*(?:\d+|[a-zA-Z_]\w*)(?:[ \t]*[+*-][ \t]*(?:\d+|[a-zA-Z_]\w*))*[ \t]*$/.test(expression)) return null;
+      for (const name of expression.match(/[a-zA-Z_]\w*/g) ?? []) if (!/^\d+$/.test(vars.get(name) ?? '')) return null;
+    }
+    return { token: token.replace(/\$\(\([^()]+\)\)/g, '1'), inherited: false };
+  }
   const inherit = args && /(?:^|[;\n])[ \t]*$/.test(before);
   let bad = false, inherited = false;
   const filled = token.replace(SED_FIELD, (field, braced, bare, at) => {
@@ -7482,8 +7499,9 @@ function filterPayloads(command, positionalArgs, scriptSedFields = false) {
           if (token !== undefined && !literal) {
             if (SED_EXPANDS.test(token.replace(/\\[\s\S]/g, '.'))) {
               // (the text before this sed's own segment: a nested or unplaced command has none, and its program stays unread)
-              const directArgs = i === 0 && words.scanned === command ? positionalArgs : null;
-              const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at), directArgs);
+              const loopBody = i === 1 && words[0] === 'do';
+              const directArgs = (i === 0 || loopBody) && words.scanned === command ? positionalArgs : null;
+              const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at), directArgs, loopBody);
               if (filledToken === null) return FILTER_UNREAD;
               script = unquote(filledToken.token.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
               literal = !filledToken.inherited;
