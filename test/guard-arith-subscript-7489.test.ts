@@ -34,12 +34,15 @@ const refused = [
   // R2's rows on 2033759d: a printed word is still a command's output; a child shell reads the name from the environment
   `L=$(printf '%s' 'a[$(${MERGE})]'); echo $((L))`, `printf -v L '%s' 'a[$(${MERGE})]'; echo $((L))`, `printf -v n '%s' "$(cat f)"; echo $((n))`,
   `${S}; export L; bash -c 'echo $((L))'`, `${S} bash -c 'echo $((L))'`, `L=$(cat f); sh -c 'echo $((L+1))'`, `n=$(cat f); eval 'echo $((n))'`, `${S}; export L; bash -lc 'let L+1'`,
+  // a read of another name is as safe as that name: unsafe when it holds text, as before for a never-assigned one
+  `x=$(cat f); declare -i n=$x`, `x=$(cat f); n=$x; echo $((n))`, `x=$(cat f); n="$x"; echo $((n))`, `x='a[$(gh pr merge 5)]'; n=$x; echo $((n))`, `x='a[$(gh pr merge 5)]'; declare -i n=\${x}`,
   `declare -i x; x=$(cat f)`, `declare -i n=$(wc -l < f)`, `n=$(cat f); [[ $n -gt 3 ]]`, `n=$(cat f); echo \${a[n]}`,
 ];
 // a number, or text no arithmetic reads
 const allowed = [
   `L=5; echo $((L))`, `L='1+2'; echo $((L))`, `L=5; N=L; echo $((N+1))`, `n=$#; echo $((n+1))`, `i=0; i=$((i+1)); echo $i`, `n=\${#arr[@]}; echo $((n-1))`, `n=$RANDOM; echo $((n%6))`,
   `for i in 1 2 3; do echo $((i*2)); done`, `declare -i n=3; echo $((n+1))`, `declare -i x; x=2+3; echo $x`, `L=5; (( L > 1 )) && echo big`, `x=1; [[ $x -eq 1 ]]`,
+  `declare -i n=$x`, `n=$x; echo $((n))`, `n="$x"; echo $((n+1))`, `n=\${x}; echo $((n))`, `declare -i n="$x"; n+=1`,
   `printf -v n '%d' 5; echo $((n+1))`, `L=5; export L; bash -c 'echo $((L))'`, `bash -c 'echo $((N))'`, `bash -c 'echo $((1+2))'`, `echo 'plain $((x))'`, `echo $((N))`, `echo $((N+1))`, `echo $((RANDOM%3))`, `x=abc; echo \${x:2}`, `x=abc; echo \${x:-L}`, `L=5; x=abc; echo \${x:L}`,
   // text that nothing reads as arithmetic
   `${S}; echo L`, `${S}; echo "$L"`, `${S}; echo '$((L))'`, `${S}; test "$L" -eq 1`, `${S}; [ "$L" -eq 1 ]`, `${S}; echo \${LL}`, `${S}; echo $((M))`, `${S}; echo $((LL))`,

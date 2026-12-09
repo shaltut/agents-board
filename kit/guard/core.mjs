@@ -15712,6 +15712,9 @@ function arithRefusal(source) {
   const plain = (a) => {
     if (a.value === null) return false;
     if (a.raw != null && ARITH_NUMBER_WORD.test(a.raw)) return true;
+    // n=$x, n="${x}": a read of another name is as safe as that name (a never-assigned one is the environment's, as before this rule)
+    const ref = a.raw != null && /^"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?$/.exec(a.raw);
+    if (ref) return !unsafe.has(ref[1] ?? ref[2]);
     if (!ARITH_PLAIN.test(a.value)) return false;
     for (const w of a.value.match(/[A-Za-z_]\w*/g) ?? []) if (unsafe.has(w)) return false;
     return true;
