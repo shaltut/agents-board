@@ -6129,8 +6129,8 @@ function messageReadback(command, judge, shell) {
   const runnerStages = shell === 'powershell'
     ? stages.replace(/(^|;)([ \t]*)\$[a-z_]\w*[ \t]*=[ \t]*(?=cb[ \t])/gim, '$1$2')
       .replace(/^([ \t]*)\$(?=(?:env:)?[a-z_]\w*[ \t]*=(?!=))/gim, '$1')
-      // The variable supplies pipeline input. Leave the selector and subsequent statements visible.
-      .replace(/(^|;)([ \t]*)\$[a-z_]\w*(?=[ \t]*\|[ \t]*Select-Object[ \t]+-Last[ \t]+1[ \t]*(?:;|$))/gim, '$1$2')
+      // A bare variable outputs its value. Leave selectors and later statements visible to every check.
+      .replace(/(^|;)([ \t]*)\$[a-z_]\w*(?=(?:[ \t]*\|[ \t]*Select-Object[ \t]+-Last[ \t]+1)?[ \t]*(?:;|$))/gim, '$1$2')
     : stages;
   const visibleRead = /(^|[;\n])([ \t]*herdr[ \t]+agent[ \t]+read[ \t]+[\w:.-]+[ \t]+)--source(?=[ \t]+visible(?:[ \t]+2>&1[ \t]*\|[ \t]*tail[ \t]+-\d+)?[ \t]*(?:$|[;\n]))/g;
   const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(runnerStages.replace(visibleRead, '$1$2')) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
