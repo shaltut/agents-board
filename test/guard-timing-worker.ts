@@ -20,8 +20,9 @@ if (row.kind === 'long') {
   const run = (input: string | string[]) => {
     const commands = Array.isArray(input) ? input : [input];
     const options = row.branch === undefined ? {} : { protectedBranches: [row.branch] };
+    const shell = row.freshBash ? { shell: 'bash', freshShell: true } : {};
     return sized((again: number) => {
-      for (const command of commands) evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', ...options });
+      for (const command of commands) evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', ...options, ...shell });
     }, commands.join(''));
   };
   withinBudgetOrGrowth(row.name, run(row.full), run(row.quarter), row.base);
