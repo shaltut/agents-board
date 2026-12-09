@@ -14271,8 +14271,9 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
   // A child PowerShell reads its command argument as code. A value assigned from a command has no literal text to judge.
   if (!bash && assigns.size) {
     const hostCommand = /(?<![\w.$/\\-])(?:powershell|pwsh)(?:\.exe)?(?:[ \t]+-(?:noprofile|nologo|noninteractive|sta|mta))*[ \t]+-(?:c|command)[ \t]+\$(?:\{([\w:]+)\}|([\w:]+))/gi;
-    for (const m of unmasked.matchAll(hostCommand)) {
-      if (atCommand(unmasked, m.index) && vars.get(psKey(m[1] ?? m[2])) === null) return PS_UNREAD;
+    // Match the original tokens: a masked quoted program looks like whitespace before its first argument.
+    for (const m of t.matchAll(hostCommand)) {
+      if (!quoted[m.index] && atCommand(unmasked, m.index) && vars.get(psKey(m[1] ?? m[2])) === null) return PS_UNREAD;
     }
   }
   for (const m of unmasked.matchAll(PS_VAR)) bump(seen, psKey(m[1] ?? m[2]));
