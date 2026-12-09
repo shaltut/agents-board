@@ -10,6 +10,18 @@ function allowed(command: string, role: string) {
 }
 
 for (const role of ['builder', 'reviewer']) {
+  test(`#7486: ${role} distinguishes returned strings from displayed output`, () => {
+    const value = '"$(Get-Date) $(Get-Date)"';
+    const pipeline = `$label = Get-Date | % { ${value} }; `;
+    const commands = [
+      `$block = {\n${value}\n}; iex (& $block)`,
+      `function Get-Label {\n${value}\n}; Get-Label | iex`,
+      ...['iex $label', '& $label', 'powershell -c $label', 'Invoke-Expression $label']
+        .map(consumer => pipeline + consumer),
+    ];
+    for (const command of commands) assert.equal(allowed(command, role), false, command);
+  });
+
   test(`#7486: ${role} can display function output but cannot evaluate it as code`, () => {
     const producer = 'function Get-Label { Get-Date }; Get-Label';
     assert.equal(allowed(producer + ' | Out-String', role), true);
