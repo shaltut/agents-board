@@ -416,6 +416,8 @@ test('#7198: sed or awk beside a written python file is no reading of it as a se
   const allowed = [
     `${write}\npython -I t.py | sed -n 1p`, `${write}\nsed -n 1p t.py; python -I t.py a`, `${write}\nawk 1 t.py; python -I t.py`,
     `${write}\npython3 -I t.py | awk '{print 1}'`, `${write}\npython -I t.py x | sed 's/a/b/'`,
+    // the lead's row from the typed comparison
+    `mkdir -p /tmp/w/t && cd /tmp/w/t && cat > p.py <<'EOF'\nimport re,sys\nprint(sys.argv[1])\nEOF\npython -I p.py 1 2 | sed 's/a/b/g'`,
   ];
   const refused = [
     `${write}\nsed -f t.py x; python -I t.py`, `${write}\npython -I t.py | sed -f t.py`, `${write}\nawk -f t.py x; python -I t.py`,
