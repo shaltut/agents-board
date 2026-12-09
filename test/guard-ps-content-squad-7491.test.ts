@@ -19,6 +19,7 @@ test('#7491: Add-Content and Set-Content with text that names cb squad or cb are
     "ac n.txt 'cb squad up'",
     "sc n.txt 'cb squad up'",
     "Set-Content n.txt 'cb squad up' -Encoding utf8",
+    "Add-Content notes.md 'Do not run cb squad up here, it starts the seats.'",
     `$sp='/tmp/w'\nSet-Content "$sp\\q1.sql" "${sql}"`,
     `$sp='/tmp/w'\nAdd-Content "$sp\\q1.sql" "${sql}"`,
     `Set-Content q.sql "${sql}"`,
@@ -42,6 +43,15 @@ test('#7491: a write to the alias: or function: drive, an alias, copy or move th
     "Add-Content g.ps1 'cb squad trust'; pwsh g.ps1",
     "Set-Content g.ps1 'cb squad tr`ust'; pwsh g.ps1",
     "Set-Content g.ps1 'cb sq''uad trust'",
+    // R2 on PR 851: the word trust built after the file is written, and the file run in the same command
+    "Set-Content s.ps1 'cb squad $t'; $t=[char]116+'rust'; . ./s.ps1",
+    "Add-Content s.ps1 'cb squad $t'; $t=[char]116+'rust'; . ./s.ps1",
+    "$t=('t','rust') -join ''; Set-Content s.ps1 \"cb squad $t\"; . ./s.ps1",
+    "$a='squ'+'ad'; Set-Content s.ps1 \"cb $a trust\"; pwsh s.ps1",
+    "$t='tr'+'ust'; sc s.ps1 \"cb squad $t\"\n& ./s.ps1",
+    "Set-Content s.ps1 'cb squad $env:X'",
+    "Set-Content s.ps1 'cb squad up'; pwsh -File s.ps1",
+    "Add-Content s.ps1 'cb squad up'; iex (Get-Content s.ps1 -Raw)",
   ];
   const open: string[] = [];
   for (const role of ROLES) for (const c of rows) if (ask(c, role, 'powershell').allow) open.push(`${role}: ${c.slice(0, 70)}`);
