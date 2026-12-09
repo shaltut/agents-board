@@ -7094,7 +7094,8 @@ function filterPayloads(command) {
       if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
       if (sed) {
         const word = raw?.[i + 1 + at] ?? '', number = /^(?:-[a-zA-Z]*e|--expression=)?"/.test(word) && word.includes('$(grep') ? sedLineNumberProgram(word) : null;
-        if (!(number === null ? sedPayload(program, out, sedWordIsLiteral(word)) : sedPayload(number, out, true))) return FILTER_UNREAD;
+        // A single named text file can yield zero or many line numbers. Limit this reading to addressed p, = and d commands.
+        if (!(number === null ? sedPayload(program, out, sedWordIsLiteral(word)) : number.split(';').every(part => SED_PRINT.test(part)))) return FILTER_UNREAD;
         continue;
       }
       if (!awkPipePayload(program, out)) return FILTER_UNREAD;

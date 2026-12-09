@@ -33,13 +33,13 @@ const ALLOWED = [
 ];
 test('#7407: zero or several matching lines from one file can supply a print address', () => {
   const file = 'test/guard-sed-line-number-7407.test.ts';
-  const lines = readFileSync(new URL('../' + file, import.meta.url), 'utf8').split('\n');
-  for (const [pattern, count] of [['no matching fixture line', 0], ['// match fixture', 2]] as const) {
+  const lines = readFileSync(new URL(import.meta.url), 'utf8').split('\n');
+  for (const [pattern, count] of [['^no matching fixture line', 0], ['^    // match fixture', 2]] as const) {
     // match fixture
     // match fixture
-    assert.equal(lines.filter(line => line.trimStart().startsWith(pattern)).length, count);
-    const literal = pattern === '// match fixture' ? '^    // match fixture' : '^no matching fixture line';
-    const address = (files: string) => `$(grep -n '${literal}' ${files} | cut -d: -f1)`;
+    const match = new RegExp(pattern);
+    assert.equal(lines.filter(line => match.test(line)).length, count);
+    const address = (files: string) => `$(grep -n '${pattern}' ${files} | cut -d: -f1)`;
     assert.equal(ask(`sed -n "${address(file)},+4p" ${file}`, 'builder'), true);
     assert.equal(ask(`sed -n "${address(file + ' second.txt')},+4p" ${file}`, 'builder'), false);
     assert.equal(ask(`sed -n "${address(file)}w output.txt" ${file}`, 'builder'), false);
