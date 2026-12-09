@@ -971,6 +971,7 @@ function psSafeLine(command) {
   return true;
 }
 const PS_VALUE_WORD = /^"(?:`[\s\S]|[^"`])*"$/;
+const PS_FOREACH_OUTPUT = /(?:^|[;\r\n])[ \t]*(?<pipeline>[^;\r\n]*\|[ \t]*(?:%(?=[ \t])|foreach-object\b)[^{}]*\{[ \t]*(?:(?:[^;{}\r\n]+[;\r\n][ \t]*)*)(?<value>"(?:`[\s\S]|[^"`])*"))[ \t]*\}(?=$|[;\r\n])/gi;
 function psPrintedValues(text) {
   const found = new Map();
   for (const m of text.matchAll(/[^;&|\r\n]+/g)) {
@@ -981,6 +982,11 @@ function psPrintedValues(text) {
     while (right < text.length && /[ \t]/.test(text[right])) right++;
     if ((left < 0 || /[;\r\n]/.test(text[left])) && (right === text.length || /[;\r\n]/.test(text[right]))) {
       found.set(m.index + m[0].indexOf(value), value.length);
+    }
+  }
+  for (const m of text.matchAll(PS_FOREACH_OUTPUT)) {
+    if (psSafeLine(m.groups.pipeline) && psSafeLine(m.groups.value)) {
+      found.set(m.index + m[0].lastIndexOf(m.groups.value), m.groups.value.length);
     }
   }
   return found;
@@ -2355,7 +2361,9 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     let isCommand;
     for (const i of quotes) {
       // #7187: the substitutions of a double-quoted word, whatever apostrophes stand around them, are code the shell runs
-      const subs = dqSubstitutions(raw[i], w[i], psToolStrings && stripShell === 'powershell' && !scriptText);
+      const printed = psValueReading(printedValues.has(active[k].index + offsets[i]))
+        && /^"(?:`[\s\S]|[^"`])*"$/.test(raw[i]);
+      const subs = printed ? null : dqSubstitutions(raw[i], w[i], psToolStrings && stripShell === 'powershell' && !scriptText);
       if (subs) {
         const hit = scanCommands(subs, names, fn, quoted, isHit, true, piped[k] || fed || feeds(k));
         if (hit) return hit;
@@ -2392,7 +2400,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         if (!nested && (kind === 'expands' ? (terminal ??= printsToTerminal(text) && !REDEFINES_PRINT.test(cmd) && onlyPrints(String(cmd))) : kind === true && storedText(raw, i, text, String(cmd)))) runs = wordSubstitutions(raw[i]) ?? runs;
         // #7455: a whole double-quoted PowerShell string that is assigned, printed or starts a statement without & is a value: only the
         // text of each $( ) is read, as a group of its own, so the words after one ) are no argument of the command inside the one before
-        if (psValueReading(printedValues.has(active[k].index + offsets[i])) && /^"(?:`[\s\S]|[^"`])*"$/.test(raw[i])
+        if (printed
           && (kind === 'expands' || (kind === true && psValueWord(w, i, text, active[k].index)))) runs = psGroups(raw[i]) ?? runs;
         const innerFed = piped[k] || fed || feeds(k);
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
