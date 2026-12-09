@@ -45,6 +45,24 @@ test('#7311: unresolved script bindings stay unread', () => {
   assert.equal(scriptAllows('VERSION="$1"\n' + version, 'bash ./s.sh "$ARG"'), false);
 });
 
+test('#7334: sed prints the line selected by a literal loop index', () => {
+  const command = 'for n in 6 7; do sed -n "${n}p" f.txt; done';
+  for (const role of ROLES) assert.equal(ask(command, role), true, role);
+  assert.equal(scriptAllows(command), true);
+});
+
+for (const command of [
+  'L=5; git show HEAD:f.txt | sed -n "$((L)),$((L+60))p"',
+  'L=$(grep -n x f.txt | head -1 | cut -d: -f1); sed -n "$L,$((L+40))p" f.txt',
+]) test('#7334: numeric sed range: ' + command, () => {
+  for (const role of ROLES) assert.equal(ask(command, role), true, role);
+});
+
+test('#7334: literal script arguments can select a sed pattern', () => {
+  assert.equal(scriptAllows('p=$1; echo a | sed "s#^refs/x/$p:##"', 'bash ./s.sh topic'), true);
+  assert.equal(scriptAllows('d=$2; grep "^$d" list.txt | sed "s#^$d##"', 'bash ./s.sh first topic'), true);
+});
+
 test('#7311: a version edit reads literal caller arguments and defaults', () => {
   const body = ['set -euo pipefail', 'VERSION="${1:-0.1.0}"', 'echo "bump to $VERSION"', version].join('\n');
   for (const call of ['bash ./bump.sh 1.2.3', 'sh ./bump.sh 1.2.3', './bump.sh 1.2.3', './bump.sh']) {
