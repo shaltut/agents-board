@@ -7299,10 +7299,11 @@ function fillSedProgram(token, before, freshShell) {
   if (vars === null) return null;
   const inherit = freshShell && /(?:^|[;\n])[ \t]*$/.test(before);
   let bad = false, inherited = false;
-  const filled = token.replace(SED_FIELD, (field, braced, bare) => {
+  const filled = token.replace(SED_FIELD, (field, braced, bare, at) => {
     if (field.startsWith('\\')) return field;
     const name = braced ?? bare;
-    if (name && inherit && !vars.has(name)) { inherited = true; return field; }
+    // A surviving backslash changes how sed reads the first character of an unknown value.
+    if (name && inherit && !vars.has(name) && token[at - 1] !== '\\') { inherited = true; return field; }
     const value = vars.get(name);
     if (value == null || !SED_PLAIN.test(value)) { bad = true; return ''; }
     return value;
