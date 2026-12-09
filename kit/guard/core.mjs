@@ -1950,8 +1950,9 @@ function onlyPrints(text) {
 }
 // and a line that may make echo or printf something else (a function, an alias, enable -n with hash -p, a sourced file, an
 // exported function) takes no text reading (R2 round 3): one bounded regex, fail closed
-const REDEFINES_PRINT = /\b(?:alias|enable|hash|function|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[;&|\n\r({)\x60!]|(?<![\w.\/-])(?:then|do|else|elif|if|while|until|command|builtin|exec|time|nohup|env|sudo|nice|xargs)|(?<![^\s;&|({])\w+=(?:"[^"]*"|'[^']*'|[^\s;&|(){}<>"'])*)[ \t]*\.[ \t]|(?:echo|printf)[ \t]*\(/;
-// (#7516: a . is a source only where a command starts, after a launcher or after assignments; as an argument, grep -c . f, it is no source)
+const REDEFINES_PRINT = /\b(?:alias|enable|hash|function|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[;&|\n\r({])[ \t]*\.[ \t]|(?:(?<![\w.\/-])(?:then|do|else|elif|if|while|until|command|builtin|exec|time|nohup|env|sudo|nice|xargs)|(?<![^\s;&|({])\w+=(?:"[^"]*"|'[^']*'|[^\s;&|(){}<>"'])*|[)!])[ \t]+\.[ \t]|(?:echo|printf)[ \t]*\(/;
+// (#7516: a . is a source only where a command starts, after a launcher or after assignments; as an argument, grep -c . f, it is no source. Never wider than
+// the old blank-led reading: a ) or ! counts only with a blank before the dot, so prose ("(itest). DB files") is none)
 const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
 const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
