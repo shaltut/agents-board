@@ -6846,8 +6846,10 @@ function perlPartEnd(text, from, open) {
   return -1;
 }
 function perlReplacementRuns(program) {
-  const subs = /\bs\s*([^\w\s])/g;
+  // Skip hash names in term position and literal hash keys. A bare { can also start a block containing a substitution.
+  const subs = /(?:^|[;({=]|\b(?:my|our|local|keys|values)\b)\s*%s\b|[$@%]\w+\{s\}|(?<![$@]|->|::)\bs\s*([^\w\s])/g;
   for (let m; (m = subs.exec(program));) {
+    if (!m[1]) continue;
     const open = m[1], end = perlPartEnd(program, subs.lastIndex, open);
     if (end < 0) return true;
     let start = end + 1, delimiter = open;
