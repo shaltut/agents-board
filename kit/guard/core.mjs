@@ -7362,12 +7362,14 @@ function sedWordIsLiteral(word) {
   const m = SED_DOUBLE.exec(word);
   return m !== null && !/\x60|\$(?!\/|$)/.test(m[1].replace(/\\[\s\S]/g, ''));
 }
-function filterPayloads(command, freshShell) {
+function filterPayloads(command, freshShell, scriptSedFields = false) {
+  if (scriptSedFields && !/[$\x60]/.test(command)) return [];
   if (!/(?:awk|sed)/i.test(command.replace(/["'\\\x60^]/g, ''))) return [];
   const out = [];
   const unread = scanCommands(command, TEXT_FILTERS, (words, i, raw) => {
     if (!isCommandWord(words, i)) return null;
     const sed = cmdName(words[i]) === 'sed', programs = [], args = words.slice(i + 1);
+    if (scriptSedFields && !sed) return null;
     const spec = sed ? PASS_ARGS.sed : AWK_ARGS;
     // GNU accepts abbreviated long option names. A shortened program selector may carry its script after '='.
     if (args.some((arg) => arg.startsWith('--') && arg !== '--' && spec.lcode.some((flag) => {
@@ -7378,12 +7380,13 @@ function filterPayloads(command, freshShell) {
       programs.push([flag === 'f' || flag === '--file' ? null : value, at]));
     if (!code && pos.length) programs.push([pos[0], firstPos]);
     for (const [program, at] of programs) {
+      const token = raw?.[i + 1 + at];
+      if (scriptSedFields && (program == null || !token || sedWordIsLiteral(token) || !SED_EXPANDS.test(token.replace(/\\[\s\S]/g, '.')))) continue;
       if (sed && /^\$[dp]$/.test(program) && /^(?:-[a-zA-Z]*e|--expression=)?'\$[dp]'$/.test(raw[i + 1 + at])) continue;
       if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
       if (sed) {
         // #7311: the word as typed says whether the shell fills the program in: single-quoted whole, it is text; with an expansion in it, it is read as filled in
         // from names this line set to plain words, or not at all; with none (an escaped $), it is text too. No word (a nested command): as before
-        const token = raw?.[i + 1 + at];
         let script = program, literal = token !== undefined && sedWordIsLiteral(token), filled = false;
         if (token !== undefined && !literal) {
           if (SED_EXPANDS.test(token.replace(/\\[\s\S]/g, '.'))) {
@@ -11838,6 +11841,9 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       // #4776: bash drops a script's carriage returns too. #7046: a file bash runs, or whose shebang is bash, is bash
       // text even when the hook names no shell (or names another): \" stays an escaped quote there
       const bodyShell = pending[i].shell === 'bash' || /^#![^\n]*[/ \t]bash(?=\s|$)/.test(text) ? 'bash' : shell;
+      if ((pending[i].shell === 'bash' || shellScript(p, text)) && filterPayloads(text, false, true) === null) {
+        return `running ${p.slice(0, 120)}, whose text is ${FILTER_UNREAD}`;
+      }
       const read = readings(text, bodyShell);
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       {
