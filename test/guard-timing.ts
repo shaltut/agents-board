@@ -201,7 +201,7 @@ export function runTimingRow(row: TimingRow, o: { worker?: string; timeoutMs?: n
 
 export type TimingRow = { name: string; base: number } & (
   { kind: 'long' } |
-  { kind: 'shell'; full: string | string[]; quarter: string | string[]; branch?: string }
+  { kind: 'shell'; full: string | string[]; quarter: string | string[]; branch?: string; freshBash?: true }
 );
 
 export function timeFreshGuard(name: string, full: string | string[], quarter: string | string[], branch: string | undefined, base: number) {
