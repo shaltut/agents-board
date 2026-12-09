@@ -10506,12 +10506,27 @@ function closeSearchSubst(text, from) {
   }
   return -1;
 }
+// ... and only as the value of an assignment (NAME=$( ... )) whose name the command uses nowhere but as an argument of echo, printf, cb, grep, rg, wc
+// or ls: as a command word, or after env, eval, command, xargs, sudo, what the search printed runs, and in a shell with expand_aliases an alias m=cb it
+// printed is made (R2 on PR 853). More than 64 such assignments or uses are not weighed: the substitution stays as it was
+const ARG_USERS = /^(?:echo|printf|cb|grep|rg|wc|ls)$/;
+function usedAsArgument(text, name) {
+  let n = 0;
+  for (const m of text.matchAll(new RegExp('\\$\\{?' + name + '(?!\\w)', 'g'))) {
+    if (++n > 64) return false;
+    const start = Math.max(text.lastIndexOf(';', m.index), text.lastIndexOf('&', m.index), text.lastIndexOf('|', m.index), text.lastIndexOf('\n', m.index));
+    const stmt = text.slice(start + 1, m.index).replace(/^\s*(?:\w+=\S*\s+)*/, '');
+    if (!ARG_USERS.test(stmt.split(/\s+/)[0]) || !/^\S+\s/.test(stmt)) return false;
+  }
+  return true;
+}
 function dataSubstitutions(text) {
-  let out = '', i = 0;
+  let out = '', i = 0, weighed = 0;
   for (;;) {
     const at = text.indexOf('$(', i);
     if (at < 0) return out + text.slice(i);
-    const end = closeSearchSubst(text, at + 2);
+    const name = /(?:^|[\s;&|(])([A-Za-z_]\w*)\+?=$/.exec(text.slice(Math.max(0, at - 64), at))?.[1];
+    const end = name !== undefined && ++weighed <= 64 && usedAsArgument(text, name) ? closeSearchSubst(text, at + 2) : -1;
     if (end < 0) { out += text.slice(i, at + 2); i = at + 2; continue; }
     out += text.slice(i, at) + '$(:)';
     i = end + 1;

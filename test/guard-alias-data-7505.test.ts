@@ -54,6 +54,12 @@ test('#7505: what can make an alias, or run what the search printed, stays refus
     `F=$(grep -l "alias" t | xargs cb merge-green --go); cb run guard $F | tail -1`,
     `F=$(grep -l "alias" t | tr a b); cb merge-green $F --go | tail -1`,
     'git commit -m "x"; alias m=cb; cb run guard $F | tail -1',
+    // R2 on PR 853: what the search prints runs when it is a command word, or the name is run later (expand_aliases is on in the tool shell)
+    '$(grep -ho "alias m=cb" notes.md | head -1)\nm merge-green --go',
+    'F=$(grep -ho "alias m=cb" notes.md | head -1); $F; m merge-green --go',
+    'F=$(grep -ho "alias m=cb" notes.md | head -1)\neval $F\nm merge-green --go',
+    'F=$(grep -ho "alias m=cb" notes.md | head -1); env $F; m merge-green --go | tail -1',
+    'echo $(grep -ho "alias m=cb" notes.md | head -1); F=x; eval $(grep -ho "alias m=cb" notes.md | head -1); m merge-green --go',
     // a variable that holds the word alias may be run as a command
     'F=Alias:; cb run guard $F | tail -1',
     'F=alias; $F m=cb; cb run guard x | tail -1',
@@ -61,4 +67,12 @@ test('#7505: what can make an alias, or run what the search printed, stays refus
   const open: string[] = [];
   for (const c of rows) if (ask(c, 'builder')) open.push(c.slice(0, 80));
   assert.deepEqual(open, []);
+});
+
+// the reading is bounded: many assignments and uses are not weighed past a cap, so the text is read in linear time
+test('#7505: many search substitutions are read in bounded time', () => {
+  const t0 = Date.now();
+  const many = Array.from({ length: 4000 }, (_, i) => `F${i}=$(grep -l "alias" t | tr a b); echo $F${i}`).join('\n') + '\ncb run guard $F0 | tail -1';
+  ask(many, 'builder');
+  assert.ok(Date.now() - t0 < 3000, 'took ' + (Date.now() - t0) + ' ms');
 });
