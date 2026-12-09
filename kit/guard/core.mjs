@@ -14267,6 +14267,27 @@ const createdIn = new Map();
 // #5253 (R3): a -c word that is one substitution of a plain echo or printf whose every word is a literal (quoted, or plain letters, digits and . / : = , @ % + -: no
 // expansion, glob, tilde or escape), matched where the word stands (sticky: no slice, so a long literal is no different from a short one). Its output is fixed text, read as on main
 const ECHO_LITERAL_C = /"?\$\([ \t]*(?:echo|printf)(?:[ \t]+(?:"[^"$\x60\\]*"|'[^']*'|[\w.\/:=,@%+-]+))+[ \t]*\)"?(?![\w$\x60])/y;
+function selectedComputedInput(text, unmasked, vars) {
+  for (const m of unmasked.matchAll(/(?<!\|)\|[ \t]*(?:iex|invoke-expression)(?![\w./\\-])/gi)) {
+    let end = m.index;
+    for (;;) {
+      let start = end - 1;
+      while (start >= 0 && !/[;\r\n|{}&]/.test(unmasked[start])) start--;
+      const stage = text.slice(start + 1, end);
+      if (start >= 0 && unmasked[start] === '|' && unmasked[start - 1] !== '|'
+          && /^[ \t]*(?:select-object|select)(?=[ \t]|$)/i.test(stage)) {
+        end = start;
+        continue;
+      }
+      if (end !== m.index) {
+        const input = /^[ \t]*\$(?:\{([\w:]+)\}|([\w:]+))[ \t]*$/.exec(stage);
+        if (input && vars.get(psKey(input[1] ?? input[2])) === null) return true;
+      }
+      break;
+    }
+  }
+  return false;
+}
 export function psCodeStrings(text, freshShell = false, bash = true, scriptFields = false) {
   if (!/iex|invoke-expression|eval|trap|::create|newscriptblock|[&.][ \t]*[$("]|[ \t]-[A-Za-z]*c[ \t]+"?(?:\$\(|\x60)/i.test(text) && !SH_VAR_HINT.test(text)) return null; // (#5253: a shell -c word that begins with a substitution too)
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
@@ -14363,6 +14384,21 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     }
     done = Math.max(done, to);
   };
+  // A quoted subexpression can consume a value assigned outside its quotes.
+  if (!bash && assigns.size && /\bselect\b/i.test(t) && PS_EXPRESSION_NAME.test(t)) {
+    if (selectedComputedInput(t, unmasked, vars)) return PS_UNREAD;
+    if (subexpr) for (const body of substitutionBodies(t, true, true)) {
+      if (!PS_EXPRESSION_NAME.test(body)) continue;
+      const parts = [];
+      let cursor = 0;
+      for (const [from, to] of psSpans(body)) {
+        parts.push(body.slice(cursor, from), ' '.repeat(to - from));
+        cursor = to;
+      }
+      parts.push(body.slice(cursor));
+      if (selectedComputedInput(body, parts.join(''), vars)) return PS_UNREAD;
+    }
+  }
   const carriers = [], piped = new Set(), printed = []; // printed: [start, end, text] a source runs as written
   const functions = new Set();
   if (!bash && PS_EXPRESSION_NAME.test(unmasked)) {
@@ -14376,19 +14412,6 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     if (p > 0 && unmasked[p] === '|' && unmasked[p - 1] !== '|') {
       let s = p - 1;
       while (s >= done && !/[;\r\n|{]/.test(unmasked[s])) s--;
-      // Select-Object passes selected input downstream. A computed variable still supplies the expression text.
-      if (!bash && PS_EXPRESSION_NAME.test(m[0])) {
-        let start = s, end = p;
-        while (start >= done && unmasked[start] === '|' && unmasked[start - 1] !== '|'
-            && /^[ \t]*(?:select-object|select)(?=[ \t]|$)/i.test(t.slice(start + 1, end))) {
-          end = start--;
-          while (start >= done && !/[;\r\n|{}&]/.test(unmasked[start])) start--;
-        }
-        if (end !== p) {
-          const input = /^[ \t]*\$(?:\{([\w:]+)\}|([\w:]+))[ \t]*$/.exec(t.slice(start + 1, end));
-          if (input && vars.get(psKey(input[1] ?? input[2])) === null) return PS_UNREAD;
-        }
-      }
       if (functions.size && PS_EXPRESSION_NAME.test(m[0])) {
         const producer = /^[ \t]*(?:&[ \t]+)?([\w-]+)/.exec(unmasked.slice(s + 1, p));
         if (producer && functions.has(producer[1].toLowerCase())) return PS_UNREAD;
