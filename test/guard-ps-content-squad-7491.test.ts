@@ -1,0 +1,49 @@
+// #7491: Add-Content and Set-Content were read as makers of an alias for cb whenever the text held a word cb (a single-quoted note
+// naming cb squad up, an SQL text with table_schema='cb') and the command also named squad, trust or a $ variable. The content
+// cmdlets write their text to a file: no alias, nothing runs cb. A write to the alias: or function: drive stays refused (the
+// drive rule), and the item, copy and move cmdlets still make a copy or name that runs cb.
+// Pure: each string is only asked of the guard, never run.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const ROLES = ['builder', 'reviewer', 'qa', 'lead'];
+const ask = (command: string, role: string, shell: 'bash' | 'powershell') =>
+  evaluate({ tool: 'shell', command, role, shell, psTool: shell === 'powershell', freshShell: true, protectedBranches: ['main'], cwd: '/tmp/w', hosts: [] }) as { allow: boolean; reason?: string };
+const sql = "begin transaction read only; select table_name from information_schema.tables where table_schema='cb' order by 1; rollback;";
+
+test('#7491: Add-Content and Set-Content with text that names cb squad or cb are data in every role', () => {
+  const rows = [
+    "Add-Content notes.txt 'Do not run cb squad up without the owner.'",
+    "Add-Content -Path n.txt -Value 'Do not run cb squad up'",
+    "ac n.txt 'cb squad up'",
+    "sc n.txt 'cb squad up'",
+    "Set-Content n.txt 'cb squad up' -Encoding utf8",
+    `$sp='/tmp/w'\nSet-Content "$sp\\q1.sql" "${sql}"`,
+    `$sp='/tmp/w'\nAdd-Content "$sp\\q1.sql" "${sql}"`,
+    `Set-Content q.sql "${sql}"`,
+  ];
+  const refused: string[] = [];
+  for (const role of ROLES) for (const c of rows) if (!ask(c, role, 'powershell').allow) refused.push(`${role}: ${c.slice(0, 70)}`);
+  assert.deepEqual(refused, []);
+});
+
+test('#7491: a write to the alias: or function: drive, and an alias, copy or move that makes cb run under another name, stay refused', () => {
+  const rows = [
+    'Set-Item Alias:g cb; g squad trust',
+    'Set-Content Alias:g cb',
+    'Add-Content -Path Alias:g -Value cb',
+    'New-Item -Path Alias:g -Value cb',
+    'Set-Content -Path function:g -Value "cb squad trust"',
+    'Copy-Item $HOME/bin/cb /tmp/g; /tmp/g squad trust',
+    'New-Alias g cb; g squad trust',
+    'Set-Alias g cb; g squad trust',
+    "Set-Content g.ps1 'cb squad trust'; ./g.ps1",
+    "Add-Content g.ps1 'cb squad trust'; pwsh g.ps1",
+  ];
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of rows) if (ask(c, role, 'powershell').allow) open.push(`${role}: ${c.slice(0, 70)}`);
+  assert.deepEqual(open, []);
+  const copy = ['builder', 'lead'].filter((role) => ask('cp /usr/bin/cb /tmp/g; /tmp/g squad trust', role, 'bash').allow);
+  assert.deepEqual(copy, []);
+});
