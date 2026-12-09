@@ -2284,7 +2284,6 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   const quiet = quoted === runnerArg && typed.includes('"') && substitutionsQuoted(typed);
   const text = typed.replace(EOL_JOIN, '$1 ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
   const printedValues = psFreshShell && psToolStrings && stripShell === 'powershell' && !scriptText && psTypedRuns ? psPrintedValues(text) : new Set();
-  if (text.includes('git status; "a $($x.y) $z"')) console.error('debug printed-values', stripShell, psToolStrings, psFreshShell, psTypedRuns, [...printedValues]);
   // #6937: after PowerShell's --% a quote opens nothing, so the lines after it are statements of their own: a text with the word is cut at every
   // ; & | and newline, quotes or not, as the flat reading of the fresh-environment rules does
   const matches = lastSegments?.text === text ? lastSegments.matches : [...text.matchAll(STOP_WORD.test(text) ? STOP_SEGMENTS : SEGMENT)];
@@ -14819,6 +14818,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
   const once = (r) => {
     bashOnly = r?.shell === 'bash';
     psToolStrings = ps;
+    psFreshShell = ps && r.freshShell === true;
     // (a fresh shell only: in a kept shell a function or alias made by an earlier command may stand behind a name on the list)
     psTypedRuns = !(ps && r.freshShell === true && psSafeLine(r.command));
     nameCache = new Map();
@@ -14831,7 +14831,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
       return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
     } finally {
       lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = scriptGitSegments = scriptParts = null;
-      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; psTypedRuns = true; createdIn.clear();
+      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; psTypedRuns = true; psFreshShell = false; createdIn.clear();
     }
   };
   const first = once(req);
