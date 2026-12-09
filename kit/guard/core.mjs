@@ -15573,7 +15573,8 @@ function classifyStages(source) {
   cutAt(replaceHeredocs(source, (all, line, id) => line + '\n' + id), ';&\n', true).flatMap((st) => cutAt(st, '|').map(wordsOf)).forEach((words) => {
     const kind = new Map();
     const mark = (name, k) => kind.set(name, kind.has(name) && kind.get(name) !== k ? 'o' : k);
-    for (const op of runnerOperands(words)) for (const x of op) mark(stageName(x), op.lang === 'python3' ? 'p' : 'o');
+    // only the first operand of a python run is its program (python x.py a b, python <x.py); the rest are arguments or data: another use
+    for (const op of runnerOperands(words)) op.forEach((x, j) => mark(stageName(x), op.lang === 'python3' && j === 0 ? 'p' : 'o'));
     for (const x of stageWrites(words).files) mark(stageName(x), 'w');
     for (const w of words) { const n = stageName(w); if (!kind.has(n)) kind.set(n, 'o'); }
     kind.forEach((k, n) => { const at = events.get(n); if (at) at.push(k); else events.set(n, [k]); });

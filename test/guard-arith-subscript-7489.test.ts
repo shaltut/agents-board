@@ -173,6 +173,8 @@ test('#7489: a quoted heredoc body written to one file that only python runs in 
     `cat > tab.py <<'EOF'${Y}EOF\npython -I tab.py`, `cat <<'EOF' > tab.py${Y}EOF\npython3 tab.py`, `cat > tab.txt <<'EOF'${Y}EOF\npython tab.txt`, `cat > tab <<'EOF'${Y}EOF\npython ./tab`,
     `cat > /tmp/t.py <<'EOF'${Y}EOF\npython /tmp/t.py`, `tee tab.py <<'EOF' >/dev/null${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython tab.py; python tab.py`,
     `cd /x && cat > "tab.py" <<'EOF'${Y}EOF\npython -I "tab.py" arg`,
+    // the program is the first operand of the run: the written path in that position is read by python, in any other position it is an argument (NO-GO #2418)
+    `cat > tab.py <<'EOF'${Y}EOF\npython tab.py other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -u tab.py -x`,
     `cat >tab.py <<'EOF'${Y}EOF\npython tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython <tab.py`, `cat > a.py <<'EOF'${Y}EOF\ncat > b.py <<'EOF'${Y}EOF\npython a.py; python b.py`,
     `cat > tab.py <<'EOF'${Y}EOF\npython tab.py\ncat > tab.py <<'EOF'${Y}EOF\npython tab.py`,
   ];
@@ -184,6 +186,7 @@ test('#7489: a quoted heredoc body written to one file that only python runs in 
     // a python run before the writer reads an earlier file (NO-GO #2413), also when a later one follows only the first of two writes
     `python tab.py\ncat > tab.py <<'EOF'${Y}EOF`, `python tab.py; cat > tab.py <<'EOF'${Y}EOF`, `python tab.py && cat > tab.py <<'EOF'${Y}EOF`, `python tab.py\ncat > tab.py <<'EOF'${Y}EOF\nbash tab.py`,
     `cat > tab.py <<'EOF'${Y}EOF\npython tab.py\ncat > tab.py <<'EOF'${Y}EOF`, `cat > a.py <<'EOF'${Y}EOF\ncat > b.py <<'EOF'${Y}EOF\npython a.py; bash b.py`,
+    `cat > tab.py <<'EOF'${Y}EOF\npython other.py tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -u other.py tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython other.py < tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -m mod tab.py`,
     // two writes then one run: the first version was never read by python (R4's point 3)
     `cat > tab.py <<'EOF'${Y}EOF\ncat > tab.py <<'EOF'${Y}EOF\npython tab.py`,
     // an append is no whole-file write: the file holds earlier text this body does not describe (NO-GO #2411)
