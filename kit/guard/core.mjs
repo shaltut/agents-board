@@ -7433,9 +7433,24 @@ const STANDS_ALONE = (s) => !/[\x22\x27\x60\\\n]|<<|\$\(/.test(s) && (s.match(/\
 const ECHO_VARIABLES = /^[ \t]*(?:(?:[\w.-]+=)?\$(?:\w+|\{\w+\}|[?#])(?:[ \t]+|$))+$/;
 const ECHO_PREFIX = /echo(?:[ \t]+-[neE]+)*[ \t]+(?=")/y;
 const ECHO_END = /[ \t]*(?:[;&\n]|\|\||(?![\s\S])|>(?!\())/y;
+// #7518: sed -n "ADDR,ADDRp" FILE: a print-only script whose addresses are digits, $name, ${name} or $((name+-digits)), the same
+// kind of quoted word as echo's variable. No e, w or r command can be spelled in it (what the names hold is the shell's, as for sed
+// alone); a word after the script is a file operand, and the command ends at ; & | or the end
+const SED_PREFIX = /sed[ \t]+-n[ \t]+(?=")/y;
+const SED_ADDR = String.raw`(?:[0-9]{1,9}|\$(?:\w{1,64}|\{\w{1,64}\})|\$\(\([ \t]*\w{1,64}[ \t]*[-+][ \t]*[0-9]{1,9}[ \t]*\)\))`;
+const SED_SCRIPT = new RegExp(String.raw`^${SED_ADDR}(?:,${SED_ADDR})?p$`);
+const SED_END = /(?:[ \t]+(?:"\$\{?\w{1,64}\}?"|\$\{?\w{1,64}\}?|[\w.\/-]{1,200}))*[ \t]*(?:[;&|\n]|(?![\s\S]))/y;
+// #7518: REDEFINES_PRINT with function read as a definition only where a command starts (a statement start, or after then, do, else,
+// elif): in a quoted pattern (grep -n "function x") it is text, and it switched the echo and sed reading off for the whole command.
+// Made from REDEFINES_PRINT's own source, so a change to the rest of it is read here too
+const REDEFINES_NO_FUNCTION = new RegExp(REDEFINES_PRINT.source.replace('|function|', '|'));
+const FUNCTION_STARTS = /(?:^|[;&|\n\r({!]|\b(?:then|do|else|elif)\b)[ \t]*function(?!\w)/;
+const redefinesPrint = (command) => REDEFINES_NO_FUNCTION.test(command) || FUNCTION_STARTS.test(command);
 // Record offsets in the whole Bash input. A line rescan cannot establish a new command boundary.
 function bashEchoQuotes(text) {
-  if (!text.includes('echo') || /\$\(|\x60|\\\r?\n|<</.test(text)) return null;
+  // #7518: a $( ) is one word of the line (wordEnd reads it to its close; one that never closes fails there): an echo inside it
+  // starts no command of the line, so only the echoes that start one are exempt, as before
+  if (!(text.includes('echo') || text.includes('sed')) || /\x60|\\\r?\n|<</.test(text)) return null;
   const quotes = new Set();
   let start = true;
   for (let i = 0; i < text.length;) {
@@ -7450,6 +7465,14 @@ function bashEchoQuotes(text) {
       if (end < 0) return null;
       ECHO_END.lastIndex = end;
       if (at - i <= 24 && text[end - 1] === '"' && ECHO_VARIABLES.test(text.slice(at + 1, end - 1)) && ECHO_END.test(text)) quotes.add(at);
+    }
+    SED_PREFIX.lastIndex = i;
+    if (start && SED_PREFIX.test(text)) {
+      const at = SED_PREFIX.lastIndex;
+      const end = wordEnd(text, at, false);
+      if (end < 0) return null;
+      SED_END.lastIndex = end;
+      if (at - i <= 12 && text[end - 1] === '"' && SED_SCRIPT.test(text.slice(at + 1, end - 1)) && SED_END.test(text)) quotes.add(at);
     }
     start = false;
     if (c === '>' || c === '<') { i++; continue; }
@@ -7469,7 +7492,9 @@ const F_FIELD = /\{[^{}\n]{0,200}\}/g;
 // (#7404, fresh shell only, as the installed guard reads it: {{ and }} are literal braces, and a { } is a field only where the command calls a format:
 // an awk program, a Go template or JS text is not one)
 const FORMAT_FIELD = /\{[^{}\n]{0,200}\}|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
-const FORMAT_CALL = /format|\b[rR]?[fF][rR]?["']/; // (or an f-string, whose same-quote fields the fence rules read: #5123)
+// (or an f-string, whose same-quote fields the fence rules read: #5123). #7518: not a variable named f or F before a quote ("$F"),
+// which is no string prefix: it made the braces of an awk program in the same command a filled field
+const FORMAT_CALL = /format|(?<![\w$])[rR]?[fF][rR]?["']/;
 // #7404 (R2 on 815): a script that sets its own environment may run a name it set, which no fresh shell's allowance covers
 const SETS_ENV = /process\.env|os\.environ|\$ENV\s*\{|\benv\s*[\[:,}]|putenv|setenv|SetEnvironmentVariable/i;
 const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
@@ -7757,7 +7782,7 @@ function scriptPayloads(command, shell, fresh = false, outer = false) {
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000, fresh, ps: shell === 'powershell' };
   const js = jsBody(text);
-  const echoQuotes = outer && fresh && shell === 'bash' && !REDEFINES_PRINT.test(command) ? bashEchoQuotes(text) : null;
+  const echoQuotes = outer && fresh && shell === 'bash' && !redefinesPrint(command) ? bashEchoQuotes(text) : null;
   if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js, echoQuotes)) return null;
   let at = 0;
   if (text.includes('\n')) for (const r of text.split('\n')) {
