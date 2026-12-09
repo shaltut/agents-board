@@ -6980,11 +6980,14 @@ function commandStart(w) {
   }
   return i;
 }
+function readsPane(words, i) {
+  return cmdName(words[i] ?? '') === 'herdr' && bareWord(words[i + 1] ?? '') === 'agent' && bareWord(words[i + 2] ?? '') === 'read';
+}
 function feedsUnread(seg) {
   const w = seg.match(GIT_TOKEN) ?? [];
   const i = commandStart(w);
   const name = cmdName((w[i] ?? '').replace(/^[({!]+/, ''));
-  if (FED_SOURCE_ALWAYS.has(name)) return true;
+  if (FED_SOURCE_ALWAYS.has(name) || readsPane(w, i)) return true;
   const flag = FED_SOURCE_FLAG[name];
   return flag !== undefined && w.slice(i + 1, i + 24).some((a) => flag.test(a));
 }
@@ -13986,7 +13989,7 @@ function statementOf(seg, pipedText) {
     return out;
   }
   const add = (t) => { if (t && !NOT_A_FILE.test(t) && !UNREADABLE.test(t)) out.writes.push(t); };
-  out.producesText = TEXT_WRITERS.test(lower) || (pipedText && lower === 'head');
+  out.producesText = TEXT_WRITERS.test(lower) || readsPane(words, i) || (pipedText && lower === 'head');
   if (out.producesText) targets.forEach(add);
   if (lower === 'tee') words.slice(i + 1).filter((a) => !a.startsWith('-')).forEach(add);
   return out;
@@ -14423,6 +14426,13 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     let end = m.index + m[0].length;
     if (end <= done) continue; // An earlier carrier in this stage already scanned its arguments through the delimiter.
     while (end < t.length && !(/[;\r\n|}]/.test(unmasked[end]) || (unmasked[end] === '&' && unmasked[end + 1] === '&'))) end++;
+    if (bash && m[0].toLowerCase() === 'eval' && atCommand(unmasked, m.index)) {
+      const arg = t.slice(m.index + m[0].length, end);
+      if (/herdr/i.test(arg) && substitutionBodies(arg).some(body => {
+        const words = body.match(GIT_TOKEN) ?? [];
+        return readsPane(words, commandStart(words));
+      })) return PS_UNREAD;
+    }
     refsIn(m.index + m[0].length, end);
   }
   // #6946: bash runs a variable's text as code through a shell's -c word, a here-string or a pipe into a shell, and a source of a <( )
