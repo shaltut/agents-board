@@ -15523,7 +15523,8 @@ const ARITH_TEST = /\[\[[\s\S]*?\]\]/g; // only the operands of -eq -ne -lt -le 
 const ARITH_INDEX = /(\$\{!?[A-Za-z_]\w*|(?<![\w$])(?:(?<=^|[;&|\n({])|(?<=[;&|\n({][ \t]*))[A-Za-z_]\w*(?=\[[^\]\n]*\]\+?=))\[([^\]\n]*)\]/g;
 const HEREDOC_QUOTED = /<<-?[ \t]*['"\\]/;
 const HEREDOC_INTERPRETER = /^(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|php|lua)$/;
-const HEREDOC_WRAPPERS = new Set(['time', 'nohup', 'exec', 'command', 'env', 'sudo']);
+const HEREDOC_DATA_FILE = /^["']?[\w.\/-]+\.(?:py|pyw|js|mjs|cjs|ts|rb|pl|php|lua|json|ya?ml|toml|md|txt|csv|html?|css|sql|xml|c|h|cc|cpp|go|rs|java)["']?$/i;
+const HEREDOC_WRAPPERS =new Set(['time', 'nohup', 'exec', 'command', 'env', 'sudo']);
 // whether the command that receives the heredoc on this header line is a non-shell interpreter: its own first word (after VAR=x, time, env, uv run ...),
 // never an argument or the delimiter; a pipe after the header, an empty or unclear command, anything else is unknown, and unknown is read as bash
 function heredocToInterpreter(line) {
@@ -15547,6 +15548,12 @@ function heredocToInterpreter(line) {
     const w = words[i];
     if (/^[A-Za-z_]\w*=/.test(w) || HEREDOC_WRAPPERS.has(w) || (/^-/.test(w) && i)) continue;
     if ((w === 'uv' || w === 'poetry') && words[i + 1] === 'run') { i++; continue; }
+    if (w === 'cat' || w === 'tee') {
+      // the body is only written: to files a shell does not run (a .py, .json, .txt ...) it is that file's text; a file bash may run (.sh, none) keeps it read
+      const all = `${words.slice(i + 1).join(' ')} ${line.slice(at).replace(/^<<-?[ \t]*\S+/, '')}`;
+      const targets = w === 'cat' ? [...all.matchAll(/(?:^|[ \t])1?>>?[ \t]*([^\s<>;&|]+)/g)].map((m) => m[1]) : all.split(/[ \t]+/).filter((x) => x && !x.startsWith('-') && !/[<>;&|]/.test(x));
+      return targets.length > 0 && targets.every((t) => HEREDOC_DATA_FILE.test(t));
+    }
     return HEREDOC_INTERPRETER.test(w.replace(/^.*\//, ''));
   }
   return false;

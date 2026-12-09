@@ -162,3 +162,22 @@ test('#7489: a quoted argument on the header line does not change the recipient 
     for (const c of shell) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
   }
 });
+
+// the typed comparison on 4401fc5b: a python file written with cat > tab.py <<'EOF' and run by python in the same command was refused (k=(p[1],p[4]); t[k]+=1).
+// The body only goes into a file: to a file a shell does not run (.py .json .txt ...) it is that file's text; to a file bash may run (.sh, no extension, $f,
+// a second target) or to cat on its own it stays read as bash. The body is refused when bash reads it (the first rows).
+test('#7489: a quoted heredoc body written to a data file is that file\'s text, written to a file bash may run it is read', () => {
+  const Y = `\nimport collections\nt=collections.Counter()\nfor line in open("f"):\n    p=line.split("|")\n    k=(p[1],p[4]); t[k]+=1\nfor k in sorted(t): print("  ",k,"shown",t[k])\n`;
+  const data = [
+    `cat > tab.py <<'EOF'${Y}EOF\npython -I tab.py`, `cat <<'EOF' > tab.py${Y}EOF\npython -I tab.py`, `cat >> a.json <<'EOF'${Y}EOF`, `cat 2>/dev/null > a.js <<'EOF'${Y}EOF`,
+    `cat <<'EOF' > "a.txt"${Y}EOF`, `tee a.py <<'EOF' >/dev/null${Y}EOF`,
+  ];
+  const shell = [
+    `bash <<'EOF'${Y}EOF`, `cat <<'EOF'${Y}EOF`, `cat > tab.sh <<'EOF'${Y}EOF\nbash tab.sh`, `cat > tab <<'EOF'${Y}EOF`, `cat > a.py > b.sh <<'EOF'${Y}EOF`, `cat > a.py <<'EOF' | bash${Y}EOF`,
+    `tee a.py b.sh <<'EOF' >/dev/null${Y}EOF`, `cat > a.py.sh <<'EOF'${Y}EOF`, `cat > "$f" <<'EOF'${Y}EOF`, `cat - <<'EOF'${Y}EOF`,
+  ];
+  for (const role of ROLES) {
+    for (const c of data) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
+    for (const c of shell) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
+  }
+});
