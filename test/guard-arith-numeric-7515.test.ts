@@ -24,6 +24,9 @@ const allowed = [
   `n=$(grep -n 'a b' "$f" | cut -d: -f1 | tail -n 1); echo $((n+1))`, `n=$(grep -ic 'a b' "$f"); echo $((n+1))`, `n=$(grep -c x < a.ts); echo $((n+1))`,
   `n=$(grep -nE "a|b" a.ts | cut -d ':' -f 1); echo $((n+1))`, `n="$(wc -l < a.ts)"; echo $((n+1))`, `x=$(wc -l < a.ts); n=$x; echo $((n+1))`,
   `n=$(wc -l < a.ts); [[ $n -gt 3 ]] && echo big`, `for i in $(grep -c x a.ts); do echo $((i+1)); done`,
+  // a word that names a way to redefine a command, inside a quoted pattern or a read of $PATH, redefines nothing
+  `n=$(grep -c "source" a.ts); echo $((n+1))`, `n=$(grep -n "function foo" a.ts | cut -d: -f1); sed -n "$n,$((n+9))p" a.ts`, `n=$(grep -c 'hash\|alias' a.ts); echo $((n+1))`,
+  `echo "$PATH" | head -1; n=$(wc -l < f); echo $((n+1))`, `n=$(grep -c 'PATH=' a.ts); echo $((n+1))`, `n=$(grep -c "eval()" a.ts); echo $((n+1))`,
 ];
 
 const refused = [
@@ -45,6 +48,13 @@ const refused = [
   `n=$(grep -n x a | cut -d: -f2); echo $((n))`, `n=$(grep -n x a | cut -d: -f1,2); echo $((n))`, `n=$(grep -n x a | cut -d, -f1); echo $((n))`,
   `n=$(grep -n x a | cut -d: -f1 | sh); echo $((n))`, `n=$(grep -n x a | cut -d: -f1 | head -2); echo $((n))`, `n=$(grep -n x a | cut -d: -f1; cat f); echo $((n))`,
   `n=$(grep -n x a | cut -d: -f1 | cat); echo $((n))`, `n=$(grep -rn x d | cut -d: -f1); echo $((n))`, `n=$(grep -n x a | sort | cut -d: -f1); echo $((n))`,
+  // R2: the command names wc, grep and cut are trusted, so a definition of one in the same command makes the "number" anything (bash 5.2 runs its subscript)
+  `wc() { cat f; }; n=$(wc -l < f); echo $((n+1))`, `function grep { cat f; }; n=$(grep -c x a.ts); echo $((n+1))`, `cut() { cat f; }; n=$(grep -n x a.ts | cut -d: -f1); echo $((n))`,
+  `shopt -s expand_aliases; alias wc=cat; n=$(wc -l < f); echo $((n+1))`, `PATH=.:$PATH; n=$(wc -l < f); echo $((n+1))`, `export PATH=/tmp/x:$PATH; n=$(grep -c x a.ts); echo $((n+1))`,
+  `hash -p ./cat wc; n=$(wc -l < f); echo $((n+1))`, `command_not_found_handle() { cat f; }; n=$(wc -l < f); echo $((n+1))`, `enable -n test; n=$(wc -l < f); echo $((n+1))`,
+  `source ./defs.sh; n=$(wc -l < f); echo $((n+1))`, `. ./defs.sh; n=$(wc -l < f); echo $((n+1))`, `eval 'wc() { cat f; }'; n=$(wc -l < f); echo $((n+1))`,
+  `bash -c 'wc() { cat f; }; n=$(wc -l < f); echo $((n+1))'`, `bash -c "wc() { cat f; }; n=\$(wc -l < f); echo \$((n+1))"`, `unalias wc; wc ( ) { cat f; }; n=$(wc -l < f); echo $((n+1))`,
+  `BASH_ENV=./defs.sh bash -c 'n=$(wc -l < f); echo $((n+1))'`, `env PATH=. sh -c 'n=$(wc -l < f); echo $((n+1))'`, `n=$(wc -l < f); wc() { cat f; }; n=$(wc -l < f); echo $((n))`,
   // a name that holds anything else, however it got there
   `x=$(cat f); n=$(wc -l < f); echo $((x))`, `n=$(wc -l < f); n+=$(cat f); echo $((n))`, `n=$(wc -l < f); n=$(cat f); echo $((n))`,
   `n=$(wc -l < f); n='a[$(gh pr merge 5)]'; echo $((n))`, `x=$(cat f); n=$x; echo $((n))`, `declare -i n=$(cat f)`, `n=$(wc -l < f); read n; echo $((n))`,
@@ -69,7 +79,11 @@ test('#7515: a long word or many numeric assignments are read in linear time', (
   const prefix = ask(`n=$(${'cat a | '.repeat(5000)}wc -l); echo $((n+1))`, 'builder');
   const many = ask(Array.from({ length: 3000 }, (_, i) => `n${i}=$(wc -l < f)`).join('; ') + '; echo $((n1+n2))', 'builder');
   const nested = ask(`n=$(${'grep -c x a | '.repeat(2000)}cat f); echo $((n))`, 'builder');
+  // the scan for a redefinition (R2): one very long word, many words, many ( ) pairs
+  const word = ask(`${'a'.repeat(100000)}; n=$(wc -l < f); echo $((n+1))`, 'builder');
+  const words = ask(`${'x '.repeat(30000)}; n=$(wc -l < f); echo $((n+1))`, 'builder');
+  const parens = ask(`${'y ( '.repeat(20000)}; n=$(wc -l < f); echo $((n+1))`, 'builder');
   assert.equal(nested.allow, false);
-  assert.ok([long, prefix, many].every((r) => typeof r.allow === 'boolean'));
+  assert.ok([long, prefix, many, word, words, parens].every((r) => typeof r.allow === 'boolean'));
   assert.ok(Date.now() - t0 < 5000, 'took ' + (Date.now() - t0) + ' ms');
 });
