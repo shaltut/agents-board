@@ -125,3 +125,22 @@ test('#7489: a quoted heredoc body that a shell receives is read as bash; the pa
     for (const c of interpreter) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
   }
 });
+
+// R4's finding on 68411908: the recipient is the command the heredoc is redirected into (its first word after VAR=x, time, env, uv run), never a word
+// among its arguments or the delimiter. Pairs: the recipient stays, the unrelated argument or delimiter changes, the verdict does not.
+test('#7489: the recipient of a quoted heredoc decides, not the words around it', () => {
+  const P = `\nL=[1]\nprint(L[0])\n`, B = `\necho $((n))\n`;
+  const python = [
+    `python3 - bash <<'EOF'${P}EOF`, `python3 - ssh sh <<'EOF'${P}EOF`, `python3 - <<'SH'${P}SH`, `python3 - <<'bash'${P}bash`, `FOO=1 python3 - <<'EOF'${P}EOF`, `env X=1 python3 - <<'EOF'${P}EOF`,
+    `time -p python3 - <<'EOF'${P}EOF`, `uv run python - <<'EOF'${P}EOF`, `echo hi | python3 - <<'EOF'${P}EOF`, `cd /x && /usr/bin/python3 - <<'EOF'${P}EOF`, `python3 - <<'EOF' > out.txt${P}EOF`, `python3 - <<-'EOF'${P}EOF`,
+  ];
+  const shell = [
+    `n=$(cat f); bash python3 <<'EOF'${B}EOF`, `n=$(cat f); bash -s node <<'EOF'${B}EOF`, `n=$(cat f); bash <<'python3'${B}python3`, `n=$(cat f); sh <<'node'${B}node`, `n=$(cat f); bash <<'EOF'${B}EOF`,
+    `n=$(cat f); python3 - <<'EOF' | bash${P}EOF\necho $((n))`, `n=$(cat f); cat <<'EOF' | python3 | bash${B}EOF`, `n=$(cat f); <<'EOF' python3${B}EOF`, `n=$(cat f); ssh h python3 <<'EOF'${B}EOF`,
+    `n=$(cat f); xargs python3 sh -c <<'EOF'${B}EOF`, `n=$(cat f); echo python3; bash <<'EOF'${B}EOF`, `n=$(cat f); python3 - && bash <<'EOF'${B}EOF`, `n=$(cat f); cat <<'EOF'${B}EOF`,
+  ];
+  for (const role of ROLES) {
+    for (const c of python) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
+    for (const c of shell) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
+  }
+});

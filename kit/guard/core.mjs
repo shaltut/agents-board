@@ -15522,8 +15522,22 @@ const ARITH_TEST = /\[\[[\s\S]*?\]\]/g; // only the operands of -eq -ne -lt -le 
 // a subscript bash reads as arithmetic: ${a[L]} and a[L]= at the start of a command; elsewhere name[..] is a glob, or another language's index (print(L[i]))
 const ARITH_INDEX = /(\$\{!?[A-Za-z_]\w*|(?<![\w$])(?:(?<=^|[;&|\n({])|(?<=[;&|\n({][ \t]*))[A-Za-z_]\w*(?=\[[^\]\n]*\]\+?=))\[([^\]\n]*)\]/g;
 const HEREDOC_QUOTED = /<<-?[ \t]*['"\\]/;
-const HEREDOC_INTERPRETER = /(?<![\w.\/-])(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|php|lua)(?![\w.-])/;
-const HEREDOC_SHELL = /(?<![\w.\/-])(?:(?:ba|z|da|k|a|c|t)?sh|eval|source|xargs|ssh|su|sudo|pwsh|powershell|cmd|script|watch|flock|busybox)(?![\w-])|(?<![\w.\/-])\.[ \t]/;
+const HEREDOC_INTERPRETER = /^(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|php|lua)$/;
+const HEREDOC_WRAPPERS = new Set(['time', 'nohup', 'exec', 'command', 'env', 'sudo']);
+// whether the command that receives the heredoc on this header line is a non-shell interpreter: its own first word (after VAR=x, time, env, uv run ...),
+// never an argument or the delimiter; a pipe after the header, an empty or unclear command, anything else is unknown, and unknown is read as bash
+function heredocToInterpreter(line) {
+  const at = line.lastIndexOf('<<');
+  if (at < 0 || line.slice(at).includes('|')) return false;
+  const words = line.slice(0, at).split(/(?:&&|\|\||[;&|(])/).at(-1).trim().split(/[ \t]+/);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (/^[A-Za-z_]\w*=/.test(w) || HEREDOC_WRAPPERS.has(w) || (/^-/.test(w) && i)) continue;
+    if ((w === 'uv' || w === 'poetry') && words[i + 1] === 'run') { i++; continue; }
+    return HEREDOC_INTERPRETER.test(w.replace(/^.*\//, ''));
+  }
+  return false;
+}
 const ARITH_NUMBER_WORD = /^(?:\$\(\([\s\S]*\)\)|\$(?:\{#[^}]*\}|[#?$!]|RANDOM|SECONDS|LINENO))$/; // as written: a number whatever it holds
 const ARITH_PLAIN = /^[\w\s+\-*\/%()<>=!&|^~?:,]*$/; // an expression of words and operators: no $, backtick, quote, bracket or backslash
 // the text with the inside of each single-quoted string blanked (same length): nothing there is read, and $'..' is skipped with its escapes. A quote inside
@@ -15559,8 +15573,8 @@ function blankSingles(text) {
 function arithRefusal(source) {
   if (!/\$\(\(|\$\[|\(\(|\blet\b|\b(?:declare|typeset|local)\b|\[\[|\w\[|\$\{!|\$\{\w+:/.test(source)) return null;
   // the body of a heredoc with a quoted delimiter that a non-shell interpreter reads is that program's text (python, node, perl), not bash's: its subscripts and
-  // names are no bash arithmetic. A body any shell may read (bash, sh, eval, source, ssh, xargs, su on the line, a pipe to one, cat, tee) is read as bash
-  const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (HEREDOC_QUOTED.test(line) && HEREDOC_INTERPRETER.test(line) && !HEREDOC_SHELL.test(line) ? `${line}\n${id}` : all)) : source;
+  // names are no bash arithmetic. Any other body (bash, sh, ssh, cat | bash, an unclear recipient) is read as bash
+  const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (HEREDOC_QUOTED.test(line) && heredocToInterpreter(line) ? `${line}\n${id}` : all)) : source;
   const assigns = [];
   // the word at i as bash reads it: [value, end, as written]; a $(( )) is kept whole (it is a number)
   const wordAt = (i) => {
