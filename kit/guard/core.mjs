@@ -7317,6 +7317,36 @@ const STANDS_ALONE = (s) => !/[\x22\x27\x60\\\n]|<<|\$\(/.test(s) && (s.match(/\
   && (s.match(/\{/g)?.length ?? 0) === (s.match(/\}/g)?.length ?? 0);
 // one opening quote: perhaps a python prefix (r, b, f, u and pairs), then a triple or single quote, or a backtick. A quote right
 // after a word opens too (ruby and perl take system"..." and system'...')
+// #7471: what an echo's quoted argument may hold to be no payload: variables and name=$var labels, blanks between
+const ECHO_VARIABLES = /^[ \t]*(?:(?:[\w.-]+=)?\$(?:\w+|\{\w+\}|[?#])(?:[ \t]+|$))+$/;
+const ECHO_PREFIX = /echo(?:[ \t]+-[neE]+)*[ \t]+(?=")/y;
+const ECHO_END = /[ \t]*(?:[;&\n]|\|\||(?![\s\S])|>(?!\())/y;
+// Record offsets in the whole Bash input. A line rescan cannot establish a new command boundary.
+function bashEchoQuotes(text) {
+  if (!text.includes('echo') || /\$\(|\x60|\\\r?\n|<</.test(text)) return null;
+  const quotes = new Set();
+  let start = true;
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === ' ' || c === '\t') { i++; continue; }
+    if (';&|\n'.includes(c)) { start = true; i++; continue; }
+    if ('(){}#'.includes(c) || text.startsWith('>(', i) || text.startsWith('<(', i)) return null;
+    ECHO_PREFIX.lastIndex = i;
+    if (start && ECHO_PREFIX.test(text)) {
+      const at = ECHO_PREFIX.lastIndex;
+      const end = wordEnd(text, at, false);
+      if (end < 0) return null;
+      ECHO_END.lastIndex = end;
+      if (at - i <= 24 && text[end - 1] === '"' && ECHO_VARIABLES.test(text.slice(at + 1, end - 1)) && ECHO_END.test(text)) quotes.add(at);
+    }
+    start = false;
+    if (c === '>' || c === '<') { i++; continue; }
+    const end = wordEnd(text, i, false);
+    if (end <= i) return null;
+    i = end;
+  }
+  return quotes;
+}
 const LITERAL_OPEN = /(?:(?<![A-Za-z0-9_])([rRbBuUfF]{1,2}))?(\x22\x22\x22|\x27\x27\x27|\x22|\x27|\x60)/g;
 // printf's escapes (#4859), and JS's \u{...}
 const codeEscapes = (s) => decodeEscapes(s.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_all, h) => `\\U${h.padStart(8, '0')}`));
@@ -7460,7 +7490,7 @@ function splitWords(value, method, separator) {
 // each comma list of them as a command of quoted words. Calls itself on each string, depth levels down; room bounds the work.
 // line: the reading is one line, whose strings are also read joined by blanks (os.system("git push" + chr(32) + "-f ..."))
 // js: [from, to) of this text that is a node, deno or bun body read as written (#7077), or null
-function scriptStringsOf(text, depth, out, room, line = false, js = null) {
+function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQuotes = null, offset = 0) {
   room.left -= text.length;
   if (room.left < 0) return false;
   const groups = []; // a list: { strings: [..] } per comma-separated run
@@ -7541,6 +7571,12 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
       LITERAL_OPEN.lastIndex = end;
       continue;
     }
+    // #7471: the quoted argument of the shell's own echo (at the start of a statement, at the top of the text, not inside a script's code) that holds only variables, blanks and
+    // name=$var labels (echo "$h conflicts=$?") is data the shell prints: no string a script hands to a shell, and judged alone as two filled words ($a $b) it was refused
+    if (echoQuotes?.has(offset + m.index) && quote === '"' && !prefix) {
+      LITERAL_OPEN.lastIndex = end;
+      continue;
+    }
     const joined = run && gap && LIST_PLUS_SPLIT.exec(gap);
     if (joined) {
       METHOD_DOT.lastIndex = end;
@@ -7598,7 +7634,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
 const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1)[^\\\n]|\\.)*)\1/g;
 // the strings a command's scripts may hand to a shell, each to be judged as typed; [] when the command runs no script that can
 // start a process; null when there are too many to judge
-function scriptPayloads(command, shell, fresh = false) {
+function scriptPayloads(command, shell, fresh = false, outer = false) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
@@ -7606,10 +7642,11 @@ function scriptPayloads(command, shell, fresh = false) {
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000, fresh, ps: shell === 'powershell' };
   const js = jsBody(text);
-  if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js)) return null;
+  const echoQuotes = outer && fresh && shell === 'bash' && !REDEFINES_PRINT.test(command) ? bashEchoQuotes(text) : null;
+  if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js, echoQuotes)) return null;
   let at = 0;
   if (text.includes('\n')) for (const r of text.split('\n')) {
-    if (!scriptStringsOf(r, 3, out, room, true, js && [js[0] - at, js[1] - at])) return null;
+    if (!scriptStringsOf(r, 3, out, room, true, js && [js[0] - at, js[1] - at], echoQuotes, at)) return null;
     at += r.length + 1;
   }
   if ((room.nonLiteralExe || room.filledExe) && room.longList) return EXE_UNREAD;
@@ -15055,7 +15092,7 @@ function evaluateOne(req) {
       // string is judged without reading its own strings again
       if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(stripMessages(command))) return block('role', REFLECTION_REASON);
       if (fromScript) return null;
-      const scripted = scriptPayloads(command, shell, freshShell === true);
+      const scripted = scriptPayloads(command, shell, freshShell === true, depth === 0 && command === req.command);
       if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
       // #7077: a JS template's field that is the program word of the string (it starts it) is the script's own program, as
