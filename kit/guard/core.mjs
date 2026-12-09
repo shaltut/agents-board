@@ -7498,7 +7498,8 @@ const QUOTE_OP = /(?<![\w$@%&])(?:qq|qx|qw|q|%[qQwWxi]?)[ \t]*([(\[{<\/|!#])/g;
 const QUOTE_CLOSE = { '(': ')', '[': ']', '{': '}', '<': '>' };
 const STRING_HEREDOC = /<<(?:[~-]|<[ \t]*)?(\x22|\x27|\x60)?([A-Za-z_]\w*)\1?/g;
 // a code flag right before a quote: python -c, node -e/-p/--eval, perl -e/-pe/-E, ruby -e, php -r, pwsh -Command
-const JS_EVAL_BEFORE = /(?<![\w.\/-])(?:node|nodejs|bun)(?:\.exe)?(?:[ \t]+--?[\w-]+(?:=[^\s'"]+)?)*?[ \t]+(?:-e|-p|--eval|--print)[ \t]+$/;
+const JS_STARTS = /child_process|exec|spawn|fork|\bBun\b|\beval\b|\bFunction\b|dlopen|binding|worker|\bvm\b|\bimport\b/i;
+const JS_EVAL_BEFORE =/(?<![\w.\/-])(?:node|nodejs|bun)(?:\.exe)?(?:[ \t]+--?[\w-]+(?:=[^\s'"]+)?)*?[ \t]+(?:-e|-p|--eval|--print)[ \t]+$/;
 const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[ \t]+$/i;
 // a script language as a program: the word starts a command (after a separator, an opening quote or a wrapper word such as
 // env, sudo or xargs and their options), not a word of a message (cb log 1 "pkill node")
@@ -7676,7 +7677,8 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQu
     if (quote === '\x60' && js && m.index >= js[0] && to < js[1]) raw = raw.replace(INTERPOLATION, JS_FIELD);
     // #7516: the program of node -e '...' (single-quoted: bash leaves ${...} alone, and a backtick string is a JS template whose fields the script fills in) is read
     // as a JS body, as a quoted heredoc is (#7077): its own templates are marked below, in the pass over the program's strings. Any other quote or runtime: as before
-    const jsProgram = quote === "'" && !prefix && !raw.includes(JS_FIELD) && JS_EVAL_BEFORE.test(text.slice(Math.max(0, m.index - 96), m.index));
+    // (not a program that can start a process: it hands its strings to a shell, so they are read as before; R2 on #7516)
+    const jsProgram = quote === "'" && !prefix && !raw.includes(JS_FIELD) && !JS_STARTS.test(raw) && JS_EVAL_BEFORE.test(text.slice(Math.max(0, m.index - 96), m.index));
     if (!jsProgram) raw = raw.replace(INTERPOLATION, '$X');
     // (#7474: in a PowerShell line the string is PowerShell's own, where a backslash is plain text (the escape is the backtick), so
     // "C:\w\r.mjs" holds no carriage return; the strings inside a code argument of it are the language's, decoded one level down)
