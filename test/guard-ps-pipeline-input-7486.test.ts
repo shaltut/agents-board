@@ -31,6 +31,7 @@ for (const role of ['builder', 'reviewer']) {
   test(`#7486: ${role} can display an assigned pipeline value but cannot use it as a PowerShell program`, () => {
     const assignment = "$label = Get-Date | ForEach-Object { 'sample' }; ";
     assert.equal(allowed(assignment + 'Write-Output $label', role), true);
+    assert.equal(allowed(assignment + "powershell -c 'Write-Output' $label", role), true);
     assert.equal(allowed(assignment + 'powershell -c $label', role), false);
   });
 }
