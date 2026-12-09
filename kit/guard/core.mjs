@@ -7415,7 +7415,8 @@ function scriptsMayStart(text) {
   if (other || SCRIPT_LANG.test(text.replace(new RegExp(PY_WORD.source, 'gi'), ' '))) return true;
   // the whole text too: a body cut wrongly from a quoting the guard misreads must not pass for one that starts nothing
   // (an import line's own names are checked by pyStartsNothing: import pathlib, sys names sys as a module, not its reach)
-  if (PY_REACH.test(pyOsPlain(text).replace(/^[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])[^\n;]*/gm, '')) || PY_COOKIE.test(text)) return true;
+  // (#7529: a word followed by a slash is a folder of a path (cd ~/p/Platform/x), never a call or an attribute, so it is no reach word here)
+  if (PY_REACH.test(pyOsPlain(text).replace(/^[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])[^\n;]*/gm, '').replace(/(?<![A-Za-z0-9])[A-Za-z]+(?=\/)/g, ' ')) || PY_COOKIE.test(text)) return true;
   for (const m of text.matchAll(PY_C_ARG)) bodies.push(m[1].slice(1, -1).replace(/[\\\x60](?=[\x22\\\x60$])/g, ''));
   // an unquoted heredoc whose body the reader above does not follow (a quote in the body): #6375's scriptBody takes it when the
   // body holds no $( or backtick, so the shell fills in nothing that runs

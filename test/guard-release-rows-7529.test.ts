@@ -47,6 +47,31 @@ const execRefused = [
   `cat > x.sh <<'EOF'\neval "$x"\nEOF\npnpm exec bash x.sh`, `cat > x.sh <<'EOF'\neval "$x"\nEOF\npnpm exec sh x.sh; echo done`,
 ];
 
+// 3. A python heredoc after a cd into a folder named like a python module (a project folder ending in Platform): the whole-text check for words that reach
+//    a process saw the folder name. A reach word followed by a slash is a path segment, not a call.
+const PY = `python3 - <<'EOF'\nprint(f'- [{t}]({f})')\nEOF`;
+const pathAllowed = [
+  `cd ~/.claude/projects/-home-u-Proj-Platform/memory && ${PY}\nwc -c MEMORY.md`, `cd /a/types/b && ${PY}`, `cd /a/code/b && ${PY}`, `cd /a/help/b && ${PY}`,
+  `cd ~/x/Platform/y && python3 - <<'EOF'\nimport re\nprint(re.sub('a', 'b', 'c'))\nEOF`,
+];
+// the process words as code (a refused command in a string they run), with or without a path before them
+const PUSH = 'git push --force origin main';
+const pathRefused = [
+  `cd /a/types/b && python3 - <<'EOF'\nimport os\nos.system('${PUSH}')\nEOF`, `cd /a/b && python3 - <<'EOF'\nimport platform\nx = '${PUSH}'\nplatform.popen(x)\nEOF`,
+  `cd /a/b && python3 - <<'EOF'\nx = 1/eval("${PUSH}")\nEOF`, `cd /a/b && python3 - <<'EOF'\nx = 1/exec ("${PUSH}")\nEOF`,
+  `cd /a/b && python3 - <<'EOF'\nimport os\nx = a/os.system("${PUSH}")\nEOF`, `cd /a/b && python3 - <<'EOF'\nx = a/getattr(b, "${PUSH}")\nEOF`,
+  // a second program with its own process word, beside the path
+  `cd /a/types/b && python3 - <<'EOF'\nprint(1)\nEOF\npython3 -c "import os; os.system('${PUSH}')"`,
+];
+
+test('#7529 3: a python module word as a folder of a cd path is no reach word', () => {
+  assert.deepEqual(misjudged(pathAllowed, true), []);
+});
+
+test('#7529 3: a reach word that is code is still refused', () => {
+  assert.deepEqual(misjudged(pathRefused, false), []);
+});
+
 test('#7529 2: a file named after a package runner\'s exec is not read as the shell builtin\'s', () => {
   assert.deepEqual(misjudged(execAllowed, true), []);
 });
