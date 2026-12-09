@@ -15801,12 +15801,12 @@ const ARITH_NUMBER_WORD = /^(?:\$\(\([\s\S]*\)\)|\$(?:\{#[^}]*\}|[#?$!]|RANDOM|S
 // each count, -H, -r, -A and -l change the output, and a pattern that starts with - is an option). The word is the whole substitution, quoted or not, and nothing
 // beside it. One regular expression whose parts cannot be split two ways (a stage starts with a non-blank, the blanks after a pipe are the pipe's), so linear time; a word longer than 2000 characters is not weighed.
 const NUM_RW = String.raw`(?:"(?:[^"\x60$\\\n]|\$\{?\w+\}?)*"|(?:[^\s|\x60()&;<>"'$\\\n]|\$\{?\w+\}?)+)`; // a redirect target: one word, a variable inside it allowed
-const NUM_FILE = String.raw`(?:"(?!-)(?:[^"\x60$\\\n]|\$\{?\w+\}?)*"|[^\s|\x60()&;<>"'$*?\[\]{}\\\n~-][^\s|\x60()&;<>"'$*?\[\]{}\\\n]*)`; // a grep operand: one file, no glob or word splitting
+const NUM_FILE = String.raw`(?:"(?!-)(?:[^"\x60$\\\n]|\$\{?\w+\}?)*"|(?:\$\{?\w+\}?|[^\s|\x60()&;<>"'$*?\[\]{}\\\n~-])(?:\$\{?\w+\}?|[^\s|\x60()&;<>"'$*?\[\]{}\\\n])*)`; // (an unquoted $name is checked by numberSubstAt) // a grep operand: one file, no glob or word splitting
 const NUM_PAT = String.raw`(?:"(?!-)[^"\x60$\\\n]*"|'(?!-)[^'\n]*'|[^\s|\x60()&;<>"'$*?\[\]{}\\\n-][^\s|\x60()&;<>"'$*?\[\]{}\\\n]*)`; // a pattern: never an option
 const NUM_ERR = String.raw`(?:[ \t]*2>[ \t]*\/dev\/null)?`;
 const NUM_WC = String.raw`wc[ \t]+-[lcw](?:[ \t]*<[ \t]*${NUM_RW})?`;
-const NUM_GREPC = String.raw`grep[ \t]+(?=(?:-[A-Za-z]+[ \t]+)*-[A-Za-z]*c)(?:-[cEFGiPvwxaIs]+[ \t]+)*${NUM_PAT}(?:[ \t]+${NUM_FILE}|[ \t]*<[ \t]*${NUM_RW})?`;
-const NUM_GREPN = String.raw`grep[ \t]+(?=(?:-[A-Za-z]+[ \t]+)*-[A-Za-z]*n)(?:-[nEFGiPvwxaIs]+[ \t]+)*${NUM_PAT}[ \t]+${NUM_FILE}${NUM_ERR}[ \t]*\|[ \t]*cut[ \t]+-d[ \t]*(?::|":"|':')[ \t]+-f[ \t]*1(?:[ \t]*\|[ \t]*(?:head|tail)[ \t]+-(?:n[ \t]*)?1)?`;
+const NUM_GREPC = String.raw`grep[ \t]+(?=(?:-[A-Za-z]+[ \t]+)*-[A-Za-z]*c)(?:-[cEFGiPvwxaIs]+[ \t]+)*${NUM_PAT}(?:[ \t]+(${NUM_FILE})|[ \t]*<[ \t]*${NUM_RW})?`;
+const NUM_GREPN = String.raw`grep[ \t]+(?=(?:-[A-Za-z]+[ \t]+)*-[A-Za-z]*n)(?:-[nEFGiPvwxaIs]+[ \t]+)*${NUM_PAT}[ \t]+(${NUM_FILE})${NUM_ERR}(?:[ \t]*\|[ \t]*(?:head|tail)[ \t]+-(?:n[ \t]*)?1)?[ \t]*\|[ \t]*cut[ \t]+-d[ \t]*(?::|":"|':')[ \t]+-f[ \t]*1(?:[ \t]*\|[ \t]*(?:head|tail)[ \t]+-(?:n[ \t]*)?1)?`;
 const NUM_INNER = String.raw`[ \t]*(?:(?:[^|$\x60()&;<>\\\n \t][^|$\x60()&;<>\\\n]*\|[ \t]*)*(?:${NUM_WC}|${NUM_GREPC})${NUM_ERR}|${NUM_GREPN})[ \t]*`;
 const NUM_SUBST = String.raw`(?:"\$\(${NUM_INNER}\)"|\$\(${NUM_INNER}\)|"\x60${NUM_INNER}\x60"|\x60${NUM_INNER}\x60)`; // quotes balanced: "$(a) $(b)" is not one number
 const ARITH_NUMBER_SUBST = new RegExp(String.raw`^${NUM_SUBST}$`);
@@ -15814,13 +15814,44 @@ const ARITH_NUMBER_AT = new RegExp(String.raw`${NUM_SUBST}(?=[ \t\n;&|)]|$)`, 'y
 // R2 on #7515: wc, grep and cut are trusted by name, so a command that can redefine a name (a function, an alias, PATH, hash, enable, source, . file, eval,
 // command_not_found_handle, BASH_ENV) reads every substitution as before. Quoted text with no $ or backtick in it (a pattern: "source", 'hash\|alias') is blanked first,
 // and a program handed to a shell (-c, eval) stays as written, which is what blankSingles does for single quotes; one pass each, linear.
-const ARITH_REDEFINES = /(?<![\w.\/$-])(?:alias|unalias|hash|enable|source|eval|function|command_not_found_handle|BASH_ENV|PATH)(?![\w.\/-])|(?<![^\s;&|(){}<>$"'\x60=])[^\s;&|(){}<>$"'\x60=]{1,64}[ \t]*\([ \t]*\)|(?:^|[;&|\n({])[ \t]*\.[ \t]+\S/m;
+const ARITH_REDEFINES = /(?<![\w.\/$-])(?:alias|unalias|hash|enable|source|eval|function|command_not_found_handle|BASH_ENV|PATH|IFS)(?![\w.\/-])|(?<![^\s;&|(){}<>$"'\x60=])[^\s;&|(){}<>$"'\x60=]{1,64}[ \t]*\([ \t]*\)|(?:^|[;&|\n({])[ \t]*\.[ \t]+\S/m;
 const ARITH_SHELL_C = /(?:\b(?:ba|z|da|k|a|c|t)?sh|\bsu|\bpwsh)\b[^;&|\n]*[ \t]-[A-Za-z]*c\b/;
 const redefinesNames = (source) => {
   const view = ARITH_SHELL_C.test(source) ? source : blankSingles(source).replace(/"(?:[^"\\$\x60]|\\[\s\S])*"/g, '""');
   return ARITH_REDEFINES.test(view);
 };
-const numberSubstAt = (text, i) => { ARITH_NUMBER_AT.lastIndex = i; const m = ARITH_NUMBER_AT.exec(text); return m && m[0].length <= 2000 ? m[0] : null; };
+// literal: name -> where the command first binds it, for the names whose every binding is one literal word (literalNames); an unquoted $name in a grep operand must be one of them,
+// bound before the substitution
+const numberSubstAt = (text, i, literal) => {
+  ARITH_NUMBER_AT.lastIndex = i;
+  const m = ARITH_NUMBER_AT.exec(text);
+  if (!m || m[0].length > 2000) return null;
+  for (const operand of m.slice(1)) {
+    if (operand === undefined || operand.startsWith('"')) continue; // (quoted: one word whatever it holds)
+    for (const v of operand.matchAll(/\$\{?(\w+)\}?/g)) if (!(literal.get(v[1]) < i)) return null;
+  }
+  return m[0];
+};
+// the names the command binds only to one plain literal word (NAME=word, for NAME in word word ...): the first place each is bound. Any other way a name can be bound
+// (read, printf -v, +=, a value that is not one literal, declare -n, unset, getopts, select, ${NAME:=...}) leaves it out, as does one binding after another (one pass each)
+const ARITH_LITERAL_WORD = /^[A-Za-z0-9_.\/][\w.\/-]*$/;
+const NAME_BINDERS = /(?<![\w.\/$-])(?:unset|getopts|select|declare[ \t]+-[a-zA-Z]*n|typeset[ \t]+-[a-zA-Z]*n|local[ \t]+-[a-zA-Z]*n)(?![\w.\/-])|\$\{[A-Za-z_]\w*:?[=?]/;
+function literalNames(text) {
+  const first = new Map(), bad = new Set();
+  if (NAME_BINDERS.test(text)) return first;
+  for (const m of text.matchAll(ARITH_ASSIGN)) {
+    const name = m[1] ?? m[3] ?? m[4] ?? m[6], at = m.index + m[0].length;
+    if (m[6] !== undefined) { // for NAME in words: each a literal word
+      const list = /^[^;\n&|]*/.exec(text.slice(at))[0].trim().split(/[ \t]+/);
+      if (list.every((w) => ARITH_LITERAL_WORD.test(w))) { if (!first.has(name)) first.set(name, m.index); } else bad.add(name);
+      continue;
+    }
+    const word = /^[^\s;&|()<>"'$\x60\\]+(?=[ \t]*(?:[;&|\n)]|$))/.exec(text.slice(at))?.[0];
+    if (m[1] !== undefined && m[2] === '' && word !== undefined && ARITH_LITERAL_WORD.test(word)) { if (!first.has(name)) first.set(name, m.index); } else bad.add(name);
+  }
+  for (const name of bad) first.delete(name);
+  return first;
+}
 // a word that is a number whatever it holds: $(( )), ${#x}, $#, $?, $$, $!, RANDOM, SECONDS, LINENO, or a substitution that prints only one
 const numberWord = (raw) => ARITH_NUMBER_WORD.test(raw) || (raw.length <= 2000 && ARITH_NUMBER_SUBST.test(raw));
 const ARITH_PLAIN = /^[\w\s+\-*\/%()<>=!&|^~?:,]*$/; // an expression of words and operators: no $, backtick, quote, bracket or backslash
@@ -15861,10 +15892,11 @@ function arithRefusal(source) {
   const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (HEREDOC_QUOTED.test(line) && heredocToInterpreter(line) ? `${line}\n${id}` : all)) : source;
   const assigns = [];
   const numeric = !redefinesNames(source); // (#7515: only where nothing in the command can change what wc, grep and cut are)
+  const literal = numeric ? literalNames(text) : new Map();
   // the word at i as bash reads it: [value, end, as written]; a $(( )) is kept whole (it is a number)
   const wordAt = (i) => {
     if (text.startsWith('$((', i)) { let d = 0, e = i + 1; for (; e < text.length; e++) { if (text[e] === '(') d++; else if (text[e] === ')' && --d === 0) break; } const raw = text.slice(i, e + 1); return [raw, Math.min(e + 1, text.length), raw]; }
-    const num = numeric ? numberSubstAt(text, i) : null; // #7515: a substitution that prints one number is that number's word
+    const num = numeric ? numberSubstAt(text, i, literal) : null; // #7515: a substitution that prints one number is that number's word
     if (num) return [num, i + num.length, num];
     const [v, e] = decodeWord(text, i, false);
     return [v, e, text.slice(i, e)];

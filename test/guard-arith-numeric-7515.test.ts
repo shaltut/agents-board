@@ -60,7 +60,7 @@ const refused = [
   `f=-H; n=$(grep -c x a.ts $f); echo $((n))`, `f=a.ts; n=$(grep -c x $f b.ts); echo $((n))`, `f=a.ts; n=$(grep -c x $f$g); echo $((n))`, `f=a.ts; n=$(grep -c x \${f:-b c}); echo $((n))`,
   `f=a.ts; n=$(grep -c x \${f:=b c}); echo $((n))`, `f=a.ts; n=$(grep -n x a.ts | head -2 | cut -d: -f1); echo $((n))`, `n=$(grep -n x a.ts | head -1 | sort | cut -d: -f1); echo $((n))`,
   // IFS splits what an unquoted $f holds (R2): one literal word becomes several
-  `IFS=.; f=a.ts; n=$(grep -c x $f); echo $((n))`, `f=a.ts; IFS=.; n=$(grep -n x $f | cut -d: -f1); echo $((n))`, `f=a.ts; n=$(grep -c x $f); echo $IFS $((n))`,
+  `IFS=.; f=a.ts; n=$(grep -c x $f); echo $((n))`, `f=a.ts; IFS=.; n=$(grep -n x $f | cut -d: -f1); echo $((n))`, `f=a.ts; local IFS=.; n=$(grep -c x $f); echo $((n))`,
   // R2: the command names wc, grep and cut are trusted, so a definition of one in the same command makes the "number" anything (bash 5.2 runs its subscript)
   `wc() { cat f; }; n=$(wc -l < f); echo $((n+1))`, `function grep { cat f; }; n=$(grep -c x a.ts); echo $((n+1))`, `cut() { cat f; }; n=$(grep -n x a.ts | cut -d: -f1); echo $((n))`,
   `shopt -s expand_aliases; alias wc=cat; n=$(wc -l < f); echo $((n+1))`, `PATH=.:$PATH; n=$(wc -l < f); echo $((n+1))`, `export PATH=/tmp/x:$PATH; n=$(grep -c x a.ts); echo $((n+1))`,
