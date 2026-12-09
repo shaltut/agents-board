@@ -1950,7 +1950,9 @@ function onlyPrints(text) {
 }
 // and a line that may make echo or printf something else (a function, an alias, enable -n with hash -p, a sourced file, an
 // exported function) takes no text reading (R2 round 3): one bounded regex, fail closed
-const REDEFINES_PRINT = /\b(?:alias|enable|hash|function|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[\s;&|({])\.[ \t]|(?:echo|printf)[ \t]*\(/;
+// #7518: function is a definition only where a command starts (a statement start, or after then, do, else, elif): in a quoted
+// pattern (grep -n "function x") it is text, and it switched the print reading off for the whole command
+const REDEFINES_PRINT = /\b(?:alias|enable|hash|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[;&|\n\r({!]|\b(?:then|do|else|elif))[ \t]*function(?!\w)|(?:^|[\s;&|({])\.[ \t]|(?:echo|printf)[ \t]*\(/;
 const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
 const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
@@ -7433,11 +7435,18 @@ const STANDS_ALONE = (s) => !/[\x22\x27\x60\\\n]|<<|\$\(/.test(s) && (s.match(/\
 const ECHO_VARIABLES = /^[ \t]*(?:(?:[\w.-]+=)?\$(?:\w+|\{\w+\}|[?#])(?:[ \t]+|$))+$/;
 const ECHO_PREFIX = /echo(?:[ \t]+-[neE]+)*[ \t]+(?=")/y;
 const ECHO_END = /[ \t]*(?:[;&\n]|\|\||(?![\s\S])|>(?!\())/y;
+// #7518: sed -n "ADDR,ADDRp" FILE: a print-only script whose addresses are digits, $name, ${name} or $((name+-digits)), the same
+// kind of quoted word as echo's variable. No e, w or r command can be spelled in it (what the names hold is the shell's, as for sed
+// alone); a word after the script is a file operand, and the command ends at ; & | or the end
+const SED_PREFIX = /sed[ \t]+-n[ \t]+(?=")/y;
+const SED_ADDR = String.raw`(?:[0-9]{1,9}|\$(?:\w{1,64}|\{\w{1,64}\})|\$\(\([ \t]*\w{1,64}[ \t]*[-+][ \t]*[0-9]{1,9}[ \t]*\)\))`;
+const SED_SCRIPT = new RegExp(String.raw`^${SED_ADDR}(?:,${SED_ADDR})?p$`);
+const SED_END = /(?:[ \t]+(?:"\$\{?\w{1,64}\}?"|\$\{?\w{1,64}\}?|[\w.\/-]{1,200}))*[ \t]*(?:[;&|\n]|(?![\s\S]))/y;
 // Record offsets in the whole Bash input. A line rescan cannot establish a new command boundary.
 function bashEchoQuotes(text) {
   // #7518: a $( ) is one word of the line (wordEnd reads it to its close; one that never closes fails there): an echo inside it
   // starts no command of the line, so only the echoes that start one are exempt, as before
-  if (!text.includes('echo') || /\x60|\\\r?\n|<</.test(text)) return null;
+  if (!(text.includes('echo') || text.includes('sed')) || /\x60|\\\r?\n|<</.test(text)) return null;
   const quotes = new Set();
   let start = true;
   for (let i = 0; i < text.length;) {
@@ -7452,6 +7461,14 @@ function bashEchoQuotes(text) {
       if (end < 0) return null;
       ECHO_END.lastIndex = end;
       if (at - i <= 24 && text[end - 1] === '"' && ECHO_VARIABLES.test(text.slice(at + 1, end - 1)) && ECHO_END.test(text)) quotes.add(at);
+    }
+    SED_PREFIX.lastIndex = i;
+    if (start && SED_PREFIX.test(text)) {
+      const at = SED_PREFIX.lastIndex;
+      const end = wordEnd(text, at, false);
+      if (end < 0) return null;
+      SED_END.lastIndex = end;
+      if (at - i <= 12 && text[end - 1] === '"' && SED_SCRIPT.test(text.slice(at + 1, end - 1)) && SED_END.test(text)) quotes.add(at);
     }
     start = false;
     if (c === '>' || c === '<') { i++; continue; }
