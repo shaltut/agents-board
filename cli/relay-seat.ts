@@ -77,3 +77,6 @@ export function otherAgentInPane(list: unknown, pane: string, agent: string): st
   const here = agents.filter((x: any) => x && x.pane_id === pane && typeof x.agent === 'string' && x.agent);
   return here.some((x: any) => x.agent === herdrKind(agent)) ? null : (here[0]?.agent ?? null);
 }
+
+/** #7507 (stub: says nothing, as before) */
+export const kindMismatchWords = (_list: unknown, _pane: string, _bound: string, _name: string | undefined): string | null => null;
