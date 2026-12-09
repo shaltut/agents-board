@@ -13,6 +13,27 @@ const ask = (command: string, role: string, shell: string | undefined = 'bash') 
   (evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
 const X = "x='a/e touch z #'; ";
 
+test('#7311: sed treats an even backslash pair before a substitution as live', () => {
+  for (const freshShell of [false, true]) {
+    const command = 'sed "s/e/x/; s/a/' + '\\'.repeat(2) + '$(printf text)/" f.txt';
+    assert.equal(evaluate({ tool: 'shell', role: 'builder', shell: 'bash', freshShell, command }).allow, false);
+  }
+});
+
+test('#7311: inherited names in literal sed edits depend on shell freshness', () => {
+  for (const command of [
+    'sed -i "s/version: .*/version: $V/" chart.yaml',
+    'sed "s/__HOST__/$HOST/g" tmpl > out',
+    `sed "s/for (const id of \\[[^]]*\\]) {/for (const id of ['$ID']) {/" f.mjs > f2.mjs; node f2.mjs`,
+  ]) {
+    for (const freshShell of [false, true]) {
+      assert.equal(evaluate({ tool: 'shell', role: 'builder', shell: 'bash', freshShell, command }).allow, freshShell, command);
+    }
+  }
+  const command = 'V=$1; sed -i "s/version: .*/version: $V/" chart.yaml';
+  assert.equal(evaluate({ tool: 'shell', role: 'builder', shell: 'bash', freshShell: true, command }).allow, false);
+});
+
 // a program the shell fills in with something the guard cannot read, or not at all on this line
 const REFUSED = [
   `${X}sed -n "/$x/p" f`, `${X}sed -n "/a/,\${x}p" f`, `${X}sed -n "/$x/,/b/p" f`, `${X}sed -n "/\${x}/p" f`, `${X}sed -e "/$x/p" f`, `${X}sed --expression="/$x/p" f`, `${X}sed -n -e "/$x/p" -e 5p f`, `${X}sed -n -e5p -e"/$x/p" f`,
