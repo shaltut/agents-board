@@ -15035,6 +15035,9 @@ function runnerOperands(words) {
     }
     if (name in IMPLICIT_FILES && !explicit) ops.push(...IMPLICIT_FILES[name]);
     ops.lang = langOf(name);
+    // #7490: only a script runner reads nothing from a package file with no scripts; npm start runs a written server.js by default, npx . runs its bin file, npm install a binding.gyp
+    // (npm only: yarn and pnpm run a bin of node_modules/.bin when no script matches, and a bin may be a written file)
+    if (ops.lang === 'package' && name === 'npm' && /^(?:run|run-script|test|t|tst|rum)$/.test(ops[0] ?? '')) ops.lang = 'package-run';
     out.push(ops);
   }
   if (k0 < words.length && COMPUTED.test(words[k0]) && !/^(?:\[\[?|\}|\))$/.test(words[k0])) out.push([words[k0]]); // [ and [[ are the test, not a program filled in
@@ -15123,7 +15126,7 @@ function statementKind(s) {
   return named ?? true;
 }
 const GIT_DIR = /(?:^|[\/\\])\.git(?:[\/\\]|$)/; // a written hook or git config is code whatever file a commit names
-const READ_LANGS = new Set(['shell', 'sed', 'awk', 'package']);
+const READ_LANGS = new Set(['shell', 'sed', 'awk', 'package', 'package-run']);
 const LOADER_LANGS = ['shell', 'python3', 'ruby', 'node', 'perl', 'php', 'lua'];
 // #7209 (lead's ruling): a file written in the command, that no later word names, is code only when the tool that runs later loads it by a fixed name;
 // any other name is data (#6954 ruling B). [the name, the languages the tool reads it in, the words of the tool that load it]
@@ -15307,7 +15310,7 @@ function writtenBodies(command) {
       if (typeof item !== 'string') { const mark = item.id + ':' + [...kinds].join(','); if (expanded.has(mark)) continue; expanded.add(mark); }
       for (const b of typeof item === 'string' ? [item] : item) {
         // #7395: only the languages the guard reads exactly; a written node, python, ruby or perl file is a known gap (its strings are the script reader's, which main refuses as a heredoc too)
-        if (b.trim()) { seen.add(b); for (const l of kinds) { const lang = l ?? 'shell'; if (READ_LANGS.has(lang) && (lang !== 'package' || key === 'package.json')) bodies.set(lang + '\0' + b, { text: b, lang }); } }
+        if (b.trim()) { seen.add(b); for (const l of kinds) { const lang = l ?? 'shell'; if (READ_LANGS.has(lang) && (!lang.startsWith('package') || key === 'package.json')) bodies.set(lang + '\0' + b, { text: b, lang }); } }
         if (seen.size > WRITTEN_MAX) return null; // more distinct texts than the guard reads (not text x language pairs): stop early
       }
     }
@@ -15335,18 +15338,24 @@ function bodyCommand({ text, lang }) {
   // an awk program that starts a process (system, a pipe, getline) or a sed script that runs or writes (the e and w forms): refused unless it holds neither
   if (lang === 'awk') return /system\s*\(|getline|\|(?!\|)|ENVIRON|-f\s/.test(text.replaceAll('||', '')) ? null : ':';
   if (lang === 'sed') return text.split('\n').every(sedLineIsPlain) ? ':' : null;
-  if (lang === 'package') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
+  if (lang === 'package' || lang === 'package-run') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
     try {
-      const scripts = JSON.parse(text)?.scripts;
+      const file = JSON.parse(text);
+      if (lang === 'package-run' && file && typeof file === 'object' && !Array.isArray(file) && !('scripts' in file)) return ':'; // #7490: npm run and npm test read no command from a package file with no scripts object
+      const scripts = file?.scripts;
       return scripts && typeof scripts === 'object' && Object.values(scripts).every((v) => typeof v === 'string') ? Object.values(scripts).join('\n') : null;
     } catch { return null; }
   }
   return text.includes(LANG_END) ? null : lang + " - <<'" + LANG_END + "'\n" + text + '\n' + LANG_END;
 }
-function judgeWritten(req, depth) {
+// #7490: five levels of files that write and run files are read (three before); past the third level the bodies judged in all are capped, so the
+// work stays bounded where 32 texts a level would multiply
+const WRITTEN_DEPTH = 5, WRITTEN_DEEP_BODIES = 64;
+function judgeWritten(req, depth, deep = { left: WRITTEN_DEEP_BODIES }) {
   const w = writtenBodies(req.command);
-  if (w === null || (depth >= 3 && w.bodies.length)) {
-    return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files three deep): split the command' };
+  if (w !== null && depth >= 3) deep.left -= w.bodies.length;
+  if (w === null || (depth >= WRITTEN_DEPTH && w.bodies.length) || deep.left < 0) {
+    return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files five deep): split the command' };
   }
   if (w.lost.length) return { allow: false, kind: 'input', reason: 'a file this command writes with a heredoc and then runs holds a text the guard could not read (a heredoc inside a case arm): write it in one command and run it in the next' };
   for (const entry of w.bodies) {
@@ -15355,7 +15364,7 @@ function judgeWritten(req, depth) {
     const sub = { ...req, command: body };
     const r = evaluateOne(sub);
     if (!r.allow) return { ...r, reason: `a file this command writes and then runs holds code the guard refuses: ${r.reason}` };
-    const deeper = judgeWritten(sub, depth + 1);
+    const deeper = judgeWritten(sub, depth + 1, deep);
     if (deeper) return deeper;
   }
   return null;
