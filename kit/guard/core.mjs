@@ -1950,9 +1950,7 @@ function onlyPrints(text) {
 }
 // and a line that may make echo or printf something else (a function, an alias, enable -n with hash -p, a sourced file, an
 // exported function) takes no text reading (R2 round 3): one bounded regex, fail closed
-// #7518: function is a definition only where a command starts (a statement start, or after then, do, else, elif): in a quoted
-// pattern (grep -n "function x") it is text, and it switched the print reading off for the whole command
-const REDEFINES_PRINT = /\b(?:alias|enable|hash|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[;&|\n\r({!]|\b(?:then|do|else|elif))[ \t]*function(?!\w)|(?:^|[\s;&|({])\.[ \t]|(?:echo|printf)[ \t]*\(/;
+const REDEFINES_PRINT = /\b(?:alias|enable|hash|function|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[\s;&|({])\.[ \t]|(?:echo|printf)[ \t]*\(/;
 const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
 const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
@@ -7442,6 +7440,12 @@ const SED_PREFIX = /sed[ \t]+-n[ \t]+(?=")/y;
 const SED_ADDR = String.raw`(?:[0-9]{1,9}|\$(?:\w{1,64}|\{\w{1,64}\})|\$\(\([ \t]*\w{1,64}[ \t]*[-+][ \t]*[0-9]{1,9}[ \t]*\)\))`;
 const SED_SCRIPT = new RegExp(String.raw`^${SED_ADDR}(?:,${SED_ADDR})?p$`);
 const SED_END = /(?:[ \t]+(?:"\$\{?\w{1,64}\}?"|\$\{?\w{1,64}\}?|[\w.\/-]{1,200}))*[ \t]*(?:[;&|\n]|(?![\s\S]))/y;
+// #7518: REDEFINES_PRINT with function read as a definition only where a command starts (a statement start, or after then, do, else,
+// elif): in a quoted pattern (grep -n "function x") it is text, and it switched the echo and sed reading off for the whole command.
+// Made from REDEFINES_PRINT's own source, so a change to the rest of it is read here too
+const REDEFINES_NO_FUNCTION = new RegExp(REDEFINES_PRINT.source.replace('|function|', '|'));
+const FUNCTION_STARTS = /(?:^|[;&|\n\r({!]|\b(?:then|do|else|elif)\b)[ \t]*function(?!\w)/;
+const redefinesPrint = (command) => REDEFINES_NO_FUNCTION.test(command) || FUNCTION_STARTS.test(command);
 // Record offsets in the whole Bash input. A line rescan cannot establish a new command boundary.
 function bashEchoQuotes(text) {
   // #7518: a $( ) is one word of the line (wordEnd reads it to its close; one that never closes fails there): an echo inside it
@@ -7778,7 +7782,7 @@ function scriptPayloads(command, shell, fresh = false, outer = false) {
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000, fresh, ps: shell === 'powershell' };
   const js = jsBody(text);
-  const echoQuotes = outer && fresh && shell === 'bash' && !REDEFINES_PRINT.test(command) ? bashEchoQuotes(text) : null;
+  const echoQuotes = outer && fresh && shell === 'bash' && !redefinesPrint(command) ? bashEchoQuotes(text) : null;
   if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js, echoQuotes)) return null;
   let at = 0;
   if (text.includes('\n')) for (const r of text.split('\n')) {
