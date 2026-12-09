@@ -14268,6 +14268,13 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     bump(assigns, key);
     blocks.set(key, (blocks.get(key) ?? true) && m[3] === '=' && (t[k] === '{' || created.has(k)));
   }
+  // A child PowerShell reads its command argument as code. A value assigned from a command has no literal text to judge.
+  if (!bash && assigns.size) {
+    const hostCommand = /(?<![\w.$/\\-])(?:powershell|pwsh)(?:\.exe)?(?:[ \t]+-(?:noprofile|nologo|noninteractive|sta|mta))*[ \t]+-(?:c|command)[ \t]+\$(?:\{([\w:]+)\}|([\w:]+))/gi;
+    for (const m of unmasked.matchAll(hostCommand)) {
+      if (atCommand(unmasked, m.index) && vars.get(psKey(m[1] ?? m[2])) === null) return PS_UNREAD;
+    }
+  }
   for (const m of unmasked.matchAll(PS_VAR)) bump(seen, psKey(m[1] ?? m[2]));
   // #7247: bash names are case-sensitive (foo=ls binds no $FOO): the spellings bash assignments give each (folded) name
   const shAssigns = new Map(), bare = new Map(), shSpelled = new Map();
@@ -14314,6 +14321,10 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     done = Math.max(done, to);
   };
   const carriers = [], piped = new Set(), printed = []; // printed: [start, end, text] a source runs as written
+  const functions = new Set();
+  if (!bash && PS_EXPRESSION_NAME.test(unmasked)) {
+    for (const m of unmasked.matchAll(/\bfunction[ \t]+([\w-]+)[ \t]*(?=[({])/gi)) functions.add(m[1].toLowerCase());
+  }
   for (const m of unmasked.matchAll(PS_CARRIER)) {
     carriers.push([m.index, m.index + m[0].length]);
     // piped in: $s | iex runs the stage before the pipe
@@ -14322,6 +14333,10 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     if (p > 0 && unmasked[p] === '|' && unmasked[p - 1] !== '|') {
       let s = p - 1;
       while (s >= done && !/[;\r\n|{]/.test(unmasked[s])) s--;
+      if (functions.size && PS_EXPRESSION_NAME.test(m[0])) {
+        const producer = /^[ \t]*(?:&[ \t]+)?([\w-]+)/.exec(unmasked.slice(s + 1, p));
+        if (producer && functions.has(producer[1].toLowerCase())) return PS_UNREAD;
+      }
       piped.add(s + 1);
       refsIn(s + 1, p);
     }
