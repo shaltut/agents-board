@@ -973,7 +973,7 @@ function psSafeLine(command) {
 const PS_VALUE_WORD = /^"(?:`[\s\S]|[^"`])*"$/;
 const PS_FOREACH_OUTPUT = /(?:^|[;\r\n])[ \t]*(?<pipeline>[^;\r\n]*\|\s*(?:%|foreach-object)\b[^{}]*\{\s*(?:(?:[^;{}\r\n]+[;\r\n][ \t]*)*)(?<value>"(?:`[\s\S]|[^"`])*"))[ \t]*\}(?:[ \t]*)(?=$|[;\r\n])/gi;
 function psPrintedValues(text) {
-  const found = new Set();
+  const found = new Map();
   for (const m of text.matchAll(/[^;&|\r\n]+/g)) {
     const value = m[0].trim();
     if (!PS_VALUE_WORD.test(value) || !psSafeLine(value)) continue;
@@ -981,12 +981,12 @@ function psPrintedValues(text) {
     while (left >= 0 && /\s/.test(text[left])) left--;
     while (right < text.length && /\s/.test(text[right])) right++;
     if ((left < 0 || /[;\r\n]/.test(text[left])) && (right === text.length || /[;\r\n]/.test(text[right]))) {
-      found.add(m.index + m[0].indexOf(value));
+      found.set(m.index + m[0].indexOf(value), value.length);
     }
   }
   for (const m of text.matchAll(PS_FOREACH_OUTPUT)) {
     if (!psSafeLine(m.groups.pipeline) || !psSafeLine(m.groups.value)) continue;
-    found.add(m.index + m[0].lastIndexOf(m.groups.value));
+    found.set(m.index + m[0].lastIndexOf(m.groups.value), m.groups.value.length);
   }
   return found;
 }
@@ -7626,7 +7626,15 @@ function scriptPayloads(command, shell, fresh = false) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
-  const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
+  let text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
+  if (psToolStrings && shell === 'powershell' && fresh && !scriptText) {
+    const values = psPrintedValues(text);
+    if (values.size) {
+      const chars = text.split('');
+      for (const [at, length] of values) for (let i = at; i < at + length; i++) chars[i] = ' ';
+      text = chars.join('');
+    }
+  }
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000, fresh, ps: shell === 'powershell' };
   const js = jsBody(text);
