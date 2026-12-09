@@ -6,11 +6,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
-import { timeFreshGuard } from './guard-timing.ts';
+import { runTimingRow } from './guard-timing.ts';
 
 const ROLES = ['builder', 'reviewer', 'qa', 'investigator', 'architect', 'lead'];
 const ask = (command: string, role: string, shell: string | undefined = 'bash') =>
-  (evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
+  (evaluate({ tool: 'shell', command, role, shell, freshShell: true, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
 
 const ALLOWED = [
   // the card
@@ -50,7 +50,7 @@ test('#7471: the start of the echo lookbehind must be a command boundary', () =>
 
 test('#7471: repeated echo statements have bounded growth', () => {
   const line = (n: number) => 'echo "$a $b"; '.repeat(n) + 'node -e 1';
-  timeFreshGuard('repeated echo statements', line(2048), line(512), 'main', 1000);
+  runTimingRow({ kind: 'shell', name: 'repeated echo statements', full: line(2048), quarter: line(512), branch: 'main', base: 1000, freshBash: true });
 });
 
 test('#7471: a group or a continued argument is not an independent Bash echo', () => {
@@ -63,7 +63,16 @@ test('#7471: a group or a continued argument is not an independent Bash echo', (
 
 test('#7471: only an explicitly identified Bash command gets the echo exception', () => {
   for (const shell of ['powershell', undefined]) {
-    const result = evaluate({ tool: 'shell', command: 'echo "$a $b"; node -e 1', role: 'builder', shell });
+    const result = evaluate({ tool: 'shell', command: 'echo "$a $b"; node -e 1', role: 'builder', shell, freshShell: true });
     assert.equal(result.allow, false, String(shell));
   }
+});
+
+test('#7471: shell freshness and identity belong to the outer invocation only', () => {
+  const command = 'echo "$a $b"; node -e 1';
+  for (const freshShell of [false, undefined]) {
+    assert.equal(evaluate({ tool: 'shell', command, role: 'builder', shell: 'bash', freshShell }).allow, false);
+  }
+  assert.equal(ask("sh <<'EOF'\n" + command + '\nEOF', 'builder'), false);
+  assert.equal(ask(command, 'builder'), true);
 });
