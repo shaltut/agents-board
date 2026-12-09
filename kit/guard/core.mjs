@@ -15028,29 +15028,40 @@ function psHereStrings(text) {
 // L='a[$(cmd)]'; echo $((L)). The text is read once more with each such name written as what it holds, and a refusal of that reading
 // stands. A name holds a substitution when a quoted value has $( or a backtick, or names another that does (N=L, N='1+L'). It adds
 // refusals only where the substitution itself is refused. Linear: one pass per pattern, at most 64 assignments and 64 contexts.
-const ARITH_ASSIGN = /(?<![\w$.\/-])([A-Za-z_]\w*)=(?:'([^']*)'|"((?:[^"\\]|\\[\s\S])*)"|([A-Za-z_]\w*)(?![\w=]))/g;
+// where a name is given text: NAME=word, NAME+=word, printf -v NAME word, read NAME <<< word; the word is decoded as bash reads it (quotes, $'..', backslashes)
+const ARITH_ASSIGN = /(?<![\w$.\/-])([A-Za-z_]\w*)(\+?)=|\bprintf[ \t]+-v[ \t]+([A-Za-z_]\w*)[ \t]+|\bread[ \t]+(?:-[a-zA-Z]+[ \t]+)*([A-Za-z_]\w*)[ \t]*<<<[ \t]*/g;
+const ARITH_SAYS = /^\$\((?:printf|echo)[ \t]+(?:-[a-zA-Z]+[ \t]+)*/; // L=$(printf 'text'): the text, when the substitution only prints a word
+const ARITH_INTEGER = /(?<![\w.\/-])(?:declare|typeset|local)[ \t]+-[a-zA-Z]*i[a-zA-Z]*[ \t]+([^\n;&|]*)/g; // the names declared with -i
+const ARITH_SLICE = /\$\{[A-Za-z_]\w*:([^}\n]*)\}/g; // ${x:L:n}: offset and length are arithmetic
 const ARITH_OPEN = /\$\(\(|\$\[|(?<![\w$(])\(\(/g;
 const ARITH_WORDS = /(?<![\w.\/-])let[ \t]+[^\n;&|]*|(?<![\w.\/-])(?:declare|typeset|local)[ \t]+-[a-zA-Z]*i[a-zA-Z]*[ \t]+[^\n;&|]*|\[\[[\s\S]*?\]\]/g;
 const ARITH_INDEX = /(?<![\w$])(\$\{!?[A-Za-z_]\w*|[A-Za-z_]\w*)\[([^\]\n]*)\]/g;
 function arithRead(text) {
-  if (!/\$\(|\x60/.test(text) || !/\$\(\(|\$\[|\(\(|\blet\b|\b(?:declare|typeset|local)\b|\[\[|\w\[|\$\{!/.test(text)) return text;
-  const held = new Map(); // name -> the text it holds
-  const assigns = [...text.matchAll(ARITH_ASSIGN)].slice(0, 64);
+  if (!/\$\(\(|\$\[|\(\(|\blet\b|\b(?:declare|typeset|local)\b|\[\[|\w\[|\$\{!|\$\{\w+:/.test(text)) return text;
+  const assigns = [];
+  for (const m of text.matchAll(ARITH_ASSIGN)) {
+    if (assigns.length >= 64) break;
+    const at = m.index + m[0].length, say = ARITH_SAYS.exec(text.slice(at, at + 64));
+    const from = say ? at + say[0].length : at;
+    const [value, end] = decodeWord(text, from, false);
+    assigns.push({ name: m[1] ?? m[3] ?? m[4], add: m[2] === '+', value, from, end });
+  }
+  // an integer name holds the number its text is read as, not the text
+  const integers = new Set([...text.matchAll(ARITH_INTEGER)].flatMap((m) => m[1].split(/[ \t]+/).map((w) => w.replace(/=.*/, ''))));
+  const vals = new Map(); // name -> the text it is given (a += adds to the text before it)
+  const held = new Map(); // the names whose text holds a substitution, with that text
   for (let pass = 0; pass < 3; pass++) {
-    for (const m of assigns) {
-      let value = m[2] ?? (m[3] !== undefined ? m[3].replace(/\\([$`"\\])/g, '$1') : (held.get(m[4]) ?? ''));
-      if (!/\$\(|\x60/.test(value)) {
-        if (!held.size) continue;
-        const names = new RegExp(String.raw`(?<![\w$])(?:${[...held.keys()].join('|')})(?!\w)`, 'g');
-        if (!names.test(value)) continue;
-        value = value.replace(names, (n) => held.get(n));
-      }
-      held.set(m[1], value);
+    for (const { name, add, value: given } of assigns) {
+      let value = add ? (vals.get(name) ?? '') + given : given;
+      if (held.size) value = value.replace(new RegExp(String.raw`(?<![\w$])(?:${[...held.keys()].join('|')})(?!\w)`, 'g'), (n) => held.get(n));
+      vals.set(name, value);
+      if (/\$\(|\x60/.test(value) && !integers.has(name)) held.set(name, value); else held.delete(name);
     }
   }
   if (!held.size) return text;
-  const names = new RegExp(String.raw`(?<![\w$.\/-])(?:${[...held.keys()].join('|')})(?!\w)(?!\s*=(?!=))`, 'g');
-  const fill = (s) => s.replace(names, (n) => held.get(n));
+  // a name as bash reads it in an expression: L, $L or ${L} (not the left side of an assignment)
+  const names = new RegExp(String.raw`(?<![\w.\/-])(?:\$\{(${[...held.keys()].join('|')})\}|\$?(${[...held.keys()].join('|')}))(?!\w)(?!\s*=(?!=))`, 'g');
+  const fill = (s) => s.replace(names, (all, braced, bare) => held.get(braced ?? bare));
   const spans = [];
   let opened = 0;
   for (const m of text.matchAll(ARITH_OPEN)) {
@@ -15062,6 +15073,9 @@ function arithRead(text) {
   }
   for (const m of text.matchAll(ARITH_WORDS)) spans.push([m.index, m.index + m[0].length]);
   for (const m of text.matchAll(ARITH_INDEX)) spans.push([m.index + m[1].length + 1, m.index + m[1].length + 1 + m[2].length]);
+  for (const m of text.matchAll(ARITH_SLICE)) if (!/^[-=+?]/.test(m[1])) spans.push([m.index + m[0].indexOf(':') + 1, m.index + m[0].indexOf(':') + 1 + m[1].length]);
+  // declare -i x; x=L: a name with the integer attribute reads what it is given as an expression
+  if (integers.size) for (const a of assigns) if (integers.has(a.name)) spans.push([a.from, a.end]);
   let out = '', done = 0; // the spans in order, overlaps joined, so the text is built once
   for (const [from, to] of spans.sort((a, b) => a[0] - b[0])) {
     if (to <= done) continue;

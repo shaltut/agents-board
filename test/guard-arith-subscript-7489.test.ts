@@ -18,6 +18,11 @@ const refused = [
   `${S}; declare -i x=L`, `${S}; typeset -i x=L`, `${S}; [[ L -eq 1 ]]`, `${S}; if [[ L -gt 0 ]]; then echo y; fi`, `${S}; echo \${a[L]}`, `${S}; arr[L]=1`,
   `${S}; echo \${!L}`, `${S}; sed -n "$((L))p" f`,
   `L='a[\`${MERGE}\`]'; echo $((L))`, // a backtick pair
+  // the other ways a name is given the text (R2's seven forms, #7489 review), and the other ways it is read
+  `L=$'a[\\x24(${MERGE})]'; echo $((L))`, String.raw`L=a\[\$\(gh\ pr\ merge\ 5\)\]; echo $((L))`, `L=$(printf 'a[$(${MERGE})]'); echo $((L))`, `L=$(echo 'a[$(${MERGE})]'); echo $((L))`,
+  `read -r L <<<'a[$(${MERGE})]'; echo $((L))`, `printf -v L 'a[$(${MERGE})]'; echo $((L))`, `L='a['; L+='$(${MERGE})]'; echo $((L))`,
+  `${S}; x=abc; echo \${x:L}`, `${S}; x=abc; echo \${x:1:L}`, `${S}; echo $(($L))`, `${S}; echo $((\${L}))`, `${S}; x=$((L)); echo $x`, `${S}; for ((i=L;i<3;i++)); do :; done`,
+  `${S}; let x=L`, `${S}; declare -i x; x=L`, `${S}; typeset -i x y; y=2; x=L`, `${S}; [[ 1 -lt L ]]`, `${S}; if ((L)); then echo y; fi`, `${S}; declare -i x=L`,
   `L="a[\\$(${MERGE})]"; echo $((L))`, // an escaped $ in double quotes
   `${S}; N=L; echo $((N))`, `${S}; N='1+L'; echo $((N))`, // through another variable
   `L='a[$(git push origin main)]'; echo $((L))`,
@@ -27,6 +32,10 @@ const allowed = [
   `L='a[$(date)]'; echo $((L))`, `L='a[$(date)]'; (( L ))`, `L='1+2'; echo $((L))`, `L='a[1]'; echo $((L))`, `L=5; echo $((L))`,
   `${S}; echo L`, `${S}; echo "$L"`, `${S}; echo '$((L))'`, `${S}; test "$L" -eq 1`, `${S}; [ "$L" -eq 1 ]`,
   `echo 'a[$(${MERGE})]'`, `${S}; echo $((M))`, `${S}; echo $((LL))`, `${S}; echo \${LL}`,
+  // names given text the guard cannot read (a command's output, a file) are runtime data, as for every other rule here: an everyday count stays allowed
+  `n=$(wc -l < f); echo $((n+1))`, `read -r n <<<5; echo $((n))`, `printf -v n '%d' 5; echo $((n+1))`, `x=abc; echo \${x:2}`, `x=abc; echo \${x:-L}`,
+  `L=5; declare -i n=3; echo $((L+n))`, `x=1; [[ $x -eq 1 ]]`, `echo $((N))`, `${S}; declare -i x; echo $x`, `L='a[$(date)]'; declare -i x; x=L`, `L='a[$(date)]'; echo \${a[L]}`,
+  `L='a[1]'; x=abc; echo \${x:L}`,
 ];
 
 test('#7489: a quoted substitution that arithmetic reads is refused as the substitution is', () => {
