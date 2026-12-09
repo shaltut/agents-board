@@ -3865,6 +3865,10 @@ function ghChanges(w, i, j, role) {
 // or BASH_CMDS (the alias and hash tables as variables) is refused for every role, whatever it names: honest seats do not write them
 const ITEM_MAKER = new Set(['set-item', 'new-item', 'si', 'ni', 'set-content', 'add-content', 'sc', 'ac', 'copy-item', 'cpi', 'copy',
   'cp', 'move-item', 'mi', 'move', 'mv', 'rename-item', 'rni', 'ren']);
+const CONTENT_WRITERS = new Set(['set-content', 'add-content', 'sc', 'ac']);
+// a $, @ or % after the word squad in one statement (split on newline, ; and |): one pass per statement, never a scan from every squad (#7491, R2)
+const squadFilled = (text) => text.split(/[\n;|]/).some((seg) => { const at = seg.search(/squad/i); return at >= 0 && Math.max(seg.lastIndexOf('$'), seg.lastIndexOf('@'), seg.lastIndexOf('%')) > at; });
+const CONTENT_RUNS = /(?:^|[;&|\n({])[ \t]*(?:\.[ \t]+\S|&[ \t]*\S|\.{0,2}[\\/]|~[\\/]|(?:pwsh|powershell|iex|invoke-expression|invoke-command|icm|start-process|saps|start|bash|sh|zsh|cmd|source|call|node|python3?)(?![\w-]))/i;
 const ALIAS_MAKERS = new Set(['set-alias', 'new-alias', 'sal', 'nal', 'alias', 'hash', ...ITEM_MAKER]);
 const BASH_TABLE = /^BASH_(?:ALIASES|CMDS)(?!\w)/;
 const DRIVE_VARIABLE = /^\$\{?(?:alias|function):/i;
@@ -10399,7 +10403,14 @@ function squadTrustRun(command) {
   if (run) return run;
   // an alias or a hash table entry for cb runs it under another name, past this rule
   if (!named) return null;
+  // asked once of the whole command, not per writer: 8000 content statements would each read it all again (R2)
+  const noTick = flat.replace(/`/g, '');
+  const contentIsData = !CONTENT_RUNS.test(text) && !(/squad/i.test(noTick) && /trust/i.test(noTick)) && !squadFilled(text);
   return scanCommands(text, ALIAS_MAKERS, (w, i) => {
+    // #7491: Set-Content and Add-Content write their text to a file: a word cb in it is data (a write to the alias: or function: drive is the drive rule's).
+    // The skip stays off where the file may run in the same command (a dot-source, a call, pwsh, iex ...: R2 on PR 851 built the word trust after writing it),
+    // where a name both squad and trust stands in the text, or where the shell fills a word in after squad
+    if (contentIsData && CONTENT_WRITERS.has(w.names[i])) return null;
     const args = w.slice(i + 1, i + 1 + ARGS);
     return args.some((x, k) => w.names[i + 1 + k] === 'cb' || CB_ALIASED.test(x)) ? `${SQUAD_TRUST}. ${w[i].slice(0, 20)} makes an alias for cb, which runs it under another name past the squad trust rule: run cb by its own name` : null;
   }, runnerArg, aliasMaker);
@@ -10477,12 +10488,67 @@ const CB_WORD = /(?:^|[^\w.-])cb(?:\.(?:cmd|ps1|ts|mjs|js|exe|bat))?(?![\w-])/i;
 // (a statement of the board's own cb, of gh other than its alias and extension commands, and of git's reading and plain write commands is data
 // the same way: its message or pattern is text, nothing a shell runs; git -c and git config can make a git alias, and stay)
 const SEARCH_STATEMENT = /^[ \t]*(?:(?:rg|grep|egrep|fgrep|ag|ack|cb)(?![\w.-])|gh(?![\w.-])(?![ \t]+(?:alias|extension|api)\b)|git(?:[ \t]+(?:--no-pager|-P|-C[ \t]+[^\s;&|]+))*[ \t]+(?:grep|log|diff|show|status|rev-parse|ls-files|blame|shortlog|describe|add|commit|push|fetch|pull|branch|switch|checkout|merge-base|diff-tree|cat-file|rev-list|restore|worktree)(?![\w-]))/;
-const SEARCH_UNSAFE = /\$\(|\x60|<|>|\$\{|merge-green|(?<![\w-])--(?:pre|hostname-bin|open-files-from)\b/i;
+const SEARCH_UNSAFE = /\$\(|\x60|\$\{|merge-green|(?<![\w-])--(?:pre|hostname-bin|open-files-from)\b/i;
+// #7505: a < or > redirects only outside quotes: one inside a closed quoted word (a commit message's <trailer>) is text
+const searchUnsafe = (seg) => SEARCH_UNSAFE.test(seg) || /[<>]/.test(seg.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '""'));
+// #7505: $( search | filters ) is data like a search statement: its text is read as $(:). The filters only reshape what the search prints (tr, cut,
+// sort, head, tail, wc); one that writes (-o, --output), a redirect, a ( ; & or newline, a backtick or a nested substitution outside quotes, or
+// any other program, leaves the substitution as it was. One pass; quotes are honoured
+const FILTER_STATEMENT = /^[ \t]*(?:tr|cut|sort|head|tail|wc)(?![\w.-])/;
+const FILTER_UNSAFE = /(?<![\w-])(?:-o|--output)\b|\$\(|\x60|\$\{|<|>/;
+function closeSearchSubst(text, from) {
+  let q = '', piece = '', first = true;
+  const ok = () => (first ? SEARCH_STATEMENT.test(piece) && !searchUnsafe(piece) : FILTER_STATEMENT.test(piece) && !FILTER_UNSAFE.test(piece));
+  for (let j = from; j < text.length; j++) {
+    const c = text[j];
+    if (q) {
+      piece += c;
+      if (c === '\\' && q === '"') { piece += text[j + 1] ?? ''; j++; continue; }
+      if (c === q) q = '';
+      else if (q === '"' && (c === '\x60' || (c === '$' && (text[j + 1] === '(' || text[j + 1] === '{')))) return -1;
+      continue;
+    }
+    if (c === '\\') { piece += c + (text[j + 1] ?? ''); j++; continue; }
+    if (c === "'" || c === '"') { q = c; piece += c; continue; }
+    if (c === ')') return ok() ? j : -1;
+    if (c === '|') { if (text[j + 1] === '|' || !ok()) return -1; piece = ''; first = false; continue; }
+    if ('(;&\n<>\x60'.includes(c) || (c === '$' && (text[j + 1] === '(' || text[j + 1] === '{'))) return -1;
+    piece += c;
+  }
+  return -1;
+}
+// ... and only as the value of an assignment (NAME=$( ... )) whose name the command uses nowhere but as an argument of echo, printf, cb, grep, rg, wc
+// or ls: as a command word, or after env, eval, command, xargs, sudo, what the search printed runs, and in a shell with expand_aliases an alias m=cb it
+// printed is made (R2 on PR 853). More than 64 such assignments or uses are not weighed: the substitution stays as it was
+const ARG_USERS = /^(?:echo|printf|cb|grep|rg|wc|ls)$/;
+function usedAsArgument(text, name) {
+  let n = 0;
+  for (const m of text.matchAll(new RegExp('\\$\\{?' + name + '(?!\\w)', 'g'))) {
+    if (++n > 64) return false;
+    const start = Math.max(text.lastIndexOf(';', m.index), text.lastIndexOf('&', m.index), text.lastIndexOf('|', m.index), text.lastIndexOf('\n', m.index));
+    const stmt = text.slice(start + 1, m.index).replace(/^\s*(?:\w+=\S*\s+)*/, '');
+    if (!ARG_USERS.test(stmt.split(/\s+/)[0]) || !/^\S+\s/.test(stmt)) return false;
+  }
+  return true;
+}
+function dataSubstitutions(text) {
+  let out = '', i = 0, weighed = 0;
+  for (;;) {
+    const at = text.indexOf('$(', i);
+    if (at < 0) return out + text.slice(i);
+    const name = /(?:^|[\s;&|(])([A-Za-z_]\w*)\+?=$/.exec(text.slice(Math.max(0, at - 64), at))?.[1];
+    const end = name !== undefined && ++weighed <= 64 && usedAsArgument(text, name) ? closeSearchSubst(text, at + 2) : -1;
+    if (end < 0) { out += text.slice(i, at + 2); i = at + 2; continue; }
+    out += text.slice(i, at) + '$(:)';
+    i = end + 1;
+  }
+}
 function withoutSearches(text) {
+  text = dataSubstitutions(text);
   const kept = [];
   let seg = '', q = '';
   const flush = (piped = false) => {
-    if (q || piped || !SEARCH_STATEMENT.test(seg) || SEARCH_UNSAFE.test(seg)) {
+    if (q || piped || !SEARCH_STATEMENT.test(seg) || searchUnsafe(seg)) {
       // #7275: a dash-separated alias or hash in a literal cb run test filename is data.
       if (!q && /^[ \t]*cb[ \t]+run[ \t]/.test(seg)) {
         seg = seg.replace(/([ \t]--files)((?:[ \t]+test\/[\w.-]+\.test\.ts(?=[ \t]|$))+)/g,
@@ -15024,6 +15090,9 @@ function runnerOperands(words) {
     }
     if (name in IMPLICIT_FILES && !explicit) ops.push(...IMPLICIT_FILES[name]);
     ops.lang = langOf(name);
+    // #7490: only a script runner reads nothing from a package file with no scripts; npm start runs a written server.js by default, npx . runs its bin file, npm install a binding.gyp
+    // (npm only: yarn and pnpm run a bin of node_modules/.bin when no script matches, and a bin may be a written file)
+    if (ops.lang === 'package' && name === 'npm' && /^(?:run|run-script|test|t|tst|rum)$/.test(ops[0] ?? '')) ops.lang = 'package-run';
     out.push(ops);
   }
   if (k0 < words.length && COMPUTED.test(words[k0]) && !/^(?:\[\[?|\}|\))$/.test(words[k0])) out.push([words[k0]]); // [ and [[ are the test, not a program filled in
@@ -15112,7 +15181,7 @@ function statementKind(s) {
   return named ?? true;
 }
 const GIT_DIR = /(?:^|[\/\\])\.git(?:[\/\\]|$)/; // a written hook or git config is code whatever file a commit names
-const READ_LANGS = new Set(['shell', 'sed', 'awk', 'package']);
+const READ_LANGS = new Set(['shell', 'sed', 'awk', 'package', 'package-run']);
 const LOADER_LANGS = ['shell', 'python3', 'ruby', 'node', 'perl', 'php', 'lua'];
 // #7209 (lead's ruling): a file written in the command, that no later word names, is code only when the tool that runs later loads it by a fixed name;
 // any other name is data (#6954 ruling B). [the name, the languages the tool reads it in, the words of the tool that load it]
@@ -15296,7 +15365,7 @@ function writtenBodies(command) {
       if (typeof item !== 'string') { const mark = item.id + ':' + [...kinds].join(','); if (expanded.has(mark)) continue; expanded.add(mark); }
       for (const b of typeof item === 'string' ? [item] : item) {
         // #7395: only the languages the guard reads exactly; a written node, python, ruby or perl file is a known gap (its strings are the script reader's, which main refuses as a heredoc too)
-        if (b.trim()) { seen.add(b); for (const l of kinds) { const lang = l ?? 'shell'; if (READ_LANGS.has(lang) && (lang !== 'package' || key === 'package.json')) bodies.set(lang + '\0' + b, { text: b, lang }); } }
+        if (b.trim()) { seen.add(b); for (const l of kinds) { const lang = l ?? 'shell'; if (READ_LANGS.has(lang) && (!lang.startsWith('package') || key === 'package.json')) bodies.set(lang + '\0' + b, { text: b, lang }); } }
         if (seen.size > WRITTEN_MAX) return null; // more distinct texts than the guard reads (not text x language pairs): stop early
       }
     }
@@ -15324,18 +15393,24 @@ function bodyCommand({ text, lang }) {
   // an awk program that starts a process (system, a pipe, getline) or a sed script that runs or writes (the e and w forms): refused unless it holds neither
   if (lang === 'awk') return /system\s*\(|getline|\|(?!\|)|ENVIRON|-f\s/.test(text.replaceAll('||', '')) ? null : ':';
   if (lang === 'sed') return text.split('\n').every(sedLineIsPlain) ? ':' : null;
-  if (lang === 'package') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
+  if (lang === 'package' || lang === 'package-run') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
     try {
-      const scripts = JSON.parse(text)?.scripts;
+      const file = JSON.parse(text);
+      if (lang === 'package-run' && file && typeof file === 'object' && !Array.isArray(file) && !('scripts' in file)) return ':'; // #7490: npm run and npm test read no command from a package file with no scripts object
+      const scripts = file?.scripts;
       return scripts && typeof scripts === 'object' && Object.values(scripts).every((v) => typeof v === 'string') ? Object.values(scripts).join('\n') : null;
     } catch { return null; }
   }
   return text.includes(LANG_END) ? null : lang + " - <<'" + LANG_END + "'\n" + text + '\n' + LANG_END;
 }
-function judgeWritten(req, depth) {
+// #7490: five levels of files that write and run files are read (three before); past the third level the bodies judged in all are capped, so the
+// work stays bounded where 32 texts a level would multiply
+const WRITTEN_DEPTH = 5, WRITTEN_DEEP_BODIES = 64;
+function judgeWritten(req, depth, deep = { left: WRITTEN_DEEP_BODIES }) {
   const w = writtenBodies(req.command);
-  if (w === null || (depth >= 3 && w.bodies.length)) {
-    return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files three deep): split the command' };
+  if (w !== null && depth >= 3) deep.left -= w.bodies.length;
+  if (w === null || (depth >= WRITTEN_DEPTH && w.bodies.length) || deep.left < 0) {
+    return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files five deep): split the command' };
   }
   if (w.lost.length) return { allow: false, kind: 'input', reason: 'a file this command writes with a heredoc and then runs holds a text the guard could not read (a heredoc inside a case arm): write it in one command and run it in the next' };
   for (const entry of w.bodies) {
@@ -15344,7 +15419,7 @@ function judgeWritten(req, depth) {
     const sub = { ...req, command: body };
     const r = evaluateOne(sub);
     if (!r.allow) return { ...r, reason: `a file this command writes and then runs holds code the guard refuses: ${r.reason}` };
-    const deeper = judgeWritten(sub, depth + 1);
+    const deeper = judgeWritten(sub, depth + 1, deep);
     if (deeper) return deeper;
   }
   return null;
