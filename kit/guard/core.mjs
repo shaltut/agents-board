@@ -15564,7 +15564,7 @@ const ARITH_INDEX = /(\$\{!?[A-Za-z_]\w*|(?<![\w$])(?:(?<=^|[;&|\n({])|(?<=[;&|\
 const HEREDOC_QUOTED = /<<-?[ \t]*['"\\]/;
 const HEREDOC_INTERPRETER = /^(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|php|lua)$/;
 const HEREDOC_WRAPPERS =new Set(['time', 'nohup', 'exec', 'command', 'env', 'sudo']);
-// the words of a header text, split on blanks outside quotes (a quoted word stays one word, so a < or ; inside it is no operator); with `stop`, at the first
+// the words of a header text, split on blanks and at redirection operators outside quotes (a quoted word stays one word, so a < or ; inside it is no operator); with `stop`, at the first
 // unquoted ; & | ( (but not the & of 2>&1 or &>): what follows is another command
 function headerWords(text, stop = false) {
   const words = [];
@@ -15576,6 +15576,8 @@ function headerWords(text, stop = false) {
     if (c === "'" || c === '"') { q = c; word += c; continue; }
     if (stop && /[;|(]/.test(c)) break;
     if (stop && c === '&' && !(/[<>]/.test(text[i - 1] ?? '') || text[i + 1] === '>')) break;
+    // an unquoted < or > ends the word before it (a<f is the word a and the redirect <f); a digit-only word before it is the descriptor and stays
+    if ((c === '<' || c === '>') && word && !/^\d+$/.test(word) && !/^[\d&]*[<>&]*$/.test(word)) { words.push(word); word = ''; }
     if (c === ' ' || c === '\t') { if (word) words.push(word); word = ''; } else word += c;
   }
   if (word) words.push(word);

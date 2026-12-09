@@ -189,6 +189,8 @@ test('#7489: a quoted heredoc is program text only when it is the interpreter\'s
     `python3 - 2>&1 <<'EOF'${Y}EOF`, `python3 - <<'EOF' > out.txt${Y}EOF`, `python3 - <<'EOF' 2>&1${Y}EOF`, `cd /x && FOO=1 python3 - <<'EOF'${Y}EOF`,
     // a separator or < inside a quoted argument is no operator (NO-GO #2427)
     `python3 - <<'EOF' 'c;d' 'e&&f'${Y}EOF`, `python3 - "a < b" <<'EOF'${Y}EOF`, `python3 - <<'EOF' "x <y"${Y}EOF`, `python3 - <<'EOF'; echo hi${Y}EOF`,
+    // a redirect-looking text in quotes is a literal (NO-GO #2429 control)
+    `python3 - 'a<other.py' <<'EOF'${Y}EOF`, `python3 - "a <other.py" <<'EOF'${Y}EOF`, `python3 - <<'EOF' 'a<other.py'${Y}EOF`, `python3 - x'<'y <<'EOF'${Y}EOF`,
   ];
   const data = [
     `python3 script.py <<'EOF'${Y}EOF`, `python3 -c 'a;b' <<'EOF'${Y}EOF`, `python3 -c pass <<'EOF'${Y}EOF`, `python3 -m mod <<'EOF'${Y}EOF`, `python3 -W ignore - <<'EOF'${Y}EOF`,
@@ -196,7 +198,9 @@ test('#7489: a quoted heredoc is program text only when it is the interpreter\'s
     `python3 - <<< x <<'EOF'${Y}EOF`,
     // the same competing redirect after a quoted separator, and a heredoc that is not for fd 0
     `python3 - <<'EOF' 'a;b' < other.py${Y}EOF`, `python3 - <<'EOF' 'a&&b' <other.py${Y}EOF`, `python3 - <<'EOF' "x;y" 0< other.py${Y}EOF`, `python3 - 'a;b' < other.py <<'EOF'${Y}EOF`,
-    `python3 - <<'EOF' 'a|b' < other.py${Y}EOF`, `python3 - 3<<'EOF'${Y}EOF`, `python3 3<<'EOF'${Y}EOF`, `python3 - 2<<'EOF'${Y}EOF`, `python3 - 1<<'EOF'${Y}EOF`,
+    `python3 - <<'EOF' 'a|b' < other.py${Y}EOF`,
+    // adjacent and spaced operators decide alike: a redirect ends the word before it (NO-GO #2429)
+    `python3 - a<other.py <<'EOF'${Y}EOF`, `python3 -<other.py <<'EOF'${Y}EOF`, `python3 - <<'EOF' a<other.py${Y}EOF`, `python3 - <<'EOF' x>o<other.py${Y}EOF`, `python3 - x'y'<other.py <<'EOF'${Y}EOF`, `python3 a<other.py <<'EOF'${Y}EOF`, `python3 - 3<<'EOF'${Y}EOF`, `python3 3<<'EOF'${Y}EOF`, `python3 - 2<<'EOF'${Y}EOF`, `python3 - 1<<'EOF'${Y}EOF`,
   ];
   for (const role of ROLES) {
     for (const c of program) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
