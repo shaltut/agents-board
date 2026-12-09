@@ -19,6 +19,7 @@ for (const freshShell of [false, true]) {
     for (const command of [
       "perl -pi -e 's/old/example/g' sample.txt",
       "perl -pi -e 's#old#example/e#g' sample.txt",
+      "perl -pi -e 's/(old)/uc $1/e' sample.txt",
     ]) assert.equal(allows(command), true, command);
   });
 }
