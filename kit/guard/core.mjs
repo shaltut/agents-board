@@ -1160,11 +1160,26 @@ function climbs(t) {
 const HOME_TARGET = /^(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$env:USERPROFILE|%USERPROFILE%|\/(?:home|Users)(?:\/[^\/*?\[]+)?|\/root)(?:\/(?:\.?[*?])?)?$/i;
 // the one assignment of a name to the home folder or a path below it: NAME=$HOME, NAME="${HOME}", NAME=~, NAME=$HOME/x (export, local and readonly too)
 const HOME_SET = /(?:^|[\s;&|(])(?:(?:export|local|readonly|declare|typeset)[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)=(["']?)(~|\$\{?(?:HOME|USERPROFILE)\}?)((?:\/[\w.@%+,-]*)*)\2(?=[\s;&|)]|$)/g;
+// #7378: the top-level folders of a system (a delete of /etc, /usr, /var, /home takes the machine down). Named: no "any one-level folder", since /dist, /out are build folders
+// when a variable in front of them is empty. A literal path of exactly one of them (and its glob) is refused; a variable that may be empty in front of a path that starts with one
+// ($T/etc, $T/home/x: / when T is empty) is refused unless the text sets the variable for certain (a literal fills it before, ${T:?} stops the shell when it is empty) or it is
+// a variable of the environment that is never empty (HOME, PWD, TMPDIR ...)
+const SYSTEM_TOP = /^(?:etc|home|usr|var|bin|sbin|lib|lib32|lib64|opt|root|boot|dev|proc|sys|srv|mnt|media|run|users|library|system|applications|private|volumes|windows|programdata|program files(?: \(x86\))?)$/i;
+const NEVER_EMPTY = /^\$\{?(?:HOME|USERPROFILE|PWD|OLDPWD|TMPDIR|TEMP|TMP|XDG_\w+|APPDATA|LOCALAPPDATA)\b/i;
 // why a target can reach a root: a text, or null when it cannot
 function unreadableTarget(raw, cd) {
   const t = raw.replace(/["']/g, '');
   if (t === '') return null;
   if (HOME_TARGET.test(t)) return 'the home folder';
+  if (!hasVar(t)) {
+    const top = /^\/([^\/]+)(?:\/(?:\.?[*?])?)?$/.exec(pathOf(t));
+    if (top !== null && SYSTEM_TOP.test(top[1])) return 'a top-level system folder';
+  } else if (!NEVER_EMPTY.test(t)) {
+    // (a variable that may be empty: ${T:?} is not, it stops the shell; the rest of the name is taken out, and what stands first is the path)
+    // (R2 on PR 825, round 2: :+ gives its alternate when the name is set, so it is read like the default; a name in the default is taken out with the rest; the default of ${T:-/etc} and ${T:=/etc} is the path when T is empty, and a . segment hides the folder: $T/./etc)
+    const guarded = t.replace(/\$\{\w+:?\?[^}]*\}/g, 'X'), rest = guarded.replace(/\$\{\w+:?[-=+]((?:[^{}]|\$\{[^}]*\})*)\}/g, '$1').replace(VAR_ANY, '').replace(/\/+/g, '/').replace(/\/\.(?=\/|$)/g, '');
+    if (/^[$%\x60]/.test(guarded) && /^\/[^\/]+/.test(rest) && SYSTEM_TOP.test(/^\/([^\/]+)/.exec(rest)[1])) return 'a variable that can be empty in front of a top-level system folder';
+  }
   if (TEMP_WORD.test(t)) return 'the temp root';
   if (VAR_BARE.test(t)) {
     if (cd === 'root') return 'a variable or substitution in a root or the temp root';
@@ -1292,7 +1307,18 @@ const FRESH_SET = /^\s*(?:(?:export|local|declare|typeset|readonly)[ \t]+(?:-\w+
 const FRESH_TARGET = /^\$(?:\{(\w+)\}|(\w+))((?:\/[\w.@%+,-]+)*)\/?$/;
 const freshTarget = (w, fresh) => {
   const m = FRESH_TARGET.exec(w);
-  return m !== null && fresh.has(m[1] ?? m[2]) && !/(?:^|\/)\.\.?(?:\/|$)/.test(m[3]);
+  // (#7378: mktemp can fail and leave the name empty: $T is then nothing to delete, but $T/etc is /etc)
+  return m !== null && fresh.has(m[1] ?? m[2]) && !/(?:^|\/)\.\.?(?:\/|$)/.test(m[3]) && !SYSTEM_TOP.test(m[3].split('/')[1] ?? '');
+};
+// #7378 (R2): rm -rf link/ follows a symbolic link through the trailing slash, so a delete of a folder spelled with one is refused in a text that makes a link (ln -s, --symbolic,
+// mklink /D, New-Item -ItemType SymbolicLink)
+const MAKES_LINK = /(?<![\w.-])ln[ \t]+(?:-[\w-]*s[\w-]*|--symbolic)(?![\w-])|(?<![\w.-])mklink(?![\w.-])|SymbolicLink/i;
+// the name of each link ln -s makes: its second operand (ln -s /home $T/h: $T/h); a delete of a path under it goes through the link (rm -rf $T/h/x, $T/h/*)
+const LN_LINK = /(?<![\w.-])ln[ \t]+((?:-[\w-]+[ \t]+)+)(["']?)(\S+?)\2[ \t]+(["']?)(\S+?)\4(?=[\s;&|]|$)/g;
+const linkNames = (text) => {
+  const names = [];
+  for (const m of text.matchAll(LN_LINK)) if (/s|--symbolic/.test(m[1]) && names.length < 16) names.push(m[5].replace(/\/+$/, '').replace(/^(?:\.\/)+/, ''));
+  return names;
 };
 const DELETE_HINT = /(?<![\w.-])(?:rm|remove-item|ri|rd|rmdir|del|erase)(?![\w.-])|(?<![\w-])-delete(?![\w-])/i; // and a find's -delete (#7228)
 const WORK_MAX = 20000; // words a command may hold and still be read; past it a command with a delete verb is refused (no real command is that long)
@@ -1305,6 +1331,7 @@ const UNREADABLE_DELETE = { test: (text) => {
   const parts = filled.split(/([;&|\n]+)/);
   let cd = null, cwd = null;
   const fresh = new Set(); // #7373
+  const links = MAKES_LINK.test(filled), linked = links ? linkNames(filled) : []; // #7378
   // (eval, source, a . file, a nameref or a ${n:=} can bind any name: no folder is known then; read, for, printf -v and the rest are looked for by the name below)
   // (in what is left of the text when its comments and quoted strings are blanked: "a source path" in an echo is no source command, and a quoted string a shell runs binds
   // names of its own subshell only; ${n:=} binds from inside a string, so it is looked for before)
@@ -1359,6 +1386,7 @@ const UNREADABLE_DELETE = { test: (text) => {
         continue;
       }
       if (operands.some((w) => !freshTarget(w, fresh) && unreadableTarget(w, cd) !== null)) return true;
+      if (links && operands.some((w) => /[\w\x60)}]\/$/.test(w) || linked.some((l) => w.replace(/^(?:\.\/)+/, '').startsWith(l + '/')))) return true; // #7378: a folder spelled with a trailing slash, or a path under the link's name, follows a link made in this text
       for (const w of operands) {
         const v = /^\$\{?(\w+)\}?$/.exec(w)?.[1];
         if (v !== undefined && loops.has(v) && loops.get(v).some((item) => !hasVar(item) && unreadableTarget(item, cd) !== null)) return true;
@@ -1478,7 +1506,7 @@ const PATTERNS = [
   // recursive rm (any flag order, -r/-R/--recursive, with or without -f; a non-TTY rm -r never prompts);
   // the target is a bare / /* ~ ~/ ~/* ~/.* (also quoted), not ~/tmp/x
   ['rm -rf /', RM_ROOT],
-  ['recursive delete whose target the guard cannot read as text (a glob after a cd to a root or the temp root, a target from xargs or a pipe, a substitution, a variable the command does not set, /./tmp, /tmp/{*,.*}): write the target out', UNREADABLE_DELETE],
+  ['recursive delete whose target the guard cannot read as text (a glob after a cd to a root or the temp root, a target from xargs or a pipe, a substitution, a variable the command does not set, /./tmp, /tmp/{*,.*}): write the target out; for a variable that may be empty in front of a folder name ($T/etc) write ${T:?} in place of $T, the shell then stops when T is empty', UNREADABLE_DELETE],
   ['recursive delete of the temp root itself or everything in it (/tmp, /tmp/*, $TMPDIR, $env:TEMP: it holds every seat\'s relay state on this host; name the entries: /tmp/<prefix>*)', RM_TEMP],
   ['find that deletes under a root, drive or home folder (name a folder under it instead: find ~/w ... works)', FIND_ROOT_DELETE],
   ['mkfs.', String.raw`\bmkfs\.`],
@@ -12348,7 +12376,7 @@ const SESSION_TTY = new Set(['vim', 'vi', 'nvim', 'view', 'vimdiff', 'nano', 'pi
 const GIT_INTERACTIVE = { add: ['ipe', ['--interactive', '--patch', '--edit']], commit: ['p', ['--interactive', '--patch']], clean: ['i', ['--interactive']],
   rebase: ['i', ['--interactive']], checkout: ['p', ['--patch']], reset: ['p', ['--patch']], restore: ['p', ['--patch']], stash: ['p', ['--patch']] };
 // B1: a literal assignment earlier in the command (X=bash, export X="python -i"), read through when $X is the command word
-const VAR_SET = /(?:^|[\s;&|(])(?:(?:export|local|readonly|declare|typeset)[ \t]+(?:-\w+[ \t]+)*)?([A-Za-z_]\w*)=('[^']*'|"[^"$`\\]*"|[^\s;&|()$`'"\\]*)/g;
+const VAR_SET = /(?:^|[\s;&|(])(?:(?:export|local|readonly|declare|typeset)[ \t]+(?:-[\w-]*[ \t]+)*)?([A-Za-z_]\w*)=('[^']*'|"[^"$`\\]*"|[^\s;&|()$`'"\\]*)/g;
 const VAR_WORD = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})$/;
 // B1: a substitution as the command word ($(echo bash), `echo bash`), past assignments and a few wrappers
 const SUBST_CMD = /^[\s{(!]*(?:(?:[A-Za-z_]\w*=\S*|exec|command|builtin|eval|sudo|env|nohup|time|then|do|else)[ \t]+)*["']?(?:\$\(|`)/;
