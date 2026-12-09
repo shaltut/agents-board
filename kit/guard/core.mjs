@@ -7273,7 +7273,18 @@ const SED_LITERAL_VALUE = /^(?:[^\s$\x60\\'"();&|<>]*|'[^'$\x60\\]*'|"[^"$\x60\\
 const SAFE_BEFORE_SED = /^[ \t]*(?:cd|echo|printf|cat|ls|pwd|true|head|tail|grep|wc|sort)(?![\w.-])[^$\x60(){}<>\\]*$/;
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
-function plainNamesBefore(before) {
+function plainNamesBefore(before, directFresh) {
+  if (directFresh) {
+    // Only whole, self-contained lines may be discarded. Keep unknown syntax for the conservative prefix check.
+    const lines = before.split('\n');
+    for (let i = 0; i < lines.length - 1; i++) {
+      const line = lines[i].trim();
+      if (/^(?:#.*|set -e|echo "\$[A-Za-z_]\w*"|cd [\w./-]+)$/.test(line)) lines[i] = '';
+      else if (/^[A-Za-z_]\w*=(?:"\$1"|\$1)$/.test(line)) lines[i] = line.slice(0, line.indexOf('=') + 1);
+      else if (/['"\\]/.test(line)) return null;
+    }
+    before = lines.join('\n');
+  }
   if (/['"|&#\\]/.test(before)) return null;
   const vars = new Map();
   const pieces = before.split(/;|\n/);
@@ -7295,7 +7306,7 @@ function plainNamesBefore(before) {
   return vars;
 }
 function fillSedProgram(token, before, freshShell) {
-  const vars = plainNamesBefore(before);
+  const vars = plainNamesBefore(before, freshShell);
   if (vars === null) return null;
   const inherit = freshShell && /(?:^|[;\n])[ \t]*$/.test(before);
   let bad = false, inherited = false;
@@ -11841,7 +11852,9 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       // #4776: bash drops a script's carriage returns too. #7046: a file bash runs, or whose shebang is bash, is bash
       // text even when the hook names no shell (or names another): \" stays an escaped quote there
       const bodyShell = pending[i].shell === 'bash' || /^#![^\n]*[/ \t]bash(?=\s|$)/.test(text) ? 'bash' : shell;
-      if ((pending[i].shell === 'bash' || shellScript(p, text)) && filterPayloads(text, false, true) === null) {
+      // Only a direct Bash invocation with no arguments proves that $1 starts empty.
+      const noArgs = i === 0 && /^\s*bash[ \t]+[\w./-]+[ \t]*$/.test(command);
+      if ((pending[i].shell === 'bash' || shellScript(p, text)) && filterPayloads(text, noArgs, true) === null) {
         return `running ${p.slice(0, 120)}, whose text is ${FILTER_UNREAD}`;
       }
       const read = readings(text, bodyShell);

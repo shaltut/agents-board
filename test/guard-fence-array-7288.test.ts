@@ -8,8 +8,9 @@ import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
 import { machineBudget, timeFreshGuard } from './guard-timing.ts';
 
-const ask = (command: string, role: string, shell?: string) =>
-  (evaluate({ tool: 'shell', command, role, shell, freshShell: true, protectedBranches: ['main'] } as never) as { allow: boolean }).allow;
+const decision = (command: string, role: string, shell?: string) =>
+  evaluate({ tool: 'shell', command, role, shell, freshShell: true, protectedBranches: ['main'] } as never);
+const ask = (command: string, role: string, shell?: string) => decision(command, role, shell).allow;
 const SHELLS = ['bash', undefined];
 const F = '.claude/settings.json';
 
@@ -36,7 +37,10 @@ test('#7288: ordinary arrays, a fenced file in an array only read, and a count s
     `a=(x ${F}); echo "\${#a[@]}"`, `a=(one two); rm "\${a[@]}"; cat ${F}`, `a=(x y); a+=(z); cp "\${a[@]}" /tmp/`,
     // a later assignment does not change how an earlier use is read (R3 on cb5072b7)
     `a=(README.md); cp "\${a[0]}" report.txt; a=(${F}); cat "\${a[0]}"`, `a=(README.md report.txt); cp "\${a[@]}"; a=(${F}); cat "\${a[@]}"`,
-  ]) for (const shell of SHELLS) if (!ask(c, 'builder', shell)) shut.push(`${shell ?? 'unnamed'}: ${c}`);
+  ]) for (const shell of SHELLS) {
+    const result = decision(c, 'builder', shell);
+    if (!result.allow) shut.push(`${shell ?? 'unnamed'}: ${c}: ${result.reason}`);
+  }
   assert.deepEqual(shut, []);
 });
 
