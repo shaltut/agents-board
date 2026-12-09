@@ -31,13 +31,16 @@ const refused = [
   // the lead's ruling: any text that is not a plain number, a command's output too (the guard cannot tell what a command prints)
   `n=$(wc -l < f); echo $((n+1))`, `n=$(cat f); echo $((n))`, `n=\`wc -l < f\`; (( n > 3 ))`, `read -r n; echo $((n))`, `read n <f; let n+1`, `mapfile -t n < f; echo $((n))`,
   `for i in $(seq 1 3); do echo $((i*2)); done`, `for i in 1 'a[$(date)]'; do echo $((i)); done`, `L='a[$(date)]'; echo $((L))`, `L='a[1]'; echo $((L))`,
+  // R2's rows on 2033759d: a printed word is still a command's output; a child shell reads the name from the environment
+  `L=$(printf '%s' 'a[$(${MERGE})]'); echo $((L))`, `printf -v L '%s' 'a[$(${MERGE})]'; echo $((L))`, `printf -v n '%s' "$(cat f)"; echo $((n))`,
+  `${S}; export L; bash -c 'echo $((L))'`, `${S} bash -c 'echo $((L))'`, `L=$(cat f); sh -c 'echo $((L+1))'`, `n=$(cat f); eval 'echo $((n))'`, `${S}; export L; bash -lc 'let L+1'`,
   `declare -i x; x=$(cat f)`, `declare -i n=$(wc -l < f)`, `n=$(cat f); [[ $n -gt 3 ]]`, `n=$(cat f); echo \${a[n]}`,
 ];
 // a number, or text no arithmetic reads
 const allowed = [
   `L=5; echo $((L))`, `L='1+2'; echo $((L))`, `L=5; N=L; echo $((N+1))`, `n=$#; echo $((n+1))`, `i=0; i=$((i+1)); echo $i`, `n=\${#arr[@]}; echo $((n-1))`, `n=$RANDOM; echo $((n%6))`,
   `for i in 1 2 3; do echo $((i*2)); done`, `declare -i n=3; echo $((n+1))`, `declare -i x; x=2+3; echo $x`, `L=5; (( L > 1 )) && echo big`, `x=1; [[ $x -eq 1 ]]`,
-  `echo $((N))`, `echo $((N+1))`, `echo $((RANDOM%3))`, `x=abc; echo \${x:2}`, `x=abc; echo \${x:-L}`, `L=5; x=abc; echo \${x:L}`,
+  `printf -v n '%d' 5; echo $((n+1))`, `L=5; export L; bash -c 'echo $((L))'`, `bash -c 'echo $((N))'`, `bash -c 'echo $((1+2))'`, `echo 'plain $((x))'`, `echo $((N))`, `echo $((N+1))`, `echo $((RANDOM%3))`, `x=abc; echo \${x:2}`, `x=abc; echo \${x:-L}`, `L=5; x=abc; echo \${x:L}`,
   // text that nothing reads as arithmetic
   `${S}; echo L`, `${S}; echo "$L"`, `${S}; echo '$((L))'`, `${S}; test "$L" -eq 1`, `${S}; [ "$L" -eq 1 ]`, `${S}; echo \${LL}`, `${S}; echo $((M))`, `${S}; echo $((LL))`,
   `echo 'a[$(${MERGE})]'`, `n=$(cat f); echo "$n"`, `n=$(cat f); [[ $n == foo ]]`, `n=$(wc -l < f); echo $n`, `read -r line; echo "$line"`, `${S}; declare -i x; echo $x`,

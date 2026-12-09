@@ -15498,7 +15498,6 @@ function psHereStrings(text) {
 // data and allowed. Narrow number producers can be allowed later (a follow-up card). One pass per pattern, at most 64 of each.
 // where a name is given text: NAME=word, NAME+=word, printf -v NAME word, read NAME (<<< word), mapfile NAME, for NAME in words
 const ARITH_ASSIGN = /(?<![\w$.\/-])([A-Za-z_]\w*)(\+?)=|\bprintf[ \t]+-v[ \t]+([A-Za-z_]\w*)[ \t]+|\b(?:read|mapfile|readarray)[ \t]+(?:-[a-zA-Z]+[ \t]+(?:\d+[ \t]+)?)*([A-Za-z_]\w*)[ \t]*(<<<[ \t]*)?|\bfor[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+/g;
-const ARITH_SAYS = /^\$\((?:printf|echo)[ \t]+(?:-[a-zA-Z]+[ \t]+)*/; // L=$(printf 'text'): the text, when the substitution only prints a word
 const ARITH_INTEGER = /(?<![\w.\/-])(?:declare|typeset|local)[ \t]+-[a-zA-Z]*i[a-zA-Z]*[ \t]+([^\n;&|]*)/g; // the names declared with -i
 const ARITH_SLICE = /\$\{[A-Za-z_]\w*:([^}\n]*)\}/g; // ${x:L:n}: offset and length are arithmetic
 const ARITH_OPEN = /\$\(\(|\$\[|(?<![\w$(])\(\(/g;
@@ -15516,6 +15515,8 @@ function blankSingles(text) {
     if (c === '\\') { out += text.slice(i, i + 2); i += 2; continue; }
     if (c === '"') dq = !dq;
     if (c === "'" && !dq) {
+      // (a program handed to a shell, bash -c '...' or eval '...', is code: left as written)
+      if (/(?:-[A-Za-z]*c|\beval)[ \t]+$/.test(out.slice(-48))) { out += c; i++; continue; }
       const ansi = out.endsWith('$');
       let j = i + 1;
       for (; j < text.length && text[j] !== "'"; j++) if (ansi && text[j] === '\\') j++;
@@ -15554,10 +15555,10 @@ function arithRefusal(text) {
       }
       continue;
     }
-    const say = m[1] !== undefined ? ARITH_SAYS.exec(text.slice(at, at + 64)) : null;
-    const from = say ? at + say[0].length : at;
-    const [value, end, raw] = wordAt(from);
-    assigns.push({ name, value, raw: say ? null : raw, add: m[2] === '+', from, end });
+    const [value, end, raw] = wordAt(at);
+    // printf -v NAME FORMAT: the value is the formatted text, a number only for a %d or %i format
+    const number = m[3] === undefined || /^%[-+ #0]*\d*[di]$/.test(value);
+    assigns.push({ name, value: number ? (m[3] === undefined ? value : '0') : null, raw, add: m[2] === '+', from: at, end });
   }
   if (!assigns.length) return null;
   // a name is unsafe when one of its assignments is not a plain number; names that name others settle in three passes
