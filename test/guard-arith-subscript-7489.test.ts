@@ -81,3 +81,28 @@ test('#7489: after a program handed to a shell, the outer statements are read as
     for (const c of data) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
   }
 });
+
+// the typed comparison on 3973d6ff: 15 real commands were refused because a quoted heredoc body (python, node, perl) was read as bash: its list
+// subscripts (L[i]) and names (L=open(..), for i in [3,4,5]) are the program's text. Only bash's own text is read; a subscript is arithmetic at the
+// start of a command or in ${a[..]}, elsewhere it is a glob or another language's index.
+test('#7489: the text of a program handed to a quoted heredoc, python -c or node -e is no bash arithmetic', () => {
+  const E = "<<'EOF'";
+  const program = [
+    `python3 - ${E}\nL=open('f.txt').read().split('\\n')\nfor i in [3,4,5]:\n    print(L[i])\nEOF`,
+    `python3 - ${E}\nt = open('f').read().split()\nstart=[i for i,l in enumerate(t) if l][0]\nprint(t[start])\nEOF`,
+    `node - ${E}\nconst L = require('fs').readFileSync('f','utf8').split('\\n'); for (let i = 0; i < 3; i++) console.log(L[i]);\nEOF`,
+    `perl - ${E}\n@L = (1,2); $i = 0; print $L[$i];\nEOF`,
+    `python3 -c "L=open('f').read().split(); i=[1,2]; print(L[i[0]])"`, `python3 -c 'L=open("f").read().split(); i=[1,2]; print(L[i[0]])'`,
+    `node -e 'const L=[1,2]; let i=0; console.log(L[i])'`, `echo L[i] 'a[i]'; ls f[0-9]*`,
+  ];
+  const bash = [
+    `n=$(cat f); echo $((n+1))`, `n=$(cat f); echo \${a[n]}`, `n=$(cat f); a[n]=1`, `n=$(cat f); echo x; a[n]+=1`, `n=$(cat f); cat <<EOF\n$((n+1))\nEOF`,
+    `n=$(cat f); bash -c 'echo $((n))'`, `n=$(cat f); sh -c "echo $((n))"`, `n=$(cat f); su -c 'echo $((n))' user`, `n=$(cat f); env bash -lc 'let n+1'`,
+    `n=$(cat f); echo hi; python3 - ${E}\nprint(1)\nEOF\necho $((n))`, `n=$(cat f); python3 - ${E}\nprint(1)\nEOF\nbash -c 'echo $((n))'`,
+    `L=$(cat f); sed -n "$L,$((L+40))p" g`,
+  ];
+  for (const role of ROLES) {
+    for (const c of program) { const r = ask(c, role); assert.ok(r.allow, `${role}: ${c} -> ${r.reason}`); }
+    for (const c of bash) assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
+  }
+});

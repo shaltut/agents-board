@@ -15503,7 +15503,8 @@ const ARITH_SLICE = /\$\{[A-Za-z_]\w*:([^}\n]*)\}/g; // ${x:L:n}: offset and len
 const ARITH_OPEN = /\$\(\(|\$\[|(?<![\w$(])\(\(/g;
 const ARITH_WORDS = /(?<![\w.\/-])let[ \t]+[^\n;&|]*|(?<![\w.\/-])(?:declare|typeset|local)[ \t]+-[a-zA-Z]*i[a-zA-Z]*[ \t]+[^\n;&|]*/g;
 const ARITH_TEST = /\[\[[\s\S]*?\]\]/g; // only the operands of -eq -ne -lt -le -gt -ge are numbers there
-const ARITH_INDEX = /(?<![\w$])(\$\{!?[A-Za-z_]\w*|[A-Za-z_]\w*)\[([^\]\n]*)\]/g;
+// a subscript bash reads as arithmetic: ${a[L]} and a[L]= at the start of a command; elsewhere name[..] is a glob, or another language's index (print(L[i]))
+const ARITH_INDEX = /(\$\{!?[A-Za-z_]\w*|(?<![\w$])(?:(?<=^|[;&|\n({])|(?<=[;&|\n({][ \t]*))[A-Za-z_]\w*(?=\[[^\]\n]*\]\+?=))\[([^\]\n]*)\]/g;
 const ARITH_NUMBER_WORD = /^(?:\$\(\([\s\S]*\)\)|\$(?:\{#[^}]*\}|[#?$!]|RANDOM|SECONDS|LINENO))$/; // as written: a number whatever it holds
 const ARITH_PLAIN = /^[\w\s+\-*\/%()<>=!&|^~?:,]*$/; // an expression of words and operators: no $, backtick, quote, bracket or backslash
 // the text with the inside of each single-quoted string blanked (same length): nothing there is read, and $'..' is skipped with its escapes. A quote inside
@@ -15516,7 +15517,7 @@ function blankSingles(text) {
     if (c === '"') dq = !dq;
     if (c === "'" && !dq) {
       // (a program handed to a shell, bash -c '...' or eval '...', is code: left as written)
-      if (/(?:-[A-Za-z]*c|\beval)[ \t]+$/.test(out.slice(-48))) {
+      if (/(?:(?:\b(?:ba|z|da|k|a|c|t)?sh|\bsu|\bpwsh)\b[^;&|\n]*[ \t]-[A-Za-z]*c|\beval)[ \t]+$/.test(out.slice(-64))) { // (python -c, node -e: that program is not bash's)
         const shut = text.indexOf("'", i + 1), to = shut < 0 ? text.length : shut + 1; // both quotes go with it: the text after the closing one is read as outer code
         out += text.slice(i, to);
         i = to;
@@ -15536,8 +15537,10 @@ function blankSingles(text) {
   return out;
 }
 // the names an arithmetic context reads, as text (or null when the text is fine)
-function arithRefusal(text) {
-  if (!/\$\(\(|\$\[|\(\(|\blet\b|\b(?:declare|typeset|local)\b|\[\[|\w\[|\$\{!|\$\{\w+:/.test(text)) return null;
+function arithRefusal(source) {
+  if (!/\$\(\(|\$\[|\(\(|\blet\b|\b(?:declare|typeset|local)\b|\[\[|\w\[|\$\{!|\$\{\w+:/.test(source)) return null;
+  // the body of a heredoc with a quoted delimiter is the program's text (python, node, perl, a file), not bash's: its subscripts and names are no bash arithmetic
+  const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (/<<-?[ \t]*['"\\]/.test(line) ? `${line}\n${id}` : all)) : source;
   const assigns = [];
   // the word at i as bash reads it: [value, end, as written]; a $(( )) is kept whole (it is a number)
   const wordAt = (i) => {
