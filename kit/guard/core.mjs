@@ -13548,6 +13548,11 @@ function statementOf(seg, pipedText) {
   const first = (words[i] ?? '').replace(/^["']|["']$/g, '');
   const name = first.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
   const lower = name.toLowerCase();
+  // With only goals or variable assignments, make chooses its build file implicitly.
+  if ((lower === 'make' || lower === 'gmake') && words.slice(i + 1).every((w) => !FILE_WORD(w).startsWith('-'))) {
+    out.runs.push('GNUmakefile', 'Makefile'); // BASE_OF folds makefile and Makefile together
+    return out;
+  }
   const isShell = SHELL_WORDS.test(name), isRun = RUN_WORDS.test(first) || RUN_WORDS.test(lower);
   const scriptPath = /\.(?:sh|bash|zsh|ksh|ps1|cmd|bat)$/i.test(first) || /^\.{1,2}[\\/]/.test(first);
   // find ... -exec bash {} runs what it finds: the names in the statement are what it may run
