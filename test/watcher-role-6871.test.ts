@@ -64,7 +64,7 @@ test('a watcher seat links a PR to a card of its watch, logs on it and tells a s
   await sql`select cb.tell('L@pc', ${`card #${id}: a review arrived`}, 'W@mac')`;
   assert.equal((await sql`select count(*)::int n from cb.events where kind = 'message' and actor = 'W@mac' and data ->> 'to' = 'L@pc'`)[0].n, 1);
   // not its watch: another session does not link
-  await assert.rejects(() => sql`select cb.github_link('acme/widgets', 8, ${id}, 'B@mac')`, /only the watch's watcher session or Ahmed links/);
+  await assert.rejects(() => sql.begin(async (tx: any) => { await tx`set local application_name = 'cb'`; return tx`select cb.github_link('acme/widgets', 8, ${id}, 'B@mac')`; }), /only the watch's watcher session or Ahmed links/);
   // no move, no pass, no done
   for (const act of [
     () => sql`select cb.task_move(${String(id)}, 'next', actor => 'W@mac')`,
