@@ -15568,13 +15568,35 @@ const HEREDOC_WRAPPERS =new Set(['time', 'nohup', 'exec', 'command', 'env', 'sud
 // a stage holds, one event in stage order: 'w' it writes the file and runs nothing from it, 'p' it runs the file with python, 'o' any other use (a shell or
 // another interpreter runs it, ./x, chmod, cp, a mention). The work is the words of the command
 const stageName = (w) => unquote(w).replace(/^[\d&]*(?:>>?|<)/, '').replace(/^\.\//, '');
+// the file a stage runs as a python program, or null when that is not proven: python (first word, after VAR=x) with only value-less switches (-I -u -B -E
+// -s -S -O -b -q -v -x), then its first plain word; with no such word, the file of its stdin redirect. -c, -m, -W, -X, -, a computed word: null (stay read)
+function pythonProgram(words) {
+  let k = 0;
+  while (k < words.length && IS_ASSIGN.test(words[k])) k++;
+  if (k >= words.length || !/^(?:python[\d.]*|py)$/.test(runName(words[k]))) return null;
+  let script = null, stdin = null;
+  for (let i = k + 1; i < words.length; i++) {
+    const w = words[i];
+    const r = /^(\d*)(<|>>?|>\||&>)(.*)$/.exec(w); // a redirect: its target is the glued rest or the next word
+    if (r) { const t = r[3] || (words[++i] ?? ''); if (r[2] === '<' && (r[1] === '' || r[1] === '0') && stdin === null) stdin = t; continue; }
+    if (/^-[IuBEsSOqbvx]+$/.test(w)) continue;
+    if (w.startsWith('-')) return null;
+    script = w;
+    break;
+  }
+  const program = script ?? stdin;
+  return program === null || COMPUTED.test(program) ? null : stageName(program);
+}
 function classifyStages(source) {
   const events = new Map(), verdicts = new Map();
   cutAt(replaceHeredocs(source, (all, line, id) => line + '\n' + id), ';&\n', true).flatMap((st) => cutAt(st, '|').map(wordsOf)).forEach((words) => {
     const kind = new Map();
     const mark = (name, k) => kind.set(name, kind.has(name) && kind.get(name) !== k ? 'o' : k);
-    // only the first operand of a python run is its program (python x.py a b, python <x.py); the rest are arguments or data: another use
-    for (const op of runnerOperands(words)) op.forEach((x, j) => mark(stageName(x), op.lang === 'python3' && j === 0 ? 'p' : 'o'));
+    // the file python runs as its program (pythonProgram proves it); every other operand of any runner is data or another use
+    const program = pythonProgram(words);
+    let seen = program === null;
+    for (const op of runnerOperands(words)) for (const x of op) { if (!seen && stageName(x) === program) seen = true; else mark(stageName(x), 'o'); }
+    if (program !== null) mark(program, 'p');
     for (const x of stageWrites(words).files) mark(stageName(x), 'w');
     for (const w of words) { const n = stageName(w); if (!kind.has(n)) kind.set(n, 'o'); }
     kind.forEach((k, n) => { const at = events.get(n); if (at) at.push(k); else events.set(n, [k]); });
