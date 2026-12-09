@@ -29,6 +29,16 @@ const sedAllowed = [
   `node -e "console.log(1)"; sed -n "\${n},$((n+32))p" $f;`, `node x.mjs; sed -n "\${a},\${b}p" f`, `node x.mjs; sed -n "$((n-5)),$((n+5))p" "$f" | head -3`,
   `node x.mjs && sed -n "$a,\${b}p" f; echo done`, `d=$(node -e "console.log(1)"); sed -n "\${n},$((n+32))p" $f`,
 ];
+// the word function in a quoted search pattern is no function definition: it switched the print reading off (REDEFINES_PRINT)
+const functionWord = [
+  `d=$(node -e "console.log(1)"); sed -n "\${n},$((n+32))p" $f; grep -n "function x" $d/u.js | head -12`,
+  `node x.mjs; F=$(echo a); echo "$F"; grep -n "function" f`, `node x.mjs; F=$(echo a | awk '{print}'); echo "$F"; grep 'a function b' f`,
+];
+// a function defined where a command starts keeps the reading off: its body may be a command that prints nothing it says
+const functionDefined = [
+  `node x.mjs; F=$(echo a); function echo { eval "$1"; }; echo "$F"`, `function echo { eval "$1"; }; node x.mjs; F=$(echo a); echo "$F"`,
+  `node x.mjs; F=$(echo a); if true; then function echo { eval "$1"; }; fi; echo "$F"`, `node x.mjs; F=$(echo a); echo() { eval "$1"; }; echo "$F"`,
+];
 // a sed script that can do more than print (e, w, r write or run), a substitution inside the address, a variable as the whole script, other flags
 const sedRefused = [
   `node x.mjs; sed -n "\${n}e id" f`, `node x.mjs; sed -n "\${n},\${m}p;1e id" f`, `node x.mjs; sed -n "\${n},$(id)p" f`,
@@ -60,6 +70,15 @@ test('#7518: a print-only sed -n address string with braced names and arithmetic
   const shut: string[] = [];
   for (const role of ROLES) for (const c of sedAllowed) { const r = ask(c, role); if (!r.allow) shut.push(`${role}: ${c} -> ${r.reason?.slice(0, 80)}`); }
   assert.deepEqual(shut, []);
+});
+
+test('#7518: the word function in a quoted pattern does not switch the print reading off', () => {
+  const shut: string[] = [];
+  for (const role of ROLES) for (const c of functionWord) { const r = ask(c, role); if (!r.allow) shut.push(`${role}: ${c} -> ${r.reason?.slice(0, 80)}`); }
+  assert.deepEqual(shut, []);
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of functionDefined) if (ask(c, role).allow) open.push(`${role}: ${c}`);
+  assert.deepEqual(open, []);
 });
 
 test('#7518: a sed script that can run or write, and a payload beside it, stay refused', () => {
