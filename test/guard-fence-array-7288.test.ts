@@ -14,6 +14,16 @@ const ask = (command: string, role: string, shell?: string) => decision(command,
 const SHELLS = ['bash', undefined];
 const F = '.claude/settings.json';
 
+test('#7288: the rename check uses the array element at the copy statement', () => {
+  for (const shell of SHELLS) {
+    for (const source of ['git', '/usr/bin/gh', 'az']) {
+      const command = 'a=(' + source + '); cp "${a[0]}" report.txt; a=(README.md)';
+      assert.equal(ask(command, 'builder', shell), false, command);
+    }
+    assert.equal(ask('a=(README.md); read a; cp "${a[0]}" report.txt', 'builder', shell), false);
+  }
+});
+
 test('#7288: a write through a bash array that holds a fenced path is refused', () => {
   const open: string[] = [];
   for (const c of [
