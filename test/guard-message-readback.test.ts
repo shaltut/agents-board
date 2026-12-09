@@ -70,6 +70,17 @@ test('#7334: a PowerShell card body may contain a parenthetical instruction', ()
   }
 });
 
+test('#7334: assigning a card after a statement keeps its quoted note literal', () => {
+  const add = '$r=cb add p "Title (rule M1)" -s next -p P1 -b "A note (screen them first)."';
+  for (const prefix of ['1;', 'cb show 1 | Select-Object -Last 1;', 'cb mem accept M1 2>&1 | Select-Object -Last 1;']) {
+    for (const role of ['builder', 'reviewer', 'qa', 'lead']) {
+      const result = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, freshShell: true,
+        cwd: '/tmp/w', role, command: prefix + ' ' + add });
+      assert.equal(result.allow, true, role + ': ' + result.reason);
+    }
+  }
+});
+
 test('#7334: a literal shell snippet may be passed as a data file to Node', () => {
   const command = ["$sp='/tmp/w'", "@'", 'r=x; echo a | sed "s#^$r:##"', "'@ | Set-Content \"$sp\\n.sh\"", 'node "$sp\\p.mjs" "$sp\\n.sh"'].join('\n');
   const result = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, cwd: '/tmp/w', role: 'builder', command,
