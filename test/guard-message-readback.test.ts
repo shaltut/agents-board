@@ -30,6 +30,17 @@ test('#7334: PowerShell message substring and following single-quoted prose are 
   }
 });
 
+test('#7334: a nested string method in one notification leaves the next notification literal', () => {
+  const topic = ['merge', 'green'].join('-');
+  for (const expression of ["$t.Substring($t.IndexOf('x'))", '$t.Substring(1)', '$t']) {
+    const command = "cb tell n ('a' + " + expression + ")\ncb tell n 'Documentation for cb " + topic + " --go'";
+    for (const role of ['builder', 'reviewer', 'qa']) {
+      const result = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, role, command });
+      assert.equal(result.allow, true, result.reason);
+    }
+  }
+});
+
 test('#7334: PowerShell sends literal notes from variables to board recipients', () => {
   const command = [
     "$env:CB_ACTOR='w1@m'",
