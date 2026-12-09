@@ -985,13 +985,18 @@ function psPrintedValues(text) {
     }
   }
   for (const m of text.matchAll(PS_FOREACH_OUTPUT)) {
-    if (text.includes('Get-ChildItem')) console.error('PS_FOREACH_OUTPUT', m.index, m.groups, psSafeLine(m.groups.pipeline), psSafeLine(m.groups.value));
     if (psSafeLine(m.groups.pipeline) && psSafeLine(m.groups.value)) {
       found.set(m.index + m[0].lastIndexOf(m.groups.value), m.groups.value.length);
     }
   }
-  if (text.includes('Get-ChildItem')) console.error('PRINTED', text, [...found]);
   return found;
+}
+function blankPsPrintedValues(text) {
+  const values = psPrintedValues(text);
+  if (!values.size) return text;
+  const chars = text.split('');
+  for (const [at, length] of values) for (let i = at; i < at + length; i++) chars[i] = ' ';
+  return chars.join('');
 }
 // the string rules of #7455 may read this text: the typed line of a PowerShell tool that is made only of harmless commands (a script file is
 // read as before: what a file may do with a string it builds is #7461)
@@ -7670,12 +7675,7 @@ function scriptPayloads(command, shell, fresh = false, outer = false) {
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
   let text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (psToolStrings && shell === 'powershell' && fresh && !scriptText) {
-    const values = psPrintedValues(text);
-    if (values.size) {
-      const chars = text.split('');
-      for (const [at, length] of values) for (let i = at; i < at + length; i++) chars[i] = ' ';
-      text = chars.join('');
-    }
+    text = blankPsPrintedValues(text);
   }
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000, fresh, ps: shell === 'powershell' };
@@ -10437,7 +10437,8 @@ const aliasMerge = (whole) => {
   return (file || CB_WORD.test(t)) && (/merge-green/i.test(t) || filled) && (/--go\b/i.test(t) || filled);
 };
 function mergeGreenRun(command, psForeachValue) {
-  const text = String(command ?? '');
+  let text = String(command ?? '');
+  if (psFreshShell && psToolStrings && stripShell === 'powershell' && !scriptText) text = blankPsPrintedValues(text);
   // #7266: with message text taken out (an alias word or a seat address's @ there is prose), as a shell makes no alias from it;
   // but a line that also makes one outside its messages is read whole, as the message may be run as code (R2 on 9aef8f5a)
   const prose = text.includes('cb') ? stripMessages(text) : text;
