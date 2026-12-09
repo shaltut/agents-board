@@ -52,3 +52,18 @@ test('#7471: repeated echo statements have bounded growth', () => {
   const line = (n: number) => 'echo "$a $b"; '.repeat(n) + 'node -e 1';
   timeFreshGuard('repeated echo statements', line(2048), line(512), 'main', 1000);
 });
+
+test('#7471: a group or a continued argument is not an independent Bash echo', () => {
+  for (const command of [
+    '( echo "$a $b" ) | python3 -c 1',
+    '( echo "$a $b" ) > report.sh; sh report.sh; node -e 1',
+    'node -e 1 ' + '\\' + '\n' + 'echo "$a $b"',
+  ]) assert.equal(ask(command, 'builder'), false, command);
+});
+
+test('#7471: only an explicitly identified Bash command gets the echo exception', () => {
+  for (const shell of ['powershell', undefined]) {
+    const result = evaluate({ tool: 'shell', command: 'echo "$a $b"; node -e 1', role: 'builder', shell });
+    assert.equal(result.allow, false, String(shell));
+  }
+});
