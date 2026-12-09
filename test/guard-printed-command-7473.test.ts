@@ -43,4 +43,9 @@ test('#7473: make reads a default build file written earlier in the command', ()
   }
   assert.equal(allowed('echo ready > report.txt; make'), true);
   assert.equal(allowed('echo ready > Makefile; make -f other.mk'), true);
+  assert.equal(allowed('echo ready > fixtures/Makefile; make'), true);
+  assert.equal(allowed('echo ready > ./Makefile; make'), false);
+  for (const name of ['make', 'gmake']) {
+    assert.equal(allowed('echo ready > ' + name + '; ./' + name), false);
+  }
 });
