@@ -7003,10 +7003,16 @@ function perlPartEnd(text, from, open) {
 }
 function perlReplacementRuns(program) {
   // Skip hash names in term position and literal hash keys. A bare { can also start a block containing a substitution.
-  const printedS = /^\s*print\s+"s"\s*$/.test(program) ? program.indexOf('"s"') + 1 : -1;
+  const printed = [], prints = /\bprint\s*(?:\(\s*)?(["'])/g;
+  for (let m; (m = prints.exec(program));) {
+    const open = m.index + m[0].length - 1, end = perlPartEnd(program, open + 1, program[open]);
+    if (end >= 0) printed.push([open, end + 1]);
+  }
   const subs = /(?:^|[;({=]|\b(?:my|our|local|keys|values)\b)\s*%s\b|[$@%]\w+\{s\}|(?<![$@]|->|::)\bs\s*([^\w\s])/g;
+  let print = 0;
   for (let m; (m = subs.exec(program));) {
-    if (!m[1] || m.index === printedS) continue;
+    while (print < printed.length && printed[print][1] <= m.index) print++;
+    if (!m[1] || (printed[print]?.[0] <= m.index && m.index < printed[print][1])) continue;
     const open = m[1], end = perlPartEnd(program, subs.lastIndex, open);
     if (end < 0) return true;
     let start = end + 1, delimiter = open;
