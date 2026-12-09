@@ -15490,77 +15490,119 @@ function psHereStrings(text) {
 }
 // #6932: bash 5.3's ${ cmd; } group runs cmd: an allowed text holding one is judged again with each read as $( cmd; ), and a
 // refusal of either reading stands
-// #7489: bash reads a variable named in an arithmetic context ($(( )), $[ ], (( )), let, declare -i, [[ ]], a subscript, ${!name}) as an
-// expression, and the subscript of a[...] is expanded there, so a command substitution held in the variable (in quotes, as data) runs:
-// L='a[$(cmd)]'; echo $((L)). The text is read once more with each such name written as what it holds, and a refusal of that reading
-// stands. A name holds a substitution when a quoted value has $( or a backtick, or names another that does (N=L, N='1+L'). It adds
-// refusals only where the substitution itself is refused. Linear: one pass per pattern, at most 64 assignments and 64 contexts.
-// where a name is given text: NAME=word, NAME+=word, printf -v NAME word, read NAME <<< word; the word is decoded as bash reads it (quotes, $'..', backslashes)
-const ARITH_ASSIGN = /(?<![\w$.\/-])([A-Za-z_]\w*)(\+?)=|\bprintf[ \t]+-v[ \t]+([A-Za-z_]\w*)[ \t]+|\bread[ \t]+(?:-[a-zA-Z]+[ \t]+)*([A-Za-z_]\w*)[ \t]*<<<[ \t]*/g;
+// #7489: bash reads a variable named in an arithmetic context ($(( )), $[ ], (( )), let, declare -i, [[ -eq ]], a subscript, ${x:L},
+// ${!name}) as an expression, and the subscript of a[...] is expanded there, so a command substitution in the variable's text runs:
+// L='a[$(cmd)]'; echo $((L)). The lead's rule (R2's review): a name read there that the command gives anything but a plain number is
+// refused: n=$(wc -l < f) too, since the guard cannot tell cat from wc by what they print. A plain number is digits, an expression of
+// numbers and safe names, $(( )), ${#x}, $#, $?, $$, $!, RANDOM, SECONDS, LINENO. A name the command never gives text is read as runtime
+// data and allowed. Narrow number producers can be allowed later (a follow-up card). One pass per pattern, at most 64 of each.
+// where a name is given text: NAME=word, NAME+=word, printf -v NAME word, read NAME (<<< word), mapfile NAME, for NAME in words
+const ARITH_ASSIGN = /(?<![\w$.\/-])([A-Za-z_]\w*)(\+?)=|\bprintf[ \t]+-v[ \t]+([A-Za-z_]\w*)[ \t]+|\b(?:read|mapfile|readarray)[ \t]+(?:-[a-zA-Z]+[ \t]+(?:\d+[ \t]+)?)*([A-Za-z_]\w*)[ \t]*(<<<[ \t]*)?|\bfor[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+/g;
 const ARITH_SAYS = /^\$\((?:printf|echo)[ \t]+(?:-[a-zA-Z]+[ \t]+)*/; // L=$(printf 'text'): the text, when the substitution only prints a word
 const ARITH_INTEGER = /(?<![\w.\/-])(?:declare|typeset|local)[ \t]+-[a-zA-Z]*i[a-zA-Z]*[ \t]+([^\n;&|]*)/g; // the names declared with -i
 const ARITH_SLICE = /\$\{[A-Za-z_]\w*:([^}\n]*)\}/g; // ${x:L:n}: offset and length are arithmetic
 const ARITH_OPEN = /\$\(\(|\$\[|(?<![\w$(])\(\(/g;
-const ARITH_WORDS = /(?<![\w.\/-])let[ \t]+[^\n;&|]*|(?<![\w.\/-])(?:declare|typeset|local)[ \t]+-[a-zA-Z]*i[a-zA-Z]*[ \t]+[^\n;&|]*|\[\[[\s\S]*?\]\]/g;
+const ARITH_WORDS = /(?<![\w.\/-])let[ \t]+[^\n;&|]*|(?<![\w.\/-])(?:declare|typeset|local)[ \t]+-[a-zA-Z]*i[a-zA-Z]*[ \t]+[^\n;&|]*/g;
+const ARITH_TEST = /\[\[[\s\S]*?\]\]/g; // only the operands of -eq -ne -lt -le -gt -ge are numbers there
 const ARITH_INDEX = /(?<![\w$])(\$\{!?[A-Za-z_]\w*|[A-Za-z_]\w*)\[([^\]\n]*)\]/g;
-function arithRead(text) {
-  if (!/\$\(\(|\$\[|\(\(|\blet\b|\b(?:declare|typeset|local)\b|\[\[|\w\[|\$\{!|\$\{\w+:/.test(text)) return text;
+const ARITH_NUMBER_WORD = /^(?:\$\(\([\s\S]*\)\)|\$(?:\{#[^}]*\}|[#?$!]|RANDOM|SECONDS|LINENO))$/; // as written: a number whatever it holds
+const ARITH_PLAIN = /^[\w\s+\-*\/%()<>=!&|^~?:,]*$/; // an expression of words and operators: no $, backtick, quote, bracket or backslash
+// the text with the inside of each single-quoted string blanked (same length): nothing there is read, and $'..' is skipped with its escapes. A quote inside
+// double quotes opens nothing; an unclosed one is left as written. Where this is unsure it blanks less, which only adds refusals.
+function blankSingles(text) {
+  let out = '', dq = false;
+  for (let i = 0; i < text.length; ) {
+    const c = text[i];
+    if (c === '\\') { out += text.slice(i, i + 2); i += 2; continue; }
+    if (c === '"') dq = !dq;
+    if (c === "'" && !dq) {
+      const ansi = out.endsWith('$');
+      let j = i + 1;
+      for (; j < text.length && text[j] !== "'"; j++) if (ansi && text[j] === '\\') j++;
+      if (j >= text.length) { out += text.slice(i); break; }
+      out += "'" + ' '.repeat(j - i - 1) + "'";
+      i = j + 1;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+// the names an arithmetic context reads, as text (or null when the text is fine)
+function arithRefusal(text) {
+  if (!/\$\(\(|\$\[|\(\(|\blet\b|\b(?:declare|typeset|local)\b|\[\[|\w\[|\$\{!|\$\{\w+:/.test(text)) return null;
   const assigns = [];
+  // the word at i as bash reads it: [value, end, as written]; a $(( )) is kept whole (it is a number)
+  const wordAt = (i) => {
+    if (text.startsWith('$((', i)) { let d = 0, e = i + 1; for (; e < text.length; e++) { if (text[e] === '(') d++; else if (text[e] === ')' && --d === 0) break; } const raw = text.slice(i, e + 1); return [raw, Math.min(e + 1, text.length), raw]; }
+    const [v, e] = decodeWord(text, i, false);
+    return [v, e, text.slice(i, e)];
+  };
   for (const m of text.matchAll(ARITH_ASSIGN)) {
     if (assigns.length >= 64) break;
-    const at = m.index + m[0].length, say = ARITH_SAYS.exec(text.slice(at, at + 64));
-    const from = say ? at + say[0].length : at;
-    const [value, end] = decodeWord(text, from, false);
-    assigns.push({ name: m[1] ?? m[3] ?? m[4], add: m[2] === '+', value, from, end });
-  }
-  // an integer name holds the number its text is read as, not the text
-  const integers = new Set([...text.matchAll(ARITH_INTEGER)].flatMap((m) => m[1].split(/[ \t]+/).map((w) => w.replace(/=.*/, ''))));
-  const vals = new Map(); // name -> the text it is given (a += adds to the text before it)
-  const held = new Map(); // the names whose text holds a substitution, with that text
-  for (let pass = 0; pass < 3; pass++) {
-    for (const { name, add, value: given } of assigns) {
-      let value = add ? (vals.get(name) ?? '') + given : given;
-      if (held.size) value = value.replace(new RegExp(String.raw`(?<![\w$])(?:${[...held.keys()].join('|')})(?!\w)`, 'g'), (n) => held.get(n));
-      vals.set(name, value);
-      if (/\$\(|\x60/.test(value) && !integers.has(name)) held.set(name, value); else held.delete(name);
+    const name = m[1] ?? m[3] ?? m[4] ?? m[6], at = m.index + m[0].length;
+    if (m[4] !== undefined && m[5] === undefined) { assigns.push({ name, value: null }); continue; } // read, mapfile: from a stream
+    if (m[6] !== undefined) { // for NAME in words: each word is a value
+      let i = at;
+      for (let k = 0; k < 16 && i < text.length && !/[;\n&|]/.test(text[i]); k++) {
+        while (text[i] === ' ' || text[i] === '\t') i++;
+        if (i >= text.length || /[;\n&|]/.test(text[i])) break;
+        const [value, end, raw] = wordAt(i);
+        assigns.push({ name, value, raw, from: i, end });
+        i = Math.max(end, i + 1);
+      }
+      continue;
     }
+    const say = m[1] !== undefined ? ARITH_SAYS.exec(text.slice(at, at + 64)) : null;
+    const from = say ? at + say[0].length : at;
+    const [value, end, raw] = wordAt(from);
+    assigns.push({ name, value, raw: say ? null : raw, add: m[2] === '+', from, end });
   }
-  if (!held.size) return text;
-  // a name as bash reads it in an expression: L, $L or ${L} (not the left side of an assignment)
-  const names = new RegExp(String.raw`(?<![\w.\/-])(?:\$\{(${[...held.keys()].join('|')})\}|\$?(${[...held.keys()].join('|')}))(?!\w)(?!\s*=(?!=))`, 'g');
-  const fill = (s) => s.replace(names, (all, braced, bare) => held.get(braced ?? bare));
+  if (!assigns.length) return null;
+  // a name is unsafe when one of its assignments is not a plain number; names that name others settle in three passes
+  const unsafe = new Set();
+  const plain = (a) => {
+    if (a.value === null) return false;
+    if (a.raw != null && ARITH_NUMBER_WORD.test(a.raw)) return true;
+    if (!ARITH_PLAIN.test(a.value)) return false;
+    for (const w of a.value.match(/[A-Za-z_]\w*/g) ?? []) if (unsafe.has(w)) return false;
+    return true;
+  };
+  for (let pass = 0; pass < 3; pass++) for (const a of assigns) if (!plain(a)) unsafe.add(a.name);
+  if (!unsafe.size) return null;
+  const names = new RegExp(String.raw`(?<![\w.\/-])(?:\$\{!?)?\$?(${[...unsafe].join('|')})(?!\w)(?!\s*=(?!=))`, 'g');
+  const scan = blankSingles(text); // what the shell reads as code: a quoted string is data
   const spans = [];
   let opened = 0;
-  for (const m of text.matchAll(ARITH_OPEN)) {
-    if (++opened > 64) return fill(text); // too many to place: every use of a name reads as its text
+  for (const m of scan.matchAll(ARITH_OPEN)) {
+    if (++opened > 64) { spans.push([0, scan.length]); break; } // too many to place: the whole text
     const open = m[0] === '$[' ? '[' : '(', shut = open === '[' ? ']' : ')';
     let depth = m[0].replace('$', '').length, end = m.index + m[0].length;
-    for (; end < text.length && depth > 0; end++) { if (text[end] === open) depth++; else if (text[end] === shut) depth--; }
+    for (; end < scan.length && depth > 0; end++) { if (text[end] === open) depth++; else if (text[end] === shut) depth--; }
     spans.push([m.index + m[0].length, end]);
   }
-  for (const m of text.matchAll(ARITH_WORDS)) spans.push([m.index, m.index + m[0].length]);
-  for (const m of text.matchAll(ARITH_INDEX)) spans.push([m.index + m[1].length + 1, m.index + m[1].length + 1 + m[2].length]);
-  for (const m of text.matchAll(ARITH_SLICE)) if (!/^[-=+?]/.test(m[1])) spans.push([m.index + m[0].indexOf(':') + 1, m.index + m[0].indexOf(':') + 1 + m[1].length]);
-  // declare -i x; x=L: a name with the integer attribute reads what it is given as an expression
-  if (integers.size) for (const a of assigns) if (integers.has(a.name)) spans.push([a.from, a.end]);
-  let out = '', done = 0; // the spans in order, overlaps joined, so the text is built once
-  for (const [from, to] of spans.sort((a, b) => a[0] - b[0])) {
-    if (to <= done) continue;
-    const start = Math.max(from, done);
-    out += text.slice(done, start) + fill(text.slice(start, to));
-    done = to;
+  for (const m of scan.matchAll(ARITH_WORDS)) spans.push([m.index, m.index + m[0].length]);
+  for (const m of scan.matchAll(ARITH_TEST)) if (/[ \t](?:-eq|-ne|-lt|-le|-gt|-ge)[ \t]/.test(m[0])) spans.push([m.index, m.index + m[0].length]);
+  for (const m of scan.matchAll(ARITH_INDEX)) spans.push([m.index + m[1].length + 1, m.index + m[1].length + 1 + m[2].length]);
+  for (const m of scan.matchAll(ARITH_SLICE)) if (!/^[-=+?]/.test(m[1])) spans.push([m.index + m[0].indexOf(':') + 1, m.index + m[0].indexOf(':') + 1 + m[1].length]);
+  // declare -i x; x=...: what an integer name is given is read as an expression
+  const integers = new Set([...scan.matchAll(ARITH_INTEGER)].flatMap((m) => m[1].split(/[ \t]+/).map((w) => w.replace(/=.*/, ''))));
+  for (const a of assigns) if (integers.has(a.name) && a.from !== undefined && !plain(a)) return `${a.name} is declared an integer and is given text that is not a plain number: bash reads it as an expression, and a command substitution in it runs`;
+  for (const [from, to] of spans) {
+    names.lastIndex = 0;
+    const hit = names.exec(scan.slice(from, to));
+    if (hit) return `${hit[1]} is read as an arithmetic expression here and the command gives it text that is not a plain number (a command's output, a quoted string with a subscript): bash expands a subscript like a[$(cmd)] there and runs the command. Set it from a number, or read the value with printf %d first`;
   }
-  out += text.slice(done);
-  // ${!name}: the name's text is the variable that is read
-  return out.replace(/\$\{!([A-Za-z_]\w*)\}/g, (all, n) => (held.has(n) ? `\${${held.get(n)}}` : all));
+  // ${!name}: the variable whose name is held is read
+  for (const m of scan.matchAll(/\$\{!([A-Za-z_]\w*)\}/g)) if (unsafe.has(m[1])) return `${m[1]} is read as a variable name here and the command gives it text that is not a plain number: bash expands a subscript in it and runs a command in it`;
+  return null;
 }
 function evaluateFunsub(req) {
   const first = evaluateFunsubText(req);
   if (!first.allow || req?.tool !== 'shell' || typeof req.command !== 'string' || req.shell === 'powershell') return first;
-  const read = arithRead(req.command);
-  if (read === req.command) return first;
-  const second = evaluateOne({ ...req, command: read });
-  return second.allow ? first : { ...second, reason: `${second.reason} (a variable that holds a command substitution is read by arithmetic here, which runs it)` };
+  const why = arithRefusal(req.command);
+  return why === null ? first : { allow: false, kind: 'input', reason: why };
 }
 function evaluateFunsubText(req) {
   // #6914: a python heredoc body that can start no process is read with its backticks as blanks (PowerShell has no heredoc)

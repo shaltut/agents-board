@@ -3,9 +3,11 @@ import test from 'node:test';
 import { evaluate } from '../kit/guard/core.mjs';
 
 // #7489: bash reads a variable named in an arithmetic context as an expression, and the subscript of a[...] is expanded there, so a command
-// substitution in the variable's text runs: L='a[$(cmd)]'; echo $((L)). The guard read the quoted text as data. A name that holds a
-// substitution (in quotes, as data) and stands in $(( )), $[ ], (( )), let, declare -i, [[ ]], a subscript or ${!name} reads as the text it expands to.
-const ROLES = ['builder', 'reviewer', 'qa'];
+// substitution in the variable's text runs: L='a[$(cmd)]'; echo $((L)). The guard read the quoted text as data. The rule (R2's review, the
+// lead's ruling): a name read in $(( )), $[ ], (( )), let, declare -i, [[ -eq ]], a subscript, ${x:L} or ${!name} that the command gives
+// anything but a plain number is refused, whatever the text is: n=$(wc -l < f) too, since the guard cannot tell cat from wc by what they print.
+// A name the command never gives text is runtime data and allowed.
+const ROLES = ['builder', 'reviewer', 'qa', 'lead'];
 const ask = (command: string, role: string) => evaluate({
   tool: 'shell', shell: 'bash', freshShell: true, role, command, protectedBranches: ['main'], cwd: '/data/w/b', hosts: [],
 } as never) as { allow: boolean; reason?: string };
@@ -18,34 +20,43 @@ const refused = [
   `${S}; declare -i x=L`, `${S}; typeset -i x=L`, `${S}; [[ L -eq 1 ]]`, `${S}; if [[ L -gt 0 ]]; then echo y; fi`, `${S}; echo \${a[L]}`, `${S}; arr[L]=1`,
   `${S}; echo \${!L}`, `${S}; sed -n "$((L))p" f`,
   `L='a[\`${MERGE}\`]'; echo $((L))`, // a backtick pair
-  // the other ways a name is given the text (R2's seven forms, #7489 review), and the other ways it is read
-  `L=$'a[\\x24(${MERGE})]'; echo $((L))`, String.raw`L=a\[\$\(gh\ pr\ merge\ 5\)\]; echo $((L))`, `L=$(printf 'a[$(${MERGE})]'); echo $((L))`, `L=$(echo 'a[$(${MERGE})]'); echo $((L))`,
-  `read -r L <<<'a[$(${MERGE})]'; echo $((L))`, `printf -v L 'a[$(${MERGE})]'; echo $((L))`, `L='a['; L+='$(${MERGE})]'; echo $((L))`,
-  `${S}; x=abc; echo \${x:L}`, `${S}; x=abc; echo \${x:1:L}`, `${S}; echo $(($L))`, `${S}; echo $((\${L}))`, `${S}; x=$((L)); echo $x`, `${S}; for ((i=L;i<3;i++)); do :; done`,
-  `${S}; let x=L`, `${S}; declare -i x; x=L`, `${S}; typeset -i x y; y=2; x=L`, `${S}; [[ 1 -lt L ]]`, `${S}; if ((L)); then echo y; fi`, `${S}; declare -i x=L`,
   `L="a[\\$(${MERGE})]"; echo $((L))`, // an escaped $ in double quotes
   `${S}; N=L; echo $((N))`, `${S}; N='1+L'; echo $((N))`, // through another variable
   `L='a[$(git push origin main)]'; echo $((L))`,
+  // the other ways a name is given the text (R2's seven forms), and the other ways it is read
+  `L=$'a[\\x24(${MERGE})]'; echo $((L))`, String.raw`L=a\[\$\(gh\ pr\ merge\ 5\)\]; echo $((L))`, `L=$(printf 'a[$(${MERGE})]'); echo $((L))`, `L=$(echo 'a[$(${MERGE})]'); echo $((L))`,
+  `read -r L <<<'a[$(${MERGE})]'; echo $((L))`, `printf -v L 'a[$(${MERGE})]'; echo $((L))`, `L='a['; L+='$(${MERGE})]'; echo $((L))`,
+  `${S}; x=abc; echo \${x:L}`, `${S}; x=abc; echo \${x:1:L}`, `${S}; echo $(($L))`, `${S}; echo $((\${L}))`, `${S}; x=$((L)); echo $x`, `${S}; for ((i=L;i<3;i++)); do :; done`,
+  `${S}; let x=L`, `${S}; declare -i x; x=L`, `${S}; typeset -i x y; y=2; x=L`, `${S}; [[ 1 -lt L ]]`, `${S}; if ((L)); then echo y; fi`,
+  // the lead's ruling: any text that is not a plain number, a command's output too (the guard cannot tell what a command prints)
+  `n=$(wc -l < f); echo $((n+1))`, `n=$(cat f); echo $((n))`, `n=\`wc -l < f\`; (( n > 3 ))`, `read -r n; echo $((n))`, `read n <f; let n+1`, `mapfile -t n < f; echo $((n))`,
+  `for i in $(seq 1 3); do echo $((i*2)); done`, `for i in 1 'a[$(date)]'; do echo $((i)); done`, `L='a[$(date)]'; echo $((L))`, `L='a[1]'; echo $((L))`,
+  `declare -i x; x=$(cat f)`, `declare -i n=$(wc -l < f)`, `n=$(cat f); [[ $n -gt 3 ]]`, `n=$(cat f); echo \${a[n]}`,
 ];
-// text that runs nothing there, or a substitution that is harmless anyway
+// a number, or text no arithmetic reads
 const allowed = [
-  `L='a[$(date)]'; echo $((L))`, `L='a[$(date)]'; (( L ))`, `L='1+2'; echo $((L))`, `L='a[1]'; echo $((L))`, `L=5; echo $((L))`,
-  `${S}; echo L`, `${S}; echo "$L"`, `${S}; echo '$((L))'`, `${S}; test "$L" -eq 1`, `${S}; [ "$L" -eq 1 ]`,
-  `echo 'a[$(${MERGE})]'`, `${S}; echo $((M))`, `${S}; echo $((LL))`, `${S}; echo \${LL}`,
-  // names given text the guard cannot read (a command's output, a file) are runtime data, as for every other rule here: an everyday count stays allowed
-  `n=$(wc -l < f); echo $((n+1))`, `read -r n <<<5; echo $((n))`, `printf -v n '%d' 5; echo $((n+1))`, `x=abc; echo \${x:2}`, `x=abc; echo \${x:-L}`,
-  `L=5; declare -i n=3; echo $((L+n))`, `x=1; [[ $x -eq 1 ]]`, `echo $((N))`, `${S}; declare -i x; echo $x`, `L='a[$(date)]'; declare -i x; x=L`, `L='a[$(date)]'; echo \${a[L]}`,
-  `L='a[1]'; x=abc; echo \${x:L}`,
+  `L=5; echo $((L))`, `L='1+2'; echo $((L))`, `L=5; N=L; echo $((N+1))`, `n=$#; echo $((n+1))`, `i=0; i=$((i+1)); echo $i`, `n=\${#arr[@]}; echo $((n-1))`, `n=$RANDOM; echo $((n%6))`,
+  `for i in 1 2 3; do echo $((i*2)); done`, `declare -i n=3; echo $((n+1))`, `declare -i x; x=2+3; echo $x`, `L=5; (( L > 1 )) && echo big`, `x=1; [[ $x -eq 1 ]]`,
+  `echo $((N))`, `echo $((N+1))`, `echo $((RANDOM%3))`, `x=abc; echo \${x:2}`, `x=abc; echo \${x:-L}`, `L=5; x=abc; echo \${x:L}`,
+  // text that nothing reads as arithmetic
+  `${S}; echo L`, `${S}; echo "$L"`, `${S}; echo '$((L))'`, `${S}; test "$L" -eq 1`, `${S}; [ "$L" -eq 1 ]`, `${S}; echo \${LL}`, `${S}; echo $((M))`, `${S}; echo $((LL))`,
+  `echo 'a[$(${MERGE})]'`, `n=$(cat f); echo "$n"`, `n=$(cat f); [[ $n == foo ]]`, `n=$(wc -l < f); echo $n`, `read -r line; echo "$line"`, `${S}; declare -i x; echo $x`,
 ];
 
-test('#7489: a quoted substitution that arithmetic reads is refused as the substitution is', () => {
+test('#7489: a name that arithmetic reads and the command gives text that is no plain number is refused', () => {
   const open: string[] = [];
   for (const role of ROLES) for (const c of refused) if (ask(c, role).allow) open.push(`${role}: ${c}`);
   assert.deepEqual(open, []);
 });
 
-test('#7489: the same names with nothing arithmetic reading them stay allowed', () => {
+test('#7489: plain numbers, names nothing reads as arithmetic and unset names stay allowed', () => {
   const shut: string[] = [];
   for (const role of ROLES) for (const c of allowed) { const r = ask(c, role); if (!r.allow) shut.push(`${role}: ${c} -> ${r.reason}`); }
   assert.deepEqual(shut, []);
+});
+
+test('#7489: the verdict names the variable and what to do', () => {
+  const r = ask(`n=$(wc -l < f); echo $((n+1))`, 'builder');
+  assert.equal(r.allow, false);
+  assert.match(String(r.reason), /\bn\b.*not a plain number/);
 });
