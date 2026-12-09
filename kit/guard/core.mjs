@@ -971,7 +971,7 @@ function psSafeLine(command) {
   return true;
 }
 const PS_VALUE_WORD = /^"(?:`[\s\S]|[^"`])*"$/;
-const PS_FOREACH_OUTPUT = /(?:^|[;\r\n])[ \t]*(?<pipeline>[^;\r\n]*\|[ \t]*(?:%(?=[ \t])|foreach-object\b)[^{}]*\{[ \t]*(?:(?:[^;{}\r\n]+[;\r\n][ \t]*)*)(?<value>"(?:`[\s\S]|[^"`])*"))[ \t]*\}(?=$|[;\r\n])/gi;
+const PS_FOREACH_OUTPUT = /(?:^|[;\r\n])[ \t]*(?<pipeline>[^;\r\n]*\|[ \t]*(?:%(?=[ \t])|foreach-object\b)[^{}]*\{[ \t]*(?:(?:[^;{}\r\n]+[;\r\n][ \t]*)*)(?<value>"(?:`[\s\S]|[^"`])*"))[ \t]*\}[ \t]*(?=$|[;\r\n])/gi;
 function psPrintedValues(text) {
   const found = new Map();
   for (const m of text.matchAll(/[^;&|\r\n]+/g)) {
