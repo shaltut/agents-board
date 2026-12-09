@@ -13413,11 +13413,26 @@ function withoutQuotedBodies(text) {
 }
 const PRINTED_VAR = String.raw`\$(?:[a-zA-Z_]\w*|\{[a-zA-Z_]\w*\})`;
 const PRINTED_VARS = new RegExp(`^echo[ \\t]+("?)((?:${PRINTED_VAR}[ \\t]+)+${PRINTED_VAR})\\1[ \\t]*$`);
+const PRINT_BINDING = /[ \t]*([A-Za-z_]\w*)=(?:'([\w./ -]{1,128})'|"([\w./ -]{1,128})"|([\w./-]{1,128}))[ \t]*[;\n][ \t]*/y;
+
+// Only an uninterrupted prefix of simple literal assignments proves the printed words.
+function printedBindings(text) {
+  const values = new Map();
+  let end = 0;
+  for (;;) {
+    PRINT_BINDING.lastIndex = end;
+    const m = PRINT_BINDING.exec(text);
+    if (!m) return { end, values };
+    values.set(m[1], m[2] ?? m[3] ?? m[4]);
+    end = PRINT_BINDING.lastIndex;
+  }
+}
 
 // An unquoted substitution in command position splits echo's output into command words.
-// Keep the assignments in place so the ordinary variable-command rules resolve them.
+// Keep unresolved words for the ordinary variable-command rules to judge.
 function printedCommandWords(text) {
   if (!/(?:\$\(|\x60)[ \t]*echo[ \t]+"?\$/.test(text)) return text;
+  const bindings = printedBindings(text);
   const parts = [];
   let start = true, from = 0;
   for (let i = 0; i < text.length;) {
@@ -13436,7 +13451,15 @@ function printedCommandWords(text) {
       const open = c === '`' ? 1 : 2;
       if (text[end - 1] === (open === 1 ? '`' : ')')) {
         const words = PRINTED_VARS.exec(text.slice(i + open, end - 1).trimStart());
-        if (words) { parts.push(text.slice(from, i), words[2]); from = end; }
+        if (words) {
+          let command = words[2];
+          if (i === bindings.end) {
+            const values = command.split(/[ \t]+/).map((w) => bindings.values.get(w.startsWith('${') ? w.slice(2, -1) : w.slice(1)));
+            if (values.every((v) => v !== undefined)) command = values.join(' ');
+          }
+          parts.push(text.slice(from, i), command);
+          from = end;
+        }
       }
     }
     start = start && ASSIGNMENT.test(text.slice(i, end));

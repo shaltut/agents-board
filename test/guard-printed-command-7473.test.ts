@@ -15,6 +15,7 @@ test('#7473: literal paths, ordinary commands and printed data stay allowed', ()
   for (const command of [
     '$(echo /bin/date)', '`echo /bin/date`',
     'a=ls; b=-l; $(echo "$a $b")',
+    'tool=ls; option="-l"; `echo "${tool} ${option}"`',
     'a=ls; b=-l; echo "$(echo "$a $b")"',
   ]) assert.equal(allowed(command), true, command);
 });
