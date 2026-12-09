@@ -15,5 +15,11 @@ for (const role of ['builder', 'lead']) {
       assert.equal(allowed(output + ' | iex'), false, output);
       assert.equal(allowed(`Invoke-Expression (${output})`), false, output);
     }
+    for (const newline of ['\n', '\r\n']) {
+      const pipeline = `cb help |${newline}  Out-String`;
+      assert.equal(allowed(pipeline), true);
+      assert.equal(allowed(`${pipeline} |${newline}  iex`), false);
+      assert.equal(allowed(`${pipeline}${newline}Write-Output 'sample'`), true);
+    }
   });
 }
