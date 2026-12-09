@@ -7276,16 +7276,43 @@ const SED_FIELD = /\\[\s\S]|\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))|\$[A-Za-z_{(
 const SED_PLAIN = /^[\w.-]*$/;
 const SED_LITERAL_VALUE = /^(?:[^\s$\x60\\'"();&|<>]*|'[^'$\x60\\]*'|"[^"$\x60\\]*")$/;
 const SAFE_BEFORE_SED = /^[ \t]*(?:cd|echo|printf|cat|ls|pwd|true|head|tail|grep|wc|sort)(?![\w.-])[^$\x60(){}<>\\]*$/;
+// Recover arguments only for the actual, directly invoked script. A computed word leaves the invocation unknown.
+function sedScriptArgs(command, path) {
+  const words = command.trim().split(/[ \t]+/);
+  const shell = /^(?:bash|sh)$/.test(words[0]);
+  const file = words[shell ? 1 : 0];
+  if (!file || !/^[\w./-]+$/.test(file) || file.startsWith('-') || (!shell && !file.startsWith('./')) ||
+      file.replace(/^\.\//, '') !== path.replace(/^\.\//, '')) return null;
+  const args = words.slice(shell ? 2 : 1);
+  return args.every(word => /^(?:[\w./-]+|'[\w./-]*'|"[\w./-]*")$/.test(word)) ? args.map(unquote) : null;
+}
+const SED_POSITIONAL_SET = /^([A-Za-z_]\w*)=("?)\$(?:([1-9])|\{([1-9]\d*)(?::-([\w.-]*))?\})\2$/;
+const SED_OPTION_LINE = /^set(?:[ \t]+[-+][euxf]+)*(?:[ \t]+[-+][euxf]*o[ \t]+(?:pipefail|errexit|nounset|xtrace))?$/;
+// Simple output arguments have no substitutions, assignments, redirections or statement separators.
+const SED_OUTPUT_ARGS = /^(?:[ \t]+(?:[\w./:%-]+|\$[A-Za-z_]\w*|"[\w ./:%$-]*"|'[\w ./:%$-]*'))*[ \t]*$/;
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
-function plainNamesBefore(before, directFresh) {
-  if (directFresh) {
+function plainNamesBefore(before, args) {
+  if (args) {
     // Only whole, self-contained lines may be discarded. Keep unknown syntax for the conservative prefix check.
     const lines = before.split('\n');
+    let copied = 0;
     for (let i = 0; i < lines.length - 1; i++) {
       const line = lines[i].trim();
-      if (/^(?:#.*|set -e|echo "\$[A-Za-z_]\w*"|cd [\w./-]+)$/.test(line)) lines[i] = '';
-      else if (/^[A-Za-z_]\w*=(?:"\$1"|\$1)$/.test(line)) lines[i] = line.slice(0, line.indexOf('=') + 1);
+      const position = SED_POSITIONAL_SET.exec(line);
+      if (position) {
+        const value = args[Number(position[3] ?? position[4]) - 1] || position[5] || '';
+        copied += value.length;
+        if (copied > MAX_ARRAY_FILL || !SED_PLAIN.test(value)) return null;
+        lines[i] = position[1] + '=' + value;
+      } else if (line.startsWith('#') || SED_OPTION_LINE.test(line) ||
+          (/^echo\b/.test(line) && SED_OUTPUT_ARGS.test(line.slice(4))) || /^cd[ \t]+[\w./-]+$/.test(line)) lines[i] = '';
+      else if (/^printf\b/.test(line)) {
+        const format = /^printf[ \t]+(?:'([^']*)'|"([^"]*)"|([\w.%/-]+))(?=[ \t]|$)/.exec(line);
+        const literal = format && (format[1] ?? format[2] ?? format[3]);
+        if (!literal || literal.startsWith('-') || /[^\w .:%/-]/.test(literal.replace(/\\[nrt]/g, '')) || /%(?![%sdif])/.test(literal) || !SED_OUTPUT_ARGS.test(line.slice(format[0].length))) return null;
+        lines[i] = '';
+      }
       else if (/['"\\]/.test(line)) return null;
     }
     before = lines.join('\n');
@@ -7310,10 +7337,10 @@ function plainNamesBefore(before, directFresh) {
   }
   return vars;
 }
-function fillSedProgram(token, before, freshShell) {
-  const vars = plainNamesBefore(before, freshShell);
+function fillSedProgram(token, before, args) {
+  const vars = plainNamesBefore(before, args);
   if (vars === null) return null;
-  const inherit = freshShell && /(?:^|[;\n])[ \t]*$/.test(before);
+  const inherit = args && /(?:^|[;\n])[ \t]*$/.test(before);
   let bad = false, inherited = false;
   const filled = token.replace(SED_FIELD, (field, braced, bare, at) => {
     if (field.startsWith('\\')) return field;
@@ -7378,7 +7405,7 @@ function sedWordIsLiteral(word) {
   const m = SED_DOUBLE.exec(word);
   return m !== null && !/\x60|\$(?!\/|$)/.test(m[1].replace(/\\[\s\S]/g, ''));
 }
-function filterPayloads(command, freshShell, scriptSedFields = false) {
+function filterPayloads(command, positionalArgs, scriptSedFields = false) {
   if (scriptSedFields && !/[$\x60]/.test(command)) return [];
   if (!/(?:awk|sed)/i.test(command.replace(/["'\\\x60^]/g, ''))) return [];
   const out = [];
@@ -7407,8 +7434,8 @@ function filterPayloads(command, freshShell, scriptSedFields = false) {
         if (token !== undefined && !literal) {
           if (SED_EXPANDS.test(token.replace(/\\[\s\S]/g, '.'))) {
             // (the text before this sed's own segment: a nested or unplaced command has none, and its program stays unread)
-            const directFresh = freshShell && i === 0 && words.scanned === command;
-            const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at), directFresh);
+            const directArgs = i === 0 && words.scanned === command ? positionalArgs : null;
+            const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at), directArgs);
             if (filledToken === null) return FILTER_UNREAD;
             script = unquote(filledToken.token.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
             literal = !filledToken.inherited;
@@ -11857,9 +11884,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       // #4776: bash drops a script's carriage returns too. #7046: a file bash runs, or whose shebang is bash, is bash
       // text even when the hook names no shell (or names another): \" stays an escaped quote there
       const bodyShell = pending[i].shell === 'bash' || /^#![^\n]*[/ \t]bash(?=\s|$)/.test(text) ? 'bash' : shell;
-      // Only a direct Bash invocation with no arguments proves that $1 starts empty.
-      const noArgs = i === 0 && /^\s*bash[ \t]+[\w./-]+[ \t]*$/.test(command);
-      if ((pending[i].shell === 'bash' || shellScript(p, text)) && filterPayloads(text, noArgs, true) === null) {
+      if ((pending[i].shell === 'bash' || shellScript(p, text)) && filterPayloads(text, i === 0 ? sedScriptArgs(command, p) : null, true) === null) {
         return `running ${p.slice(0, 120)}, whose text is ${FILTER_UNREAD}`;
       }
       const read = readings(text, bodyShell);
@@ -15723,7 +15748,7 @@ function evaluateOne(req) {
           if (PS_EXPRESSION_NAME.test(body) && !PS_LABEL_VALUES.test(body)) fed.push(body);
         }
       }
-      const filters = filterPayloads(command, freshShell === true && depth === 0 && !fromScript && shell === 'bash');
+      const filters = filterPayloads(command, freshShell === true && depth === 0 && !fromScript && shell === 'bash' ? [] : null);
       if (filters === null) return block('input', FILTER_UNREAD);
       for (const payload of filters) fed.push(payload);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
