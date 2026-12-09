@@ -7128,10 +7128,10 @@ const STANDS_ALONE = (s) => !/[\x22\x27\x60\\\n]|<<|\$\(/.test(s) && (s.match(/\
 // #7471: what an echo's quoted argument may hold to be no payload: variables and name=$var labels, blanks between
 const ECHO_VARIABLES = /^[ \t]*(?:(?:[\w.-]+=)?\$(?:\w+|\{\w+\}|[?#])(?:[ \t]+|$))+$/;
 const ECHO_WORD = /(?:^|[;&|\n(])[ \t]*echo(?:[ \t]+-[neE]+)*[ \t]+$/;
-// after the closing quote: the end of the statement, a redirect, or a pipe into a plain reader (a pipe into an interpreter feeds it the string; R2 on #7471). A text with a $( or a backtick
-// before it is never freed: the echo may be a command substitution whose output is a command
-// (the reader must end the pipeline: cat | python3 -c 1 feeds the interpreter too; sort takes --compress-program). Sticky, read from the closing quote on: the scan stops at the first | ; & ) or newline, so many echoes never read the same text twice
-const ECHO_END = /(?:[ \t]*(?:[;&)\n]|\|\||(?![\s\S])|>)|[ \t]*\|[ \t]*(?:cat|tee|head|tail|grep|wc|uniq)(?![\w.-])[^|;&\n)]*(?:[;&)\n]|\|\||(?![\s\S])))/y;
+// after the closing quote: the end of the statement (a blank, then ; & ) newline || the end of the text, or a redirect >). No pipe is freed, into any program: a pipe into an interpreter feeds it the
+// string, and a reader's own arguments hold quotes and escapes that a scan for the end of the statement would have to read (R2 on #7471, four rounds). A text with a $( or a backtick before the
+// echo is never freed: the echo may be a command substitution whose output is a command
+const ECHO_END = /[ \t]*(?:[;&)\n]|\|\||(?![\s\S])|>(?!\())/y; // sticky, read from the closing quote: a cut window would end a long blank run at a false end
 const LITERAL_OPEN = /(?:(?<![A-Za-z0-9_])([rRbBuUfF]{1,2}))?(\x22\x22\x22|\x27\x27\x27|\x22|\x27|\x60)/g;
 // printf's escapes (#4859), and JS's \u{...}
 const codeEscapes = (s) => decodeEscapes(s.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_all, h) => `\\U${h.padStart(8, '0')}`));
