@@ -6092,7 +6092,7 @@ function messageReadback(command, judge, shell) {
     .replace(/&&[ \t]*true[ \t]*\|[ \t]*sh[ \t]*(?![\s\S])/, '&& true');
   // An assignment target isn't a program. Keep its value and all other words visible to the runner check.
   const runnerStages = shell === 'powershell'
-    ? stages.replace(/^([ \t]*)\$[a-z_]\w*[ \t]*=[ \t]*(?=cb[ \t])/gim, '$1')
+    ? stages.replace(/(^|;)([ \t]*)\$[a-z_]\w*[ \t]*=[ \t]*(?=cb[ \t])/gim, '$1$2')
       .replace(/^([ \t]*)\$(?=(?:env:)?[a-z_]\w*[ \t]*=(?!=))/gim, '$1')
     : stages;
   const visibleRead = /(^|[;\n])([ \t]*herdr[ \t]+agent[ \t]+read[ \t]+[\w:.-]+[ \t]+)--source(?=[ \t]+visible(?:[ \t]+2>&1[ \t]*\|[ \t]*tail[ \t]+-\d+)?[ \t]*(?:$|[;\n]))/g;
