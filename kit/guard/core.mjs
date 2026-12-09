@@ -15687,12 +15687,11 @@ function arithRefusal(source) {
     return [v, e, text.slice(i, e)];
   };
   for (const m of text.matchAll(ARITH_ASSIGN)) {
-    if (assigns.length >= 64) break;
     const name = m[1] ?? m[3] ?? m[4] ?? m[6], at = m.index + m[0].length;
     if (m[4] !== undefined && m[5] === undefined) { assigns.push({ name, value: null }); continue; } // read, mapfile: from a stream
     if (m[6] !== undefined) { // for NAME in words: each word is a value
       let i = at;
-      for (let k = 0; k < 16 && i < text.length && !/[;\n&|]/.test(text[i]); k++) {
+      for (; i < text.length && !/[;\n&|]/.test(text[i]); ) {
         while (text[i] === ' ' || text[i] === '\t') i++;
         if (i >= text.length || /[;\n&|]/.test(text[i])) break;
         const [value, end, raw] = wordAt(i);
@@ -15719,7 +15718,18 @@ function arithRefusal(source) {
     for (const w of a.value.match(/[A-Za-z_]\w*/g) ?? []) if (unsafe.has(w)) return false;
     return true;
   };
-  for (let pass = 0; pass < 3; pass++) for (const a of assigns) if (!plain(a)) unsafe.add(a.name);
+  // a name is unsafe when an assignment gives it text, or gives it a name that is unsafe, at any depth (a=b; b=c; c=d; d='a[$(cmd)]'): one worklist over
+  // the names an assignment reads, so the work is the words of the assignments
+  const reads = new Map(), queue = [];
+  for (const a of assigns) {
+    if (a.value === null) { if (!unsafe.has(a.name)) { unsafe.add(a.name); queue.push(a.name); } continue; }
+    if (a.raw != null && ARITH_NUMBER_WORD.test(a.raw)) continue;
+    const ref = a.raw != null && /^"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?$/.exec(a.raw);
+    const words = ref ? [ref[1] ?? ref[2]] : ARITH_PLAIN.test(a.value) ? a.value.match(/[A-Za-z_]\w*/g) ?? [] : null;
+    if (words === null) { if (!unsafe.has(a.name)) { unsafe.add(a.name); queue.push(a.name); } continue; }
+    for (const w of words) { const at = reads.get(w); if (at) at.push(a.name); else reads.set(w, [a.name]); }
+  }
+  for (let i = 0; i < queue.length; i++) for (const d of reads.get(queue[i]) ?? []) if (!unsafe.has(d)) { unsafe.add(d); queue.push(d); }
   if (!unsafe.size) return null;
   const names = new RegExp(String.raw`(?<![\w.\/-])(?:\$\{!?)?\$?(${[...unsafe].join('|')})(?!\w)(?!\s*=(?!=))`, 'g');
   const scan = blankSingles(text); // what the shell reads as code: a quoted string is data

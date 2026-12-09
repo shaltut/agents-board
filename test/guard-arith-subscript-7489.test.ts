@@ -34,6 +34,11 @@ const refused = [
   // R2's rows on 2033759d: a printed word is still a command's output; a child shell reads the name from the environment
   `L=$(printf '%s' 'a[$(${MERGE})]'); echo $((L))`, `printf -v L '%s' 'a[$(${MERGE})]'; echo $((L))`, `printf -v n '%s' "$(cat f)"; echo $((n))`,
   `${S}; export L; bash -c 'echo $((L))'`, `${S} bash -c 'echo $((L))'`, `L=$(cat f); sh -c 'echo $((L+1))'`, `n=$(cat f); eval 'echo $((n))'`, `${S}; export L; bash -lc 'let L+1'`,
+  // names that name names settle at any depth, not three (R2: bash 5.2 runs the 4-deep chain)
+  `a=b; b=c; c=d; d='a[$(gh pr merge 5)]'; echo $((a))`, `a=b; b=c; c=d; d=e; e='a[$(gh pr merge 5)]'; echo $((a))`, `d='a[$(gh pr merge 5)]'; c=d; b=c; a=b; echo $((a))`,
+  `a=b; b=c; c=d; d=e; e=f; f=g; g=$(cat f); echo $((a+1))`, `x=$(cat f); a=$x; b=a; c=b; d=c; e=d; echo $((e))`, `a=b; b=c; c=d; d=e; e=f; f=g; g=h; h=i; i=j; j=$(cat f); declare -i k=a`,
+  // no assignment is skipped for being the 65th, and no word of a for list for being late (the scan reads every one)
+  `${Array.from({ length: 70 }, (_, i) => `v${i}=1`).join('; ')}; w='a[$(gh pr merge 5)]'; echo $((w))`, `${Array.from({ length: 70 }, (_, i) => `v${i}=1`).join('; ')}; w=$(cat f); echo $((w+1))`, `for i in ${Array.from({ length: 20 }, (_, i) => i).join(' ')} 'a[$(gh pr merge 5)]'; do echo $((i)); done`,
   // a read of another name is as safe as that name: unsafe when it holds text, as before for a never-assigned one
   `x=$(cat f); declare -i n=$x`, `x=$(cat f); n=$x; echo $((n))`, `x=$(cat f); n="$x"; echo $((n))`, `x='a[$(gh pr merge 5)]'; n=$x; echo $((n))`, `x='a[$(gh pr merge 5)]'; declare -i n=\${x}`,
   `declare -i x; x=$(cat f)`, `declare -i n=$(wc -l < f)`, `n=$(cat f); [[ $n -gt 3 ]]`, `n=$(cat f); echo \${a[n]}`,
@@ -42,6 +47,8 @@ const refused = [
 const allowed = [
   `L=5; echo $((L))`, `L='1+2'; echo $((L))`, `L=5; N=L; echo $((N+1))`, `n=$#; echo $((n+1))`, `i=0; i=$((i+1)); echo $i`, `n=\${#arr[@]}; echo $((n-1))`, `n=$RANDOM; echo $((n%6))`,
   `for i in 1 2 3; do echo $((i*2)); done`, `declare -i n=3; echo $((n+1))`, `declare -i x; x=2+3; echo $x`, `L=5; (( L > 1 )) && echo big`, `x=1; [[ $x -eq 1 ]]`,
+  `${Array.from({ length: 70 }, (_, i) => `v${i}=1`).join('; ')}; echo $((v1+v69))`, `for i in ${Array.from({ length: 20 }, (_, i) => i).join(' ')}; do echo $((i)); done`,
+  `a=b; b=c; c=d; d=5; echo $((a))`, `a=b; b=c; c=d; d=e; e=7; echo $((a+1))`, `a=b; b=c; c=d; d=x; echo $((a))`,
   `declare -i n=$x`, `n=$x; echo $((n))`, `n="$x"; echo $((n+1))`, `n=\${x}; echo $((n))`, `declare -i n="$x"; n+=1`,
   `printf -v n '%d' 5; echo $((n+1))`, `L=5; export L; bash -c 'echo $((L))'`, `bash -c 'echo $((N))'`, `bash -c 'echo $((1+2))'`, `echo 'plain $((x))'`, `echo $((N))`, `echo $((N+1))`, `echo $((RANDOM%3))`, `x=abc; echo \${x:2}`, `x=abc; echo \${x:-L}`, `L=5; x=abc; echo \${x:L}`,
   // text that nothing reads as arithmetic
