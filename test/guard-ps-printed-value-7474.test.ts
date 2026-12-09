@@ -3,8 +3,8 @@ import test from 'node:test';
 import { evaluate } from '../kit/guard/core.mjs';
 
 const roles = ['builder', 'reviewer', 'architect', 'qa', 'lead'];
-const ask = (command: string, role: string) => evaluate({
-  tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, role, command,
+const ask = (command: string, role: string, freshShell = true) => evaluate({
+  tool: 'shell', shell: 'powershell', psTool: true, freshShell, role, command,
 });
 
 test('#7474: a standalone PowerShell value is printed beside another command', () => {
@@ -13,10 +13,28 @@ test('#7474: a standalone PowerShell value is printed beside another command', (
     '$o = node x.mjs; "done $($o.Count) $o"',
     '$r = cb jobs; "$($r.Count) $($r[0])"',
     'git status; $rows | ForEach-Object { "$($_.Name) $($_.Length)" }',
+    'git status; Select-String x a.txt | % { "$($_.LineNumber) $($_.Line)" }',
+    'git status; sls x a.txt | ForEach-Object { "$($_.LineNumber) $($_.Line)" }',
   ];
   for (const role of roles) for (const command of allowed) {
     assert.equal(ask(command, role).allow, true, `${role}: ${command}`);
   }
+});
+
+test('#7474: Select-String only reads and prints, but keeps its secret and execution rules', () => {
+  const refused = [
+    'Select-String token .env',
+    'sls token .env',
+    'Select-String x a.txt | % { iex "$($_.Line)" }',
+    'Select-String x a.txt | % { & $_.Line }',
+  ];
+  for (const role of roles) for (const command of refused) {
+    assert.equal(ask(command, role).allow, false, `${role}: ${command}`);
+  }
+});
+
+test('#7474: a printed value remains under the kept-shell reading', () => {
+  for (const role of roles) assert.equal(ask('git status; "a $($x.y) $z"', role, false).allow, false, role);
 });
 
 test('#7474: a PowerShell value that is passed or piped to code stays refused', () => {
