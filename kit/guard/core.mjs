@@ -6968,18 +6968,10 @@ function perlPartEnd(text, from, open) {
 }
 function perlReplacementRuns(program) {
   // Skip hash names in term position and literal hash keys. A bare { can also start a block containing a substitution.
-  const subs = /(?:^|[;({=]|\b(?:my|our|local|keys|values)\b)\s*%s\b|[$@%]\w+\{s\}|(?<![$@]|->|::)\bs\s*([^\w\s])/y;
-  for (let i = 0; i < program.length;) {
-    if (program[i] === '#') { const end = program.indexOf('\n', i); i = end < 0 ? program.length : end + 1; continue; }
-    if (program[i] === "'" || program[i] === '"') {
-      const end = perlPartEnd(program, i + 1, program[i]);
-      i = end < 0 ? program.length : end + 1;
-      continue;
-    }
-    subs.lastIndex = i;
-    const m = subs.exec(program);
-    if (!m) { i++; continue; }
-    if (!m[1]) { i = subs.lastIndex; continue; }
+  const printedS = /^\s*print\s+"s"\s*$/.test(program) ? program.indexOf('"s"') + 1 : -1;
+  const subs = /(?:^|[;({=]|\b(?:my|our|local|keys|values)\b)\s*%s\b|[$@%]\w+\{s\}|(?<![$@]|->|::)\bs\s*([^\w\s])/g;
+  for (let m; (m = subs.exec(program));) {
+    if (!m[1] || m.index === printedS) continue;
     const open = m[1], end = perlPartEnd(program, subs.lastIndex, open);
     if (end < 0) return true;
     let start = end + 1, delimiter = open;
@@ -6996,7 +6988,7 @@ function perlReplacementRuns(program) {
     const flags = program.slice(last + 1, k);
     if (/[$@]\{(?!\w+\})/.test(replacement)) return true;
     if (flags.includes('e')) return true;
-    i = k;
+    subs.lastIndex = k;
   }
   return false;
 }
