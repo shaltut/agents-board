@@ -22,6 +22,19 @@ test('#7334: PowerShell assignments leave subsequent board message bodies as tex
   }
 });
 
+test('#7334: PowerShell sends literal notes from variables to board recipients', () => {
+  const command = [
+    "$env:CB_ACTOR='w1@m'",
+    "$a='Examples: awk ''{print $2}'' | sed \"s/^$r://\". PowerShell.'",
+    "$b='Python strings contain an escaped quote (\\'') and Markdown.'",
+    "cb tell w2 ($a + ' ' + $b) 2>&1 | Select-Object -First 1",
+    'cb tell w3 $a 2>&1 | Select-Object -First 1',
+    "cb log 1 ($a + ' ' + $b)",
+  ].join('\n');
+  const result = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, role: 'builder', command });
+  assert.equal(result.allow, true, result.reason);
+});
+
 test('ordinary message text stays allowed when the later command reads an argument or names history', () => {
   const message = "cb tell lead 'meeting notes'";
   assert.equal(run('builder', message).allow, true);
