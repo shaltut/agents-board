@@ -191,6 +191,9 @@ test('#7489: a quoted heredoc body written to one file that only python runs in 
     // python's execution mode decides (NO-GO #2421): -c runs its own code, tab.py is only data; ambiguous switches (-W v, -Wv, -m, -) and a redirect before a named script stay read
     `cat > tab.py <<'EOF'${Y}EOF\npython -c pass tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -c 'pass' tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -W ignore tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython -Wignore tab.py`,
     `cat > tab.py <<'EOF'${Y}EOF\npython - tab.py`, `cat > tab.py <<'EOF'${Y}EOF\npython < tab.py other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython <tab.py other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython tab.py tab.py`,
+    // stdin: redirects apply left to right, so with two the first file is never read (NO-GO #2424); the single-input form above stays allowed
+    `cat > tab.py <<'EOF'${Y}EOF\npython < tab.py < other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython <tab.py <other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython < tab.py 0< other.py`, `cat > tab.py <<'EOF'${Y}EOF\npython < other.py < tab.py`,
+    `cat > tab.py <<'EOF'${Y}EOF\npython < tab.py <<< 'pass'`, `cat > tab.py <<'EOF'${Y}EOF\npython <tab.py <&3`,
     // two writes then one run: the first version was never read by python (R4's point 3)
     `cat > tab.py <<'EOF'${Y}EOF\ncat > tab.py <<'EOF'${Y}EOF\npython tab.py`,
     // an append is no whole-file write: the file holds earlier text this body does not describe (NO-GO #2411)

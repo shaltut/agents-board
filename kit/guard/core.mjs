@@ -15574,17 +15574,21 @@ function pythonProgram(words) {
   let k = 0;
   while (k < words.length && IS_ASSIGN.test(words[k])) k++;
   if (k >= words.length || !/^(?:python[\d.]*|py)$/.test(runName(words[k]))) return null;
-  let script = null, stdin = null;
+  let script = null, stdin = null, inputs = 0;
   for (let i = k + 1; i < words.length; i++) {
     const w = words[i];
     const r = /^(\d*)(<|>>?|>\||&>)(.*)$/.exec(w); // a redirect: its target is the glued rest or the next word
-    if (r) { const t = r[3] || (words[++i] ?? ''); if (r[2] === '<' && (r[1] === '' || r[1] === '0') && stdin === null) stdin = t; continue; }
+    if (r) { // one stdin redirect names the program; a second replaces the first, and <<, <<<, <&, <(, <> are not a plain file
+      const t = r[3] || (words[++i] ?? '');
+      if (r[2] === '<' && (r[1] === '' || r[1] === '0')) { inputs += /^[<(&>]/.test(t) ? 2 : 1; stdin = t; }
+      continue;
+    }
     if (/^-[IuBEsSOqbvx]+$/.test(w)) continue;
     if (w.startsWith('-')) return null;
     script = w;
     break;
   }
-  const program = script ?? stdin;
+  const program = script ?? (inputs === 1 ? stdin : null);
   return program === null || COMPUTED.test(program) ? null : stageName(program);
 }
 function classifyStages(source) {
