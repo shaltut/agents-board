@@ -977,8 +977,8 @@ function psPrintedValues(text) {
     const value = m[0].trim();
     if (!PS_VALUE_WORD.test(value) || !psSafeLine(value)) continue;
     let left = m.index - 1, right = m.index + m[0].length;
-    while (left >= 0 && /\s/.test(text[left])) left--;
-    while (right < text.length && /\s/.test(text[right])) right++;
+    while (left >= 0 && /[ \t]/.test(text[left])) left--;
+    while (right < text.length && /[ \t]/.test(text[right])) right++;
     if ((left < 0 || /[;\r\n]/.test(text[left])) && (right === text.length || /[;\r\n]/.test(text[right]))) {
       found.set(m.index + m[0].indexOf(value), value.length);
     }
