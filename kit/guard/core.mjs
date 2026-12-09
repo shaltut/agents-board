@@ -15365,9 +15365,11 @@ function writtenBodies(command) {
     if (![...computedAt.keys()].some((j) => e.stmts.size > 1 || !e.stmts.has(j) || !ownOutput(j, key))) continue;
     runs.add(key);
     // the languages of the runners in the statements with a computed operand, not of every runner in the command; a computed program word is a shell
-    const had = langsOf(key).size;
-    for (const j of computedAt.keys()) for (const stage of stageOps[j]) for (const ops of stage) langsOf(key).add(ops.lang);
-    if (langsOf(key).size === had) langsOf(key).add('shell');
+    // (#7529: counted by runners, not by languages: a runner that named the file by its base name had given its language already, so a node
+    // program run through $S/x.ts grew no set and was read as a shell script too)
+    let gave = false;
+    for (const j of computedAt.keys()) for (const stage of stageOps[j]) for (const ops of stage) { gave = true; langsOf(key).add(ops.lang); }
+    if (!gave) langsOf(key).add('shell');
   }
   // #7209: a program that is not a plain reader or writer, run after a file is written, may load it (pytest reads conftest.py, python setup.py,
   // nox, tox, make, a git commit hook): the body of every file written before the last such statement is judged in each language a loader reads
