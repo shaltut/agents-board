@@ -24,6 +24,10 @@ const refused = [
   `f() { echo "$@" >> x.sh; bash x.sh; }; f gh pr merge 5`,
   // written in the body, run outside it (before or after the call)
   `f() { echo "$1" > x.sh; }; f 'gh pr merge 5'; bash x.sh`, `f() { echo "$1" > x.sh; }; bash x.sh; f 'gh pr merge 5'`,
+  // an unquoted heredoc is expanded by the shell: in a function its $1 or $@ is the call's argument (R2: the same card)
+  `f() { cat > x.sh <<EOF\n$1\nEOF\nbash x.sh; }; f "gh pr merge 5"`, `f() { cat > x.sh <<EOF\n$@\nEOF\nbash x.sh; }; f gh pr merge 5`,
+  `f() { cat > x.sh <<EOF\necho hi; \${1}\nEOF\nsh x.sh; }; f "gh pr merge 5"`, `f() {\n cat > x.sh <<EOF\n$*\nEOF\n bash x.sh\n}\nf gh pr merge 5`,
+  `function f { cat > x.sh <<-EOF\n\t$1\nEOF\nbash x.sh; }; f "gh pr merge 5"`, `f() { cat > x.sh <<EOF\n$1\nEOF\n}; f "gh pr merge 5"; bash x.sh`,
   // a brace group and a subshell are the same
   `{ echo "$1" > x.sh; bash x.sh; }`, `( echo "$1" > x.sh; bash x.sh )`, `{ echo 'gh pr merge 5' > x.sh; }; bash x.sh`,
   // a nested group, a function in a function
@@ -41,6 +45,9 @@ const allowed = [
   `f() { bash x.sh; }; f`, `f() { echo "$1"; }; f "gh pr merge 5"`, `f() { git status; ls; }; f`, `f() { cd "$1" && ls; }; f /tmp`,
   // a redirect of the run itself is not a write of the script
   `f() { bash x.sh > out.log; }; f`, `f() { bash x.sh 2>&1 | head -3; }; f`,
+  // a quoted heredoc is not expanded: its $1 stays text, as at the top level; an unquoted one with nothing to expand; nothing runs the file
+  `f() { cat > x.sh <<'EOF'\n$1\nEOF\nbash x.sh; }; f "gh pr merge 5"`, `f() { cat > x.sh <<"EOF"\n$@\nEOF\nbash x.sh; }; f`,
+  `f() { cat > x.sh <<EOF\necho hi\nEOF\ncat x.sh; }; f`, `f() { cat > out.txt <<EOF\n$1\nEOF\ncat out.txt; }; f "gh pr merge 5"`,
   // the group words in other places
   `echo "f() { echo hi > x.sh; bash x.sh; }"`, `f() { :; }; f`, `x=$(echo hi); echo "$x"`,
 ];
