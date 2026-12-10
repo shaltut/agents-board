@@ -8104,11 +8104,11 @@ function bashProgramScope(text, includeFileCalls = false) {
 function bashScriptStages(text) {
   if (!/[;\n]/.test(text) || /<<|[<>]\(|\x60|(?:\\|\|[ \t]*)\r?\n/.test(text)) return null;
   const stages = [];
-  let start = 0, depth = 0, piped = false;
+  let start = 0, depth = 0, braces = 0, piped = false;
   for (let i = 0; i <= text.length;) {
     const c = text[i];
     if (i === text.length || (!depth && /[;&|\n]/.test(c) && !(c === '&' && /[<>]/.test(text[i - 1])))) {
-      if (depth) return null;
+      if (depth || (i === text.length && braces)) return null;
       const part = text.slice(start, i);
       const bare = part.replace(/["'\\]/g, '');
       const program = SCRIPT_LANG.test(bare);
@@ -8122,7 +8122,14 @@ function bashScriptStages(text) {
     } else if (c === '(') { depth++; i++; }
     else if (c === ')') { if (!depth) return null; depth--; i++; }
     else {
-      if (c === '#' || c === '{' || c === '}') return null;
+      if (c === '#') return null;
+      if (c === '{' || c === '}') {
+        if (depth || !/^[ \t]*$/.test(text.slice(start, i)) || !/[ \t;\n]/.test(text[i + 1] ?? ';')) return null;
+        if (c === '{') braces++;
+        else if (--braces < 0) return null;
+        i++;
+        continue;
+      }
       const end = wordEnd(text, i, false);
       if (end < 0) return null;
       i = Math.max(end, i + 1);
@@ -8137,11 +8144,12 @@ function scriptPayloads(command, shell, fresh = false, outer = false, separate) 
   // Keep the interpreter's arguments and stdin together. Other Bash statements have their own checks.
   let redirectOnly = false;
   if (outer && shell === 'bash') {
-    // With only two redirects there is no interpreter. Require the parser to place the quoted body over the entire input.
-    if (/^[ \t]*>>?[ \t]*(?:\$[A-Za-z_]\w*\/)?[\w./-]+[ \t]+<<[ \t]*(['"])\w+\1[ \t]*\r?\n/.test(command)) {
+    // Bash gives a quoted heredoc to its reader through EOF if the closing line is missing.
+    const header = /^[ \t]*(?:cat[ \t]+)?>>?[ \t]*(?:\$[A-Za-z_]\w*\/)?[\w./-]+[ \t]+<<[ \t]*(['"])(\w+)\1[ \t]*\r?\n/.exec(command);
+    if (header) {
       const docs = [];
-      const remainder = replaceHeredocs(command, (all, _line, _id, _starts, offset) => offset === 0 ? '' : all, docs, false, true);
-      redirectOnly = docs.length === 1 && !docs[0].lost && /^[ \t\r\n]*$/.test(remainder);
+      replaceHeredocs(command + '\n' + header[2], all => all, docs, false, true);
+      redirectOnly = docs.length === 1 && docs[0].at === header[0].indexOf('<<') && !docs[0].lost && /^[ \t\r\n]*$/.test(command.slice(docs[0].end));
     }
     const scope = bashProgramScope(command);
     if (scope !== command && onlyScriptFiles(scope.replace(/^timeout[ \t]+\d+[ \t]+/, ''))) return [];
