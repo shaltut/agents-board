@@ -83,7 +83,8 @@ test('#7009: an argument cannot supply the program text for a shell', () => {
   const allowed = (command: string, script?: string, shell = 'bash') =>
     evaluate({ tool: 'shell', shell, role: 'builder', command, readScript: () => script ?? null }).allow;
   assert.equal(allowed('source ./helper.sh', 'helper() { sh -c "$1"; }'), false);
-  assert.equal(allowed('source $HOME/.venv/bin/activate'), true);
+  assert.equal(allowed('source $HOME/.venv/bin/activate'), false);
+  assert.equal(allowed('source .venv/bin/activate', 'true'), true);
   assert.equal(allowed('. $HOME/env.ps1', undefined, 'powershell'), true);
   assert.equal(allowed('source ./helper.sh', 'note() { echo "$1"; }\nDIR=/tmp\nssh example.invalid "ls $DIR"'), true);
   const saved = 'note() { label="$1"; }\nnote hello\ncopy="$label"\n';

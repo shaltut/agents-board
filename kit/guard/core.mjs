@@ -6833,7 +6833,7 @@ function runsStdin(segment) {
   const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(segment) || sshReadsStdin(segment);
   return shell && !SEARCHES.has(names[0]) && !runsOwnCode(segment.match(GIT_TOKEN) ?? []);
 }
-function stdinFed(raw, segments, psStatements = false) {
+function stdinFed(raw, segments, psStatements = false, positional = false) {
   const runs = new Set();
   // #5253: start[k] is where segment k's pipeline begins (a segment piped into continues the one before it); codeFeeds are the segments whose
   // output reaches a shell that takes its CODE from stdin (the stages before it in its pipeline, or a here-string's own stage); stdinShells are the
@@ -6855,7 +6855,9 @@ function stdinFed(raw, segments, psStatements = false) {
     if (!pending && !here) continue;
     // script runs a shell on its input; further on in a stage the word is only a name (tee script)
     // (and source or . of the stdin device, which runs what it is given)
-    if (scriptPart(runsStdin, m[0])) {
+    // A named Bash script receives the pipe as data. Keep computed program names and stdin devices under the positional check.
+    const fileInput = positional && /^[ \t]*bash[ \t]+(?:[./\w][\w./-]*\.sh|"(?:(?:\$\w+|\$\{\w+\})\/)?[./\w][\w./-]*\.sh"|'[./\w][\w./-]*\.sh')(?=[ \t]|$)/.test(m[0]);
+    if (!fileInput && scriptPart(runsStdin, m[0])) {
       receivers.add(k);
       if (pending) lastPiped = k;
       if (here) runs.add(k);
@@ -9541,7 +9543,7 @@ function positionalCode(text, script = false, scope = null, inheritedSource = fa
     // The xargs replacement word can contain braces which SEGMENT reads as group boundaries.
     for (const text of command.includes('{}') ? [command, command.replaceAll('{}', '__item__')] : [command]) {
       const parts = text === command ? segments : [...text.matchAll(SEGMENT)];
-      const fed = stdinFed(text, parts);
+      const fed = stdinFed(text, parts, false, true);
       if (parts.some(([seg], k) => fed(k) && input.test(seg))) return ARG_CODE;
     }
   }
