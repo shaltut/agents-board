@@ -7112,9 +7112,24 @@ function stdinIsAFile(raw) {
 }
 function readsProgramFromStdin(seg) {
   const w = seg.match(GIT_TOKEN) ?? [];
-  // the last word of a stage inside $( ) carries the ) that closes it: python3) is python3, node -) is node - (R2 on 581c0261)
-  while (w.length > 1 && /^[)}`"']+$/.test(w[w.length - 1])) w.pop(); // (the tokenizer may cut it off as a word of its own)
-  if (w.length > 0 && !/^["']/.test(w[w.length - 1])) w[w.length - 1] = w[w.length - 1].replace(/[)}`]+["']*$/, '');
+  // the ) or backtick that closes a substitution ends the stage, and what follows it is the outer line's: python3) b is python3, node -) is node - (R2 on 581c0261
+  // and 6d64d588: echo "a $(curl x | python3) b"). The tokenizer may cut it off as a word of its own. A trailing } closes a group the same way
+  let open = 0; // ( opened earlier in the stage: <(curl x) closes its own
+  for (let j = 0; j < w.length; j++) {
+    if (/^["']/.test(w[j])) continue;
+    let at = -1;
+    for (let k = 0; k < w[j].length && at < 0; k++) {
+      const ch = w[j][k];
+      if (ch === '(') open++;
+      else if (ch === ')' && open > 0) open--;
+      else if (ch === ')' || ch === '`') at = k;
+    }
+    if (at < 0) continue;
+    w[j] = w[j].slice(0, at);
+    w.length = w[j] ? j + 1 : j;
+    break;
+  }
+  if (w.length > 0 && !/^["']/.test(w[w.length - 1])) w[w.length - 1] = w[w.length - 1].replace(/\}+["']*$/, '');
   const i = commandStart(w);
   const name = cmdName((w[i] ?? '').replace(/^[({!]+/, ''));
   if (!INTERP_STDIN.test(name)) return false;
@@ -7669,7 +7684,8 @@ function printsOnly(command, shell, out = null) {
     stage = [];
     if (!head) return false;
     if (head.lit) return ps && rest.length === 0 && beforePipe && !afterPipe; // 'text' | Set-Content: only PowerShell reads a quoted first stage as data; bash runs it as a command name
-    if (head.text === 'git' && rest[0] && !rest[0].lit && rest[0].text === 'commit') return !afterPipe; // git commit -q -m "message": the message is data (R2 on 9365f92e)
+    // git commit -q -m "message": the message is data (R2 on 9365f92e); a literal anywhere else is a pathspec or another word that is not (R4 on 6d64d588)
+    if (head.text === 'git' && rest[0] && !rest[0].lit && rest[0].text === 'commit') return !afterPipe && rest.every((w, k) => !w.lit || (k > 0 && !rest[k - 1].lit && /^(?:-[A-Za-z]*m|--message)$/.test(rest[k - 1].text)));
     return PRINT_CMD.test(head.text) && (!afterPipe || SINK_CMD.test(head.text));
   };
   while (i < n) {
@@ -7693,7 +7709,7 @@ function printsOnly(command, shell, out = null) {
       if (!open) return false;
       const from = i + 2 + open[0].length, close = command.indexOf('\n' + q + '@', from - 1);
       if (close < 0 || (q === '"' && /[$`]/.test(command.slice(from, close)))) return false;
-      stage.push({ lit: true }); bodies.push(command.slice(from, close)); i = close + 3; continue;
+      stage.push({ lit: true }); if (bodies.push(command.slice(from, close)) > 50) return false; i = close + 3; continue;
     }
     if (c === '"' && !ps) { // bash: a backslash escapes only $ ` " \ here, so an escaped marker is text (echo "\$(curl x | node -)"); an active $ or a backtick is not data
       let k = i + 1;
@@ -7702,12 +7718,12 @@ function printsOnly(command, shell, out = null) {
         else if (command[k] === '$' || command[k] === '`') return false;
       }
       if (k >= n) return false;
-      stage.push({ lit: true }); bodies.push(command.slice(i + 1, k)); i = k + 1; continue;
+      stage.push({ lit: true }); if (bodies.push(command.slice(i + 1, k)) > 50) return false; i = k + 1; continue;
     }
     if (c === "'" || c === '"') {
       const close = command.indexOf(c, i + 1);
       if (close < 0 || (c === '"' && /[$`]/.test(command.slice(i + 1, close)))) return false;
-      stage.push({ lit: true }); bodies.push(command.slice(i + 1, close)); i = close + 1; continue;
+      stage.push({ lit: true }); if (bodies.push(command.slice(i + 1, close)) > 50) return false; i = close + 1; continue;
     }
     let j = i;
     while (j < n && !' \t\r\n;|&><\'"'.includes(command[j])) j++;
@@ -7754,10 +7770,11 @@ function printedStrings(command, shell) {
   }
   if (data.length === 0) return null;
   const rest = [other.join('\n')];
-  if (!ps) for (let level = 0; level < 3; level++) rest.push(rest[level].replace(/\\([$`"\\])/g, '$1'));
+  // a quote, a backslash or a heredoc in another statement can supply a string (joined from fragments, decoded again, written another way): then which
+  // occurrence a string came from is not told by comparing text, and nothing is data. Another statement of bare words (node --test t.ts) supplies none
+  if (/['"`\\]|<</.test(rest[0])) return null;
   const texts = new Set();
   for (const body of data) {
-    if (rest.some((r) => r.includes(body))) continue;
     texts.add(body);
     if (!ps) texts.add(body.replace(/\\([$`"\\])/g, '$1')); // as bash reads a double-quoted body: the backslash of an escape goes
   }
