@@ -1950,7 +1950,9 @@ function onlyPrints(text) {
 }
 // and a line that may make echo or printf something else (a function, an alias, enable -n with hash -p, a sourced file, an
 // exported function) takes no text reading (R2 round 3): one bounded regex, fail closed
-const REDEFINES_PRINT = /\b(?:alias|enable|hash|function|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[\s;&|({])\.[ \t]|(?:echo|printf)[ \t]*\(/;
+const REDEFINES_PRINT = /\b(?:alias|enable|hash|function|source|BASH_ALIASES|BASH_CMDS|BASH_FUNC\w*|(?:export|declare|typeset|local|readonly)[ \t]+-\w*f\w*)\b|(?:^|[;&|\n\r({])[ \t]*\.[ \t]|(?:(?<![\w.\/-])(?:then|do|else|elif|if|while|until|command|builtin|exec|time|nohup|env|sudo|nice|xargs)|(?<![^\s;&|({])\w+=(?:"[^"]*"|'[^']*'|[^\s;&|(){}<>"'])*|[)!])[ \t]+\.[ \t]|(?:echo|printf)[ \t]*\(/;
+// (#7516: a . is a source only where a command starts, after a launcher or after assignments; as an argument, grep -c . f, it is no source. Never wider than
+// the old blank-led reading: a ) or ! counts only with a blank before the dot, so prose ("(itest). DB files") is none)
 const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
 const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
@@ -3865,6 +3867,10 @@ function ghChanges(w, i, j, role) {
 // or BASH_CMDS (the alias and hash tables as variables) is refused for every role, whatever it names: honest seats do not write them
 const ITEM_MAKER = new Set(['set-item', 'new-item', 'si', 'ni', 'set-content', 'add-content', 'sc', 'ac', 'copy-item', 'cpi', 'copy',
   'cp', 'move-item', 'mi', 'move', 'mv', 'rename-item', 'rni', 'ren']);
+const CONTENT_WRITERS = new Set(['set-content', 'add-content', 'sc', 'ac']);
+// a $, @ or % after the word squad in one statement (split on newline, ; and |): one pass per statement, never a scan from every squad (#7491, R2)
+const squadFilled = (text) => text.split(/[\n;|]/).some((seg) => { const at = seg.search(/squad/i); return at >= 0 && Math.max(seg.lastIndexOf('$'), seg.lastIndexOf('@'), seg.lastIndexOf('%')) > at; });
+const CONTENT_RUNS = /(?:^|[;&|\n({])[ \t]*(?:\.[ \t]+\S|&[ \t]*\S|\.{0,2}[\\/]|~[\\/]|(?:pwsh|powershell|iex|invoke-expression|invoke-command|icm|start-process|saps|start|bash|sh|zsh|cmd|source|call|node|python3?)(?![\w-]))/i;
 const ALIAS_MAKERS = new Set(['set-alias', 'new-alias', 'sal', 'nal', 'alias', 'hash', ...ITEM_MAKER]);
 const BASH_TABLE = /^BASH_(?:ALIASES|CMDS)(?!\w)/;
 const DRIVE_VARIABLE = /^\$\{?(?:alias|function):/i;
@@ -6993,6 +6999,75 @@ function feedsUnread(seg) {
 }
 const SUBSTITUTES_TEXT = /\$\(|\x60/;
 const TEXT_FILTERS = new Set(['awk', 'gawk', 'mawk', 'nawk', 'sed']);
+const PERL_EDIT = new Set(['perl']);
+// Perl lets a paired pattern use a different delimiter for the replacement.
+function perlPartEnd(text, from, open) {
+  const close = QUOTE_CLOSE[open] ?? open;
+  for (let k = from, depth = 1; k < text.length; k++) {
+    if (text[k] === '\\') k++;
+    else if (text[k] === close && --depth === 0) return k;
+    else if (open !== close && text[k] === open) depth++;
+  }
+  return -1;
+}
+function perlReplacementRuns(program) {
+  // Only a whole output-only program can exempt a possible s in its printed text.
+  let i = 0;
+  while (i < program.length) {
+    while (/\s/.test(program[i] ?? '')) i++;
+    if (!program.startsWith('print', i)) break;
+    i += 5;
+    if (!/\s/.test(program[i] ?? '')) break;
+    while (/\s/.test(program[i] ?? '')) i++;
+    const quote = program[i++];
+    if (quote !== "'" && quote !== '"') break;
+    while (i < program.length && program[i] !== quote && !/[$@\\]/.test(program[i])) i++;
+    if (program[i++] !== quote) break;
+    while (/\s/.test(program[i] ?? '')) i++;
+    if (i === program.length) return false;
+    if (program[i++] !== ';') break;
+    while (/\s/.test(program[i] ?? '')) i++;
+    if (i === program.length) return false;
+  }
+  const subs = /(?:^|[;({=]|\b(?:my|our|local|keys|values)\b)\s*%s\b|[$@%]\w+\{s\}|(?<![$@]|->|::)\bs\s*([^\w\s])/g;
+  for (let m; (m = subs.exec(program));) {
+    if (!m[1]) continue;
+    const open = m[1], end = perlPartEnd(program, subs.lastIndex, open);
+    if (end < 0) return true;
+    let start = end + 1, delimiter = open;
+    if (QUOTE_CLOSE[open]) {
+      while (/\s/.test(program[start] ?? '')) start++;
+      delimiter = program[start++];
+      if (!delimiter) return true;
+    }
+    const last = perlPartEnd(program, start, delimiter);
+    if (last < 0) return true;
+    const replacement = program.slice(start, last);
+    let k = last + 1;
+    while (/[a-z]/i.test(program[k] ?? '')) k++;
+    const flags = program.slice(last + 1, k);
+    if (/[$@]\{(?!\w+\})/.test(replacement)) return true;
+    if (flags.includes('e')) return true;
+    subs.lastIndex = k;
+  }
+  return false;
+}
+function unreadPerlEdit(command) {
+  if (!command.includes('perl')) return false;
+  return scanCommands(command, PERL_EDIT, (words, i) => {
+    if (!isCommandWord(words, i)) return null;
+    for (let j = i + 1; j < words.length; j++) {
+      const opt = words[j];
+      if (opt === '--' || !opt.startsWith('-')) break;
+      const code = /^-([npwlTa]*)([eE])/.exec(opt);
+      if (code) {
+        const program = opt.slice(code[0].length) || words[++j] || '';
+        if (perlReplacementRuns(program)) return true;
+      }
+    }
+    return null;
+  }, runnerArg);
+}
 const FILTER_UNREAD = 'awk or sed may run a shell command the guard cannot read: write the literal command out';
 const AWK_ARGS = { val: 'Fv', code: 'ef', lval: ['--assign', '--field-separator'], lcode: ['--source', '--file'] };
 const AWK_LITERAL = /\s*\(\s*"([^"\\\n]*)"\s*\)/y;
@@ -7318,7 +7393,12 @@ const PY_C_ARG = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*)(?:\.exe)?["']?(?:[ \
 // (UTF-7 spells import os as +AGkAbQBwAG8AcgB0ACAAbwBz-), so it counts as able. Node, deno, bun, ruby, perl and the rest are
 // always able: JS reaches Function by too many spellings for a list of words to hold.
 // (main's #6375 pyRunsNothing is the same check, with its review C2 rule for characters outside printable ASCII)
-const pyStartsNothing = (code) => pyRunsNothing(code);
+// #7516: os is a reach word for a process (os.system, os.popen, os.exec*, os.spawn*, os.fork), not for its plain attributes: import os and os.name, os.path,
+// os.environ, os.getcwd ... are no start (only here, where the strings a body may hand a shell are weighed; a process word or any other use of os still counts)
+const PY_OS_IMPORT = /(^|[;'"])[ \t]*import[ \t]+os[ \t]*(?=[;'"]|$)/gm;
+const PY_OS_PLAIN = /(?<![\w.])os\.(?:name|sep|linesep|pathsep|curdir|pardir|devnull|getcwd|listdir|scandir|walk|stat|path|cpu_count|getpid|fspath)(?!\w)/g;
+const pyOsPlain = (code) => code.replace(PY_OS_IMPORT, '$1').replace(PY_OS_PLAIN, 'OSOK');
+const pyStartsNothing = (code) => pyRunsNothing(pyOsPlain(code));
 // whether the command's scripts may start a process: any script language but python does; python does unless every python
 // body found (each heredoc whose header names python and no other language, each -c string) starts nothing. A command that names
 // python but none of whose bodies are found is held able: its code is somewhere the guard did not place
@@ -7335,7 +7415,8 @@ function scriptsMayStart(text) {
   if (other || SCRIPT_LANG.test(text.replace(new RegExp(PY_WORD.source, 'gi'), ' '))) return true;
   // the whole text too: a body cut wrongly from a quoting the guard misreads must not pass for one that starts nothing
   // (an import line's own names are checked by pyStartsNothing: import pathlib, sys names sys as a module, not its reach)
-  if (PY_REACH.test(text.replace(/^[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])[^\n;]*/gm, '')) || PY_COOKIE.test(text)) return true;
+  // (#7529: a word followed by a slash is a folder of a path (cd ~/p/Platform/x), never a call or an attribute, so it is no reach word here)
+  if (PY_REACH.test(pyOsPlain(text).replace(/^[ \t]*(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])[^\n;]*/gm, '').replace(/(?<![A-Za-z0-9])[A-Za-z]+(?=\/)/g, ' ')) || PY_COOKIE.test(text)) return true;
   for (const m of text.matchAll(PY_C_ARG)) bodies.push(m[1].slice(1, -1).replace(/[\\\x60](?=[\x22\\\x60$])/g, ''));
   // an unquoted heredoc whose body the reader above does not follow (a quote in the body): #6375's scriptBody takes it when the
   // body holds no $( or backtick, so the shell fills in nothing that runs
@@ -7360,9 +7441,24 @@ const STANDS_ALONE = (s) => !/[\x22\x27\x60\\\n]|<<|\$\(/.test(s) && (s.match(/\
 const ECHO_VARIABLES = /^[ \t]*(?:(?:[\w.-]+=)?\$(?:\w+|\{\w+\}|[?#])(?:[ \t]+|$))+$/;
 const ECHO_PREFIX = /echo(?:[ \t]+-[neE]+)*[ \t]+(?=")/y;
 const ECHO_END = /[ \t]*(?:[;&\n]|\|\||(?![\s\S])|>(?!\())/y;
+// #7518: sed -n "ADDR,ADDRp" FILE: a print-only script whose addresses are digits, $name, ${name} or $((name+-digits)), the same
+// kind of quoted word as echo's variable. No e, w or r command can be spelled in it (what the names hold is the shell's, as for sed
+// alone); a word after the script is a file operand, and the command ends at ; & | or the end
+const SED_PREFIX = /sed[ \t]+-n[ \t]+(?=")/y;
+const SED_ADDR = String.raw`(?:[0-9]{1,9}|\$(?:\w{1,64}|\{\w{1,64}\})|\$\(\([ \t]*\w{1,64}[ \t]*[-+][ \t]*[0-9]{1,9}[ \t]*\)\))`;
+const SED_SCRIPT = new RegExp(String.raw`^${SED_ADDR}(?:,${SED_ADDR})?p$`);
+const SED_END = /(?:[ \t]+(?:"\$\{?\w{1,64}\}?"|\$\{?\w{1,64}\}?|[\w.\/-]{1,200}))*[ \t]*(?:[;&|\n]|(?![\s\S]))/y;
+// #7518: REDEFINES_PRINT with function read as a definition only where a command starts (a statement start, or after then, do, else,
+// elif): in a quoted pattern (grep -n "function x") it is text, and it switched the echo and sed reading off for the whole command.
+// Made from REDEFINES_PRINT's own source, so a change to the rest of it is read here too
+const REDEFINES_NO_FUNCTION = new RegExp(REDEFINES_PRINT.source.replace('|function|', '|'));
+const FUNCTION_STARTS = /(?:^|[;&|\n\r({!]|\b(?:then|do|else|elif)\b)[ \t]*function(?!\w)/;
+const redefinesPrint = (command) => REDEFINES_NO_FUNCTION.test(command) || FUNCTION_STARTS.test(command);
 // Record offsets in the whole Bash input. A line rescan cannot establish a new command boundary.
 function bashEchoQuotes(text) {
-  if (!text.includes('echo') || /\$\(|\x60|\\\r?\n|<</.test(text)) return null;
+  // #7518: a $( ) is one word of the line (wordEnd reads it to its close; one that never closes fails there): an echo inside it
+  // starts no command of the line, so only the echoes that start one are exempt, as before
+  if (!(text.includes('echo') || text.includes('sed')) || /\x60|\\\r?\n|<</.test(text)) return null;
   const quotes = new Set();
   let start = true;
   for (let i = 0; i < text.length;) {
@@ -7377,6 +7473,14 @@ function bashEchoQuotes(text) {
       if (end < 0) return null;
       ECHO_END.lastIndex = end;
       if (at - i <= 24 && text[end - 1] === '"' && ECHO_VARIABLES.test(text.slice(at + 1, end - 1)) && ECHO_END.test(text)) quotes.add(at);
+    }
+    SED_PREFIX.lastIndex = i;
+    if (start && SED_PREFIX.test(text)) {
+      const at = SED_PREFIX.lastIndex;
+      const end = wordEnd(text, at, false);
+      if (end < 0) return null;
+      SED_END.lastIndex = end;
+      if (at - i <= 12 && text[end - 1] === '"' && SED_SCRIPT.test(text.slice(at + 1, end - 1)) && SED_END.test(text)) quotes.add(at);
     }
     start = false;
     if (c === '>' || c === '<') { i++; continue; }
@@ -7396,7 +7500,9 @@ const F_FIELD = /\{[^{}\n]{0,200}\}/g;
 // (#7404, fresh shell only, as the installed guard reads it: {{ and }} are literal braces, and a { } is a field only where the command calls a format:
 // an awk program, a Go template or JS text is not one)
 const FORMAT_FIELD = /\{[^{}\n]{0,200}\}|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
-const FORMAT_CALL = /format|\b[rR]?[fF][rR]?["']/; // (or an f-string, whose same-quote fields the fence rules read: #5123)
+// (or an f-string, whose same-quote fields the fence rules read: #5123). #7518: not a variable named f or F before a quote ("$F"),
+// which is no string prefix: it made the braces of an awk program in the same command a filled field
+const FORMAT_CALL = /format|(?<![\w$])[rR]?[fF][rR]?["']/;
 // #7404 (R2 on 815): a script that sets its own environment may run a name it set, which no fresh shell's allowance covers
 const SETS_ENV = /process\.env|os\.environ|\$ENV\s*\{|\benv\s*[\[:,}]|putenv|setenv|SetEnvironmentVariable/i;
 const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
@@ -7422,6 +7528,12 @@ function emitArgList(list, executables, out) {
 const QUOTE_OP = /(?<![\w$@%&])(?:qq|qx|qw|q|%[qQwWxi]?)[ \t]*([(\[{<\/|!#])/g;
 const QUOTE_CLOSE = { '(': ')', '[': ']', '{': '}', '<': '>' };
 const STRING_HEREDOC = /<<(?:[~-]|<[ \t]*)?(\x22|\x27|\x60)?([A-Za-z_]\w*)\1?/g;
+// #7516 (R2 on 9cba44ba, e9e08948): a node -e program keeps its ${...} as JS only when it can start no process. No word list alone
+// holds (require("ch"+"ild_pro"+"cess"), \x64 escapes, process.mainModule), so also: no root to the global object (this, global,
+// globalThis, process, module, require, function, Function, constructor, Error), no computed name (a [ that is not a digit index,
+// Reflect, Object, Proxy, with) and no escape
+const JS_STARTS =/child_process|exec|spawn|fork|dlopen|binding|worker|\b(?:require|import|process|global|globalThis|module|Bun|Deno|eval|Function|vm|this|constructor|prototype|__proto__|Reflect|Proxy|Object|Error|Symbol|with|function|arguments|getBuiltinModule|mainModule)\b|\\[ux]|\[(?![0-9]+\])/i;
+const JS_EVAL_BEFORE =/(?<![\w.\/-])(?:node|nodejs|bun)(?:\.exe)?(?:[ \t]+--?[\w-]+(?:=[^\s'"]+)?)*?[ \t]+(?:-e|-p|--eval|--print)[ \t]+$/;
 // a code flag right before a quote: python -c, node -e/-p/--eval, perl -e/-pe/-E, ruby -e, php -r, pwsh -Command
 const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[ \t]+$/i;
 // a script language as a program: the word starts a command (after a separator, an opening quote or a wrapper word such as
@@ -7598,7 +7710,11 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQu
     if (/f/i.test(prefix)) raw = raw.replace(F_FIELD, '$X');
     // (only a template that closes in the body: one that runs past the delimiter holds shell lines)
     if (quote === '\x60' && js && m.index >= js[0] && to < js[1]) raw = raw.replace(INTERPOLATION, JS_FIELD);
-    raw = raw.replace(INTERPOLATION, '$X');
+    // #7516: the program of node -e '...' (single-quoted: bash leaves ${...} alone, and a backtick string is a JS template whose fields the script fills in) is read
+    // as a JS body, as a quoted heredoc is (#7077): its own templates are marked below, in the pass over the program's strings. Any other quote or runtime: as before
+    // (not a program that can start a process: it hands its strings to a shell, so they are read as before; R2 on #7516)
+    const jsProgram = quote === "'" && !prefix && !raw.includes(JS_FIELD) && !JS_STARTS.test(raw) && JS_EVAL_BEFORE.test(text.slice(Math.max(0, m.index - 96), m.index));
+    if (!jsProgram) raw = raw.replace(INTERPOLATION, '$X');
     // (#7474: in a PowerShell line the string is PowerShell's own, where a backslash is plain text (the escape is the backtick), so
     // "C:\w\r.mjs" holds no carriage return; the strings inside a code argument of it are the language's, decoded one level down)
     const decoded = room.ps && depth === 3 ? raw : codeEscapes(raw); // a raw string's text is raw itself, read too
@@ -7640,7 +7756,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQu
     // the code argument itself (python -c '...', node -e "..."): the script, whose own strings are read, not a string of it
     if (!prefix && CODE_FLAG_BEFORE.test(text.slice(Math.max(0, m.index - 24), m.index))) {
       close();
-      groups.push({ raw, decoded, code: true });
+      groups.push({ raw, decoded, code: true, js: jsProgram });
     } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
     else if (run?.execPath && /^\s*(?:,\s*[[(]?|})\s*$/.test(gap)) {
       // The name can also denote a user function that consumes every argument. Keep both readings for a distinct argv[0].
@@ -7665,7 +7781,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQu
     if (!g.code) for (const s of new Set([g.raw, g.decoded, g.decoded.replace(FORMAT_FIELD, (f, at, all) => room.fresh && f[0] === '{' && (!FORMAT_CALL.test(text) || (all[at - 1] === '{' && all[at + f.length] === '}')) ? f : '$X')])) if (/\S/.test(s)) out.add(s);
     // the strings inside it, once: from the decoded text, which holds what the raw one does
     // (a code argument always: its quote operators and here-documents hold strings with no quote character)
-    if (depth > 0 && (g.code || /[\x22\x27\x60]|<</.test(g.decoded)) && !scriptStringsOf(g.decoded, depth - 1, out, room)) return false;
+    if (depth > 0 && (g.code || /[\x22\x27\x60]|<</.test(g.decoded)) && !scriptStringsOf(g.decoded, depth - 1, out, room, false, g.js ? [0, g.decoded.length] : null)) return false;
     if (out.size > SCRIPT_STRINGS_MAX) return false;
   }
   return true;
@@ -7684,7 +7800,7 @@ function scriptPayloads(command, shell, fresh = false, outer = false) {
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000, fresh, ps: shell === 'powershell' };
   const js = jsBody(text);
-  const echoQuotes = outer && fresh && shell === 'bash' && !REDEFINES_PRINT.test(command) ? bashEchoQuotes(text) : null;
+  const echoQuotes = outer && fresh && shell === 'bash' && !redefinesPrint(command) ? bashEchoQuotes(text) : null;
   if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js, echoQuotes)) return null;
   let at = 0;
   if (text.includes('\n')) for (const r of text.split('\n')) {
@@ -8092,11 +8208,12 @@ const PY_HEADER = new RegExp(String.raw`(?:^|&&)[ \t]*${PYTHON_SCRIPT}(?![\w.-])
 // decodes the source by it, and UTF-7 writes import os as +AGkAbQBwAG8AcgB0ACAAbwBz-, so no word would be seen (review C1).
 // Python reads a cookie on lines 1 and 2 only; any line is simpler and costs nothing real. encoding="utf-8" in code is no comment
 const PY_COOKIE = /^[ \t\f\v]*#[^\n\r]*coding[:=]|\uFEFF/m;
-// review C2: python reads identifiers as NFKC (fullwidth ｏｓ, bold 𝐨𝐬, _＿class_＿ name os, system and __), so a body with any
-// character outside printable ASCII (tab, CR, LF, FF aside) is read as written. One test, linear
-const PY_NOT_ASCII = /[^\x20-\x7e\t\r\n\f]/;
+// review C2: python reads identifiers as NFKC (fullwidth ｏｓ, bold 𝐨𝐬, _＿class_＿ name os, system and __), so the body is read as NFKC
+// too (#7516: a non-ASCII character in a string or comment, an ellipsis or a dash, no longer makes every body one that may start a process;
+// a word that normalizes to a reach word is seen). One normalization, linear
 function pyRunsNothing(code) {
-  if (PY_COOKIE.test(code) || PY_NOT_ASCII.test(code)) return false;
+  if (PY_COOKIE.test(code)) return false;
+  code = code.normalize('NFKC');
   let other = false;
   for (const statement of code.split(/[;\n]/)) {
     if (!/\S/.test(statement) || /^[ \t]*#/.test(statement)) continue;
@@ -10330,7 +10447,14 @@ function squadTrustRun(command) {
   if (run) return run;
   // an alias or a hash table entry for cb runs it under another name, past this rule
   if (!named) return null;
+  // asked once of the whole command, not per writer: 8000 content statements would each read it all again (R2)
+  const noTick = flat.replace(/`/g, '');
+  const contentIsData = !CONTENT_RUNS.test(text) && !(/squad/i.test(noTick) && /trust/i.test(noTick)) && !squadFilled(text);
   return scanCommands(text, ALIAS_MAKERS, (w, i) => {
+    // #7491: Set-Content and Add-Content write their text to a file: a word cb in it is data (a write to the alias: or function: drive is the drive rule's).
+    // The skip stays off where the file may run in the same command (a dot-source, a call, pwsh, iex ...: R2 on PR 851 built the word trust after writing it),
+    // where a name both squad and trust stands in the text, or where the shell fills a word in after squad
+    if (contentIsData && CONTENT_WRITERS.has(w.names[i])) return null;
     const args = w.slice(i + 1, i + 1 + ARGS);
     return args.some((x, k) => w.names[i + 1 + k] === 'cb' || CB_ALIASED.test(x)) ? `${SQUAD_TRUST}. ${w[i].slice(0, 20)} makes an alias for cb, which runs it under another name past the squad trust rule: run cb by its own name` : null;
   }, runnerArg, aliasMaker);
@@ -10408,12 +10532,67 @@ const CB_WORD = /(?:^|[^\w.-])cb(?:\.(?:cmd|ps1|ts|mjs|js|exe|bat))?(?![\w-])/i;
 // (a statement of the board's own cb, of gh other than its alias and extension commands, and of git's reading and plain write commands is data
 // the same way: its message or pattern is text, nothing a shell runs; git -c and git config can make a git alias, and stay)
 const SEARCH_STATEMENT = /^[ \t]*(?:(?:rg|grep|egrep|fgrep|ag|ack|cb)(?![\w.-])|gh(?![\w.-])(?![ \t]+(?:alias|extension|api)\b)|git(?:[ \t]+(?:--no-pager|-P|-C[ \t]+[^\s;&|]+))*[ \t]+(?:grep|log|diff|show|status|rev-parse|ls-files|blame|shortlog|describe|add|commit|push|fetch|pull|branch|switch|checkout|merge-base|diff-tree|cat-file|rev-list|restore|worktree)(?![\w-]))/;
-const SEARCH_UNSAFE = /\$\(|\x60|<|>|\$\{|merge-green|(?<![\w-])--(?:pre|hostname-bin|open-files-from)\b/i;
+const SEARCH_UNSAFE = /\$\(|\x60|\$\{|merge-green|(?<![\w-])--(?:pre|hostname-bin|open-files-from)\b/i;
+// #7505: a < or > redirects only outside quotes: one inside a closed quoted word (a commit message's <trailer>) is text
+const searchUnsafe = (seg) => SEARCH_UNSAFE.test(seg) || /[<>]/.test(seg.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '""'));
+// #7505: $( search | filters ) is data like a search statement: its text is read as $(:). The filters only reshape what the search prints (tr, cut,
+// sort, head, tail, wc); one that writes (-o, --output), a redirect, a ( ; & or newline, a backtick or a nested substitution outside quotes, or
+// any other program, leaves the substitution as it was. One pass; quotes are honoured
+const FILTER_STATEMENT = /^[ \t]*(?:tr|cut|sort|head|tail|wc)(?![\w.-])/;
+const FILTER_UNSAFE = /(?<![\w-])(?:-o|--output)\b|\$\(|\x60|\$\{|<|>/;
+function closeSearchSubst(text, from) {
+  let q = '', piece = '', first = true;
+  const ok = () => (first ? SEARCH_STATEMENT.test(piece) && !searchUnsafe(piece) : FILTER_STATEMENT.test(piece) && !FILTER_UNSAFE.test(piece));
+  for (let j = from; j < text.length; j++) {
+    const c = text[j];
+    if (q) {
+      piece += c;
+      if (c === '\\' && q === '"') { piece += text[j + 1] ?? ''; j++; continue; }
+      if (c === q) q = '';
+      else if (q === '"' && (c === '\x60' || (c === '$' && (text[j + 1] === '(' || text[j + 1] === '{')))) return -1;
+      continue;
+    }
+    if (c === '\\') { piece += c + (text[j + 1] ?? ''); j++; continue; }
+    if (c === "'" || c === '"') { q = c; piece += c; continue; }
+    if (c === ')') return ok() ? j : -1;
+    if (c === '|') { if (text[j + 1] === '|' || !ok()) return -1; piece = ''; first = false; continue; }
+    if ('(;&\n<>\x60'.includes(c) || (c === '$' && (text[j + 1] === '(' || text[j + 1] === '{'))) return -1;
+    piece += c;
+  }
+  return -1;
+}
+// ... and only as the value of an assignment (NAME=$( ... )) whose name the command uses nowhere but as an argument of echo, printf, cb, grep, rg, wc
+// or ls: as a command word, or after env, eval, command, xargs, sudo, what the search printed runs, and in a shell with expand_aliases an alias m=cb it
+// printed is made (R2 on PR 853). More than 64 such assignments or uses are not weighed: the substitution stays as it was
+const ARG_USERS = /^(?:echo|printf|cb|grep|rg|wc|ls)$/;
+function usedAsArgument(text, name) {
+  let n = 0;
+  for (const m of text.matchAll(new RegExp('\\$\\{?' + name + '(?!\\w)', 'g'))) {
+    if (++n > 64) return false;
+    const start = Math.max(text.lastIndexOf(';', m.index), text.lastIndexOf('&', m.index), text.lastIndexOf('|', m.index), text.lastIndexOf('\n', m.index));
+    const stmt = text.slice(start + 1, m.index).replace(/^\s*(?:\w+=\S*\s+)*/, '');
+    if (!ARG_USERS.test(stmt.split(/\s+/)[0]) || !/^\S+\s/.test(stmt)) return false;
+  }
+  return true;
+}
+function dataSubstitutions(text) {
+  let out = '', i = 0, weighed = 0;
+  for (;;) {
+    const at = text.indexOf('$(', i);
+    if (at < 0) return out + text.slice(i);
+    const name = /(?:^|[\s;&|(])([A-Za-z_]\w*)\+?=$/.exec(text.slice(Math.max(0, at - 64), at))?.[1];
+    const end = name !== undefined && ++weighed <= 64 && usedAsArgument(text, name) ? closeSearchSubst(text, at + 2) : -1;
+    if (end < 0) { out += text.slice(i, at + 2); i = at + 2; continue; }
+    out += text.slice(i, at) + '$(:)';
+    i = end + 1;
+  }
+}
 function withoutSearches(text) {
+  text = dataSubstitutions(text);
   const kept = [];
   let seg = '', q = '';
   const flush = (piped = false) => {
-    if (q || piped || !SEARCH_STATEMENT.test(seg) || SEARCH_UNSAFE.test(seg)) {
+    if (q || piped || !SEARCH_STATEMENT.test(seg) || searchUnsafe(seg)) {
       // #7275: a dash-separated alias or hash in a literal cb run test filename is data.
       if (!q && /^[ \t]*cb[ \t]+run[ \t]/.test(seg)) {
         seg = seg.replace(/([ \t]--files)((?:[ \t]+test\/[\w.-]+\.test\.ts(?=[ \t]|$))+)/g,
@@ -14103,9 +14282,9 @@ const SH_SOURCE = /(?<![\w.$\/\\-])(?:source|\.)[ \t]+(?=<\()/g;
 // #7230: the same for an interpreter's code word (node -e, python3 -c, perl -e, ruby -e, bun --eval), and for a shell or an
 // interpreter xargs starts. Every word of the interpreter's statement is looked at
 // (an option's value may stand before the code flag), so a flag after a script's name counts too: it can only refuse more
-const SH_INTERP = /(?<![\w.$\/\\-])(node(?:js)?|bun|python[\d.]*|py|perl|ruby)(?:\.exe)?(?![\w.\/\\-])/g;
-const INTERP_CODE_FLAG = { node: /^(?:-e|-p|-pe|--eval|--print)$/, perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, python: /^-[A-Za-z]*c$/ };
-const interpCodeFlag = (name) => INTERP_CODE_FLAG[/^(?:node|bun)/.test(name) ? 'node' : /^py/.test(name) ? 'python' : name];
+const SH_INTERP = /(?<![\w.$\/\\-])(node(?:js)?|bun|python[\d.]*|py|perl|ruby|php[\d.]*)((?:\.exe)?)(?![\w.\/\\-])/g;
+const INTERP_CODE_FLAG = { node: /^(?:-e|-p|-pe|--eval|--print)$/, perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, python: /^-[A-Za-z]*c$/, php: /^-r$/ };
+const interpCodeFlag = (name) => INTERP_CODE_FLAG[/^(?:node|bun)/.test(name) ? 'node' : /^py/.test(name) ? 'python' : /^php/.test(name) ? 'php' : name];
 // xargs, after x=1 words, with its options (and the values of those that take one) before the program it starts
 const XARGS_VALUED = new Set(['-a', '-E', '-d', '-I', '-i', '-L', '-l', '-n', '-P', '-s']);
 function afterXargs(u, i) {
@@ -14459,6 +14638,12 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     const marked = replaceHeredocs(t, (all, line) => line + all.slice(line.length).replace(/[^\n]/g, '\u0000'));
     if (marked.length === t.length) for (let i = 0; i < t.length; i++) if (marked[i] === '\u0000') inBody[i] = 1;
   }
+  for (const m of unmasked.matchAll(/\bNODE_OPTIONS\s*=/g)) {
+    if (inBody[m.index]) continue;
+    const start = m.index + m[0].length, value = t.slice(start, wordAt(start));
+    if (/(?:--require|--import|--loader|(?:^|[\s"'])-r)(?=[=\s$"']|$)/.test(value)
+      && /\$|\x60/.test(value) && !/^'[^']*'$/.test(value)) return PS_UNREAD;
+  }
   // #7250: trap runs its action as shell code. The action a double-quoted or bare word fills in at the trap line is judged like eval's argument: a
   // variable set to one quoted string is that text (judged as the literal action is, #7108), any other (unset, read, built, a $1, a name set later)
   // is unread, in a fresh shell too (it is no program the seat's environment names). A single-quoted action is text read when the trap runs, so it
@@ -14545,9 +14730,12 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
       const e = wordAt(k);
       if (e === k) { k++; continue; } // (a < > ( ) is no word)
       const w = t.slice(k, e);
+      const attached = /^py/.test(m[1]) ? /^-[bBdEhiIOPqRsSuvx]*c(?=.)/.exec(w) : null;
+      const arg = attached ? k + attached[0].length : e;
       k = e;
-      if (!flag.test(w)) continue;
+      if (!attached && !flag.test(w)) continue;
       if (!carried) { carriers.push([m.index, m.index + m[0].length]); carried = true; } // (an interpreter with a code word only)
+      if (attached) { refsIn(arg, e, true); continue; }
       while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
       if (!(t[k] === '$' && t[k + 1] === "'")) refsIn(k, wordAt(k), true);
     }
@@ -14958,7 +15146,8 @@ function runnerOperands(words) {
   }
   // a lone . is source only where a command starts (jq . f, find . are not); each runner reads up to the next one, so the pass is linear
   const at = [];
-  for (let i = 0; i < words.length; i++) if (isRunName(words[i]) && (i === k0 || unquote(words[i]) !== '.')) at.push(i);
+  // (#7529: exec is the shell builtin only where a command starts; pnpm exec, yarn exec, npm exec name a subcommand of their own, and the file they name is no shell's)
+  for (let i = 0; i < words.length; i++) if (isRunName(words[i]) && (i === k0 || (unquote(words[i]) !== '.' && runName(words[i]) !== 'exec'))) at.push(i);
   for (let n = 0; n < at.length; n++) {
     const i = at[n], end = n + 1 < at.length ? at[n + 1] : words.length;
     const name = runName(words[i]);
@@ -14982,6 +15171,9 @@ function runnerOperands(words) {
     }
     if (name in IMPLICIT_FILES && !explicit) ops.push(...IMPLICIT_FILES[name]);
     ops.lang = langOf(name);
+    // #7490: only a script runner reads nothing from a package file with no scripts; npm start runs a written server.js by default, npx . runs its bin file, npm install a binding.gyp
+    // (npm only: yarn and pnpm run a bin of node_modules/.bin when no script matches, and a bin may be a written file)
+    if (ops.lang === 'package' && name === 'npm' && /^(?:run|run-script|test|t|tst|rum)$/.test(ops[0] ?? '')) ops.lang = 'package-run';
     out.push(ops);
   }
   if (k0 < words.length && COMPUTED.test(words[k0]) && !/^(?:\[\[?|\}|\))$/.test(words[k0])) out.push([words[k0]]); // [ and [[ are the test, not a program filled in
@@ -15070,7 +15262,7 @@ function statementKind(s) {
   return named ?? true;
 }
 const GIT_DIR = /(?:^|[\/\\])\.git(?:[\/\\]|$)/; // a written hook or git config is code whatever file a commit names
-const READ_LANGS = new Set(['shell', 'sed', 'awk', 'package']);
+const READ_LANGS = new Set(['shell', 'sed', 'awk', 'package', 'package-run']);
 const LOADER_LANGS = ['shell', 'python3', 'ruby', 'node', 'perl', 'php', 'lua'];
 // #7209 (lead's ruling): a file written in the command, that no later word names, is code only when the tool that runs later loads it by a fixed name;
 // any other name is data (#6954 ruling B). [the name, the languages the tool reads it in, the words of the tool that load it]
@@ -15211,9 +15403,11 @@ function writtenBodies(command) {
     if (![...computedAt.keys()].some((j) => e.stmts.size > 1 || !e.stmts.has(j) || !ownOutput(j, key))) continue;
     runs.add(key);
     // the languages of the runners in the statements with a computed operand, not of every runner in the command; a computed program word is a shell
-    const had = langsOf(key).size;
-    for (const j of computedAt.keys()) for (const stage of stageOps[j]) for (const ops of stage) langsOf(key).add(ops.lang);
-    if (langsOf(key).size === had) langsOf(key).add('shell');
+    // (#7529: counted by runners, not by languages: a runner that named the file by its base name had given its language already, so a node
+    // program run through $S/x.ts grew no set and was read as a shell script too)
+    let gave = false;
+    for (const j of computedAt.keys()) for (const stage of stageOps[j]) for (const ops of stage) { gave = true; langsOf(key).add(ops.lang); }
+    if (!gave) langsOf(key).add('shell');
   }
   // #7209: a program that is not a plain reader or writer, run after a file is written, may load it (pytest reads conftest.py, python setup.py,
   // nox, tox, make, a git commit hook): the body of every file written before the last such statement is judged in each language a loader reads
@@ -15254,7 +15448,7 @@ function writtenBodies(command) {
       if (typeof item !== 'string') { const mark = item.id + ':' + [...kinds].join(','); if (expanded.has(mark)) continue; expanded.add(mark); }
       for (const b of typeof item === 'string' ? [item] : item) {
         // #7395: only the languages the guard reads exactly; a written node, python, ruby or perl file is a known gap (its strings are the script reader's, which main refuses as a heredoc too)
-        if (b.trim()) { seen.add(b); for (const l of kinds) { const lang = l ?? 'shell'; if (READ_LANGS.has(lang) && (lang !== 'package' || key === 'package.json')) bodies.set(lang + '\0' + b, { text: b, lang }); } }
+        if (b.trim()) { seen.add(b); for (const l of kinds) { const lang = l ?? 'shell'; if (READ_LANGS.has(lang) && (!lang.startsWith('package') || key === 'package.json')) bodies.set(lang + '\0' + b, { text: b, lang }); } }
         if (seen.size > WRITTEN_MAX) return null; // more distinct texts than the guard reads (not text x language pairs): stop early
       }
     }
@@ -15282,18 +15476,24 @@ function bodyCommand({ text, lang }) {
   // an awk program that starts a process (system, a pipe, getline) or a sed script that runs or writes (the e and w forms): refused unless it holds neither
   if (lang === 'awk') return /system\s*\(|getline|\|(?!\|)|ENVIRON|-f\s/.test(text.replaceAll('||', '')) ? null : ':';
   if (lang === 'sed') return text.split('\n').every(sedLineIsPlain) ? ':' : null;
-  if (lang === 'package') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
+  if (lang === 'package' || lang === 'package-run') { // npm, yarn and pnpm run the strings of "scripts" as shell; anything else in the file is not read
     try {
-      const scripts = JSON.parse(text)?.scripts;
+      const file = JSON.parse(text);
+      if (lang === 'package-run' && file && typeof file === 'object' && !Array.isArray(file) && !('scripts' in file)) return ':'; // #7490: npm run and npm test read no command from a package file with no scripts object
+      const scripts = file?.scripts;
       return scripts && typeof scripts === 'object' && Object.values(scripts).every((v) => typeof v === 'string') ? Object.values(scripts).join('\n') : null;
     } catch { return null; }
   }
   return text.includes(LANG_END) ? null : lang + " - <<'" + LANG_END + "'\n" + text + '\n' + LANG_END;
 }
-function judgeWritten(req, depth) {
+// #7490: five levels of files that write and run files are read (three before); past the third level the bodies judged in all are capped, so the
+// work stays bounded where 32 texts a level would multiply
+const WRITTEN_DEPTH = 5, WRITTEN_DEEP_BODIES = 64;
+function judgeWritten(req, depth, deep = { left: WRITTEN_DEEP_BODIES }) {
   const w = writtenBodies(req.command);
-  if (w === null || (depth >= 3 && w.bodies.length)) {
-    return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files three deep): split the command' };
+  if (w !== null && depth >= 3) deep.left -= w.bodies.length;
+  if (w === null || (depth >= WRITTEN_DEPTH && w.bodies.length) || deep.left < 0) {
+    return { allow: false, kind: 'input', reason: 'a file this command writes and then runs holds more than the guard reads (more than 32 texts, or files that write and run files five deep): split the command' };
   }
   if (w.lost.length) return { allow: false, kind: 'input', reason: 'a file this command writes with a heredoc and then runs holds a text the guard could not read (a heredoc inside a case arm): write it in one command and run it in the next' };
   for (const entry of w.bodies) {
@@ -15302,7 +15502,7 @@ function judgeWritten(req, depth) {
     const sub = { ...req, command: body };
     const r = evaluateOne(sub);
     if (!r.allow) return { ...r, reason: `a file this command writes and then runs holds code the guard refuses: ${r.reason}` };
-    const deeper = judgeWritten(sub, depth + 1);
+    const deeper = judgeWritten(sub, depth + 1, deep);
     if (deeper) return deeper;
   }
   return null;
@@ -15592,7 +15792,310 @@ function psHereStrings(text) {
 }
 // #6932: bash 5.3's ${ cmd; } group runs cmd: an allowed text holding one is judged again with each read as $( cmd; ), and a
 // refusal of either reading stands
+// #7489: bash reads a variable named in an arithmetic context ($(( )), $[ ], (( )), let, declare -i, [[ -eq ]], a subscript, ${x:L},
+// ${!name}) as an expression, and the subscript of a[...] is expanded there, so a command substitution in the variable's text runs:
+// L='a[$(cmd)]'; echo $((L)). The lead's rule (R2's review): a name read there that the command gives anything but a plain number is
+// refused: n=$(wc -l < f) too, since the guard cannot tell cat from wc by what they print. A plain number is digits, an expression of
+// numbers and safe names, $(( )), ${#x}, $#, $?, $$, $!, RANDOM, SECONDS, LINENO. A name the command never gives text is read as runtime
+// data and allowed. Narrow number producers can be allowed later (a follow-up card). One pass per pattern, at most 64 of each.
+// where a name is given text: NAME=word, NAME+=word, printf -v NAME word, read NAME (<<< word), mapfile NAME, for NAME in words
+const ARITH_ASSIGN = /(?<![\w$.\/-])([A-Za-z_]\w*)(\+?)=|\bprintf[ \t]+-v[ \t]+([A-Za-z_]\w*)[ \t]+|\b(?:read|mapfile|readarray)[ \t]+(?:-[a-zA-Z]+[ \t]+(?:\d+[ \t]+)?)*([A-Za-z_]\w*)[ \t]*(<<<[ \t]*)?|\bfor[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+/g;
+const ARITH_INTEGER = /(?<![\w.\/-])(?:declare|typeset|local)[ \t]+-[a-zA-Z]*i[a-zA-Z]*[ \t]+([^\n;&|]*)/g; // the names declared with -i
+const ARITH_SLICE = /\$\{[A-Za-z_]\w*:([^}\n]*)\}/g; // ${x:L:n}: offset and length are arithmetic
+const ARITH_OPEN = /\$\(\(|\$\[|(?<![\w$(])\(\(/g;
+const ARITH_WORDS = /(?<![\w.\/-])let[ \t]+[^\n;&|]*|(?<![\w.\/-])(?:declare|typeset|local)[ \t]+-[a-zA-Z]*i[a-zA-Z]*[ \t]+[^\n;&|]*/g;
+const ARITH_TEST = /\[\[[\s\S]*?\]\]/g; // only the operands of -eq -ne -lt -le -gt -ge are numbers there
+// a subscript bash reads as arithmetic: ${a[L]} and a[L]= at the start of a command; elsewhere name[..] is a glob, or another language's index (print(L[i]))
+const ARITH_INDEX = /(\$\{!?[A-Za-z_]\w*|(?<![\w$])(?:(?<=^|[;&|\n({])|(?<=[;&|\n({][ \t]*))[A-Za-z_]\w*(?=\[[^\]\n]*\]\+?=))\[([^\]\n]*)\]/g;
+const HEREDOC_QUOTED = /<<-?[ \t]*['"\\]/;
+const HEREDOC_INTERPRETER = /^(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|php|lua)$/;
+const HEREDOC_WRAPPERS =new Set(['time', 'nohup', 'exec', 'command', 'env', 'sudo']);
+// the words of a header text, split on blanks outside quotes (a quoted word stays one word, so a ; inside it is no operator); with `stop`, at the first
+// unquoted ; & | ( (but not the & of 2>&1 or &>): what follows is another command
+function headerWords(text, stop = false) {
+  const words = [];
+  let word = '', q = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { word += c; if (c === q) q = ''; else if (q === '"' && c === '\\' && i + 1 < text.length) word += text[++i]; continue; }
+    if (c === '\\' && i + 1 < text.length) { word += c + text[++i]; continue; }
+    if (c === "'" || c === '"') { q = c; word += c; continue; }
+    if (stop && /[;|(]/.test(c)) break;
+    if (stop && c === '&' && !(/[<>]/.test(text[i - 1] ?? '') || text[i + 1] === '>')) break;
+    if (c === ' ' || c === '\t') { if (word) words.push(word); word = ''; } else word += c;
+  }
+  if (word) words.push(word);
+  return words;
+}
+// whether the command that receives the heredoc on this header line is a non-shell interpreter: its own first word (after VAR=x, time, env, uv run ...),
+// never an argument or the delimiter; a pipe after the header, an empty or unclear command, anything else is unknown, and unknown is read as bash
+function heredocToInterpreter(line) {
+  // one pass outside quotes: where the command holding the heredoc starts (after the last ; & | ( before it) and whether a pipe follows it
+  let q = '', at = -1, cut = 0, piped = false, lt = 0; // lt: the unquoted < in the line
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (c === q) q = ''; else if (q === '"' && c === '\\') i++; continue; }
+    if (c === '\\') i++;
+    else if (c === "'" || c === '"') q = c;
+    else if (c === '<' && line[i + 1] === '<') {
+      if (at >= 0 || line[i + 2] === '<') return false; // two heredocs or a here-string: the recipient is unclear
+      at = i++;
+      lt += 2;
+    } else if (c === '<') lt++;
+    else if (/[;&|(]/.test(c) && !(c === '&' && (/[<>]/.test(line[i - 1] ?? '') || line[i + 1] === '>'))) {
+      if (at < 0) cut = i + 1; else if (c === '|') piped = true;
+    }
+  }
+  // the python exception is for a header whose only < is the heredoc operator itself: any other input redirect (< f, <f, 0<f, <>, <&, <(, <<<) may take stdin
+  if (at < 0 || piped || q || lt !== 2) return false;
+  // a digit-only word glued to << is the descriptor the heredoc is for (3<<'EOF'): only fd 0 is the program's stdin
+  const fd = /(?:^|[ \t])(\d+)$/.exec(line.slice(cut, at));
+  if (fd && fd[1] !== '0') return false;
+  const words = headerWords(line.slice(cut, at));
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (/^[A-Za-z_]\w*=/.test(w) || HEREDOC_WRAPPERS.has(w) || (/^-/.test(w) && i)) continue;
+    if ((w === 'uv' || w === 'poetry') && words[i + 1] === 'run') { i++; continue; }
+    const name = w.replace(/^.*\//, '');
+    if (!HEREDOC_INTERPRETER.test(name)) return false;
+    // the rest of the header line after the delimiter: more words and redirects of the same command
+    const rest = headerWords(line.slice(at).replace(/^<<-?[ \t]*(?:'[^']*'|"[^"]*"|\\?\w+)/, ''), true);
+    return suppliesProgram(/^(?:python[\d.]*|py)$/.test(name), [...words.slice(i + 1), ...rest]);
+  }
+  return false;
+}
+// whether the heredoc is the interpreter's program: the words before any bare - are only
+// value-less switches (python: -I -u -B -E -s -S -O -b -q -v -x; others none); a script name, -c, -m or any other switch means stdin is only data. After a bare -
+// the words are the program's own arguments. A redirect of output (> f, 2>&1) is skipped
+function suppliesProgram(python, words) {
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (/^(?:\d*>>?|&>>?|>\|)$/.test(w)) { i++; continue; }
+    if (/^(?:\d*>>?|&>>?|>\|)./.test(w)) continue;
+    if (w === '-') return true;
+    if (python && /^-[IuBEsSOqbvx]+$/.test(w)) continue;
+    return false;
+  }
+  return true;
+}
+const ARITH_NUMBER_WORD = /^(?:\$\(\([\s\S]*\)\)|\$(?:\{#[^}]*\}|[#?$!]|RANDOM|SECONDS|LINENO))$/; // as written: a number whatever it holds
+// #7515: a substitution whose output is provably one number: wc -l/-c/-w with no file operand (stdin, or < word), grep -c on one file or stdin, grep -n on
+// one file piped to cut -d: -f1 (and head -1 / tail -1). Nothing else prints only digits by its shape (wc -l f prints a name too, grep on several files prefixes
+// each count, -H, -r, -A and -l change the output, and a pattern that starts with - is an option). The word is the whole substitution, quoted or not, and nothing
+// beside it. One regular expression whose parts cannot be split two ways (a stage starts with a non-blank, the blanks after a pipe are the pipe's), so linear time; a word longer than 2000 characters is not weighed.
+const NUM_RW = String.raw`(?:"(?:[^"\x60$\\\n]|\$\{?\w+\}?)*"|(?:[^\s|\x60()&;<>"'$\\\n]|\$\{?\w+\}?)+)`; // a redirect target: one word, a variable inside it allowed
+const NUM_FILE = String.raw`(?:"(?!-)(?:[^"\x60$\\\n]|\$\{?\w+\}?)*"|(?:\$\{?\w+\}?|[^\s|\x60()&;<>"'$*?\[\]{}\\\n~-])(?:\$\{?\w+\}?|[^\s|\x60()&;<>"'$*?\[\]{}\\\n])*)`; // (an unquoted $name is checked by numberSubstAt) // a grep operand: one file, no glob or word splitting
+const NUM_PAT = String.raw`(?:"(?!-)(?:[^"\x60$\\\n]|\\[^\n])*"|'(?!-)[^'\n]*'|[^\s|\x60()&;<>"'$*?\[\]{}\\\n-][^\s|\x60()&;<>"'$*?\[\]{}\\\n]*)`; // a pattern: never an option
+const NUM_ERR = String.raw`(?:[ \t]*2>[ \t]*\/dev\/null)?`;
+const NUM_WC = String.raw`wc[ \t]+-[lcw](?:[ \t]*<[ \t]*${NUM_RW})?`;
+const NUM_GREPC = String.raw`grep[ \t]+(?=(?:-[A-Za-z]+[ \t]+)*-[A-Za-z]*c)(?:-[cEFGiPvwxaIs]+[ \t]+)*${NUM_PAT}(?:[ \t]+(${NUM_FILE})|[ \t]*<[ \t]*${NUM_RW})?`;
+const NUM_PICK = String.raw`(?:(?:head|tail)[ \t]+-(?:n[ \t]*)?1|sed[ \t]+-n[ \t]+[0-9]{1,9}p)`; // one line of grep -n's N:text lines, or none
+// grep -n prints N:text whatever feeds it, so its file operand may be left out (it reads the pipe); the stages before a wc or grep are plain text, $name, ${name} or \$ (no $( or backtick)
+const NUM_GREPN = String.raw`grep[ \t]+(?=(?:-[A-Za-z]+[ \t]+)*-[A-Za-z]*n)(?:-[nEFGiPvwxaIs]+[ \t]+)*${NUM_PAT}(?:[ \t]+(${NUM_FILE}))?${NUM_ERR}(?:[ \t]*\|[ \t]*${NUM_PICK}){0,4}[ \t]*\|[ \t]*cut[ \t]+-d[ \t]*(?::|":"|':')[ \t]+-f[ \t]*1(?:[ \t]*\|[ \t]*${NUM_PICK}){0,2}`;
+const NUM_UNIT = String.raw`\$[A-Za-z_0-9]|\$\{[A-Za-z_]\w*\}|\\[$"\\]`;
+const NUM_STAGE = String.raw`(?:[^|$\x60()&;<>\\\n \t]|${NUM_UNIT})(?:[^|$\x60()&;<>\\\n]|${NUM_UNIT})*\|[ \t]*`;
+const NUM_INNER = String.raw`[ \t]*(?:${NUM_STAGE})*(?:(?:${NUM_WC}|${NUM_GREPC})${NUM_ERR}|${NUM_GREPN})[ \t]*`;
+const NUM_SUBST = String.raw`(?:"\$\(${NUM_INNER}\)"|\$\(${NUM_INNER}\)|"\x60${NUM_INNER}\x60"|\x60${NUM_INNER}\x60)`; // quotes balanced: "$(a) $(b)" is not one number
+const ARITH_NUMBER_SUBST = new RegExp(String.raw`^${NUM_SUBST}$`);
+const ARITH_NUMBER_AT = new RegExp(String.raw`${NUM_SUBST}(?=[ \t\n;&|)]|$)`, 'y'); // the word at an index (decodeWord stops at the ( of $( )
+// R2 on #7515: wc, grep and cut are trusted by name, so a command that can redefine a name (a function, an alias, PATH, hash, enable, source, . file, eval,
+// command_not_found_handle, BASH_ENV) reads every substitution as before. Quoted text with no $ or backtick in it (a pattern: "source", 'hash\|alias') is blanked first,
+// and a program handed to a shell (-c, eval) stays as written, which is what blankSingles does for single quotes; one pass each, linear.
+const ARITH_REDEFINES = /(?<![\w.\/$-])(?:alias|unalias|hash|enable|source|eval|function|command_not_found_handle|BASH_ENV|PATH|IFS)(?![\w.\/-])|(?<![^\s;&|(){}<>$"'\x60=])[^\s;&|(){}<>$"'\x60=]{1,64}[ \t]*\([ \t]*\)|(?:^|[;&|\n({])[ \t]*\.[ \t]+\S/m;
+const ARITH_SHELL_C = /(?:\b(?:ba|z|da|k|a|c|t)?sh|\bsu|\bpwsh)\b[^;&|\n]*[ \t]-[A-Za-z]*c\b/;
+const redefinesNames = (source) => {
+  // #7529: each whole double-quoted string is matched, and blanked when it holds no $ or backtick; a pattern that skipped a string holding a $ paired its
+  // closing quote with the next string's opening one, which showed the word function of a later string and hid a real definition between the two
+  const view = ARITH_SHELL_C.test(source) ? source : blankSingles(source).replace(/"(?:[^"\\]|\\[\s\S])*"/g, (s) => (/[$\x60]/.test(s) ? s : '""'));
+  return ARITH_REDEFINES.test(view);
+};
+// literal: what literalNames returns, ok(name, at): the command binds name only to one plain literal word and names it in no other way (below). A $name in a grep operand
+// counts as a file only then: an unquoted one, every name in it; a quoted one ("$f", "$d/$g"), the name it starts with, as a word cannot start with - otherwise
+const numberSubstAt = (text, i, literal) => {
+  ARITH_NUMBER_AT.lastIndex = i;
+  const m = ARITH_NUMBER_AT.exec(text);
+  if (!m || m[0].length > 2000) return null;
+  for (const operand of m.slice(1)) {
+    if (operand === undefined) continue;
+    const names = operand.startsWith('"') ? [/^"\$\{?(\w+)\}?/.exec(operand)] : operand.matchAll(/\$\{?(\w+)\}?/g);
+    for (const v of names) if (v && !literal.ok(v[1], i)) return null;
+  }
+  return m[0];
+};
+// A name is literal when its bindings are all NAME=<one literal word> or for NAME in <literal words> (the first one before the use), and EVERY other place the name
+// stands as a word in the command is a read, $NAME or its braced form. Any other mention (NAME+=, NAME[0]=, read NAME, printf -v NAME, declare -n x=NAME, a := default, unset,
+// let, a value that is not one literal word) drops it: it may then hold an option or several words. Checked when a name is used (at most 64 names, one pass each).
+const ARITH_LITERAL_WORD = /^[A-Za-z0-9_.\/][\w.\/-]*$/;
+const NAME_BINDERS = /(?<![\w.\/$-])(?:unset|getopts|select|declare[ \t]+-[a-zA-Z]*n|typeset[ \t]+-[a-zA-Z]*n|local[ \t]+-[a-zA-Z]*n)(?![\w.\/-])|\$\{[A-Za-z_]\w*:?[=?]/;
+const ARITH_ASSIGN_AT = new RegExp(ARITH_ASSIGN.source, 'gd');
+const NO_LITERAL = { ok: () => false };
+function literalNames(text) {
+  if (NAME_BINDERS.test(text)) return NO_LITERAL;
+  const bound = new Map(), bad = new Set(); // name -> { first: where it is first bound, at: where the name stands in each literal binding }
+  for (const m of text.matchAll(ARITH_ASSIGN_AT)) {
+    const g = m[1] !== undefined ? 1 : m[3] !== undefined ? 3 : m[4] !== undefined ? 4 : 6;
+    const name = m[g], start = m.indices[g][0], at = m.index + m[0].length;
+    let literal;
+    if (g === 6) literal = /^[^;\n&|]*/.exec(text.slice(at))[0].trim().split(/[ \t]+/).every((w) => ARITH_LITERAL_WORD.test(w)); // for NAME in words
+    else {
+      const word = /^[^\s;&|()<>"'$\x60\\]+(?=[ \t]*(?:[;&|\n)]|$))/.exec(text.slice(at))?.[0];
+      literal = g === 1 && m[2] === '' && word !== undefined && ARITH_LITERAL_WORD.test(word);
+    }
+    if (!literal) { bad.add(name); continue; }
+    const e = bound.get(name) ?? { first: start, at: new Set() };
+    e.at.add(start);
+    bound.set(name, e);
+  }
+  const checked = new Map();
+  return {
+    ok(name, use) {
+      const e = bound.get(name);
+      if (!e || bad.has(name) || e.first >= use) return false;
+      let ok = checked.get(name);
+      if (ok === undefined) {
+        if (checked.size >= 64) return false;
+        ok = true;
+        for (const o of text.matchAll(new RegExp(String.raw`(?<![\w$.\/-])${name}(?!\w)`, 'g'))) {
+          if (e.at.has(o.index) || (text[o.index - 1] === '{' && text[o.index - 2] === '$' && text[o.index + name.length] === '}')) continue; // (a binding of it, or its braced read)
+          ok = false;
+          break;
+        }
+        checked.set(name, ok);
+      }
+      return ok;
+    },
+  };
+}
+// a word that is a number whatever it holds: $(( )), ${#x}, $#, $?, $$, $!, RANDOM, SECONDS, LINENO, or a substitution that prints only one
+const numberWord = (raw) => ARITH_NUMBER_WORD.test(raw) || (raw.length <= 2000 && ARITH_NUMBER_SUBST.test(raw));
+const ARITH_PLAIN = /^[\w\s+\-*\/%()<>=!&|^~?:,]*$/; // an expression of words and operators: no $, backtick, quote, bracket or backslash
+// the text with the inside of each single-quoted string blanked (same length): nothing there is read, and $'..' is skipped with its escapes. A quote inside
+// double quotes opens nothing; an unclosed one is left as written. Where this is unsure it blanks less, which only adds refusals.
+function blankSingles(text) {
+  let out = '', dq = false;
+  for (let i = 0; i < text.length; ) {
+    const c = text[i];
+    if (c === '\\') { out += text.slice(i, i + 2); i += 2; continue; }
+    if (c === '"') dq = !dq;
+    if (c === "'" && !dq) {
+      // (a program handed to a shell, bash -c '...' or eval '...', is code: left as written)
+      if (/(?:(?:\b(?:ba|z|da|k|a|c|t)?sh|\bsu|\bpwsh)\b[^;&|\n]*[ \t]-[A-Za-z]*c|\beval)[ \t]+$/.test(out.slice(-64))) { // (python -c, node -e: that program is not bash's)
+        const shut = text.indexOf("'", i + 1), to = shut < 0 ? text.length : shut + 1; // both quotes go with it: the text after the closing one is read as outer code
+        out += text.slice(i, to);
+        i = to;
+        continue;
+      }
+      const ansi = out.endsWith('$');
+      let j = i + 1;
+      for (; j < text.length && text[j] !== "'"; j++) if (ansi && text[j] === '\\') j++;
+      if (j >= text.length) { out += text.slice(i); break; }
+      out += "'" + ' '.repeat(j - i - 1) + "'";
+      i = j + 1;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+// the names an arithmetic context reads, as text (or null when the text is fine)
+function arithRefusal(source) {
+  if (!/\$\(\(|\$\[|\(\(|\blet\b|\b(?:declare|typeset|local)\b|\[\[|\w\[|\$\{!|\$\{\w+:/.test(source)) return null;
+  // the body of a heredoc with a quoted delimiter that a non-shell interpreter reads is that program's text (python, node, perl), not bash's: its subscripts and
+  // names are no bash arithmetic. Any other body (bash, sh, ssh, cat | bash, an unclear recipient) is read as bash
+  const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (HEREDOC_QUOTED.test(line) && heredocToInterpreter(line) ? `${line}\n${id}` : all)) : source;
+  const assigns = [];
+  const numeric = !redefinesNames(source); // (#7515: only where nothing in the command can change what wc, grep and cut are)
+  const literal = numeric ? literalNames(text) : NO_LITERAL;
+  // the word at i as bash reads it: [value, end, as written]; a $(( )) is kept whole (it is a number)
+  const wordAt = (i) => {
+    if (text.startsWith('$((', i)) { let d = 0, e = i + 1; for (; e < text.length; e++) { if (text[e] === '(') d++; else if (text[e] === ')' && --d === 0) break; } const raw = text.slice(i, e + 1); return [raw, Math.min(e + 1, text.length), raw]; }
+    const num = numeric ? numberSubstAt(text, i, literal) : null; // #7515: a substitution that prints one number is that number's word
+    if (num) return [num, i + num.length, num];
+    const [v, e] = decodeWord(text, i, false);
+    return [v, e, text.slice(i, e)];
+  };
+  for (const m of text.matchAll(ARITH_ASSIGN)) {
+    const name = m[1] ?? m[3] ?? m[4] ?? m[6], at = m.index + m[0].length;
+    if (m[4] !== undefined && m[5] === undefined) { assigns.push({ name, value: null }); continue; } // read, mapfile: from a stream
+    if (m[6] !== undefined) { // for NAME in words: each word is a value
+      let i = at;
+      for (; i < text.length && !/[;\n&|]/.test(text[i]); ) {
+        while (text[i] === ' ' || text[i] === '\t') i++;
+        if (i >= text.length || /[;\n&|]/.test(text[i])) break;
+        const [value, end, raw] = wordAt(i);
+        assigns.push({ name, value, raw, from: i, end });
+        i = Math.max(end, i + 1);
+      }
+      continue;
+    }
+    const [value, end, raw] = wordAt(at);
+    // printf -v NAME FORMAT: the value is the formatted text, a number only for a %d or %i format
+    const number = m[3] === undefined || /^%[-+ #0]*\d*[di]$/.test(value);
+    assigns.push({ name, value: number ? (m[3] === undefined ? value : '0') : null, raw, add: m[2] === '+', from: at, end });
+  }
+  if (!assigns.length) return null;
+  // a name is unsafe when one of its assignments is not a plain number; names that name others settle in three passes
+  const unsafe = new Set();
+  const plain = (a) => {
+    if (a.raw != null && numberWord(a.raw)) return true; // (before the null check: a substitution has no value, a number's one is read from its shape)
+    if (a.value === null) return false;
+    // n=$x, n="${x}": a read of another name is as safe as that name (a never-assigned one is the environment's, as before this rule)
+    const ref = a.raw != null && /^"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?$/.exec(a.raw);
+    if (ref) return !unsafe.has(ref[1] ?? ref[2]);
+    if (!ARITH_PLAIN.test(a.value)) return false;
+    for (const w of a.value.match(/[A-Za-z_]\w*/g) ?? []) if (unsafe.has(w)) return false;
+    return true;
+  };
+  // a name is unsafe when an assignment gives it text, or gives it a name that is unsafe, at any depth (a=b; b=c; c=d; d='a[$(cmd)]'): one worklist over
+  // the names an assignment reads, so the work is the words of the assignments
+  const reads = new Map(), queue = [];
+  for (const a of assigns) {
+    if (a.raw != null && numberWord(a.raw)) continue;
+    if (a.value === null) { if (!unsafe.has(a.name)) { unsafe.add(a.name); queue.push(a.name); } continue; }
+    const ref = a.raw != null && /^"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?$/.exec(a.raw);
+    const words = ref ? [ref[1] ?? ref[2]] : ARITH_PLAIN.test(a.value) ? a.value.match(/[A-Za-z_]\w*/g) ?? [] : null;
+    if (words === null) { if (!unsafe.has(a.name)) { unsafe.add(a.name); queue.push(a.name); } continue; }
+    for (const w of words) { const at = reads.get(w); if (at) at.push(a.name); else reads.set(w, [a.name]); }
+  }
+  for (let i = 0; i < queue.length; i++) for (const d of reads.get(queue[i]) ?? []) if (!unsafe.has(d)) { unsafe.add(d); queue.push(d); }
+  if (!unsafe.size) return null;
+  const names = new RegExp(String.raw`(?<![\w.\/-])(?:\$\{!?)?\$?(${[...unsafe].join('|')})(?!\w)(?!\s*=(?!=))`, 'g');
+  const scan = blankSingles(text); // what the shell reads as code: a quoted string is data
+  const spans = [];
+  let opened = 0;
+  for (const m of scan.matchAll(ARITH_OPEN)) {
+    if (++opened > 64) { spans.push([0, scan.length]); break; } // too many to place: the whole text
+    const open = m[0] === '$[' ? '[' : '(', shut = open === '[' ? ']' : ')';
+    let depth = m[0].replace('$', '').length, end = m.index + m[0].length;
+    for (; end < scan.length && depth > 0; end++) { if (text[end] === open) depth++; else if (text[end] === shut) depth--; }
+    spans.push([m.index + m[0].length, end]);
+  }
+  for (const m of scan.matchAll(ARITH_WORDS)) spans.push([m.index, m.index + m[0].length]);
+  for (const m of scan.matchAll(ARITH_TEST)) if (/[ \t](?:-eq|-ne|-lt|-le|-gt|-ge)[ \t]/.test(m[0])) spans.push([m.index, m.index + m[0].length]);
+  for (const m of scan.matchAll(ARITH_INDEX)) spans.push([m.index + m[1].length + 1, m.index + m[1].length + 1 + m[2].length]);
+  for (const m of scan.matchAll(ARITH_SLICE)) if (!/^[-=+?]/.test(m[1])) spans.push([m.index + m[0].indexOf(':') + 1, m.index + m[0].indexOf(':') + 1 + m[1].length]);
+  // declare -i x; x=...: what an integer name is given is read as an expression
+  const integers = new Set([...scan.matchAll(ARITH_INTEGER)].flatMap((m) => m[1].split(/[ \t]+/).map((w) => w.replace(/=.*/, ''))));
+  for (const a of assigns) if (integers.has(a.name) && a.from !== undefined && !plain(a)) return `${a.name} is declared an integer and is given text that is not a plain number: bash reads it as an expression, and a command substitution in it runs`;
+  for (const [from, to] of spans) {
+    names.lastIndex = 0;
+    const hit = names.exec(scan.slice(from, to));
+    if (hit) return `${hit[1]} is read as an arithmetic expression here and the command gives it text that is not a plain number (a command's output, a quoted string with a subscript): bash expands a subscript like a[$(cmd)] there and runs the command. Set it from a number, or read the value with printf %d first`;
+  }
+  // ${!name}: the variable whose name is held is read
+  for (const m of scan.matchAll(/\$\{!([A-Za-z_]\w*)\}/g)) if (unsafe.has(m[1])) return `${m[1]} is read as a variable name here and the command gives it text that is not a plain number: bash expands a subscript in it and runs a command in it`;
+  return null;
+}
 function evaluateFunsub(req) {
+  const first = evaluateFunsubText(req);
+  if (!first.allow || req?.tool !== 'shell' || typeof req.command !== 'string' || req.shell === 'powershell') return first;
+  const why = arithRefusal(req.command);
+  // a body that cat or tee writes to a file is read as shell text, even when python runs the file later
+  const saved = why !== null && /\b(?:cat|tee)\b[^\n]*<<-?[ \t]*['"\\]/.test(req.command) ? ". A quoted heredoc that cat or tee writes to a file is read as shell text here: give the body to python3 - <<'EOF' instead, or write the file with the Write tool" : '';
+  return why === null ? first : { allow: false, kind: 'input', reason: why + saved };
+}
+function evaluateFunsubText(req) {
   // #6914: a python heredoc body that can start no process is read with its backticks as blanks (PowerShell has no heredoc)
   const inert = req?.tool === 'shell' && typeof req.command === 'string' && req.shell !== 'powershell' ? inertScript(req.command) : null;
   if (inert !== null && inert !== req.command) req = { ...req, command: inert };
@@ -15737,6 +16240,7 @@ function evaluateOne(req) {
       }
       const filters = filterPayloads(command);
       if (filters === null) return block('input', FILTER_UNREAD);
+      if (role && unreadPerlEdit(command)) return block('role', 'the Perl edit evaluates its replacement as code the guard cannot read; use a literal replacement');
       for (const payload of filters) fed.push(payload);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
       for (const payload of fed) {
