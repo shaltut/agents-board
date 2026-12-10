@@ -197,6 +197,7 @@ function fake(handler: (c: Call) => any) {
     calls.push(c);
     const reply = handler(c);
     if (reply) return reply;
+    if (args[1] === 'process-info') return { status: 0, stdout: '{"foreground_processes":[{"name":"pwsh"}]}' };
     if (args[0] === 'workspace' && args[1] === 'list') {
       return wsList(...['demo', 'iris', 'kitlive'].flatMap((p) => Object.keys(squad.roles).map((role): [string, string] => [role, `${p}-claude-${role}-default`])));
     }
@@ -340,7 +341,7 @@ test('herdrName: lowercase slug of the board name', () => {
 
 test('squad up: herdr gets the slug name, the prompt keeps the board name', async () => {
   const sq = { ...squad, roles: { lead: squad.roles.lead, builder: { count: 1, model: 'sonnet', machine: 'shaltoot' } }, areas: [] };
-  const f = fake((c) => (c.args[1] === 'get' ? GONE : c.args[0] === 'tab' || c.args[0] === 'pane' ? paneOut('p1') : undefined));
+  const f = fake((c) => (c.args[1] === 'get' ? GONE : c.args[0] === 'tab' ? paneOut('p1') : undefined));
   const out = await squadUp('kitlive', false, async (fn: string) => (fn === 'squad_get' ? sq : []), f.run);
   for (const v of ['get', 'start', 'prompt']) assert.ok(f.calls.some((c) => c.args[0] === 'agent' && c.args[1] === v && c.args[2] === 'kitlive-b1-shaltoot'), v + out);
   assert.ok(f.calls.some((c) => c.args[1] === 'prompt' && c.args[2] === 'orch-shaltoot'));

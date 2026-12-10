@@ -44,6 +44,16 @@ import { relayLoadGate } from './relay-reload.ts';
 import { startDetached } from './detach.ts';
 import { cooperativeRestart, restartRequested, restartAgent, clearRestart, declineRestart, RESTART_GRACE_MS } from './relay-restart.ts';
 
+// Both a session-hook launch and a restarted child can inherit the agent's Linux OOM adjustment.
+if (process.platform === 'linux') {
+  const score = '/proc/self/oom_score_adj';
+  try {
+    if (readFileSync(score, 'utf8').trim() === '500') writeFileSync(score, '0');
+  } catch (e) {
+    process.stderr.write(`relay: could not reset the Linux OOM adjustment (${(e as NodeJS.ErrnoException).code})\n`);
+  }
+}
+
 // the path this relay was started with: a release flip (cb update) changes what it points at (started-as.ts)
 const SELF = startedAs(process.argv[1], import.meta.filename);
 const HERE = dirname(SELF);

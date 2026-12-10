@@ -375,17 +375,25 @@ export function prestartLine(shell: 'pwsh' | 'posix', board: string, words: stri
  *  ANTHROPIC_* on this PC). So before a non-Claude agent starts, its pane's shell runs the seat prestart: the Claude-only
  *  names go from the shell itself, OpenCode's password is made there (never on argv), and a child of that shell checks the
  *  env and that the guard will run. Throws unless it prints cb-seat-ready: the caller closes the pane. */
-function prestartPane(l: Launch, pane: string, args: string[], run: Runner, pause: (ms: number) => void) {
+function prestartPane(l: Launch, pane: string, args: string[] | undefined, run: Runner, pause: (ms: number) => void) {
   const herdr = (a: string[], timeout?: number) => herdrJson(run, l.herdr, a, timeout);
   let shell = '';
   for (let i = 1; ; i++) {
     shell = paneShell(herdr(['pane', 'process-info', '--pane', pane]));
+    if (shell && !args && shell !== 'posix') return;
     if (shell === 'pwsh' || shell === 'posix') break;
     if (shell || i >= BUSY_TRIES) throw new Error(`prestart: the pane's shell is ${shell ? `"${shell}"` : 'not up'}: only pwsh, bash and zsh can drop the Claude-only env`);
     pause(BUSY_WAIT_MS);
   }
   const nonce = randomBytes(6).toString('hex'); // the answer names it: an older line in the pane never counts
-  herdr(['pane', 'run', pane, prestartLine(shell as 'pwsh' | 'posix', l.board, [l.agent, l.machine, pane, nonce, ...args])]);
+  // Split the marker so wait-output cannot match the terminal echo of the command.
+  const marker = (state: string) => `printf 'cb-seat-%s:%s\\n' ${state} ${nonce}`;
+  let lineToRun = args ? prestartLine(shell as 'pwsh' | 'posix', l.board, [l.agent, l.machine, pane, nonce, ...args]) : marker('ready');
+  if (shell === 'posix') {
+    // The agent inherits the target pane's OOM adjustment. The relay resets its own at startup.
+    lineToRun = `if [ ! -e /proc/$$/oom_score_adj ] || builtin printf '500\\n' > /proc/$$/oom_score_adj; then ${lineToRun}; else ${marker('refused')}; fi`;
+  }
+  herdr(['pane', 'run', pane, lineToRun]);
   const r = herdr(['pane', 'wait-output', pane, '--regex', `cb-seat-(?:ready|refused):${nonce}[^\\r\\n]*`, '--timeout', '30000'], 40_000);
   const line = String(find(r, 'matched_line') ?? '').trim();
   if (line !== `cb-seat-ready:${nonce}`) throw new Error(`prestart: ${line.replace(`:${nonce}`, '') || 'no answer'}`);
@@ -420,7 +428,7 @@ export function startOne(l: Launch, run: Runner, pause: (ms: number) => void = s
       }
     } else pane = find(herdr(l.herdr, ['tab', 'create', '--cwd', l.cwd, '--label', label, '--no-focus', ...env]), 'pane_id');
     if (!pane) throw new Error('herdr returned no pane id');
-    if (spec.prestart) prestartPane(l, pane, spec.prestart.args, run, pause);
+    prestartPane(l, pane, spec.prestart?.args, run, pause);
     let blocked = false;
     starting = true; // from here a failure is the agent's: its pane is read before it is closed (#4576)
     try {
