@@ -6,11 +6,17 @@ const run = (role: string, command: string) => evaluate({ tool: 'shell', role, c
 const ROLES = ['builder', 'lead', 'architect', 'reviewer'];
 
 test('#7334: a quoted pull request comment stays text when tail displays the result', () => {
-  const command = "gh pr comment 5 --body-file - <<'EOF' | tail -1\n- `$(x -y)`\nEOF";
-  for (const role of ROLES) {
+  for (const note of ['- `$(x -y)`', 'A reviewer\'s note: `&"g$($x)"` is text.']) for (const role of ROLES) {
+    const command = "gh pr comment 5 --body-file - <<'EOF' | tail -1\n" + note + '\nEOF';
     const result = evaluate({ tool: 'shell', shell: 'bash', role, freshShell: true, command });
     assert.equal(result.allow, true, result.reason);
   }
+});
+
+test('#7334: a written script can capture output across a continued argument list', () => {
+  const command = ["cat > s.sh <<'EOF'", '#!/bin/bash', 'out=$(nice -n 19 \\', '  node -p "1")', 'EOF', './s.sh'].join('\n');
+  const result = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true, command });
+  assert.equal(result.allow, true, result.reason);
 });
 
 test('#7334: PowerShell assignments leave subsequent board message bodies as text', () => {
