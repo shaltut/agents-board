@@ -87,7 +87,7 @@ test('board requests try IPv4 before an unusable IPv6 address', async () => {
   const s = await stub(() => ok('reached'));
   try {
     net.setDefaultAutoSelectFamily(false);
-    const url = `http://board.test:${new URL(s.url).port}`;
+    const url = `http://localhost:${new URL(s.url).port}`;
     const lookup = (_host: string, options: any, callback: any) => {
       lookupOrders.push(options.order);
       const addresses = [{ address: '::1', family: 6 }, { address: '127.0.0.1', family: 4 }];
