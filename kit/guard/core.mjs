@@ -7394,7 +7394,7 @@ const SED_INPUT_PIPE = /^[ \t]*(?:do[ \t]+)?(?:[\w./-]+(?:[ \t]+(?:(?:[12]>)?[\w
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 // Match complete report commands, including quoted arguments, before treating a separator as the end of a statement.
-const sedReportArgs = quotedParameter => String.raw`(?:[ \t]+(?:[\w./:^*-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$${quotedParameter})*"))*`;
+const sedReportArgs = (quotedParameter, wordEnd = '') => String.raw`(?:[ \t]+(?:[\w./:^*-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$${quotedParameter})*")${wordEnd})*`;
 const SED_REPORT_ARGS = sedReportArgs(String.raw`[A-Za-z_]\w*`);
 const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)${SED_REPORT_ARGS}`;
 const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*(?:[ \t]+>[ \t]*(?:/|\$[A-Za-z_]\w*/)[\w./-]+)?[ \t]*[;\n]`, 'y');
@@ -7406,8 +7406,8 @@ const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_L
 const SED_SETUP_GROUP = /[ \t\n]*(?:(?:if|then|else|elif|while|until|do)[ \t]+)*(?:([a-z][\w-]*)\(\)[ \t]*)?\{(?=[ \t\n])/y;
 const SED_SETUP_PROGRAM = String.raw`(?:[a-zA-Z_][\w-]*|(?:/|\.{1,2}/)[\w./-]+|\[|\})`;
 const SED_SETUP_COMMAND = new RegExp(String.raw`[ \t\n]*(?:(?:if|then|else|elif|while|until|do)[ \t]+)*(?:(${SED_SETUP_NAME})=[\w./:-]+[ \t]+)?(?:(builtin|command)[ \t]+)?(${SED_SETUP_PROGRAM})`, 'y');
-const SED_SETUP_ARGS = new RegExp(sedReportArgs(String.raw`(?:[A-Za-z_]\w*|[1-9@])`), 'y');
-const SED_QUOTED_CHILD = /[ \t]+"\$\((?!\()/y;
+const SED_SETUP_ARGS = new RegExp(sedReportArgs(String.raw`(?:[A-Za-z_]\w*|[1-9@])`, String.raw`(?=[\s;&|]|$)`), 'y');
+const SED_QUOTED_CHILD = /[ \t]+("{1,2})\$\((?!\()/y;
 const SED_COMMAND_END = new RegExp(String.raw`(?:[ \t]+\])?(?:[ \t]+(?:>>?[ \t]*[\w./-]+|>&[12]))?${SED_SETUP_END}`, 'y');
 const SED_SETUP_CHILD = new RegExp(String.raw`[ \t\n]*(?:(${SED_SETUP_NAME})=\$)?\((?!\()`, 'y');
 const SED_CHILD_END = new RegExp(SED_SETUP_END, 'y');
@@ -7506,10 +7506,14 @@ function sedBindingPrefix(text, start, writes, defined, external) {
       SED_SETUP_ARGS.test(text);
       at = SED_SETUP_ARGS.lastIndex;
       SED_QUOTED_CHILD.lastIndex = at;
-      if (!SED_QUOTED_CHILD.test(text)) break;
+      const childArg = SED_QUOTED_CHILD.exec(text);
+      if (!childArg) break;
+      const quotes = childArg[1];
+      // Between empty quotes the result can split into arguments, which echo only prints.
+      if (quotes.length === 2 && command[3] !== 'echo') return -1;
       const end = childEnd(SED_QUOTED_CHILD.lastIndex - 1);
-      if (end < 0 || text[end] !== '"') return -1;
-      at = end + 1;
+      if (end < 0 || !text.startsWith(quotes, end)) return -1;
+      at = end + quotes.length;
     }
     SED_COMMAND_END.lastIndex = at;
     if (!SED_COMMAND_END.test(text) ||
