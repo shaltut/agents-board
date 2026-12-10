@@ -688,7 +688,6 @@ async function runnerCheck(d: Deps, out: string[], log: Log, leads: string[]) {
     code = line.match(/\bE[A-Z][A-Z0-9_]+\b/)?.[0];
     if (code) break;
   }
-  if (d.memory.runnerFailure && d.memory.runnerFailure.attempt !== d.memory.runnerStartedAt && !code) d.memory.runnerFailure = undefined;
   if (code && d.memory.runnerFailure?.attempt !== d.memory.runnerStartedAt) {
     const count = d.memory.runnerFailure?.code === code ? d.memory.runnerFailure.count + 1 : 1;
     d.memory.runnerFailure = { code, count, attempt: d.memory.runnerStartedAt };
