@@ -545,7 +545,8 @@ test('a LISTEN failure (say at boot) never rejects and is not cached: the server
 test('GET /api/projects includes pipeline, GET /api/tasks includes stage and crew', async () => {
   const sql = await db();
   await rpc('task_add', { project: 'demo', title: 'plain' });
-  assert.equal((await rpc('project_pipeline', { project: 'demo', enabled: true })).status, 200);
+  assert.equal((await rpc('project_pipeline', { project: 'demo', enabled: true, actor: 'ahmed' })).status, 200);
+  assert.equal((await rpc('project_pipeline', { project: 'demo', enabled: false, actor: 'W1@pc' })).status, 400);
   await sql`update cb.tasks set stage = 'approval', crew = '{"design":"A1@pc"}' where title = 'plain'`;
   const [p] = (await (await app.request('/api/projects')).json()).filter((x: any) => x.slug === 'demo');
   assert.equal(p.pipeline, true);
