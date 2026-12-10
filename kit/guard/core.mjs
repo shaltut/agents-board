@@ -7392,6 +7392,7 @@ const SED_OUTPUT_ARGS = /^(?:[ \t]+(?:[\w./:%-]+|\$[A-Za-z_]\w*|"[\w ./:%$-]*"|'
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 function plainNamesBefore(before, args) {
+  if (before.startsWith('#!')) before = before.replace(/^#![^\n]*\n/, '');
   if (before.includes('$(') && !redefinesNames(before)) {
     const literal = literalNames(before);
     const binding = /[ \t\n]*([A-Za-z_]\w*)=/y;
@@ -12272,6 +12273,10 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       if (pending[i].shell === 'bash' || shellScript(p, text)) {
         const filters = filterPayloads(text, i === 0 ? sedScriptArgs(command, p) : null, true);
         if (typeof filters === 'string') return `running ${p.slice(0, 120)}, whose text is ${filters}`;
+        if (text.includes('$((') && /\bsed\b/.test(text)) {
+          const why = arithRefusal(text);
+          if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
+        }
       }
       const read = readings(text, bodyShell);
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
