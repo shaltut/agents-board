@@ -23,6 +23,8 @@ function scriptAllows(body: string, command = 'bash ./s.sh') {
   assert.ok(reads > 0, 'expected the guard to read the supplied script');
   return result.allow;
 }
+const pathLoop = 'for a in x y; do\n  d=apps/$a/; [ $a = y ] && d=apps/z/\n';
+const report = 'grep "^$d" l.txt | sed "s#^$d##"';
 for (const body of [
     'r=x; echo a | sed "s/^$r://"',
     'r=x; echo a | sed "s#^$r:##"',
@@ -35,6 +37,10 @@ for (const body of [
     'for a in x y; do\n d=apps/$a/; [ $a = y ] && d=apps/z/; grep "^$d" l.txt | sed "s#^$d##"; done',
     'for a in x y; do d=apps/$a/; [ $a = y ] && d=apps/z/\n grep "^$d" l.txt | sed "s#^$d##"; done',
     'for a in x y; do\n d=apps/$a/\n grep "^$d" l.txt | sed "s#^$d##"\ndone',
+    'run() { echo "$@"; }\n' + pathLoop + report + ' | while read -r f; do run $f; done > o.txt\ndone',
+    pathLoop + report + ' > o.txt\n' + report + ' >> o.txt\ndone',
+    'x=""\n' + pathLoop + report + ' > o.txt\n  x="$x $(sort < o.txt)"\ndone',
+    'p=$1; c=$3\n' + pathLoop + 'grep "^$d" $c | sed "s#^$d##" > $p.txt\ndone',
 ]) {
   test('#7311: typed sed edit: ' + body, () => {
     assert.equal(evaluate({ tool: 'shell', command: body, role: 'builder', shell: 'bash', freshShell: true }).allow, true, body);
@@ -42,6 +48,7 @@ for (const body of [
   test('#7311: script sed edit: ' + body, () => assert.equal(scriptAllows(body), true, body));
 }
 test('#7311: unresolved script bindings stay unread', () => {
+  assert.equal(scriptAllows(pathLoop + report + ' > o.txt\nread d\n' + report + ' >> o.txt\ndone'), false);
   assert.equal(scriptAllows('read VERSION\n' + version), false);
   assert.equal(scriptAllows('VERSION=$(printf text)\n' + version), false);
   assert.equal(scriptAllows('VERSION="$1"\n' + version, 'bash ./s.sh "$ARG"'), false);
