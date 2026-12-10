@@ -14450,15 +14450,18 @@ const createdIn = new Map();
 // expansion, glob, tilde or escape), matched where the word stands (sticky: no slice, so a long literal is no different from a short one). Its output is fixed text, read as on main
 const ECHO_LITERAL_C = /"?\$\([ \t]*(?:echo|printf)(?:[ \t]+(?:"[^"$\x60\\]*"|'[^']*'|[\w.\/:=,@%+-]+))+[ \t]*\)"?(?![\w$\x60])/y;
 // Track the first stage across pipes. A nested group has its own pipeline and is one computed word in its parent.
-function computedExpressionInput(text, spans) {
-  const frame = (argument = false) => ({ argument, piped: false, literalHead: false, first: true, literal: false, runner: false });
+function computedExpressionInput(text, spans, vars, created) {
+  const frame = (argument = false, createArgument = false) => ({ argument, createArgument, piped: false, literalHead: false, first: true, literal: false, runner: false, create: false, join: false });
   let stage = frame();
   const parents = [];
   const word = /[^\s;|(){}'"`]+/y;
+  const lookup = /[ \t]*\([ \t]*(?:gcm|get-command)[ \t]+(?:iex|invoke-expression)[ \t]*\)/iy;
   for (let i = 0; i < text.length;) {
     const c = text[i], end = spans.get(i);
     if (end !== undefined) {
-      stage.literal = stage.first && psLiteral(text, i, end) !== null;
+      if (stage.runner && text[i] === '"' && text.slice(i, end).includes('$(')) return true;
+      stage.literal = (stage.first || stage.join) && psLiteral(text, i, end) !== null;
+      stage.join = false;
       stage.first = stage.runner = false;
       i = end;
       continue;
@@ -14473,7 +14476,7 @@ function computedExpressionInput(text, spans) {
     if (c === '|' && text[i] !== '|') {
       if (!stage.piped) stage.literalHead = stage.literal;
       stage.piped = stage.first = true;
-      stage.literal = stage.runner = false;
+      stage.literal = stage.runner = stage.join = false;
       continue;
     }
     if (c === '|' || c === ';' || c === '\n' || c === '\r') {
@@ -14485,9 +14488,10 @@ function computedExpressionInput(text, spans) {
     }
     if (c === '(' || c === '{') {
       const argument = c === '(' && stage.runner;
-      stage.first = stage.literal = stage.runner = false;
+      const createArgument = argument && stage.create;
+      stage.first = stage.literal = stage.runner = stage.join = false;
       parents.push(stage);
-      stage = frame(argument);
+      stage = frame(argument, createArgument);
       continue;
     }
     if (c === ')' || c === '}') {
@@ -14496,12 +14500,22 @@ function computedExpressionInput(text, spans) {
       continue;
     }
     word.lastIndex = i - 1;
-    const token = word.exec(text)?.[0] ?? c;
+    const start = i - 1, token = word.exec(text)?.[0] ?? c;
     i = Math.max(i, word.lastIndex);
     const runner = /^(?:iex|invoke-expression)$/i.test(token);
     if (stage.first && stage.piped && !stage.literalHead && runner) return true;
+    if (stage.first && stage.piped && !stage.literalHead && token === '&') {
+      lookup.lastIndex = i;
+      if (lookup.test(text)) return true;
+    }
+    if (stage.runner && (token === '$' || token === '@') && text[i] === '(') return true;
+    stage.join = stage.argument && stage.literal && token === '+';
+    // Create already judges a variable bound to a single literal, including its role-specific refusal.
+    const bound = stage.createArgument && stage.first && /^\$([\w:]+)$/.exec(token);
+    stage.literal = !!bound && vars.get(psKey(bound[1])) != null;
     stage.runner = (stage.first && runner) || (stage.runner && /^-command$/i.test(token));
-    stage.first = stage.literal = false;
+    stage.create = runner && created.has(start);
+    stage.first = false;
   }
   return false;
 }
@@ -14601,7 +14615,7 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     }
     done = Math.max(done, to);
   };
-  if (!bash && PS_EXPRESSION_NAME.test(t) && computedExpressionInput(t, spans)) return PS_UNREAD;
+  if (!bash && PS_EXPRESSION_NAME.test(t) && computedExpressionInput(t, spans, vars, created)) return PS_UNREAD;
   const carriers = [], piped = new Set(), printed = []; // printed: [start, end, text] a source runs as written
   const functions = new Set();
   if (!bash && PS_EXPRESSION_NAME.test(unmasked)) {
