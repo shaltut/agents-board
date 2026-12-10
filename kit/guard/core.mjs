@@ -5907,7 +5907,7 @@ function messageReadback(command, judge, shell) {
   // An independent file check or script that has finished before the first message cannot consume its output.
   const first = outside.search(READBACK_MESSAGE);
   const prefix = first > 0 ? outside.slice(0, first) : '';
-  const prior = /^(?:(?:[ \t]*(?:cd[ \t]+[\w./-]+|node[ \t]+(?:--check[ \t]+)?[\w./-]+\.[cm]?js))[ \t]*(?:&&|;|\r?\n)\s*)+$/.test(prefix)
+  const prior = /^(?:[ \t]*(?:cd[ \t]+[\w./][\w./-]*|node[ \t]+(?:--check[ \t]+)?[\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*)+$/.test(prefix)
     || (shell === 'powershell' && /^\s*\$env:CB_ACTOR='[\w.@-]+'[ \t]*(?:;|\r?\n)\s*$/i.test(prefix));
   const active = prior ? outside.slice(first) : outside;
   const stages = STAND_IN.test(active) ? active : active
@@ -5917,7 +5917,7 @@ function messageReadback(command, judge, shell) {
     // node is the board CLI launcher here; arguments and subsequent commands remain visible.
     if (i === 0 && raw?.[0] === 'node' && /^(?:\.\/)?cli\/cb\.ts$/.test(raw[1] ?? '') && READBACK_MESSAGE.test(words.seg)) return null;
     // A numeric print only displays lines. Keep dynamic arguments, scripts and other sed commands under the readback check.
-    if (i === 0 && /^[ \t]*sed[ \t]+-n[ \t]+\d+p(?:[ \t]+[\w./-]+)?[ \t]*$/.test(words.seg)) return null;
+    if (i === 0 && /^[ \t]*sed[ \t]+-n[ \t]+\d+p(?:[ \t]+[\w./][\w./-]*)?[ \t]*$/.test(words.seg)) return null;
     return true;
   },
     EVERY_QUOTED, (_w, names, i) => READBACK_TOOLS.has(names[i]) || INTERPRETER_NAME.test(names[i]) || POSIX_SHELLS.has(names[i]));
