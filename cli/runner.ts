@@ -20,6 +20,7 @@ import { settleOrphans } from './runner-settle.ts';
 import { freeMemoryMb, gb, memoryHeld, minFreeMbFor, needMb } from './free-memory.ts';
 import { fillSlots } from './runner-claim.ts';
 import { dockerGate, dockerProbe } from './runner-docker.ts';
+import { createBeatWatch, RUNNER_BEAT_MS, RUNNER_BEAT_STALE_MS } from './runner-beat.ts';
 
 const say = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
 // #3902: once up, a dropped board connection is logged and outlived, not an exit (anything else still exits); before
@@ -78,9 +79,10 @@ await new Promise<void>((ok) => {
 // next job in the same slot. On a signal, owned jobs finish their own cleanup through the child handles instead.
 const STATE = join(HOME, 'state');
 // Set before asynchronous signal cleanup: no new job may start while the old roots are being reaped.
-let stopping = false;
+let stopping = false, beatStale = false;
 // slot number → job; a DB job also holds one of this runner's private lanes.
 const slots = new Map<number, { id: number; lane?: number; stop: AbortController }>();
+let claiming = false, again = false, lostClaim = false, asideSaid = false;
 // #6233: the processes of jobs a stop aborted may still be dying at the first start after it, so look again for a while
 const unreaped = () => readdirSync(STATE).some((name) => name.endsWith('.pids'));
 const settled = await settleOrphans({ reap: () => reap(STATE, say), left: unreaped, say, waitMs: 30_000, everyMs: 3_000 });
@@ -96,7 +98,7 @@ rmSync(DRAIN, { force: true }); // a request left from before this start is not 
 
 // the version covers all of the runner's own code
 const VERSION = createHash('sha1')
-  .update([import.meta.filename, ...['runner-job.ts', 'runner-docker.ts', 'runner-reap.ts', 'process-output.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts', 'free-memory.ts', 'runner-claim.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
+  .update([import.meta.filename, ...['runner-job.ts', 'runner-docker.ts', 'runner-reap.ts', 'process-output.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts', 'free-memory.ts', 'runner-claim.ts', 'runner-beat.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
   .digest('hex').slice(0, 7);
 // #3222 S4: a board address with this machine's runner key (cli/transport.ts) puts the runner on the worker API, and
 // then it opens no database connection; else it connects to the database as before. The job env never gets either.
@@ -108,9 +110,16 @@ try { via = chooseTransport('runner'); } catch (e: any) {
 const sql = via.mode === 'db' ? connect(undefined, { app: `cb-runner/${VERSION}`, max: 4 }) : null;
 const api = via.mode === 'api' ? apiBoard({ url: via.url, keyFile: via.keyFile, code: VERSION, kind: 'runner' }) : null;
 const board: Board = (fn, args) => call(fn, args, api ?? sql); // every read and write
+const beatWatch = createBeatWatch({ onStale: () => {
+  beatStale = stopping = true;
+  say(`no successful board heartbeat for ${RUNNER_BEAT_STALE_MS / 60_000} minutes; stopping jobs and exiting for restart`);
+  for (const slot of slots.values()) slot.stop.abort();
+  if (!slots.size && !claiming) process.exit(1);
+  setTimeout(() => process.exit(1), 15_000);
+} });
 if (api) {
   // the board holds every call to the key's runner: say so now, not as a refusal of every claim
-  const who = await api.hello();
+  const who = await startupCall(api.hello());
   if (who.kind !== 'runner' || who.runner !== NAME) {
     console.error(`this machine's runner key is ${who.kind === 'runner' ? `runner ${who.runner}'s` : `a ${who.kind} key`}, and this runner is ${NAME}: install the key the owner issued for it (cb key install runner)`);
     process.exit(1);
@@ -122,6 +131,9 @@ if (api) {
 const hello = await boardHello(board, NAME, `http://${cfg.log.host}:${cfg.log.port}`, configText, cfg, say);
 cfg = hello.cfg;
 const { fromBoard, started } = hello;
+setInterval(() => {
+  board('runner_beat', { runner: NAME }).then(() => beatWatch.beat()).catch((e: any) => say(`beat failed: ${e?.message ?? e}`));
+}, RUNNER_BEAT_MS);
 // #6673: no DB-lane job starts while free memory is under this (runner.json minFreeMb; else 16 GB, or a quarter of the
 // machine's memory when that is less; 0: no check, as for a runner with no DB recipe). Read at each claim that could take a DB
 // job, and again in its stack turn
@@ -131,7 +143,7 @@ const memHeld = () => memoryHeld(freeMemoryMb(), MIN_FREE_MB);
 if (hello.ended) say(`${hello.ended} job(s) left running by the last run ended as runner restarted`);
 // #4710: this runner's DB test stacks start at least this many seconds apart (the board's stack_gap_set, else 30)
 const { stackGap } = await boardStartSettings(board, NAME, say);
-let claiming = false, exiting = false, drainReported = false, reportingDrain = false;
+let exiting = false, drainReported = false, reportingDrain = false;
 async function reportDrain(finished: boolean) {
   if (!started || (!finished && (reportingDrain || drainReported))) return;
   if (!finished) reportingDrain = true;
@@ -198,7 +210,7 @@ function start(slot: number, j: any, lane: number | undefined) {
   // answers 42883, a refusal, the network) runs the job as it always did: never a lost claim or a misleading end
   const supersede = async (branch: string, tip: string): Promise<'superseded' | 'run' | 'gone'> => {
     try {
-      const a = await board('job_supersede', { id: Number(j.id), runner: NAME, branch, tip });
+      const a = await board('job_supersede', { id: Number(j.id), runner: NAME, branch, tip, claim_no: Number(j.claim_no) });
       return a === 'superseded' || a === 'gone' ? a : 'run'; // gone: the board already ended or moved the job: nothing to start
     } catch (e: any) {
       say(`job #${j.id}: could not ask the board whether a newer job covers it (${e?.message ?? e}); running it`);
@@ -209,13 +221,13 @@ function start(slot: number, j: any, lane: number | undefined) {
   // network) is said and the job runs on: a job with none recorded is simply no proof of a merge
   const recordMerge = async (base: string, head: string) => {
     try {
-      if (await board('job_set_merge', { id: Number(j.id), runner: NAME, base, head }) !== true) say(`job #${j.id}: the board did not record its merge (the job is no longer running here)`);
+      if (await board('job_set_merge', { id: Number(j.id), runner: NAME, base, head, claim_no: Number(j.claim_no) }) !== true) say(`job #${j.id}: the board did not record its merge (the job is no longer running here)`);
     } catch (e: any) { say(`job #${j.id}: could not record its merge on the board (${e?.message ?? e}); running it`); }
   };
   // #6676: a ref job's commit, recorded for the page and the result. Best effort: a board from before job_resolved, or a refusal,
   // only leaves the zeros showing; the job runs either way
   const resolved = async (sha: string) => {
-    try { await board('job_resolved', { id: Number(j.id), runner: NAME, sha }); }
+    try { await board('job_resolved', { id: Number(j.id), runner: NAME, sha, claim_no: Number(j.claim_no) }); }
     catch (e: any) { if (e?.code !== '42883') say(`job #${j.id}: could not record the commit it runs (${e?.message ?? e})`); }
   };
   const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, resolved, recordMerge, memHeld: MIN_FREE_MB > 0 ? memHeld : undefined });
@@ -232,18 +244,20 @@ function start(slot: number, j: any, lane: number | undefined) {
           bench.add(r.requeue.lane);
           setTimeout(claim, LANE_ASIDE_MS + 1000); // the lane is offered again then, even when no notice, beat or job end asks before
         }
-        if (await handBack(board, NAME, Number(j.id), r, say)) return;
+        if (await handBack(board, NAME, Number(j.id), Number(j.claim_no), r, say)) return;
       }
-      const done = await finish(board, NAME, Number(j.id), r, say);
+      const done = await finish(board, NAME, Number(j.id), Number(j.claim_no), r, say);
       if (done === 'gave-up') lostClaim = true; // its end did not reach the board: the next claim loop ends it (I1)
       say(`job #${j.id} ${r.superseded ? 'superseded' : r.state}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${done === 'gone' ? '; the job had already ended on the board' : done === 'gave-up' ? '; the board did not take its end, the next start ends it' : ''}`);
     })
     .catch((e) => say(`job #${j.id}: ${e?.message ?? e}`))
-    .finally(() => { slots.delete(slot); drain.ended(); claim(); });
+    .finally(() => {
+      slots.delete(slot); drain.ended(); claim();
+      if (beatStale && !slots.size && !claiming) process.exit(1);
+    });
 }
 
 // One claim loop at a time: a notice, the beat and a job's end can all ask at once.
-let again = false, lostClaim = false, asideSaid = false;
 // #6673: whether DB jobs are held for memory (said once per stretch), what the board last took (whole GB, so a few MB up or
 // down is no news) and the last error telling it (said once: a board from before cb.runner_memory refuses every call)
 let memSaid = false, memTold: string | null = null, memErr = '';
@@ -304,6 +318,7 @@ async function claim() {
   } finally {
     claiming = false;
     drain.ended();
+    if (beatStale && !slots.size) process.exit(1);
   }
 }
 
@@ -328,7 +343,10 @@ const follow = (listening: () => void) => {
     setTimeout(() => follow(listening), 30_000);
   } });
 };
-if (sql) await sql.listen('cb_jobs', tick, tick);
+if (sql) {
+  // A black-holed LISTEN must not keep the runner from installing its heartbeat loop.
+  void sql.listen('cb_jobs', tick, tick).catch((e: any) => say(`notice listener failed: ${e?.message ?? e}; polling continues`));
+}
 else {
   // Never waited for: a proxy may fail or buffer /w/v1/events while every call works, and the runner then still beats
   // and looks for work every 30 s. The client retries without a word, so say it here.
@@ -340,8 +358,7 @@ else {
 }
 setInterval(() => {
   if (stopping && !exiting) void reportDrain(false);
-  board('runner_beat', { runner: NAME }).catch((e: any) => say(`beat failed: ${e?.message ?? e}`));
   tick();
-}, 30_000);
+}, RUNNER_BEAT_MS);
 say(`runner ${NAME} up (cb-runner/${VERSION}${api ? ', on the worker API' : ''}), ${cfg.slots} slots and ${cfg.dbLanes} DB lane(s)${fromBoard ? ' (the board\'s setting)' : ''}, test stacks ${stackGap} s apart, ${MIN_FREE_MB > 0 ? `DB jobs start while ${gb(MIN_FREE_MB)} GB of memory is free` : 'no free-memory check for DB jobs'}, logs on http://${cfg.log.host}:${cfg.log.port}`);
 survival.ready();

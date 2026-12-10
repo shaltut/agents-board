@@ -8077,6 +8077,9 @@ alter table cb.jobs add column if not exists pin text;
 alter table cb.jobs add column if not exists pin_told_at timestamptz;
 -- #6368: how many times a runner handed the job back to the queue (a DB lane's host port was taken)
 alter table cb.jobs add column if not exists requeues int not null default 0;
+alter table cb.jobs add column if not exists claim_no int not null default 0;
+-- Running rows predate the attempt counter: mark the attempt already in flight so any later reclaim advances beyond it.
+update cb.jobs set claim_no = 1 where claim_no = 0 and (state = 'running' or (state = 'queued' and (requeues > 0 or summary is not null)));
 -- #6673: when the requester was told its DB job waits on a runner short of free memory (once a job; cb.runner_beat)
 alter table cb.jobs add column if not exists memory_told_at timestamptz;
 -- #6388: a pull request number: the runner runs it merged (#6652: refs/pull/<n>/head merged on the current origin main, built by the
@@ -8175,6 +8178,7 @@ drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
 drop function if exists cb.runner_drain cascade;
+drop function if exists cb.jobs_requeue_stale cascade;
 drop function if exists cb.job_pins_due cascade;
 drop function if exists cb.runner_memory cascade;
 drop function if exists cb.runner_docker cascade;
@@ -8767,14 +8771,15 @@ end $$;
 -- test queued, then a docs commit pushed, is not covered by anything: it runs). Then: cancelled, the summary names the branch, its
 -- full tip and the covering job, the requester is told (the branch name is GitHub text: marked untrusted), and the answer is
 -- 'superseded'. 'run': no such job, the runner runs it. 'gone': it is no longer this runner's running job. Only the runner calls it.
-create function cb.job_supersede(id bigint, runner text, branch text, tip text) returns text language plpgsql as $$
+create function cb.job_supersede(id bigint, runner text, branch text, tip text, claim_no int default null) returns text language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; cover bigint; why text; hit text;
 begin
   perform cb._runner_only();
   if length(coalesce(branch, '')) > 200 then raise exception 'branch is over 200 characters'; end if;
   if tip !~ '^[0-9a-f]{40}$' then raise exception 'tip must be a full commit sha (40 hex characters)'; end if;
-  select * into j from cb.jobs x where x.id = job_supersede.id and x.state = 'running' and x.runner = job_supersede.runner for update;
+  select * into j from cb.jobs x where x.id = job_supersede.id and x.state = 'running' and x.runner = job_supersede.runner
+    and (x.claim_no = job_supersede.claim_no or (job_supersede.claim_no is null and x.claim_no = 1)) for update;
   if not found then return 'gone'; end if;
   select n.id into cover from cb.jobs n
    where n.id > j.id and n.project = j.project and n.repo = j.repo and n.recipe = j.recipe and n.params = j.params and n.pr is null and j.pr is null
@@ -8791,6 +8796,27 @@ begin
   return 'superseded';
 end $$;
 
+-- Jobs held by a runner that has missed three minutes of beats return to the queue. The minute poller handles a quiet runner;
+-- runner_hello calls this before refreshing last_seen, so a restart gets the same hand-back before its normal restart cleanup.
+create function cb.jobs_requeue_stale(runner text default null) returns int language plpgsql as $$
+#variable_conflict use_variable
+declare j cb.jobs; n int := 0;
+begin
+  for j in select x.* from cb.jobs x left join cb.runners r on r.name = x.runner
+           where x.state = 'running' and (jobs_requeue_stale.runner is null or x.runner = jobs_requeue_stale.runner)
+             and (r.name is null or r.last_seen < now() - interval '3 minutes')
+           order by x.id for update of x skip locked loop
+    update cb.jobs x set state = 'queued', runner = null, started_at = null,
+      summary = format('returned to queue: runner %s missed its heartbeat for 3 minutes', j.runner),
+      merge_base = null, merge_head = null,
+      sha = case when j.ref is null then j.sha else repeat('0', 40) end
+    where x.id = j.id;
+    perform pg_notify('cb_jobs', j.id::text);
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
 -- slots, db_lanes (#4527): what this runner runs at once, as it started (the board setting, else runner.json); a runner
 -- from before passes neither and the page says "not reported yet". setting_refused: why it could not run the board's
 -- setting (null: it ran it). A restart ends a drain; a pause stays (Q2983).
@@ -8802,6 +8828,7 @@ declare j cb.jobs; n int := 0; r jsonb;
 begin
   perform cb._runner_only();
   if jsonb_typeof(coalesce(recipes, '[]'::jsonb)) is distinct from 'array' then raise exception 'recipes must be a list'; end if;
+  perform cb.jobs_requeue_stale(runner_hello.runner);
   insert into cb.runners (name, log_url, started_at, last_seen, slots, db_lanes, setting_refused, caps)
   values (runner, log_url, now(), now(), slots, db_lanes, left(setting_refused, 300), coalesce(case when jsonb_typeof(runner_hello.caps) = 'array' then array(select jsonb_array_elements_text(runner_hello.caps)) end, '{}'))
   on conflict (name) do update set log_url = excluded.log_url, started_at = greatest(clock_timestamp(), cb.runners.started_at + interval '1 microsecond'), last_seen = now(),
@@ -8958,6 +8985,8 @@ begin
   select x.id, rr.db into jid, d from cb.jobs x
   join cb.runner_recipes rr on rr.runner = job_claim.runner and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe
   where x.state = 'queued' and (allow_db or not rr.db) and not exists (select 1 from cb.job_holds h where h.project = x.project)
+    -- #7524: an old runner can finish its first claim but cannot accept a requeued attempt without claim_no fencing.
+    and (x.claim_no = 0 or 'claim_no' = any(coalesce(rn.caps, '{}')))
     -- #6388: a pinned job is only this runner's, whoever else could run it
     and (x.pin is null or x.pin = job_claim.runner)
     -- #6388: a runner from before PR jobs reads the sha and ignores the PR: only one that says it runs them takes one. #6652: one that
@@ -8987,7 +9016,7 @@ begin
     and not cb._job_deferred(x)
   order by cb._job_claim_key(x, job_claim.runner) limit 1 for update of x skip locked;
   if not found then return null; end if;
-  update cb.jobs x set state = 'running', runner = job_claim.runner, started_at = now() where x.id = jid returning x.* into j;
+  update cb.jobs x set state = 'running', runner = job_claim.runner, started_at = now(), claim_no = x.claim_no + 1 where x.id = jid returning x.* into j;
   return to_jsonb(j) || jsonb_build_object('db', d);
 end $$;
 
@@ -9008,7 +9037,7 @@ create function cb._train_link(link text, part_repo text, job_repo text, train i
     from (select cb._pr_ref(link) as ref, substring(cb._pr_ref(link) from '#([0-9]{1,9})$')::int as n) ref
 $$;
 
-create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text, nothing_ran boolean default false) returns boolean language plpgsql as $$
+create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text, nothing_ran boolean default false, claim_no int default null) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; hit text; gh text;
 begin
@@ -9019,7 +9048,9 @@ begin
   if hit is not null then raise exception 'the summary looks like %; the board keeps no such text', hit; end if;
   update cb.jobs x set state = job_finish.state, exit_code = job_finish.exit_code, summary = job_finish.summary,
     nothing_ran = (job_finish.state = 'failed' and job_finish.nothing_ran is true), finished_at = now()
-  where x.id = job_finish.id and x.state = 'running' and x.runner = job_finish.runner returning x.* into j;
+  where x.id = job_finish.id and x.state = 'running' and x.runner = job_finish.runner
+    and (x.claim_no = job_finish.claim_no or (job_finish.claim_no is null and x.claim_no = 1))
+  returning x.* into j;
   if not found then return false; end if;
   perform cb._job_tell(j, true);
   -- #6647: one result for the whole train, linked from the card of every PR in it. #6683: the link's repo too, and a
@@ -9050,7 +9081,7 @@ end $$;
 -- #6654: a running review job's findings, as one note on its card. Only the runner that holds the job, before it ends it. The
 -- text is the reviewer agent's output (a model reading a PR's code): labelled untrusted, marked so in data, masked by the runner,
 -- capped at 4000 characters and checked as job summaries are. False: not this runner's running review with a card.
-create function cb.job_note(id bigint, runner text, note text) returns boolean language plpgsql as $$
+create function cb.job_note(id bigint, runner text, note text, claim_no int default null) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; hit text;
 begin
@@ -9059,7 +9090,8 @@ begin
   if left(coalesce(note, ''), 27) <> '[review output · untrusted]' then raise exception 'a review note must start with [review output · untrusted]'; end if;
   hit := cb._sensitive(note);
   if hit is not null then raise exception 'the note looks like %; the board keeps no such text', hit; end if;
-  select * into j from cb.jobs x where x.id = job_note.id and x.state = 'running' and x.runner = job_note.runner and x.recipe = 'review';
+  select * into j from cb.jobs x where x.id = job_note.id and x.state = 'running' and x.runner = job_note.runner and x.recipe = 'review'
+    and (x.claim_no = job_note.claim_no or (job_note.claim_no is null and x.claim_no = 1));
   if not found or j.task_id is null then return false; end if;
   -- the card may have gone or moved since the job was queued: never a note nobody sees, or on another project's card
   if not exists (select 1 from cb.tasks t where t.id = j.task_id and t.project = j.project) then return false; end if;
@@ -9074,7 +9106,7 @@ end $$;
 -- and leaves the job running: the runner then ends it as an error, so a job that no lane can start does not circle for ever.
 -- reason is kept as the summary until the job ends, for cb job show. counted false (#6673): handed back for too little free memory,
 -- the machine's state and no fault of the job: it neither counts toward the cap nor answers 'cap', so it never ends a job as an error.
-create function cb.job_requeue(id bigint, runner text, reason text, counted boolean default true) returns text language plpgsql as $$
+create function cb.job_requeue(id bigint, runner text, reason text, counted boolean default true, claim_no int default null) returns text language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; hit text;
 begin
@@ -9082,7 +9114,8 @@ begin
   if length(coalesce(reason, '')) > 1000 then raise exception 'reason is over 1000 characters'; end if;
   hit := cb._sensitive(reason);
   if hit is not null then raise exception 'the reason looks like %; the board keeps no such text', hit; end if;
-  select * into j from cb.jobs x where x.id = job_requeue.id and x.state = 'running' and x.runner = job_requeue.runner for update;
+  select * into j from cb.jobs x where x.id = job_requeue.id and x.state = 'running' and x.runner = job_requeue.runner
+    and (x.claim_no = job_requeue.claim_no or (job_requeue.claim_no is null and x.claim_no = 1)) for update;
   if not found then return 'gone'; end if;
   if coalesce(counted, true) and j.requeues >= 3 then return 'cap'; end if;
   -- #6652: the next run builds its own merge (main may have moved): the one this run recorded is no longer the job's
@@ -9096,7 +9129,7 @@ end $$;
 -- #6652: the runner built a PR job's merge (the head merged on the tip of the default branch it fetched) and records what it merged: that
 -- tip and the head, full shas, before the recipe runs. Only on its own running PR job (as job_finish): true; false when the job is no longer
 -- that (it ended or moved meanwhile). Once per run: a second write is refused until a hand-back (job_requeue) clears them. Only the runner calls it.
-create function cb.job_set_merge(id bigint, runner text, base text, head text) returns boolean language plpgsql as $$
+create function cb.job_set_merge(id bigint, runner text, base text, head text, claim_no int default null) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs;
 begin
@@ -9104,7 +9137,8 @@ begin
   if coalesce(base, '') !~ '^[0-9a-f]{40}$' or coalesce(head, '') !~ '^[0-9a-f]{40}$' then
     raise exception 'base and head must each be a full commit sha (40 lowercase hex characters)';
   end if;
-  select * into j from cb.jobs x where x.id = job_set_merge.id and x.state = 'running' and x.runner = job_set_merge.runner for update;
+  select * into j from cb.jobs x where x.id = job_set_merge.id and x.state = 'running' and x.runner = job_set_merge.runner
+    and (x.claim_no = job_set_merge.claim_no or (job_set_merge.claim_no is null and x.claim_no = 1)) for update;
   if not found then return false; end if;
   if j.pr is null then raise exception 'job #% is not a PR job: it has no merge to record', j.id; end if;
   -- write-once: what a passed job says it tested is the merge it built, never a later rewrite
@@ -9116,13 +9150,14 @@ end $$;
 -- #6676: the commit a ref job (scheduled, #6648) resolved to when its runner started it, kept as its sha so the page, cb jobs
 -- and the result say what ran. Once (only over the zeros), by the runner that holds it running. false: not this runner's
 -- running ref job, or already recorded.
-create function cb.job_resolved(id bigint, runner text, sha text) returns boolean language plpgsql as $$
+create function cb.job_resolved(id bigint, runner text, sha text, claim_no int default null) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 begin
   perform cb._runner_only();
   if coalesce(sha, '') !~ '^[0-9a-f]{40}$' or sha = repeat('0', 40) then raise exception 'sha must be a full commit sha (40 hex characters, not all zeros)'; end if;
   update cb.jobs x set sha = job_resolved.sha
-   where x.id = job_resolved.id and x.state = 'running' and x.runner = job_resolved.runner and x.ref is not null and x.sha ~ '^0+$';
+   where x.id = job_resolved.id and x.state = 'running' and x.runner = job_resolved.runner and x.ref is not null and x.sha ~ '^0+$'
+     and (x.claim_no = job_resolved.claim_no or (job_resolved.claim_no is null and x.claim_no = 1));
   return found;
 end $$;
 
