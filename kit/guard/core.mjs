@@ -5784,7 +5784,7 @@ function nameTakers(seg) {
   const w = seg.match(WORD) ?? [];
   for (let i = 0; i < w.length; i++) {
     const name = cmdName(w[i]);
-    if (TAKER_ARG[name]) {
+    if (Object.hasOwn(TAKER_ARG, name)) {
       for (let j = i + 1; j < w.length && j <= i + 64 && !/^\d*[<>]/.test(w[j]); j++) { // a 64-word window: linear
         if (w[j] === '-a') { if (w[j + 1] && takenName(w[++j])) return true; continue; }
         if (TAKER_ARG[name].has(w[j])) { j++; continue; }
@@ -5889,7 +5889,7 @@ const READBACK_REASON = 'a command can read a message back as code: send the mes
 
 // Inspect the code left outside the messages before judging any removed text. Running this at the
 // verdict boundary keeps scanCommands out of its own stripMessages call chain.
-function messageReadback(command, judge) {
+function messageReadback(command, judge, shell) {
   if (!/[;\n&|()]/.test(command) || !READBACK_MESSAGE.test(command)) return null;
   const bodies = new Set(), docs = [];
   const text = command.includes('<<') ? replaceHeredocs(command, (all, line, id, startsAt) => {
@@ -5904,12 +5904,20 @@ function messageReadback(command, judge) {
   if (!bodies.size) return null;
   const blocked = { allow: false, kind: 'role', reason: READBACK_REASON };
   // These literal shells discard their input or receive none. Other stages are still checked.
-  const stages = STAND_IN.test(outside) ? outside : outside
+  // An independent file check or script that has finished before the first message cannot consume its output.
+  const first = outside.search(READBACK_MESSAGE);
+  const prefix = first > 0 ? outside.slice(0, first) : '';
+  const prior = /^(?:(?:[ \t]*(?:cd[ \t]+[\w./-]+|node[ \t]+(?:--check[ \t]+)?[\w./-]+\.[cm]?js))[ \t]*(?:&&|;|\r?\n)\s*)+$/.test(prefix)
+    || (shell === 'powershell' && /^\s*\$env:CB_ACTOR='[\w.@-]+'[ \t]*(?:;|\r?\n)\s*$/i.test(prefix));
+  const active = prior ? outside.slice(first) : outside;
+  const stages = STAND_IN.test(active) ? active : active
     .replace(/^[ \t]*env[ \t]*\|[ \t]*sh[ \t]+-c[ \t]+'cat[ \t]*>[ \t]*\/dev\/null'[ \t]*;/, ';')
     .replace(/&&[ \t]*true[ \t]*\|[ \t]*sh[ \t]*(?![\s\S])/, '&& true');
   const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(stages) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
     // node is the board CLI launcher here; arguments and subsequent commands remain visible.
     if (i === 0 && raw?.[0] === 'node' && /^(?:\.\/)?cli\/cb\.ts$/.test(raw[1] ?? '') && READBACK_MESSAGE.test(words.seg)) return null;
+    // A numeric print only displays lines. Keep dynamic arguments, scripts and other sed commands under the readback check.
+    if (i === 0 && /^[ \t]*sed[ \t]+-n[ \t]+\d+p(?:[ \t]+[\w./-]+)?[ \t]*$/.test(words.seg)) return null;
     return true;
   },
     EVERY_QUOTED, (_w, names, i) => READBACK_TOOLS.has(names[i]) || INTERPRETER_NAME.test(names[i]) || POSIX_SHELLS.has(names[i]));
@@ -16298,7 +16306,7 @@ function evaluateOne(req) {
       const verdict = judge(command, 0);
       if (verdict) return verdict;
       if (role) {
-        const readback = messageReadback(command, judge);
+        const readback = messageReadback(command, judge, shell);
         if (readback) return readback;
       }
       stripShell = typedShell;
