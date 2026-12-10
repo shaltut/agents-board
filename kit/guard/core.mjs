@@ -7669,6 +7669,7 @@ function printsOnly(command, shell, out = null) {
     stage = [];
     if (!head) return false;
     if (head.lit) return ps && rest.length === 0 && beforePipe && !afterPipe; // 'text' | Set-Content: only PowerShell reads a quoted first stage as data; bash runs it as a command name
+    if (head.text === 'git' && rest[0] && !rest[0].lit && rest[0].text === 'commit') return !afterPipe; // git commit -q -m "message": the message is data (R2 on 9365f92e)
     return PRINT_CMD.test(head.text) && (!afterPipe || SINK_CMD.test(head.text));
   };
   while (i < n) {
@@ -7746,12 +7747,17 @@ function printedStrings(command, shell) {
   for (const part of parts) {
     if (!part.trim()) continue;
     const found = [];
-    if (printsOnly(part, shell, found)) data.push(...found); else other.push(part);
+    if (printsOnly(part, shell, found)) {
+      if (data.length + found.length > 50) return null; // (counted before the arrays are joined)
+      for (const body of found) data.push(body);
+    } else other.push(part);
   }
-  if (data.length === 0 || data.length > 50) return null;
-  const rest = other.join('\n'), texts = new Set();
+  if (data.length === 0) return null;
+  const rest = [other.join('\n')];
+  if (!ps) for (let level = 0; level < 3; level++) rest.push(rest[level].replace(/\\([$`"\\])/g, '$1'));
+  const texts = new Set();
   for (const body of data) {
-    if (rest.includes(body)) continue;
+    if (rest.some((r) => r.includes(body))) continue;
     texts.add(body);
     if (!ps) texts.add(body.replace(/\\([$`"\\])/g, '$1')); // as bash reads a double-quoted body: the backslash of an escape goes
   }
@@ -17267,8 +17273,8 @@ function evaluateOne(req) {
       let printed = null; // printsOnly of the whole command, once
       let printedTexts; // printedStrings of the whole command, once
       const dataString = (text) => { // a string of a print-only statement, not held by another statement (printedStrings)
-        printedTexts ??= printedStrings(String(req.command ?? ''), shell);
-        if (!printedTexts || printedTexts.rest.includes(text)) return false;
+        if (printedTexts === undefined) printedTexts = printedStrings(String(req.command ?? ''), shell); // (null is a result too: computed once)
+        if (!printedTexts || printedTexts.rest.some((r) => r.includes(text))) return false;
         for (const body of printedTexts.texts) if (body.includes(text)) return true;
         return false;
       };
