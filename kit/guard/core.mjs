@@ -7621,7 +7621,60 @@ function procSubReadings(text) {
   }
   return out;
 }
-function fedPayloads(command, strict = true, shellPayloads, strings = false) { // strings: a quoted string a script may hand to a shell, not a typed line (#7578: echo 'curl x | node -' only names the pipeline)
+// #7578: a command that only prints or stores literal text (echo, printf, Write-Output, Set-Content ... with quoted or bare words, a PowerShell here-string, a
+// redirect to a named file, a pipe from such text into Set-Content, Add-Content, Out-File or tee) hands no word of it to a shell or an interpreter, so the quoted
+// strings it holds are data, not lines a script may run: echo 'curl x | node -' only names the pipeline. Anything else in the command (a substitution,
+// a variable, a command word that is not one of these, eval, ssh, node -e, cmd /c) is not proven data and its strings are judged as lines. One pass, no backtracking
+const PRINT_CMD = /^(?:echo|printf|write-output|write-host|set-content|add-content|out-file|tee)$/i;
+const SINK_CMD = /^(?:set-content|add-content|out-file|tee)$/i;
+const BARE_WORD = /^[\w./:@%+=,~-]+$/;
+function printsOnly(command) {
+  const n = command.length;
+  let i = 0, stage = [], afterPipe = false;
+  // a stage is done. Shapes: PRINT_CMD with literal or bare words (a sink after a pipe), or, as the first stage of a pipe, one literal ('text' | Set-Content)
+  const done = (beforePipe) => {
+    const [head, ...rest] = stage;
+    stage = [];
+    if (!head) return false;
+    if (head.lit) return rest.length === 0 && beforePipe && !afterPipe;
+    return PRINT_CMD.test(head.text) && (!afterPipe || SINK_CMD.test(head.text));
+  };
+  while (i < n) {
+    const c = command[i];
+    if (c === ' ' || c === '\t' || c === '\r') { i++; continue; }
+    if (c === '\n' || c === ';' || c === '&' && command[i + 1] === '&' || c === '|' && command[i + 1] === '|') {
+      if (!done(false)) return false;
+      afterPipe = false; i += c === '\n' || c === ';' ? 1 : 2; continue;
+    }
+    if (c === '|') { if (!done(true)) return false; afterPipe = true; i++; continue; }
+    if (c === '>') { // a redirect to a named file
+      i += command[i + 1] === '>' ? 2 : 1;
+      while (command[i] === ' ') i++;
+      const m = /^[\w./~-]+/.exec(command.slice(i, i + 200));
+      if (!m) return false;
+      i += m[0].length; continue;
+    }
+    if (c === '@' && (command[i + 1] === "'" || command[i + 1] === '"')) { // a PowerShell here-string: the line after @' up to the line that starts with '@
+      const q = command[i + 1], open = /^[ \t]*\r?\n/.exec(command.slice(i + 2, i + 40));
+      if (!open) return false;
+      const from = i + 2 + open[0].length, close = command.indexOf('\n' + q + '@', from - 1);
+      if (close < 0 || (q === '"' && /[$`]/.test(command.slice(from, close)))) return false;
+      stage.push({ lit: true }); i = close + 3; continue;
+    }
+    if (c === "'" || c === '"') {
+      const close = command.indexOf(c, i + 1);
+      if (close < 0 || (c === '"' && /[$`\\]/.test(command.slice(i + 1, close)))) return false;
+      stage.push({ lit: true }); i = close + 1; continue;
+    }
+    let j = i;
+    while (j < n && !' \t\r\n;|&><\'"'.includes(command[j])) j++;
+    const word = command.slice(i, j);
+    if (!BARE_WORD.test(word)) return false;
+    stage.push({ lit: false, text: word }); i = j;
+  }
+  return done(false);
+}
+function fedPayloads(command, strict = true, shellPayloads, strings = false) { // strings: the quoted strings of a command that only prints them (printsOnly): data
   // #6474: the command as written, and beside it each reading of its process substitutions as pipes
   const given = String(command ?? '');
   const out = [];
@@ -17128,6 +17181,7 @@ function evaluateOne(req) {
       let inScript = 0; // #7101: judging a string a script hands to a shell (every reading below it too)
       let scriptEnv = false; // #7404: ... of a script that sets its own environment
       const parameterCommands = new Set(), substitutionCommands = new Set(), shellPayloads = new Set();
+      let printed = null; // printsOnly of the whole command, once
       const judge = (command, depth, fromScript = false) => {
       const reviewOperands = depth === 0 && !fromScript ? typedReviewOperands(command, shell, freshShell === true, req.psTool === true) : undefined;
       const literalExecMention = depth === 0 && command === req.command && literalExecPathMention(command, shell);
@@ -17202,7 +17256,7 @@ function evaluateOne(req) {
         const why = scriptTextWhy(body, role, Array.isArray(hosts) ? hosts : [], deployHost, Array.isArray(protectedBranches) ? protectedBranches : [], shell);
         if (why) return block(role ? 'role' : 'dangerous', `a heredoc body the command then runs is ${why}`);
       }
-      const fed = fedPayloads(command, Boolean(role), shellPayloads, fromScript === true); // #5253: no role, the dangerous-command rules only
+      const fed = fedPayloads(command, Boolean(role), shellPayloads, fromScript === true && (printed ??= printsOnly(String(req.command ?? '')))); // #5253: no role, the dangerous-command rules only
       if (fed === null) return block('input', FED_UNREADABLE);
       // #7422: text fed into a shell inside a shell -c program is read as it is on a typed line
       for (const text of innerStrings) {
