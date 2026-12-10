@@ -14,10 +14,10 @@ const ask = (command: string, role: string) => evaluate({
 
 const allowed = [
   // the card's four rows
-  `n=$(grep -n "fn x" a.ts | cut -d: -f1); sed -n "$n,$((n+25))p" a.ts`,
+  `n=$(grep -n "fn x" a.ts | cut -d: -f1); sed -n "$((n)),$((n+25))p" a.ts`,
   `n=$(wc -l < a.ts); head -n $((n-2)) a.ts`,
   `n=$(grep -c x a.ts); echo $((n+1))`,
-  `s=$(grep -n "y" a.ts | cut -d: -f1) && sed -i "\${s},$((s+5))d" a.ts`,
+  `s=$(grep -n "y" a.ts | cut -d: -f1) && sed -i "$((s)),$((s+5))d" a.ts`,
   // the same shapes
   `n=\`wc -c < a.ts\`; echo $((n+1))`, `n=$(wc -w < "$f"); echo $((n*2))`, `n=$(cat a.ts | wc -l); echo $((n+1))`, `n=$(git log --oneline | wc -l); echo $((n+1))`,
   `declare -i n=$(wc -l < f); echo $n`, `let n=$(wc -l < f)+1`, `n=$(grep -n x a.ts 2>/dev/null | cut -d: -f1 | head -1); echo $((n+1))`,
@@ -29,18 +29,24 @@ const allowed = [
   `for f in p q; do n=$(grep -n "x" $f.ts | head -1 | cut -d: -f1); echo $((n+1)); done`, `f=a.ts; n=$(grep -c x "$f"); echo $((n+1))`, `f=a.ts; n=$(grep -c x \${f}); echo $((n+1))`,
   `d=src; n=$(grep -c x $d/a.ts); echo $((n))`, `d=src; f=a.ts; n=$(grep -n x $d/$f | tail -n 1 | cut -d: -f1); echo $((n))`, `for f in a.ts b.ts; do n=$(grep -c x $f); echo $((n+1)); done`,
   // the lead's last three: backslashes in a double-quoted pattern, sed -n <digits>p beside head/tail, grep -n reading a pipe
-  `s=$(grep -n "^/\\*\\* N" a.ts | cut -d: -f1) && sed -i "\${s},$((s+5))d" a.ts`, `n=$(grep -n "x" a.ts | sed -n 2p | cut -d: -f1); echo $((n-40))`,
-  `n=$(grep -n x a.ts | head -1 | sed -n 1p | cut -d: -f1); echo $((n))`, `m=$(sed -n "$n,\\$p" a.ts | grep -n y | head -1 | cut -d: -f1); L=$((n+m-1))`,
+  `s=$(grep -n "^/\\*\\* N" a.ts | cut -d: -f1) && sed -i "$((s)),$((s+5))d" a.ts`, `n=$(grep -n "x" a.ts | sed -n 2p | cut -d: -f1); echo $((n-40))`,
+  `n=$(grep -n x a.ts | head -1 | sed -n 1p | cut -d: -f1); echo $((n))`,
   `m=$(cat a.ts | grep -n y | cut -d: -f1); echo $((m))`, `m=$(ls | grep -n 'a\\|b' | tail -1 | cut -d: -f1); echo $((m))`, `n=$(grep -n 'x$' a.ts | head -1 | cut -d: -f1); echo $((n))`,
   // a quoted operand that starts with a name needs that name literal; a later name in it is one word anyway
   `f=a.ts; n=$(grep -c x "$f"); echo $((n))`, `d=src; n=$(grep -c x "$d/$g"); echo $((n))`, `f=a.ts; f=b.ts; n=$(grep -c x $f); echo $((n))`,
   `for f in a.ts b.ts; do n=$(grep -c x "$f"); echo $((n)); done`,
   // a word that names a way to redefine a command, inside a quoted pattern or a read of $PATH, redefines nothing
-  `n=$(grep -c "source" a.ts); echo $((n+1))`, `n=$(grep -n "function foo" a.ts | cut -d: -f1); sed -n "$n,$((n+9))p" a.ts`, `n=$(grep -c 'hash\|alias' a.ts); echo $((n+1))`,
+  `n=$(grep -c "source" a.ts); echo $((n+1))`, `n=$(grep -n "function foo" a.ts | cut -d: -f1); sed -n "$((n)),$((n+9))p" a.ts`, `n=$(grep -c 'hash\|alias' a.ts); echo $((n+1))`,
   `echo "$PATH" | head -1; n=$(wc -l < f); echo $((n+1))`, `n=$(grep -c 'PATH=' a.ts); echo $((n+1))`, `n=$(grep -c "eval()" a.ts); echo $((n+1))`,
 ];
 
 const refused = [
+  // #7311: sed requires an explicit numeric address when the name comes from command output or the environment.
+  `n=$(grep -n "fn x" a.ts | cut -d: -f1); sed -n "$n,$((n+25))p" a.ts`,
+  `s=$(grep -n "y" a.ts | cut -d: -f1) && sed -i "\${s},$((s+5))d" a.ts`,
+  `s=$(grep -n "^/\\*\\* N" a.ts | cut -d: -f1) && sed -i "\${s},$((s+5))d" a.ts`,
+  `m=$(sed -n "$n,\\$p" a.ts | grep -n y | head -1 | cut -d: -f1); L=$((n+m-1))`,
+  `n=$(grep -n "function foo" a.ts | cut -d: -f1); sed -n "$n,$((n+9))p" a.ts`,
   // the #7489 hole stays shut
   `n=$(echo 'a[$(gh pr merge 5)]'); echo $((n))`, `L='a[$(gh pr merge 5)]'; echo $((L))`, `n=$(cat f); echo $((n+1))`, `n=$(printf '%s' 'a[$(gh pr merge 5)]'); echo $((n))`,
   // a command that prints a name too, or text, or anything beside the number
