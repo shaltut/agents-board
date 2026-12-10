@@ -27,4 +27,23 @@ for (const role of ['builder', 'lead']) {
     assert.equal(allowed('Out-String'), true);
     assert.equal(allowed('Invoke-Expression'), false);
   });
+
+  test(`#7495: ${role} distinguishes literal and computed expression input`, () => {
+    const allowed = (suffix: string) => evaluate({
+      tool: 'shell', shell: 'powershell', psTool: true, freshShell: true, role,
+      command: '$r = Get-Date; ' + suffix,
+    } as never).allow;
+    for (const head of ['$r', '${r}', '($r)', '@($r)', '$(Get-Date)', '"$r"', '"$(Get-Date)"', 'Get-Date']) {
+      for (const stage of ['Sort-Object', 'Out-String']) {
+        assert.equal(allowed(`${head} | ${stage} | iex`), false, head);
+      }
+    }
+    for (const cmd of ['iex $r', 'Invoke-Expression -Command $r', 'iex (Get-Date)',
+      '& ([scriptblock]::Create($r))', '. ([scriptblock]::Create($r))', '([scriptblock]::Create($r)).Invoke()']) {
+      assert.equal(allowed(cmd), false, cmd);
+    }
+    assert.equal(allowed("'Get-Date' | iex"), true);
+    assert.equal(allowed('"Get-Date" | iex'), true);
+    assert.equal(allowed("Get-Date | Out-String; 'Get-Date' | iex"), true);
+  });
 }
