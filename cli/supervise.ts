@@ -46,6 +46,7 @@ const BOARD = join(import.meta.dirname, '..'); // the board checkout on this PC:
 export type Memory = { failedAt: Map<string, number>; blockedTold: Set<string>; launched: Set<string>; runnerToldAt: number; runnerStartedAt: number;
   closeSkipAt: Map<string, number>; elsewhereToldAt: Map<string, number>; leavingTold: Map<string, string>; restartTried: Map<string, string>;
   unreadTold: Set<string>; sighted: Map<string, string>; capacityTold?: Map<string, string>; actsOnTold?: string; runnerPane?: { pane: string; terminal?: string };
+  runnerFailure?: { code: string; count: number; attempt: number; told?: boolean };
   pausedTold?: Map<string, string>; // #6857: per paused project, the would-do lines last printed
   restored?: boolean }; // #6902: failedAt and restartTried were taken back from the board at the first tick
 // #6902: what a restart must not forget, as each project's view carries it (the whole supervisor's: small, and a seat's
@@ -665,8 +666,10 @@ async function runnerCheck(d: Deps, out: string[], log: Log, leads: string[]) {
   }
   const name = cfg.name ?? machine();
   const { runners } = await call('jobs_list', { project: null }, d.sql);
-  const beat = runners.find((r: any) => r.name === name)?.last_seen;
-  if (beat && d.now - Date.parse(beat) < RUNNER_STALE) return;
+  const runner = runners.find((r: any) => r.name === name);
+  if (runner && (runner.mode !== 'on' || runner.local_stopped)) return;
+  const beat = runner?.last_seen;
+  if (beat && d.now - Date.parse(beat) < RUNNER_STALE) { d.memory.runnerFailure = undefined; return; }
   const tellLeads = async (text: string) => {
     if (d.dryRun || d.now - d.memory.runnerToldAt < HOUR) return false;
     d.memory.runnerToldAt = d.now;
@@ -674,6 +677,23 @@ async function runnerCheck(d: Deps, out: string[], log: Log, leads: string[]) {
     return true;
   };
   const since = d.now - d.memory.runnerStartedAt;
+  if (d.memory.runnerFailure?.told) return;
+  if (d.memory.runnerPane) try {
+    const r = d.run(null, ['pane', 'read', d.memory.runnerPane.pane, '--source', 'recent', '--lines', '40', '--format', 'text'], 10_000);
+    const code = r.status === 0 ? r.stdout.match(/\b(?:listen|error|failed)[^\n]*\b(E[A-Z0-9_]+)\b/i)?.[1] : undefined;
+    if (code && d.memory.runnerFailure?.attempt !== d.memory.runnerStartedAt) {
+      const count = d.memory.runnerFailure?.code === code ? d.memory.runnerFailure.count + 1 : 1;
+      d.memory.runnerFailure = { code, count, attempt: d.memory.runnerStartedAt };
+      if (count >= 2) {
+        d.memory.runnerFailure.told = true;
+        const text = `runner start failed twice with ${code}; leaving it stopped`;
+        out.push(text);
+        for (const to of leads) await tell(d, to, `supervisor: ${text}`, out);
+        await log(null, 'runner', name, `stopped retrying after ${code}`);
+        return;
+      }
+    }
+  } catch {} // pane may have exited or disappeared before its output can be read
   if (since < RUNNER_RETRY) {
     const text = `runner started ${Math.round(since / 60_000)} min ago and still not beating`;
     out.push(text);
