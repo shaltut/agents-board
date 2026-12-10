@@ -5924,8 +5924,11 @@ function messageReadback(command, judge, shell) {
   const consumer = COMMAND_SOURCE.test(outside) || READBACK_RUNNER.test(stages) || scanCommands(stages, READBACK_TOOLS, (words, i, raw) => {
     // node is the board CLI launcher here; arguments and subsequent commands remain visible.
     if (i === 0 && raw?.[0] === 'node' && /^(?:\.\/)?cli\/cb\.ts$/.test(raw[1] ?? '') && READBACK_MESSAGE.test(words.seg)) return null;
-    // A numeric print only displays lines. Keep dynamic arguments, scripts and other sed commands under the readback check.
-    if (i === 0 && /^[ \t]*sed[ \t]+-n[ \t]+\d+p(?:[ \t]+[\w./][\w./-]*)?[ \t]*$/.test(words.seg)) return null;
+    if (i === 0 && /^(?:g?sed)$/.test(raw?.[0])) {
+      // Require literal file operands as well as a program whose commands cannot execute or write another file.
+      const literal = /^[ \t]*g?sed[ \t]+(?:-[ni]+[ \t]+)?('[^'\n]*'|[a-zA-Z0-9/.,:=+_-]+)(?:[ \t]+[\w./][\w./-]*)*[ \t]*$/.exec(words.seg);
+      if (literal && sedPlainList(unquote(literal[1]))) return null;
+    }
     if (shell === 'bash' && /^[ \t]*sed[ \t]*$/.test(words.seg)) return null;
     return true;
   },
