@@ -580,6 +580,24 @@ test('runner: only the terminal start error is counted, and the same one twice s
   assert.equal((await tells(sql)).filter((row) => row.summary.includes('EACCES')).length, 1);
 });
 
+test('runner: an empty read from a new attempt does not erase the previous failure', async () => {
+  const { sql, sup } = await setup();
+  await session(sql, 'orch@macbook', 'lead');
+  let secondReads = 0;
+  const h = fakeHerdr({ read: (pane) => ({ status: 0, stdout: pane === 'p2' && ++secondReads === 1
+    ? '' : 'log server: listen EACCES: address unavailable', stderr: '' }) });
+  const d = deps(sup, h.run, { runnerConfig: runnerJson(), probe: async () => false });
+  await tick(d);
+  await tick({ ...d, now: d.now + 4 * 60_000 });
+  await tick({ ...d, now: d.now + 11 * 60_000 });
+  await tick({ ...d, now: d.now + 12 * 60_000 });
+  const failed = await tick({ ...d, now: d.now + 13 * 60_000 });
+  await tick({ ...d, now: d.now + 24 * 60_000 });
+  assert.ok(failed.some((line) => line.includes('failed twice with EACCES')), failed.join('\n'));
+  assert.equal(h.calls.filter((c) => c.args[0] === 'tab').length, 2);
+  assert.equal((await tells(sql)).filter((row) => row.summary.includes('failed twice with EACCES')).length, 1);
+});
+
 test('runner: a refused key while reporting a repeated start error propagates and retries the notice without restarting', async () => {
   const { sql, sup } = await setup();
   await session(sql, 'orch@macbook', 'lead');
