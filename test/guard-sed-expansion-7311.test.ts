@@ -44,7 +44,8 @@ for (const body of [
     ...['[ -n "$1" ] && echo a', '{ echo a; }', 'echo "$(echo a)"', 'echo "$(echo a | head -1)"',
       '[ -n "$1" ] && { echo "$(echo a | head -1)"; }',
       'local o i; o=$(ls); i=$o; [ -n "$i" ] && echo "$i"',
-      'local o; o=$(ls); { echo "$(printf \'%s\' "$o")"; }'
+      'local o; o=$(ls); { echo "$(printf \'%s\' "$o")"; }',
+      'local o; o=$(ls); { echo "e: $(printf \'%s\' "$o" | head -1)" >&2; }'
     ].map(body => 'run() { ' + body + '; }\n' + helperReport),
     pathLoop + report + ' > o.txt\n' + report + ' >> o.txt\ndone',
     'x=""\n' + pathLoop + report + ' > o.txt\n  x="$x $(sort < o.txt)"\ndone',
