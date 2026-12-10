@@ -178,7 +178,7 @@ for (const [command, allow] of [
   [positionalLoop('"a.ts 315 340" "b.ts 130 151"', 'echo "=== $1"; '), true],
   ['cd /reports && ' + positionalLoop('"a.ts 315 340"', 'echo "=== $1"; '), true],
   [positionalLoop('"a.ts 315 340"', 'echo "=== $1"; shift; '), false],
-  ['cd /reports && grep -n "^alpha\\|^beta" source | head -3; n=$(grep -n "^beta" source | cut -d: -f1); sed -n "$n,$((n+5))p" source', true],
+  ['cd /reports && grep -n "^alpha\\|^beta" report.txt | head -3; n=$(grep -n "^beta" report.txt | cut -d: -f1); sed -n "$n,$((n+5))p" report.txt', true],
   [positionalLoop(tuples(64)), true],
   [positionalLoop(tuples(65)), false],
   [twoSedLoop(32), true],
