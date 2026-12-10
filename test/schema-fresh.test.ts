@@ -15,7 +15,7 @@ test('schema.sql applies to a brand-new database, twice', { timeout: 120_000 }, 
     await admin.unsafe(`drop database if exists "${db}" with (force)`);
     const env = { ...process.env, CB_TEST_DB: db };
     assert.throws(() => execFileSync('node', ['db/setup.ts', '--test'], {
-      env: { ...env, CB_TEST_DB: 'postgres' }, encoding: 'utf8',
+      env: { ...env, CB_TEST_DB: `${db}?application_name=cb_test` }, encoding: 'utf8',
     }), (e: any) => e.status === 1 && /--test only accepts database names beginning with claude_board_test/.test(e.stderr));
     assert.match(execFileSync('node', ['db/setup.ts', '--test'], { env, encoding: 'utf8' }), new RegExp(`${db} ready`));
     const testUrl = new URL(TEST_URL); testUrl.pathname = `/${db}`;
