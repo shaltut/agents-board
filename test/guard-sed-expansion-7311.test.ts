@@ -152,6 +152,8 @@ for (const [command, allow] of [
   ['for n in 1; do echo x | sed "s/^/$n /"; done', true],
   ["python3 - <<'EOF'\nprint(1)\nEOF\nt=a-b-c; grep x f.txt | sed \"s/$t//\"", true],
   ["python3 - <<'EOF'\nt='a-b-c'\nEOF\ngrep x f.txt | sed \"s/$t//\"", false],
+  ["cd /reports && python3 - <<'EOF'\nprint(1)\nEOF\nt=alpha; grep x f.txt | sed \"s/$t//\"", true],
+  ["cd /reports && python3 - <<'EOF'\nt='alpha'\nEOF\ngrep x f.txt | sed \"s/$t//\"", false],
   ['for t in "$other"; do grep x f.txt | sed "s/$t//"; done', false],
   ['k=abc; mytool -n | sed "s#$k:##"', true],
   ['for n in 9; do log "a b" | sed "s/^/$n /"; done', true],
