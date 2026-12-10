@@ -106,3 +106,23 @@ test('#7355: sh on a file only checked (sh -n), read or written elsewhere is all
     if (!ask(command, body)) shut.push(`${command}: ${body}`);
   assert.deepEqual(shut, []);
 });
+
+// R4 (#2563): pwsh -File names PowerShell for the file whatever its name (pwsh tries other extensions off Windows), from a bash or a PowerShell hook,
+// and a plain call of the same file beside it must not hide that
+test('#7355: a file pwsh is told to run (-File) is held to the fence whatever its name, from either hook shell', () => {
+  const open: string[] = [];
+  for (const shell of ['bash', 'powershell'])
+    for (const name of ['x.txt', 'x.sh', 'x.py', 'x.conf', 'x.ps1', 'x'])
+      for (const body of [`Set-Content ${S} '{}'`, 'Remove-Item -Recurse ~/.claude-board'])
+        for (const command of [`pwsh -File ${name}`, `pwsh -NoProfile -File ./${name}`, `cd sub; pwsh -f ${name}`, `./${name}; pwsh -File ./${name}`, `pwsh -File ./${name}; ./${name}`])
+          if (ask(command, body, shell)) open.push(`${shell}: ${command}: ${body}`);
+  assert.deepEqual(open, []);
+});
+
+test('#7355: pwsh -File on a harmless file, a file only checked or read, or written elsewhere is allowed as before', () => {
+  const shut: string[] = [];
+  for (const shell of ['bash', 'powershell'])
+    for (const [command, body] of [['pwsh -File x.txt', `Get-Content ${S}`], ['pwsh -File x.py', "Set-Content out.json '{}'"], ['pwsh -File x.conf', 'Write-Output hi'], ['pwsh -File x.tmpl', 'Get-ChildItem']])
+      if (!ask(command, body, shell)) shut.push(`${shell}: ${command}: ${body}`);
+  assert.deepEqual(shut, []);
+});
