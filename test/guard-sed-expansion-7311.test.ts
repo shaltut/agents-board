@@ -41,6 +41,10 @@ for (const body of [
     pathLoop + report + ' > o.txt\n' + report + ' >> o.txt\ndone',
     'x=""\n' + pathLoop + report + ' > o.txt\n  x="$x $(sort < o.txt)"\ndone',
     'p=$1; c=$3\n' + pathLoop + 'grep "^$d" $c | sed "s#^$d##" > $p.txt\ndone',
+    '# report\nfor a in x y; do d=apps/$a/; ' + report + '; done',
+    'x=1\n' + pathLoop + report + '\ndone',
+    'echo hi\n' + pathLoop + report + '\ndone',
+    '# report; exclude generated files\n\nx=1; echo hi\n' + pathLoop + report + '\ndone',
 ]) {
   test('#7311: typed sed edit: ' + body, () => {
     assert.equal(evaluate({ tool: 'shell', command: body, role: 'builder', shell: 'bash', freshShell: true }).allow, true, body);
@@ -48,6 +52,7 @@ for (const body of [
   test('#7311: script sed edit: ' + body, () => assert.equal(scriptAllows(body), true, body));
 }
 test('#7311: unresolved script bindings stay unread', () => {
+  assert.equal(scriptAllows('declare -n d=other\n' + pathLoop + report + '\ndone'), false);
   assert.equal(scriptAllows(pathLoop + report + ' > o.txt\nread d\n' + report + ' >> o.txt\ndone'), false);
   assert.equal(scriptAllows('read VERSION\n' + version), false);
   assert.equal(scriptAllows('VERSION=$(printf text)\n' + version), false);
