@@ -114,11 +114,11 @@ test('the runner says it runs trains in its hello, so the board hands it train j
     p: { base: join(root, 'slots'), git: origin, lockfile: 'lock.txt', install: ['node', '-e', 'void 0'], installTimeout: 60, recipes: { t: { steps: [['node', 'x']], timeout: 60 } } } } });
   let caps: unknown;
   await boardHello(async (fn, args) => {
-    if (fn !== 'runner_hello') return null;
+    if (fn !== 'runner_hello_receipt') return null;
     caps = args.caps;
     return { ended: 0, started_at: '2026-01-01T10:00:00Z' };
   }, 'pc', 'http://127.0.0.1:1', text, loadConfig(text), () => {});
-  assert.ok(Array.isArray(caps) && caps.includes('train') && caps.includes('pr'), JSON.stringify(caps));
+  assert.ok(Array.isArray(caps) && caps.includes('train') && caps.includes('pr') && caps.includes('claim_no'), JSON.stringify(caps));
 });
 
 test("a job that points the slot clone's origin/HEAD at another branch does not move later merges off main", async () => {

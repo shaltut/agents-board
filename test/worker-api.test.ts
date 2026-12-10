@@ -215,7 +215,7 @@ test('a runner key runs its own runner and no other; a machine key cannot act as
   const [mine, theirs, seat] = [await issue(sql, 'boxa', 'runner', 'runner-a'), await issue(sql, 'boxb', 'runner', 'runner-b'), await issue(sql)];
   const recipes = [{ project: 'demo', recipe: 'test', params: {}, db: false }];
   const hello = { log_url: 'http://127.0.0.1:1', recipes, slots: 2, db_lanes: 1, setting_refused: null };
-  const registration = await result(await call(mine, 'runner_hello', { ...hello, caps: [], receipt: true }));
+  const registration = await result(await call(mine, 'runner_hello_receipt', { ...hello, caps: [] }));
   assert.equal(registration.ended, 0, 'the runner is the key\'s when none is named');
   assert.equal(await result(await call(theirs, 'runner_hello', { ...hello, runner: 'runner-b' })), 0);
   await result(await call(mine, 'runner_beat', {}));
@@ -232,11 +232,11 @@ test('a runner key runs its own runner and no other; a machine key cannot act as
   assert.deepEqual(await result(await call(mine, 'jobs_cancelled', { ids: [job.id] })), []);
 
   // naming another runner is refused, on every write; nothing is changed
-  for (const [fn, args] of [['runner_hello', hello], ['runner_beat', {}], ['runner_drain', drain], ['job_claim', { allow_db: true }], ['job_finish', end], ['runner_reconcile_held', { held: [] }]] as const) {
+  for (const [fn, args] of [['runner_hello', hello], ['runner_hello_receipt', hello], ['runner_beat', {}], ['runner_drain', drain], ['job_claim', { allow_db: true }], ['job_finish', end], ['runner_reconcile_held', { held: [] }]] as const) {
     const res = await call(theirs, fn, { ...args, runner: 'runner-a' });
     assert.equal(res.status, 403, `${fn}: ${await res.text()}`);
   }
-  for (const [fn, args] of [['job_claim', { runner: 'runner-a', allow_db: true }], ['job_finish', { ...end, runner: 'runner-a' }], ['runner_hello', { ...hello, runner: 'runner-a' }]] as const) {
+  for (const [fn, args] of [['job_claim', { runner: 'runner-a', allow_db: true }], ['job_finish', { ...end, runner: 'runner-a' }], ['runner_hello', { ...hello, runner: 'runner-a' }], ['runner_hello_receipt', { ...hello, runner: 'runner-a' }]] as const) {
     assert.equal((await call(seat, fn, args)).status, 403, `a machine key: ${fn}`);
   }
   assert.equal(await result(await call(mine, 'runner_reconcile_held', { held: [job.id] })), 0, 'the job is still held');
