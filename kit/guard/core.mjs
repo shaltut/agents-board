@@ -947,19 +947,21 @@ function psCodeText(t) {
       else if (c === '$' && t[k + 1] === '(') { k += 2; out += ' ; ( '; code(true); out += ' ) ; '; }
       else k++;
     }
+    throw new RangeError('unclosed string');
   };
   const code = (inGroup) => {
     if (++depth > 16) throw new RangeError('deep');
     let parens = 0;
     while (k < t.length) {
       const c = t[k];
-      if (c === "'") { const e = t.indexOf("'", k + 1); k = e < 0 ? t.length : e + 1; out += ' _ '; }
+      if (c === "'") { const e = t.indexOf("'", k + 1); if (e < 0) throw new RangeError('unclosed string'); k = e + 1; out += ' _ '; }
       else if (c === '"') { k++; str(); out += ' _ '; }
       else if (c === '`') { k += 2; out += ' '; }
       else if (inGroup && c === ')' && parens === 0) { k++; depth--; return; }
       else if (inGroup && c === '=' && !/[=!<>]/.test(t[k - 1] ?? '') && t[k + 1] !== '=') throw new RangeError('assignment');
       else { if (c === '(') parens++; else if (c === ')') parens--; out += c; k++; }
     }
+    if (inGroup) throw new RangeError('unclosed subexpression');
     depth--;
   };
   try { code(false); } catch { return null; }
@@ -9988,16 +9990,12 @@ function positionalCode(text, script = false, scope = null, inheritedSource = fa
   // An imported function or generated source carries its own code inside a data word.
   if (/\bBASH_FUNC_[^\s=]+%%=/.test(command)) return ARG_CODE;
   const generated = /(?:\bsource\b|(?:^|\s)\.)\s/i.test(command);
-  // An assigned or displayed literal cannot declare a function. Consumers still see its original text.
+  // Only PowerShell syntax can declare a function. Code consumers below still inspect the original operands.
   let definitionText = command;
   if (shell === 'powershell') {
-    let spans;
-    definitionText = command.replace(/(^|[;\r\n])([ \t]*(?:\$[\w:]+[ \t]*=[ \t]*|(?:echo|Write-Output)[ \t]+))('(?:[^'\r\n‘-‟]|'')*')(?=[ \t]*(?:[;\r\n]|$))/gi,
-      (whole, boundary, prefix, literal, offset) => {
-        spans ??= psSpans(command);
-        const quote = offset + boundary.length + prefix.length;
-        return spans.get(quote) === quote + literal.length ? boundary + prefix + "''" : whole;
-      }).replace(/\$[\w:]+(?:\.\w+)+\([ \t]*\)/g, ' ');
+    const code = /[‘-‟]|@['"]\s*\r?\n/.test(command) ? null : psCodeText(command);
+    if (code !== null && !/#|--%/.test(code)) definitionText = code;
+    definitionText = definitionText.replace(/\$[\w:]+(?:\.\w+)+\([ \t]*\)/g, ' ');
   }
   const definition = scope ?? (STAND_IN.test(definitionText.includes(']::') ? definitionText.replace(/\[[\w.]+\]::\w+\([ \t]*\)(?=[ \t]*(?:;|$))/g, ' ') : definitionText)
     || /\bfunction\b/i.test(definitionText));
