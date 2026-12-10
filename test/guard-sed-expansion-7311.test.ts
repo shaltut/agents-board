@@ -41,6 +41,9 @@ for (const body of [
     'for a in x y; do\n d=apps/$a/\n grep "^$d" l.txt | sed "s#^$d##"\ndone',
     'run() { echo "$@"; }\n' + helperReport,
     localReportHelper + '\n' + helperReport,
+    ...['[ -n "$1" ] && echo a', '{ echo a; }', 'echo "$(echo a)"', 'echo "$(echo a | head -1)"',
+      '[ -n "$1" ] && { echo "$(echo a | head -1)"; }'
+    ].map(body => 'run() { ' + body + '; }\n' + helperReport),
     pathLoop + report + ' > o.txt\n' + report + ' >> o.txt\ndone',
     'x=""\n' + pathLoop + report + ' > o.txt\n  x="$x $(sort < o.txt)"\ndone',
     'p=$1; c=$3\n' + pathLoop + 'grep "^$d" $c | sed "s#^$d##" > $p.txt\ndone',
@@ -94,7 +97,8 @@ test('#7311: unresolved script bindings stay unread', () => {
   for (const setup of ['read d', 'unset IFS', '. ./settings', 'run() { echo "$@"; }; run hello']) {
     assert.equal(scriptAllows(setup + '\n' + pathLoop + report + '\ndone'), false, setup);
   }
-  for (const setup of [localReportHelper + '; run hello', 'run() { d=$(cat g); }', 'run() { local IFS; }']) {
+  for (const setup of [localReportHelper + '; run hello', 'run() { d=$(cat g); }', 'run() { local IFS; }',
+    'run() { [ -n "$1" ] && { echo "$(echo a)"; read d; }; }']) {
     const body = setup + '\n' + helperReport;
     assert.equal(ask(body, 'builder'), false, setup);
     assert.equal(scriptAllows(body), false, setup);
