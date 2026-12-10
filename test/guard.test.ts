@@ -55,10 +55,10 @@ test('#6871: only the watcher may use a complete GET API read with safe read opt
     'gh api --method GET repos/o/r/pulls/5 --field state=open', 'gh api --method GET repos/o/r/pulls/5 --raw-field state=open',
     'gh api --method GET repos/o/r/pulls/5 --input body.json', 'gh api repos/o/r/pulls/5 -H "X-HTTP-Method-Override: POST"',
     "gh api graphql -f query='query { viewer { login } }'", 'gh api repos/$OWNER/repo/pulls/5',
-    'gh api repos/o/r/pulls/[1]', 'gh api repos/o/r/pulls/5/$(printf x)', 'gh api repos/o/r/pulls/5 another-endpoint',
     'gh api --unknown value repos/o/r/pulls/5', 'gh api repos/o/r/pulls/5 --method', 'gh api repos/o/r/pulls/5 --hostname',
     'gh api repos/o/r/pulls/5 --jq', 'gh api repos/o/r/pulls/5 --template', 'gh api repos/o/r/pulls/5 -X',
-    'gh api repos/o/r/pulls/5 -q', 'gh api repos/o/r/pulls/5 -t']) {
+    'gh api repos/o/r/pulls/5 -q', 'gh api repos/o/r/pulls/5 -t', 'gh api repos/o/r/pulls/[1]',
+    'gh api "repos/o/r/pulls/"[1]', 'gh api repos/o/r/pulls/5/$(printf x)', 'gh api repos/o/r/pulls/5 another-endpoint']) {
     assert.equal(run('watcher', command), false, command);
   }
   assert.equal(run('reviewer', 'gh api repos/o/r/pulls/5'), false);
