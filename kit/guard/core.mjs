@@ -12400,8 +12400,12 @@ function heredocBodiesBlanked(text, bashEscapes) {
     const reader = heredocReaderStart(line, at, isStart);
     if (!all.startsWith(line) || !all.endsWith(id) || reader < 0) return all;
     // A prior stage cannot receive a later cat's file output. Keep every stage after the redirect.
-    const file = /^[ \t]*cat[ \t]*(>>?[ \t]*[\w./:@+,%-]+)[ \t]*$/.exec(line.slice(reader, at));
-    const pipeline = file && redirectAt(file[1], 0, true) === file[1].length && writesText(line, isStart)
+    const file = /^[ \t]*cat[ \t]*(>>?[ \t]*(?:\$[A-Za-z_]\w*\/)?[\w./:@+,%-]+)[ \t]*$/.exec(line.slice(reader, at));
+    // A directory variable in a single output operand does not join the preceding pipeline.
+    // Leave the actual destination visible to the redirect and written-script checks.
+    const fileOutput = file && (redirectAt(file[1], 0, true) === file[1].length ||
+      (file[1].includes('$') && QUOTED_HEADER_END.test(line.slice(at))));
+    const pipeline = fileOutput && writesText(line, isStart)
       ? line.slice(reader) : line;
     if (!pipedToReaders(pipeline)) {
       // The message reader follows the owning command's output, including any enclosing group.

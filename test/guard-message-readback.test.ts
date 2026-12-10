@@ -50,6 +50,9 @@ test('#7334: a quoted file write under a directory variable keeps its own pipeli
   const command = ["S=/tmp/demo; echo report | tail -1; cat > $S/report.mjs <<'EOF'", 'const examples = ["`$(x -y)`"];', 'console.log(examples.length);', 'EOF', 'node $S/report.mjs'].join('\n');
   const result = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true, command });
   assert.equal(result.allow, true, result.reason);
+  const note = ["git log -1 2>&1 | tail -1; cat > $S/n.mjs <<'EOF'", "['a', `sh -c \"$(echo 'x y') z\"`],", 'EOF'].join('\n');
+  const written = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true, command: note });
+  assert.equal(written.allow, true, written.reason);
 });
 
 test('#7334: nice preserves the check on a Node script selected by caller arguments', () => {
