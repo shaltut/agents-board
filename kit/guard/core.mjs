@@ -7111,7 +7111,7 @@ function readsProgramFromStdin(seg) {
   for (let j = i + 1; j < w.length; j++) {
     const a = unquote(w[j]);
     if (/^\d*[<>]/.test(w[j])) { if (/^\d*[<>]{1,3}&?$/.test(w[j])) j++; continue; } // a redirect: a bare operator takes the next word as its target, which is no operand
-    if (a === '-') return true;
+    if (/^-[)}`"']*$/.test(a)) return true; // (the ) closing a $( ) and a quote after it stick to the word: echo "$(curl x | node -)", R2 on ee232460)
     if (a === '--') return j + 1 >= w.length || unquote(w[j + 1]) === '-';
     if (code?.test(a)) return false;
     if (/^-[WXQ]$/.test(a)) { j++; continue; } // python's options with a value in the next word (-I, isolated mode, is a switch: python3 -I x.py runs x.py)
@@ -7296,7 +7296,8 @@ function readsPane(words, i) {
   return cmdName(words[i] ?? '') === 'herdr' && bareWord(words[i + 1] ?? '') === 'agent' && bareWord(words[i + 2] ?? '') === 'read';
 }
 function feedsUnread(seg) {
-  const w = seg.match(GIT_TOKEN) ?? [];
+  // a stage that opens a substitution (echo "$(curl x) is the stage curl x: its output goes down the pipe the substitution holds (R2 on ee232460)
+  const w = (seg.includes('$(') ? seg.slice(seg.lastIndexOf('$(') + 2) : seg).match(GIT_TOKEN) ?? [];
   const i = commandStart(w);
   const name = cmdName((w[i] ?? '').replace(/^[({!]+/, ''));
   if (FED_SOURCE_ALWAYS.has(name) || readsPane(w, i)) return true;
@@ -7628,15 +7629,16 @@ function procSubReadings(text) {
 const PRINT_CMD = /^(?:echo|printf|write-output|write-host|set-content|add-content|out-file|tee)$/i;
 const SINK_CMD = /^(?:set-content|add-content|out-file|tee)$/i;
 const BARE_WORD = /^[\w./:@%+=,~-]+$/;
-function printsOnly(command) {
-  const n = command.length;
+function printsOnly(command, shell) {
+  const n = command.length, ps = shell === 'powershell';
+  const apart = (k) => k === 0 || ' \t\r\n;|&>'.includes(command[k - 1]); // a word starts where the one before ended: echo"log" is one word, echolog (R4 on c49f43f6)
   let i = 0, stage = [], afterPipe = false;
   // a stage is done. Shapes: PRINT_CMD with literal or bare words (a sink after a pipe), or, as the first stage of a pipe, one literal ('text' | Set-Content)
   const done = (beforePipe) => {
     const [head, ...rest] = stage;
     stage = [];
     if (!head) return false;
-    if (head.lit) return rest.length === 0 && beforePipe && !afterPipe;
+    if (head.lit) return ps && rest.length === 0 && beforePipe && !afterPipe; // 'text' | Set-Content: only PowerShell reads a quoted first stage as data; bash runs it as a command name
     return PRINT_CMD.test(head.text) && (!afterPipe || SINK_CMD.test(head.text));
   };
   while (i < n) {
@@ -7654,6 +7656,7 @@ function printsOnly(command) {
       if (!m) return false;
       i += m[0].length; continue;
     }
+    if (!apart(i)) return false;
     if (c === '@' && (command[i + 1] === "'" || command[i + 1] === '"')) { // a PowerShell here-string: the line after @' up to the line that starts with '@
       const q = command[i + 1], open = /^[ \t]*\r?\n/.exec(command.slice(i + 2, i + 40));
       if (!open) return false;
@@ -17256,7 +17259,7 @@ function evaluateOne(req) {
         const why = scriptTextWhy(body, role, Array.isArray(hosts) ? hosts : [], deployHost, Array.isArray(protectedBranches) ? protectedBranches : [], shell);
         if (why) return block(role ? 'role' : 'dangerous', `a heredoc body the command then runs is ${why}`);
       }
-      const fed = fedPayloads(command, Boolean(role), shellPayloads, fromScript === true && (printed ??= printsOnly(String(req.command ?? '')))); // #5253: no role, the dangerous-command rules only
+      const fed = fedPayloads(command, Boolean(role), shellPayloads, fromScript === true && (printed ??= printsOnly(String(req.command ?? ''), shell))); // #5253: no role, the dangerous-command rules only
       if (fed === null) return block('input', FED_UNREADABLE);
       // #7422: text fed into a shell inside a shell -c program is read as it is on a typed line
       for (const text of innerStrings) {
