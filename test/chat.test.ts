@@ -1,7 +1,34 @@
 // #6851: the huddle thread as a chat. Pure functions from web/src/lib/chat.ts; no database.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { after, joinPages, newDay, unread } from '../web/src/lib/chat.ts';
+import { after, completeMention, joinPages, mentionAt, mentionSpans, newDay, unread } from '../web/src/lib/chat.ts';
+
+test('completing a mention preserves draft punctuation and places the caret before it', () => {
+  const members = ['review', 'review.docs'];
+  for (const [draft, expected] of [
+    ['Ask @rev: please check.', 'Ask @review: please check.'],
+    ['Ask @rev.', 'Ask @review.'],
+    ['Ask @review.docs.', 'Ask @review.'],
+  ]) {
+    const token = mentionAt(draft, 'Ask @rev'.length, members);
+    assert.ok(token);
+    assert.deepEqual(completeMention(draft, token, 'review'), { text: expected, caret: 'Ask @review'.length });
+  }
+});
+
+test('mention picking and highlighting preserve exact names and skip email', () => {
+  const names = ['review', 'review+docs@demo'];
+  assert.equal(mentionAt('help!@example.org', 8, names), null);
+  assert.deepEqual(mentionAt('@review+docs@demo', 8, names), { start: 0, end: 17, query: 'review+' });
+  assert.deepEqual(mentionSpans('(@review+docs@demo), @review+other help!@review', names),
+    [{ start: 1, end: 18 }]);
+});
+
+test('the mention picker replaces the whole name at the caret and ignores email addresses', () => {
+  assert.deepEqual(mentionAt('Ask @wo@pc now', 7), { start: 4, end: 10, query: 'wo' });
+  assert.deepEqual(mentionAt('@', 1), { start: 0, end: 1, query: '' });
+  assert.equal(mentionAt('help@example.org', 8), null);
+});
 
 const line = (id: number, at = '2026-12-06T10:00:00') => ({ id, at });
 

@@ -17,7 +17,7 @@ import { afterCounts, cut, mask, nothingRan, summarize, TestCounts } from './sum
 import { retryEbusy } from './test-retry.ts';
 import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
 import { reapWindows, stopOwnedWindows, type ReapRoot } from './runner-reap.ts';
-import { FETCH_WAITS_MS, fetchOrigin, mergeOnMain, pullMissing } from './runner-merge.ts';
+import { FETCH_WAITS_MS, fetchOrigin, mergeOnMain, onOriginBranch, pullMissing } from './runner-merge.ts';
 
 const WIN = process.platform === 'win32';
 const SHA = /^[0-9a-f]{7,40}$/;
@@ -865,7 +865,7 @@ const AGENT_SETUP = /(?:^|\/)(?:\.claude\/|CLAUDE(?:\.local)?\.md$)/i;
 /** The PR head (refs/pull/<n>/head, kept outside refs/remotes), which must be on a branch of origin (a fork's is on none, as for
  *  PR jobs); the main tip and its merge base with the head (not GitHub's merge ref: it goes stale); the diff between them; the
  *  agent's text from the main tip, so a PR cannot rewrite its own reviewer. null: stopped. */
-async function reviewTarget(git: Git, stop: AbortSignal, pr: number, agent: string, cfg: Review, retry: { waits: readonly number[]; log: (line: string) => void }): Promise<Target | { error: string; unreachable?: true } | null> {
+export async function reviewTarget(git: Git, stop: AbortSignal, pr: number, agent: string, cfg: Review, retry: { waits: readonly number[]; log: (line: string) => void }): Promise<Target | { error: string; unreachable?: true } | null> {
   if (!cfg.agents.includes(agent)) return { error: `error: ${agent} is not one of the reviewers runner.json allows here` };
   const out = async (args: string[]) => { const r = await git(args, true); return stop.aborted ? null : r.code === 0 ? r.out : ''; };
   // #7420: tried again while it fails; "no head" only when origin answered so, else origin could not be reached
@@ -878,9 +878,11 @@ async function reviewTarget(git: Git, stop: AbortSignal, pr: number, agent: stri
   const head = (await out(['rev-parse', '--verify', '--quiet', `refs/cb-review/${pr}^{commit}`]))?.trim();
   if (head === undefined) return null;
   if (!/^[0-9a-f]{40}$/.test(head)) return { error: `error: PR #${pr} has no head on origin` };
-  const on = await out(['for-each-ref', '--count=1', '--contains', head, '--format=%(refname)', 'refs/remotes/origin/']);
+  const on = await onOriginBranch(git, head, stop, retry); // #7436: a push in between is fetched, not refused
   if (on === null) return null;
-  if (!on.trim()) return { error: `error: PR #${pr} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): it is not reviewed` };
+  if (on === 'unreachable') return { error: `error: PR #${pr}: origin could not be reached`, unreachable: true };
+  if (on === 'failed') return { error: `error: PR #${pr}: could not tell whether its head is on a branch of origin: see the job log` };
+  if (on === 'fork') return { error: `error: PR #${pr} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): it is not reviewed` };
   // the default branch as origin says it now: the slot's own refs/remotes/origin/HEAD is never refreshed, and an earlier job's
   // code could point it at its branch, whose agent text would then be "main's". The branch ref itself the fetch above forced
   const sym = await out(['ls-remote', '--symref', 'origin', 'HEAD']);

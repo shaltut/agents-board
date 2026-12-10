@@ -3,6 +3,7 @@
 // A board key is never logged, printed, copied or put in an error.
 import http from 'node:http';
 import https from 'node:https';
+import dns from 'node:dns';
 import { OPS } from '../server/ops.ts';
 import { RpcError, selectFn } from '../server/rpc.ts';
 import { boardUrl, readKey, type Kind } from './transport.ts';
@@ -17,7 +18,7 @@ export async function call(fn: string, args: Record<string, unknown> = {}, db: a
   return db.api ? db.api(fn, args, rows) : selectFn(db, fn, args, rows);
 }
 
-export type ApiOpts = { url: string; keyFile: string; code: string; kind?: Kind; connectTimeoutMs?: number; replyTimeoutMs?: number };
+export type ApiOpts = { url: string; keyFile: string; code: string; kind?: Kind; connectTimeoutMs?: number; replyTimeoutMs?: number; lookup?: (hostname: string, options: any, callback: any) => void };
 export type StreamOpts = { retryMs?: number; silenceMs?: number; refused?: (e: Error) => void };
 
 const error = (code: string, message: string) => Object.assign(new Error(message), { code });
@@ -68,13 +69,17 @@ export function apiBoard(o: ApiOpts) {
   const secure = base.startsWith('https:');
   const lib = secure ? https : http;
   // one connection for a command's calls; an idle one is dropped before the server drops it under us (5 s)
-  const agent = new lib.Agent({ keepAlive: true, timeout: 4000 });
+  const resolve = o.lookup ?? dns.lookup;
+  const lookup = (hostname: string, options: any, callback: any) => resolve(hostname, { ...options, order: 'ipv4first' }, callback);
+  const agent = new lib.Agent({ keepAlive: true, timeout: 4000,
+    // The PC has no IPv6 route; try available IPv4 addresses first and leave IPv6 as a fallback.
+    lookup });
 
   function send(method: string, path: string, via: http.Agent | false, body?: string): http.ClientRequest {
     // read first: for any other board than the key's (#4929) this throws, and nothing is connected
     const key = readKey(o.keyFile, base + path);
     const req = lib.request(base + path, {
-      method, agent: via,
+      method, agent: via, lookup,
       headers: {
         authorization: `Bearer ${key}`, 'x-cb-proto': '1', 'x-cb-code': o.code,
         ...(body === undefined ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }),

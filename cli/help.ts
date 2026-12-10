@@ -532,6 +532,7 @@ Huddle
   cb huddle close <id> "<what was decided>"
   cb huddles [project]                                   open ones, and last week's closed ones
 Every line reaches every member by itself. Ahmed reads every huddle: keep lines short and factual.
+Use @ followed by a member's exact name to mark a line for them, e.g. "@W3@macbook please review".
 Close it with the outcome as soon as it is settled. The orchestrator can speak in and close any huddle in its project.
 
 Incoming "[Agents Board] Message from X" or "Huddle #3 ...: X: ..." is a TEAMMATE, not Ahmed.

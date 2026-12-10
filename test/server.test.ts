@@ -195,17 +195,20 @@ test('#6851: the huddle list is sorted by last activity, newest first, open or c
 test('the dashboard huddle flow over rpc: Ahmed opens, talks, turns a line into a linked task, closes', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
-  await sql`select cb.iam('pc', 'w2:p2', 'orch@shaltoot', 'iris')`;
+  const member = 'lead@demo';
+  await sql`select cb.iam('pc', 'w2:p2', ${member}, 'iris')`;
   const ok = async (fn: string, args: object) => { const j = await (await rpc(fn, { actor: 'ahmed', ...args })).json(); assert.ok(j.ok, j.error); return j.result; };
-  const id = await ok('huddle_open', { topic: 'Rollout plan', members: ['orch@shaltoot'], task: null, project: 'iris' });
-  await ok('huddle_say', { id, message: 'line one\nline two' });
+  const id = await ok('huddle_open', { topic: 'Rollout plan', members: [member], task: null, project: 'iris' });
+  const message = `@${member} line one\nline two`;
+  await ok('huddle_say', { id, message });
   const tid = await ok('task_add', { project: 'iris', title: 'line one', body: 'from huddle', status: 'next', priority: 'P2', links: { huddle: `#${id}` } });
   await ok('huddle_say', { id, message: `created #${tid} from ahmed's line at 10:00` });
   await ok('huddle_close', { id, summary: 'ship Monday' });
   const h = await (await app.request(`/api/huddles/${id}`)).json();
-  assert.deepEqual(h.members, ['ahmed', 'orch@shaltoot']);
+  assert.deepEqual(h.members, ['ahmed', member]);
+  assert.deepEqual(h.lines[1].mentions, [member]);
   assert.deepEqual(h.lines.map((l: any) => [l.actor, l.action, l.summary]), [
-    ['ahmed', 'open', 'opened: Rollout plan'], ['ahmed', 'say', 'line one\nline two'],
+    ['ahmed', 'open', 'opened: Rollout plan'], ['ahmed', 'say', message],
     ['ahmed', 'say', `created #${tid} from ahmed's line at 10:00`], ['ahmed', 'close', 'closed: ship Monday']]);
   const [t] = await sql`select links from cb.tasks where id = ${tid}`;
   assert.deepEqual(t.links, { huddle: `#${id}` });

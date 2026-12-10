@@ -2350,12 +2350,13 @@ begin
                          and cb._live(proj)), '[]'),  -- #4559: no triage offers in a project that gets no work
     -- huddle lines for huddles I'm in; a member added later hears only from its own 'add' on
     'huddles', coalesce((select jsonb_agg(jsonb_build_object('id', e.id, 'huddle', h.id, 'topic', h.topic, 'action', e.data ->> 'action',
-                                                             'actor', e.actor, 'summary', e.summary, 'guest_project', e.data ->> 'guest_project') order by e.id)
+                                                             'actor', e.actor, 'summary', e.summary, 'guest_project', e.data ->> 'guest_project',
+                                                             'mentioned', coalesce((e.data -> 'mentions') ? me, false)) order by e.id)
                            from cb.events e
                            join cb.huddles h on h.id = (e.data ->> 'huddle')::bigint
                            join cb.huddle_members hm on hm.huddle_id = h.id and hm.actor = me
                           where e.kind = 'huddle' and e.actor <> me and e.id > seen and e.id >= hm.from_event
-                            and e.at > now() - interval '24 hours'), '[]'),
+                            and (e.at > now() - interval '24 hours' or (e.data -> 'mentions') ? me)), '[]'),
     'answers', coalesce((select jsonb_agg(jsonb_build_object('id', q.id, 'task_id', q.task_id, 'project', q.project,
                                                              'body', q.body, 'answer', q.answer, 'answered_by', q.answered_by,
                                                              'parent_id', q.parent_id, 'parent_body', pq.body, 'parent_answer', pq.answer,
@@ -2907,7 +2908,8 @@ $$;
 
 -- admin = Ahmed or the huddle project's lead (cb._is_lead: the lead role, whatever the name; #3746).
 create function cb._huddle_post(h cb.huddles, action text, message text, a text) returns bigint language plpgsql as $$
-declare new_id bigint; gp text := cb._huddle_guest(h, a);
+declare new_id bigint; gp text := cb._huddle_guest(h, a); mentions text[];
+  tail text := message; at_sign integer; recipient text; outsider text;
 begin
   if h.status = 'closed' then raise exception 'huddle #% is closed', h.id; end if;
   -- #6367: a guest only talks; adding people and closing are the huddle project's lead's and Ahmed's
@@ -2918,9 +2920,33 @@ begin
           or exists (select 1 from cb.huddle_members m where m.huddle_id = h.id and m.actor = a)) then
     raise exception '% is not in huddle #% (members can talk; cb huddle show %)', a, h.id, h.id;
   end if;
+  if action = 'say' and strpos(message, '@') > 0 then
+    loop
+      -- Match a word start, not an @ inside an email. Keep separators for the next scan.
+      at_sign := regexp_instr(tail, '(^|[[:space:]]|\(|\[)@', 1, 1, 1);
+      exit when at_sign = 0;
+      tail := substr(tail, at_sign);
+      select m.actor into recipient from cb.huddle_members m
+        where m.huddle_id = h.id and starts_with(tail, m.actor)
+          and substr(tail, length(m.actor) + 1) ~ '^[]).,!?;:]*([[:space:]]|$)'
+        order by length(m.actor) desc limit 1;
+      if found then
+        if array_position(mentions, recipient) is null then mentions := array_append(mentions, recipient); end if;
+        tail := substr(tail, length(recipient) + 1);
+      else
+        if tail !~ '^[]).,!?;:]*([[:space:]]|$)' then
+          outsider := substring(tail from '^[^[:space:]]+');
+          raise exception '@%: Add this seat to the huddle first.', outsider;
+        end if;
+        -- The consumed @ cannot itself be a word separator.
+        tail := 'x' || tail;
+      end if;
+    end loop;
+  end if;
   insert into cb.events (actor, project, task_id, kind, summary, data)
   values (a, h.project, h.task_id, 'huddle', message,
-          jsonb_build_object('huddle', h.id, 'action', action) || case when gp is null then '{}'::jsonb else jsonb_build_object('guest_project', gp) end)
+          jsonb_build_object('huddle', h.id, 'action', action) || case when gp is null then '{}'::jsonb else jsonb_build_object('guest_project', gp) end
+          || case when mentions is null then '{}'::jsonb else jsonb_build_object('mentions', mentions) end)
   returning id into new_id;
   return new_id;
 end $$;
@@ -6161,21 +6187,31 @@ create function cb._claimable_role(t cb.tasks, a text) returns boolean language 
     when t.stage is null then
       case when t.type = 'research' then cb._can(a, 'research') or t.assignee = a
            else cb._role(a) is null or cb._can(a, 'lead') or t.assignee = a end
-    else coalesce(case t.stage
-      when 'design' then
-        (cb._can(a, 'design') and cb._area(a) = any(t.labels))
-        or (cb._can(a, 'design') and (t.assignee = a
-              or (cb._area(a) is null and (t.stage_since < now() - make_interval(mins => cb._rule_min(t.project, 'architect_after_min')) -- #6857
-                  or not exists (select 1 from cb.sessions s where cb._role_can(s.role, 'design') and s.area is not null and s.project = t.project and s.area = any(t.labels)
-                                    and s.last_seen > now() - interval '10 minutes')))))
-      when 'build' then cb._can(a, 'build') and cb._repo_fits(t, a)
-      when 'review' then cb._can(a, 'review') and a is distinct from t.crew ->> 'build' and a is distinct from t.crew ->> 'design'
-                         and cb._repo_fits(t, a)
-      when 'merge' then cb._can(a, 'merge')
-      when 'qa' then cb._can(a, 'qa') and a is distinct from t.crew ->> 'build'
-                     -- a parts card keeps its builders on the parts (#3703)
-                     and not exists (select 1 from cb.task_parts p where p.task_id = t.id and p.crew ->> 'build' = a)
-      else false end, false)
+    -- #7447: the card's step in its project's flow, under any key: its capability, its crew rule (not_by), and by kind the repo
+    -- fit. A stage that is no step of the flow, an approval (Ahmed's alone) or a step with no capability: nobody
+    else coalesce((select case
+      when st ->> 'kind' = 'approve' or st ->> 'cap' is null then false
+      -- review #2044: a saved not_by that is no list (JSON null, a string, an object) is a crew rule nobody can read: the card
+      -- waits, and the claim never raises for the rest of the queue (a missing not_by is no rule)
+      when jsonb_typeof(coalesce(st -> 'not_by', '[]'::jsonb)) <> 'array' then false
+      else
+        -- the design capability goes to the card's area owner first, an architect after architect_after_min or when no owner is live
+        case when st ->> 'cap' = 'design' then
+          (cb._can(a, 'design') and cb._area(a) = any(t.labels))
+          or (cb._can(a, 'design') and (t.assignee = a
+                or (cb._area(a) is null and (t.stage_since < now() - make_interval(mins => cb._rule_min(t.project, 'architect_after_min')) -- #6857
+                    or not exists (select 1 from cb.sessions s where cb._role_can(s.role, 'design') and s.area is not null and s.project = t.project and s.area = any(t.labels)
+                                      and s.last_seen > now() - interval '10 minutes')))))
+        else cb._can(a, st ->> 'cap') end
+        -- change and verdict steps run per repo (a parts card's part)
+        and (st ->> 'kind' not in ('change', 'verdict') or cb._repo_fits(t, a))
+        -- never whoever did the steps not_by names; past a card's per-part steps, nor whoever did them on a part (#3703)
+        and not exists (select 1 from jsonb_array_elements_text(coalesce(st -> 'not_by', '[]'::jsonb)) k(key)
+                         where a is not distinct from t.crew ->> k.key
+                            or (st ->> 'kind' not in ('change', 'verdict', 'merge')
+                                and exists (select 1 from cb.task_parts p where p.task_id = t.id and p.crew ->> k.key = a)))
+      end
+      from cb._flow_step(t.project, t.stage) st), false)
     end
 $$;
 
@@ -6728,16 +6764,17 @@ begin
       when 'build' then format('cb pass %s "<summary>" --pr <url> --repo %s', t.id, h.repo)
       when 'review' then format('cb pass %s "<verdict>" --repo %s or cb fail %s "<what is wrong>" --repo %s', t.id, h.repo, t.id, h.repo) end
     from cb._held_parts() h where h.task_id = t.id and h.assignee = a and cb._pipeline(t.project) order by h.repo limit 1),
-  case when not cb._pipeline(t.project) then format('cb done %s "<summary>"', t.id) else case t.stage
-    when 'design' then format('cb page set %s -f page.md, %sthen cb pass %s "<summary>"', t.id,
+  -- #7447: by the kind of the card's step in its project's flow, so a step under its own key gets its own command
+  case when not cb._pipeline(t.project) then format('cb done %s "<summary>"', t.id) else case cb._flow_step(t.project, t.stage) ->> 'kind'
+    when 'page' then format('cb page set %s -f page.md, %sthen cb pass %s "<summary>"', t.id,
       case when t.repos is null and cb._multi_repo(t.project) then format('cb edit %s --repo <repo,repo>, ', t.id) else '' end, t.id)
-    when 'build' then format('cb pass %s "<summary>" --pr <url>', t.id)
-    when 'review' then format('cb pass %s "<verdict>" or cb fail %s "<what is wrong>"', t.id, t.id)
+    when 'change' then format('cb pass %s "<summary>" --pr <url>', t.id)
+    when 'verdict' then format('cb pass %s "<verdict>" or cb fail %s "<what is wrong>"', t.id, t.id)
     when 'merge' then case when exists (select 1 from cb.task_parts p where p.task_id = t.id)
       then format('merge each repo''s PR in the design''s order, then cb pass %s "<what merged>" --repo <repo> --commit <sha>', t.id)
       else format('merge it, then cb pass %s "<what merged>" --commit <sha>', t.id) end
-    when 'qa' then format('cb pass %s "<checked on dev>" or cb fail %s "<what fails>"', t.id, t.id)
-    when 'approval' then format('waiting for Ahmed (Q%s)',
+    when 'check' then format('cb pass %s "<checked on dev>" or cb fail %s "<what fails>"', t.id, t.id)
+    when 'approve' then format('waiting for Ahmed (Q%s)',
       (select max(q.id) from cb.questions q where q.approval_for = t.id and q.status in ('open', 'answered')))
     else format('cb done %s "<summary>"', t.id) end end));
 end
@@ -10645,8 +10682,8 @@ create function cb.huddle_row(id bigint) returns setof cb.huddles language sql s
   select h.* from cb.huddles h where h.id = huddle_row.id
 $$;
 
-create function cb.huddle_lines(id bigint) returns table(at timestamptz, actor text, summary text, guest_project text) language sql stable as $$
-  select e.at, e.actor, e.summary, e.data ->> 'guest_project' from cb.events e
+create function cb.huddle_lines(id bigint) returns table(at timestamptz, actor text, summary text, guest_project text, mentions jsonb) language sql stable as $$
+  select e.at, e.actor, e.summary, e.data ->> 'guest_project', coalesce(e.data -> 'mentions', '[]') from cb.events e
    where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = huddle_lines.id order by e.id
 $$;
 
