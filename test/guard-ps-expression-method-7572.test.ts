@@ -18,4 +18,10 @@ test('#7572: PowerShell judges the program passed to the invocation method', () 
     '$ic.InvokeScript.Invoke',
   ]) assert.equal(allows(call + '((Get-Date))'), false, call);
   assert.equal(allows('$ic.NewScriptBlock((Get-Date)).Invoke()'), false);
+  for (const selector of ["'InvokeScript'", '"InvokeScript"', '$m', '"Invoke$s"', '($m)']) {
+    assert.equal(allows("$m='InvokeScript'; $x." + selector + '((Get-Date))'), false, selector);
+  }
+  assert.equal(allows("$x.'InvokeScript'('Get-Date')"), true);
+  assert.equal(allows("$x.'InvokeScript'('git push --force')"), false);
+  assert.equal(allows("$x.'Length'"), true);
 });
