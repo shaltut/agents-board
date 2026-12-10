@@ -9988,10 +9988,17 @@ function positionalCode(text, script = false, scope = null, inheritedSource = fa
   // An imported function or generated source carries its own code inside a data word.
   if (/\bBASH_FUNC_[^\s=]+%%=/.test(command)) return ARG_CODE;
   const generated = /(?:\bsource\b|(?:^|\s)\.)\s/i.test(command);
-  // Neither a literal assignment nor a method call declares a function. Consumers still see the original text.
-  const definitionText = shell === 'powershell' ? command
-    .replace(/^[ \t]*\$[\w:]+[ \t]*=[ \t]*'(?:[^'\r\n‘-‟]|'')*'(?=[ \t]*(?:;|\r?\n|$))/, ' ')
-    .replace(/\$[\w:]+(?:\.\w+)+\([ \t]*\)/g, ' ') : command;
+  // An assigned or displayed literal cannot declare a function. Consumers still see its original text.
+  let definitionText = command;
+  if (shell === 'powershell') {
+    let spans;
+    definitionText = command.replace(/(^|[;\r\n])([ \t]*(?:\$[\w:]+[ \t]*=[ \t]*|(?:echo|Write-Output)[ \t]+))('(?:[^'\r\n‘-‟]|'')*')(?=[ \t]*(?:[;\r\n]|$))/gi,
+      (whole, boundary, prefix, literal, offset) => {
+        spans ??= psSpans(command);
+        const quote = offset + boundary.length + prefix.length;
+        return spans.get(quote) === quote + literal.length ? boundary + prefix + "''" : whole;
+      }).replace(/\$[\w:]+(?:\.\w+)+\([ \t]*\)/g, ' ');
+  }
   const definition = scope ?? (STAND_IN.test(definitionText.includes(']::') ? definitionText.replace(/\[[\w.]+\]::\w+\([ \t]*\)(?=[ \t]*(?:;|$))/g, ' ') : definitionText)
     || /\bfunction\b/i.test(definitionText));
   if (!script && !generated && !definition) return null;
