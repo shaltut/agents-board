@@ -14176,6 +14176,7 @@ function statementOf(seg, pipedText) {
 // #7571: what opens a function body, a brace group or a subshell, taken off the front of a statement before it is read: in f() { echo "$1" > x.sh the
 // first word was f(), so the write after it was never seen and a script a function wrote and ran was never refused. One anchored pass, bounded names.
 const GROUP_OPEN = /^[ \t]*(?:(?:(?:function[ \t]+[\w.:-]{1,128}[ \t]*(?:\([ \t]*\))?|[\w.:-]{1,128}[ \t]*\([ \t]*\))[ \t\r\n]*)?(?:[{(][ \t]*)+)+/;
+const POSITIONAL_EXPANSION = /(?<!\\)\$(?:[0-9@*]|\{[0-9@*#!])/;
 function writtenAndRun(command) {
   const none = { bodies: [], refuse: null };
   const text = String(command ?? '');
@@ -14195,6 +14196,10 @@ function writtenAndRun(command) {
     const targets = redirectsOf(`${before} ${after}`).targets.concat([...`${before} ${after}`.matchAll(/\btee(?:[ \t]+-\w+){0,8}[ \t]+([^\s;&|<>]+)/g)].map((m) => m[1]));
     const own = targets.filter((t) => !NOT_A_FILE.test(t) && !UNREADABLE.test(t));
     if (piped || own.some((t) => scripts.has(BASE_OF(t)))) {
+      // #7571 (R2): the shell expands an unquoted heredoc, so in a function its $1, $@ or $* is the call's argument: text the guard cannot see
+      if (head[1] === '' && POSITIONAL_EXPANSION.test(body) && DEFINES_FN.test(text)) {
+        return { bodies, refuse: `${[...own, ...scripts][0]?.slice(0, 120) ?? 'a script'} is written from a heredoc that expands $1, $@ or $* in a command that defines a function, and run by the same command: the function's argument is the script's text, which the guard cannot see. Quote the heredoc word ('EOF') to write the text as it stands, or write the file in one command and run it in the next` };
+      }
       bodies.push(body);
       // the header's own target is the judged body's: only the words around it stay
       outside.push(`${before} ${after}`.replace(/(?<![\d<>])(?:\d+|&)?>{1,2}\|?[ \t]*[^\s;&|<>]+/g, ' ').replace(/\btee(?:[ \t]+-\w+){0,8}[ \t]+[^\s;&|<>]+/g, ' '));
