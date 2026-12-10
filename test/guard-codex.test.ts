@@ -1,4 +1,5 @@
 // The Codex PreToolUse shim (#4002 phase 2): allow, block, malformed input, unknown tool, role blocks, exact output format.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -662,9 +663,9 @@ test('#4944: long runs of assignments and open quotes are judged quickly', () =>
   for (const long of ["$env:PGPORT=1;".repeat(15000), "$env:CB_TEST_DB='" + 'x'.repeat(200000), '$env:CB_TEST_DB' + ' '.repeat(200000) + '= x',
     // 20,000 digits only: another rule reads a long digit run in quadratic time (#4944 found it, filed apart)
     "$env:NODE_OPTIONS='--max-old-space-size=" + '1'.repeat(20000) + "' x", '('.repeat(100) + "\n$env:PGPORT=1".repeat(15000)]) {
-    const t0 = Date.now();
+    const t0 = cpuNow();
     winSeat(long);
-    assert.ok(Date.now() - t0 < 3000, `${long.slice(0, 40)}: ${Date.now() - t0} ms`);
+    assert.ok(cpuNow() - t0 < 3000, `${long.slice(0, 40)}: ${cpuNow() - t0} ms`);
   }
 });
 

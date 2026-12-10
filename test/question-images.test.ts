@@ -9,7 +9,7 @@ const { compose } = await import('../server/telegram.ts');
 
 const clients: any[] = [];
 after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end()]));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+async function db() { const s = await freshDb('W1'); clients.push(s); return s; }
 
 // A real 1x1 PNG, and the first bytes of the other types we take.
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');

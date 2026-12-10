@@ -7,10 +7,13 @@ import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:net';
 import { API, REFUSED, boardAt, freshDb, inRun } from './cb-run.ts';
+import { noTestDb } from './helpers.ts';
 import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, wordsText, parseWords, literals, buildWords, faultsOn, CAP_BYTES, sourceFiles, unterminated } from '../kit/fault-line.mjs';
 import { argvShape, kindOf } from '../cli/fault-hook.ts';
 
+const NO_DB = await noTestDb(); // #7277: false, or why the rows that open the test database skip here
 const clients: any[] = [];
 const temps: string[] = [];
 after(async () => { await Promise.all(clients.map((c) => c.end())); for (const t of temps) rmSync(t, { recursive: true, force: true }); });
@@ -29,7 +32,7 @@ function lines(dir: string): any[] {
 }
 const allText = (dir: string) => existsSync(dir) && statSync(dir).isDirectory() ? readdirSync(dir, { recursive: true } as any).map((n: any) => { try { return readFileSync(join(dir, String(n)), 'utf8'); } catch { return ''; } }).join('\n') : '';
 
-test('canaries: no argument value, flag value, URL part, path or environment value reaches the fault log', async () => {
+test('canaries: no argument value, flag value, URL part, path or environment value reaches the fault log', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const rnd = () => `zq${createHash('sha1').update(String(Math.random())).digest('hex').slice(0, 10)}`;
   const C = Array.from({ length: 8 }, rnd);
@@ -128,7 +131,7 @@ test('minor: console.error of an object with no toString still prints and exits 
   assert.match(r.stdout, /after/);
 });
 
-test('kinds: wrong use, a refusal, a database error, a crash, the board unreachable', async () => {
+test('kinds: wrong use, a refusal, a database error, a crash, the board unreachable', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const usage = cb(['show', '--bogus']);
   assert.equal(usage.code, 1);
@@ -151,7 +154,7 @@ test('kinds: wrong use, a refusal, a database error, a crash, the board unreacha
   assert.equal(kindOf(Object.assign(new Error('nope'), { code: 'P0001' }), null, 'nope'), 'refused');
 });
 
-test('not faults: a queued lock (exit 2) writes nothing; cb start unreachable exits 0 and writes not_run; slow writes slow', async () => {
+test('not faults: a queued lock (exit 2) writes nothing; cb start unreachable exits 0 and writes not_run; slow writes slow', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   assert.equal(cb(['lock', 'take', 'db'], { CB_ACTOR: 'A1@testbox' }).code, 0);
   const queued = cb(['lock', 'take', 'db'], { CB_ACTOR: 'B1@testbox' });
@@ -209,7 +212,7 @@ test('templates: the same fault with other values is one group; an outage is one
   assert.equal(argvShape(['show', '42'], {}).sub, null);
 });
 
-test('#5060: worktree remove keeps its subcommand, including after global flags, while its path stays masked', async () => {
+test('#5060: worktree remove keeps its subcommand, including after global flags, while its path stays masked', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const path = join(temp(), 'not-registered');
   const options = { json: { type: 'boolean' }, as: { type: 'string' }, force: { type: 'boolean' } };
@@ -531,4 +534,28 @@ test('#5260: an unclosed quote followed by 2 MB of escaped quotes is read in one
 // a growth bound only (the earlier reader was linear here too): the closing bracket is missing, so every line is read alone
 test('#5260: a damaged file of 2 MB of lines is read line by line in one pass', () => {
   readsInOnePass(`'[' + nl + ('"ab",' + nl + '"w' + B + '"i' + nl).repeat(200000)`, 200000);
+});
+
+// #7277: the rows above that open the test database (freshDb) fail with ECONNREFUSED on a machine whose runner recipe has none (the Mac's guard sets:
+// no Postgres at 127.0.0.1:5434, and only Windows starts a cluster of its own). They skip there, saying why; every other row is pure.
+test('#7277: noTestDb says why a row needing the test database skips where none answers, and nothing where one does', async () => {
+  const listener = createServer();
+  await new Promise<void>((ok) => listener.listen(0, '127.0.0.1', ok));
+  const port = (listener.address() as { port: number }).port;
+  const up = `postgres://u@127.0.0.1:${port}/claude_board_test`;
+  assert.equal(await noTestDb(up, 'linux', {}), false, 'a database that answers: no skip');
+  await new Promise<void>((ok) => listener.close(() => ok()));
+  const down = up; // the same port, now closed
+  assert.match(String(await noTestDb(down, 'linux', {})), new RegExp(`no test database answers at 127\\.0\\.0\\.1:${port} here`));
+  assert.match(String(await noTestDb(down, 'darwin', {})), /no test database answers/);
+  assert.equal(await noTestDb(down, 'win32', {}), false, 'Windows starts its own cluster: a refusal there is a real failure, never a skip');
+  assert.equal(await noTestDb(down, 'linux', { CB_TEST_REQUIRE_DB: '1' }), false, 'a runner that must have a database fails instead of skipping');
+});
+
+test('#7277: the four rows that open the test database carry the skip', () => {
+  const src = readFileSync(new URL(import.meta.url), 'utf8').replace(/^[\s\S]*?\r?\n(?=test\()/, '');
+  const rows = [...src.matchAll(/^test\((['"`])((?:(?!\1)[^\\\n]|\\.)*)\1(,[^\n]*)?/gm)];
+  const opening = rows.filter((m) => src.slice(m.index!, src.indexOf('\ntest(', m.index! + 1) < 0 ? undefined : src.indexOf('\ntest(', m.index! + 1)).includes(['await', 'freshDb()'].join(' '))); // (built, so this row does not count itself)
+  assert.equal(opening.length, 4, opening.map((m) => m[2]).join(' | '));
+  for (const m of opening) assert.match(m[0], /\{ skip: NO_DB \}/, `${m[2]} must carry { skip: NO_DB }`);
 });

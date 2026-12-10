@@ -1053,6 +1053,83 @@ test('#4787: the second check that sees the stop switches the seat to its backup
   assert.deepEqual([exits(quiet.calls), starts(quiet.calls).length], [[], 0], later.join('\n'));
 });
 
+test('#6865: a done Codex backup returns at its empty placeholder; a draft and dry-run leave its pane alone', async (t) => {
+  process.env.CB_MCP_GATE_OK = 'codex';
+  t.after(() => { delete process.env.CB_MCP_GATE_OK; });
+  const { sql, sup, h } = await switchSetup([{ agent: 'codex', model: 'gpt-6.1-sol' }]);
+  const [{ squad }] = await sql`select squad from cb.projects where slug = 'sv'`;
+  await call('seat_switch', { project: 'sv', actor: 'sv-B1@macbook', n: 1, planned: squad }, sup);
+  await sql`select cb.iam('macbook', ${h.live.get('sv-b1-macbook')!}, 'sv-B1@macbook', 'sv', 'builder', model => 'gpt-6.1-sol', agent => 'codex')`;
+  await sql`update cb.seat_backups set reset_at = now() - interval '1 minute' where project = 'sv' and actor = 'sv-B1@macbook'`;
+  let screen = dismissedMenu + ' about this draft';
+  const backup = fakeHerdr({ status: 'done', read: () => ({ status: 0, stdout: screen, stderr: '' }) });
+  for (const [name, pane] of h.live) backup.live.set(name, pane);
+  const run: Runner = (m, args, timeout) => {
+    const r = backup.run(m, args, timeout);
+    if (args[0] === 'pane' && args[1] === 'read' && args.includes('ansi') && placeholder)
+      return { ...r, stdout: screen.replace('› Ask Codex to do anything', '› \x1b[2mAsk Codex to do anything\x1b[0m') };
+    if (args[0] === 'agent' && args[1] === 'get' && r.status === 0)
+      return json({ agent: { pane_id: backup.live.get(args[2]!), agent_status: 'done' } });
+    return r;
+  };
+  let placeholder = false;
+  const returning = deps(sup, run);
+  await tick(returning);
+  screen = '› Draft release notes\n  >\ngpt-6.1-sol';
+  await tick(returning);
+  assert.equal(exits(backup.calls).length, 0, 'the quote marker continues a multiline draft');
+  assert.equal((await sql`select count(*)::int as n from cb.seat_returns`)[0].n, 0);
+  const footer = '  gpt-6.1-sol high · 95% left';
+  screen = '›\n  gpt-6.1-sol needs release notes before rollout\n' + footer;
+  await tick(returning);
+  assert.equal(exits(backup.calls).length, 0, 'a draft continuation can start with the model name');
+  assert.equal((await sql`select count(*)::int as n from cb.seat_returns`)[0].n, 0);
+  screen = dismissedMenu + '\n' + footer;
+  await tick(returning); // identical words typed into the input field
+  assert.equal(exits(backup.calls).length, 0);
+  placeholder = true;
+  await tick({ ...returning, dryRun: true });
+  assert.equal(exits(backup.calls).length, 0);
+  assert.equal((await sql`select count(*)::int as n from cb.seat_returns`)[0].n, 0);
+  // A new supervisor can resume after the close, including a pause set just before the start.
+  const interrupted = gate(sup, async (text, send, values) => {
+    if (text.includes('seat_return') && values.includes('start'))
+      await sql`select cb.supervisor_rule_set('sv', 'paused', 'true', 'ahmed')`;
+    return send();
+  });
+  const out = await tick({ ...returning, sql: interrupted });
+  assert.deepEqual(exits(backup.calls), ['sv-b1-macbook'], out.join('\n'));
+  assert.equal(starts(backup.calls).length, 0);
+  await sql`select cb.supervisor_rule_set('sv', 'paused', null, 'ahmed')`;
+  const recovered = await tick(deps(sup, run));
+  assert.ok(starts(backup.calls)[0]?.args.includes('sonnet'), recovered.join('\n'));
+  assert.equal(exits(backup.calls).length, 1);
+  assert.equal(await holder(sql), 'sv-B1@macbook');
+  await binds(sql, backup, 'sonnet');
+  await tick(returning);
+  assert.equal(starts(backup.calls).length, 1);
+  assert.equal((await sql`select phase from cb.seat_returns where actor = 'sv-B1@macbook'`)[0].phase, 'done');
+});
+
+test('#6865: the next sweep resumes a claim whose backup disappeared before the close', async () => {
+  const { sql, sup, h, d } = await switchSetup();
+  await tick(d); await tick(d);
+  await binds(sql, h, 'haiku');
+  const pane = h.live.get('sv-b1-macbook')!;
+  const [backup] = await sql`update cb.seat_backups set reset_at = now() - interval '1 minute'
+    where project = 'sv' and actor = 'sv-B1@macbook' returning reset_at::text as reset`;
+  assert.equal(await call('seat_return', { project: 'sv', actor: 'sv-B1@macbook', reset_at: backup.reset, step: 'claim', pane, idle: true }, sup), true);
+  h.live.delete('sv-b1-macbook');
+  h.calls.length = 0;
+  const out = await tick(deps(sup, h.run));
+  assert.ok(starts(h.calls)[0]?.args.includes('sonnet'), out.join('\n'));
+  assert.deepEqual(exits(h.calls), []);
+  await binds(sql, h, 'sonnet');
+  await tick(deps(sup, h.run));
+  assert.equal(starts(h.calls).length, 1);
+  assert.equal((await sql`select phase from cb.seat_returns where actor = 'sv-B1@macbook'`)[0].phase, 'done');
+});
+
 test('#4787: the switch off, or anything the seat does on the board between two checks, closes nothing', async () => {
   const off = await switchSetup([HAIKU], false);
   await tick(off.d); await tick(off.d); await tick(off.d);
@@ -1278,13 +1355,106 @@ test('#4787: a pane that cannot be read is said once, until it reads again', asy
   const h = fakeHerdr({ read: () => (broken ? { status: 1, stdout: '', stderr: 'no such pane' } : { status: 0, stdout: '> ', stderr: '' }) });
   h.live.set('sv-b1-macbook', 'w1:p9');
   const d = deps(sup, h.run);
-  const said = (out: string[]) => out.filter((l) => l.startsWith('cannot check sv-B1@macbook for a quota stop')).length;
+  const said = (out: string[]) => out.filter((l) => l.startsWith('macbook: sv-B1@macbook not checked for a quota stop')).length;
   assert.equal(said(await tick(d)), 1);
   assert.equal(said(await tick(d)), 0);
   broken = false;
   await tick(d);
   broken = true;
   assert.equal(said(await tick(d)), 1);
+});
+
+// #7332: one network drop between the supervisor and a machine printed one line per seat (17 lines, three different ssh texts).
+// A machine is down when, across every project of the tick, no seat on it could be read and at least one could not; it is said once, and once when
+// any seat there reads again; the machine line replaces the seat lines. Any other failure keeps its own line for its seat, once (the lead's rule on PR 785)
+const DOWN = /not checked for a quota stop|cannot check/, BACK = /seats checked for a quota stop again/;
+const unreadLines = (out: string[]) => out.filter((l) => DOWN.test(l) || BACK.test(l));
+const fakeMachine = (bad: Set<string>) => fakeHerdr({ read: (pane) => (bad.has(pane) ? { status: 1, stdout: '', stderr: `Connection timed out ${pane}` } : { status: 0, stdout: '> ', stderr: '' }) });
+
+test('#7332: seats that cannot be checked on one unreachable machine are one line per outage, one line when it is back, and a second outage is a new line', async () => {
+  const { sql, sup } = await stopSetup();
+  for (const n of ['B2', 'B3']) { await session(sql, `sv-${n}@macbook`, 'builder'); await card(sql, { assignee: `sv-${n}@macbook`, status: 'in_progress' }); }
+  const bad = new Set(['w1:p9', 'w1:p10', 'w1:p11']);
+  const h = fakeMachine(bad);
+  h.live.set('sv-b1-macbook', 'w1:p9'); h.live.set('sv-b2-macbook', 'w1:p10'); h.live.set('sv-b3-macbook', 'w1:p11');
+  const d = deps(sup, h.run);
+  const first = unreadLines(await tick(d));
+  assert.equal(first.length, 1, first.join('\n'));
+  for (const seat of ['sv-B1@macbook', 'sv-B2@macbook', 'sv-B3@macbook']) assert.ok(first[0]!.includes(seat), first[0]);
+  assert.match(first[0]!, /^macbook: .* not checked for a quota stop \(.+\); trying again next tick$/);
+  assert.deepEqual(unreadLines(await tick(d)), [], 'unreadLines once per outage');
+  bad.clear();
+  assert.deepEqual(unreadLines(await tick(d)), ['macbook: seats checked for a quota stop again']);
+  assert.deepEqual(unreadLines(await tick(d)), []);
+  for (const p of ['w1:p9', 'w1:p10', 'w1:p11']) bad.add(p);
+  assert.equal(unreadLines(await tick(d)).length, 1, 'a second outage is a new line');
+});
+
+test('#7332: more than three seats on a machine are counted, not listed', async () => {
+  const { sql, sup } = await stopSetup();
+  for (const n of ['B2', 'B3', 'B4', 'B5']) { await session(sql, `sv-${n}@macbook`, 'builder'); await card(sql, { assignee: `sv-${n}@macbook`, status: 'in_progress' }); }
+  const h = fakeHerdr({ read: () => ({ status: 1, stdout: '', stderr: 'Connection timed out' }) });
+  [1, 2, 3, 4, 5].forEach((n) => h.live.set(`sv-b${n}-macbook`, `w1:p${n + 8}`));
+  const out = await tick(deps(sup, h.run));
+  assert.deepEqual(unreadLines(out), ['macbook: 5 seats not checked for a quota stop (Connection timed out); trying again next tick']);
+});
+
+test('#7332: one seat that cannot be read while another on its machine can is said for its seat, once; when none can be read it is one machine line; any seat reading ends it', async () => {
+  const { sql, sup } = await stopSetup();
+  await session(sql, 'sv-B2@macbook', 'builder'); await card(sql, { assignee: 'sv-B2@macbook', status: 'in_progress' });
+  const bad = new Set<string>();
+  const h = fakeMachine(bad);
+  h.live.set('sv-b1-macbook', 'w1:p9'); h.live.set('sv-b2-macbook', 'w1:p10');
+  const d = deps(sup, h.run);
+  bad.add('w1:p9');
+  assert.deepEqual(unreadLines(await tick(d)), ['cannot check sv-B1@macbook for a quota stop: Connection timed out w1:p9'], 'B1 fails, B2 reads: B1 is said, no outage');
+  assert.deepEqual(unreadLines(await tick(d)), [], 'said once');
+  bad.add('w1:p10');
+  const down = unreadLines(await tick(d));
+  assert.equal(down.length, 1, 'now none reads: down');
+  assert.match(down[0]!, /sv-B1@macbook, sv-B2@macbook|sv-B2@macbook, sv-B1@macbook/);
+  assert.deepEqual(unreadLines(await tick(d)), [], 'still down: nothing new');
+  bad.delete('w1:p10');
+  assert.deepEqual(unreadLines(await tick(d)), ['macbook: seats checked for a quota stop again'], 'one seat reads: back, although B1 still fails');
+  assert.deepEqual(unreadLines(await tick(d)), [], 'B1 was said already');
+});
+
+// the quota check runs once per project: a machine is read across all of them
+test('#7332: a seat of one project that cannot be read and a seat of another that can, on one machine, are no outage; both failing are one machine line, and either reading ends it', async () => {
+  const { sql, sup } = await setup(['sv', 'two']);
+  await session(sql, 'sv-B1@macbook', 'builder'); await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' });
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('macbook', 'two-B1@macbook', 'two-B1@macbook', 'two', 'builder')`;
+  await card(sql, { assignee: 'two-B1@macbook', status: 'in_progress', project: 'two' });
+  const bad = new Set<string>(['w1:p9']);
+  const h = fakeMachine(bad);
+  h.live.set('sv-b1-macbook', 'w1:p9'); h.live.set('two-b1-macbook', 'w1:p12');
+  const d = deps(sup, h.run);
+  assert.deepEqual(unreadLines(await tick(d)), ['cannot check sv-B1@macbook for a quota stop: Connection timed out w1:p9'], 'sv fails, two reads: not down, sv is said, no recovery line');
+  bad.add('w1:p12');
+  const down = unreadLines(await tick(d));
+  assert.equal(down.length, 1, down.join('\n'));
+  assert.deepEqual(unreadLines(await tick(d)), []);
+  bad.delete('w1:p9');
+  assert.deepEqual(unreadLines(await tick(d)), ['macbook: seats checked for a quota stop again', 'cannot check two-B1@macbook for a quota stop: Connection timed out w1:p12'], 'sv reads: back; two still fails, alone: said for its seat');
+});
+
+// R4 on PR 785: a seat whose screen was read but whose board write failed is no unreachable machine, and its error is still said
+test('#7332: a board write that fails after a good read is said for its seat, once, and is no machine outage', async () => {
+  const { sql, sup } = await stopSetup();
+  const h = fakeHerdr({ read: onPane('w1:p9') });
+  running(h);
+  await sql`create function public.refuse_quota() returns trigger language plpgsql as $$ begin raise exception 'board write refused'; end $$`;
+  await sql`create trigger refuse_quota before insert on cb.events for each row when (new.data ->> 'what' = 'quota') execute function public.refuse_quota()`;
+  try {
+    const d = deps(sup, h.run);
+    const first = await tick(d);
+    assert.equal(first.filter((l) => /^cannot check sv-B1@macbook for a quota stop: .*board write refused/.test(l)).length, 1, first.join('\n'));
+    assert.deepEqual(first.filter((l) => /^macbook: /.test(l)), [], 'the machine answered');
+    assert.equal((await tick(d)).filter((l) => /cannot check sv-B1@macbook/.test(l)).length, 0, 'said once while it lasts');
+  } finally {
+    await sql`drop trigger refuse_quota on cb.events`;
+    await sql`drop function public.refuse_quota()`;
+  }
 });
 
 test('#4806: the supervisor says which projects it acts on, at its first tick and when the list changes', async () => {

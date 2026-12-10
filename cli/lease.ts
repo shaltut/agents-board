@@ -107,7 +107,7 @@ export function supervisorLease(o: { connect: () => any; holder: string; clock?:
  *  lease can no longer be counted on. Answers the function that stops it. */
 export function keepAlive(lease: Lease, o: { every?: number; silent?: () => boolean; kept?: () => void; abort: () => void; lost: (why: string) => void; say: (line: string) => void }) {
   const every = o.every ?? RENEW_MS;
-  let asking = false, quiet = false;
+  let asking = false, quiet = false, failing = false; // failing: the outage that was said (#7332: said once, and again when it ends)
   const timer = setInterval(async () => {
     if (asking || !lease.holds()) return;
     if (o.silent?.()) { // the one it renews for is hung: the lease runs out, so another can take over
@@ -119,9 +119,10 @@ export function keepAlive(lease: Lease, o: { every?: number; silent?: () => bool
     asking = true;
     try {
       const why = await lease.keep();
-      if (why) { clearInterval(timer); o.abort(); o.lost(why); } else o.kept?.();
+      if (why) { clearInterval(timer); o.abort(); o.lost(why); } else { o.kept?.(); if (failing) { failing = false; o.say('the supervisor lease is renewed again'); } }
     } catch (e) {
-      o.say(`the supervisor lease was not renewed (${msg(e)}): trying again in ${Math.round(every / 1000)} s`);
+      if (!failing) o.say(`the supervisor lease was not renewed (${msg(e)}): trying again in ${Math.round(every / 1000)} s`);
+      failing = true;
       if (!lease.sure()) o.abort();
     } finally { asking = false; }
   }, every);

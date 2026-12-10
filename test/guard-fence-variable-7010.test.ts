@@ -1,6 +1,7 @@
 // #7010: a fenced path held in a shell variable was written past the fence (f=.claude/settings.json; echo x >> $f): the fence
 // read only the written word, $f. A variable set to a literal in the same command is read as its value, and a write target
 // the shell fills in from a variable the command does not set is refused where the command names a fenced path
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -46,15 +47,15 @@ const bash = (command: string) =>
 
 // R2 on PR 606: a single-quoted value that still holds $f is literal. Filling it grows the text until the guard errors
 test('#7010: a value that still names a variable is not filled', () => {
-  const t0 = performance.now();
+  const t0 = cpuNow();
   const open = bash("p='[$p]'; echo hi");
-  const ms = performance.now() - t0;
+  const ms = cpuNow() - t0;
   assert.equal(open.allow, true, open.reason);
   assert.ok(ms < 500, `a self-reference that is not a write took ${Math.round(ms)} ms`);
   for (const c of ["f='x$f'; echo x > $f", "f='$f$f'; echo x > $f"]) {
-    const start = performance.now();
+    const start = cpuNow();
     const got = bash(c);
-    const took = performance.now() - start;
+    const took = cpuNow() - start;
     assert.equal(got.allow, false, c);
     assert.match(got.reason ?? '', /^the fence/, `${c} :: ${got.reason}`);
     assert.ok(took < 500, `${c} took ${Math.round(took)} ms`);
@@ -66,9 +67,9 @@ test('#7010: filling many literal assignments stays linear', () => {
   let text = '';
   for (let i = 0; i < 32000; i++) text += `v${i}=1;`;
   text += 'echo $v1 > o';
-  const t0 = performance.now();
+  const t0 = cpuNow();
   const got = bash(text);
-  const ms = performance.now() - t0;
+  const ms = cpuNow() - t0;
   assert.equal(got.allow, true, got.reason);
   assert.ok(ms < 2500, `32000 assignments took ${Math.round(ms)} ms`);
 });
@@ -129,9 +130,9 @@ test('#7010: the write-target check stays linear', () => {
     `read ${'x '.repeat(50000)}; cat .claude/settings.json > "$OUT"`,
     `for f in a; do :; done; ${'echo $g > o; '.repeat(15000)}cat .claude/settings.json`,
   ]) {
-    const t0 = performance.now();
+    const t0 = cpuNow();
     const got = bash(text);
-    const ms = performance.now() - t0;
+    const ms = cpuNow() - t0;
     assert.equal(got.allow, true, got.reason);
     assert.ok(ms < 2500, `${text.length} chars took ${Math.round(ms)} ms`);
   }
