@@ -343,7 +343,7 @@ test('schema reapply marks legacy running claims, then a reclaim fences their de
   assert.equal(current.claim_no, 2);
   assert.equal((await runner`select cb.job_finish(${b.id}, 'pc', 'passed', 0, 'late legacy completion') as ok`)[0].ok, false);
   assert.equal((await sql`select state from cb.jobs where id = ${b.id}`)[0].state, 'running');
-  assert.equal((await runner`select cb.job_finish(${b.id}, 'pc', 'passed', 0, 'new completion', false, ${current.claim_no}) as ok`)[0].ok, true);
+  assert.equal((await capable`select cb.job_finish(${b.id}, 'pc-new', 'passed', 0, 'new completion', false, ${current.claim_no}) as ok`)[0].ok, true);
 });
 
 test('a runner restart after a missed beat requeues its old jobs instead of ending them', async () => {
