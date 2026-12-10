@@ -20,9 +20,15 @@ test('the boxed rows of the round-three review are refused', () => {
   for (const role of ROLES) for (const c of rows) assert.equal(run(role, c).allow, false, `${role}: ${c.slice(0, 80)}`);
 });
 
-test('the accepted costs are refused: a heredoc to any runner, any sed, a script run after the text', () => {
-  const rows = [`${M}; bash <<'EOF'\necho hi\nEOF`, `${M}; sed -i s/a/b/ f.txt`, `${M}; node scripts/check.js`, `${M}; bash scripts/x.sh`, `${M}; env --split-string="echo hi"`, `${M}; $ps.AddScript($x)`,
-    `${L}; $rs.CreatePipeline($x).Invoke()`, `${M}; php -r 'echo 1;'`, `${M}; gsed -n p f`];
+test('literal sed edits and prints after a message use only the named file', () => {
+  for (const role of ROLES) for (const stage of ['sed -i s/a/b/ f.txt', 'gsed -n p f']) {
+    assert.equal(run(role, M + '; ' + stage).allow, true, stage);
+  }
+});
+
+test('an opaque executor after the message stays refused', () => {
+  const rows = [`${M}; bash <<'EOF'\necho hi\nEOF`, `${M}; node scripts/check.js`, `${M}; bash scripts/x.sh`, `${M}; env --split-string="echo hi"`, `${M}; $ps.AddScript($x)`,
+    `${L}; $rs.CreatePipeline($x).Invoke()`, `${M}; php -r 'echo 1;'`];
   for (const role of ROLES) for (const c of rows) assert.equal(run(role, c).allow, false, `${role}: ${c.slice(0, 80)}`);
 });
 
