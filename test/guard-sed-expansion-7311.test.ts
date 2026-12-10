@@ -14,9 +14,9 @@ const ask = (command: string, role: string, shell: string | undefined = 'bash') 
 const X = "x='a/e touch z #'; ";
 
 const version = 'sed -i "s/version: .*/version: $VERSION/" chart.yaml';
-function scriptAllows(body: string, command = 'bash ./s.sh') {
+function scriptAllows(body: string, command = 'bash ./s.sh', freshShell = false) {
   let reads = 0;
-  const result = evaluate({ tool: 'shell', command, role: 'builder', shell: 'bash', readScript: () => {
+  const result = evaluate({ tool: 'shell', command, role: 'builder', shell: 'bash', freshShell, readScript: () => {
     reads++;
     return '#!/bin/bash\n' + body + '\n';
   } });
@@ -93,6 +93,19 @@ test('#7311: unresolved script bindings stay unread', () => {
   assert.equal(scriptAllows('read VERSION\n' + version), false);
   assert.equal(scriptAllows('VERSION=$(printf text)\n' + version), false);
   assert.equal(scriptAllows('VERSION="$1"\n' + version, 'bash ./s.sh "$ARG"'), false);
+});
+test('#7311: a fresh Bash shell can identify an external report program', () => {
+  for (const [prefix, freshShell, allow] of [
+    ['report-tool', true, true], ['report-tool', false, false],
+    ['builtin report-tool', true, false], ['hash report-tool', true, false],
+    ['report-tool() { echo "$@"; }; report-tool', true, false],
+    ["alias report-tool='echo'; report-tool", true, false],
+    ['enable -n help; report-tool', true, false],
+  ] as const) {
+    const command = prefix + '\n' + pathLoop + report + '\ndone';
+    assert.equal(evaluate({tool: 'shell', role: 'builder', shell: 'bash', freshShell, command}).allow, allow, prefix);
+    assert.equal(scriptAllows(command, 'bash ./s.sh', freshShell), allow, prefix);
+  }
 });
 
 test('#7334: sed prints the line selected by a literal loop index', () => {
