@@ -7062,7 +7062,7 @@ function stdinFed(raw, segments, psStatements = false) {
   // #5253: start[k] is where segment k's pipeline begins (a segment piped into continues the one before it); codeFeeds are the segments whose
   // output reaches a shell that takes its CODE from stdin (the stages before it in its pipeline, or a here-string's own stage); stdinShells are the
   // shells that do (piped into, or fed a here-string)
-  let lastPiped = 0, pending = false, end = 0, stdinCode = false, pipeStart = 0, added = 0;
+  let lastPiped = 0, pending = false, end = 0, stdinCode = false, pipeStart = 0, added = 0, cut = false;
   const start = [], codeFeeds = new Set(), stdinShells = new Set();
   for (const [k, m] of segments.entries()) {
     // #7403: a script block's closing brace continues the stage only until the statement ends.
@@ -7071,8 +7071,12 @@ function stdinFed(raw, segments, psStatements = false) {
       if (PS_BLOCK_ENDS_STATEMENT.test(raw)) pending = false;
     }
     pending ||= PIPE_END.test(raw.slice(end, m.index));
+    // #7577: the & of 2>&1, >&2 and &> cuts the first stage of a pipeline in two as well (zcat x 2>&1 | sh: the tail 1 began a new pipeline, and the
+    // decoder was no feed): a tail that follows such a cut is the same stage
+    const tail = cut || (/^[ \t]*>/.test(m[0]) && raw[m.index - 1] === '&');
     end = m.index + m[0].length;
-    if (!pending) { pipeStart = k; added = k; }
+    cut = /[<>]$/.test(m[0]) && raw[end] === '&';
+    if (!pending && !tail) { pipeStart = k; added = k; }
     start[k] = pipeStart;
     if (!m[0].trim()) continue;
     const here = m[0].includes('<<<');
@@ -7187,12 +7191,13 @@ function fedLines(seg, decode = false) {
 }
 // #4849: the texts a command hands to shells on their stdin, each to be judged as a typed command: one per fed segment (what
 // fedLines reads). null: a printf whose output is too long to work out, which refuses
-const FED_UNREADABLE = 'text fed into a shell (a printf or a here-string too long to work out, a command substitution in it, or a stage that decodes or fetches it: base64 -d, gzip -dc, xxd -r, openssl, curl) is text the guard cannot work out, so it cannot see the command the shell would run: write the command out, or run it without the pipe';
+const FED_UNREADABLE = 'text fed into a shell (a printf or a here-string too long to work out, a command substitution in it, or a stage that decodes or fetches it: base64 -d, gzip -dc, xxd -r, openssl, curl, gh, cb) is text the guard cannot work out, so it cannot see the command the shell would run: write the command out, or run it without the pipe';
 const FED_TOO_DEEP = 'commands fed into shells, themselves fed into shells, nested deeper than the guard reads: write the command out';
 // #5253: a stage that feeds a shell makes text the guard cannot work out when it decodes or fetches it. Always: those that only decode or fetch;
+// (#7577: gh and cb too: a PR or issue body, a diff, a run log or a card's text is outside text, a download as much as curl's)
 // by option: base64 -d, gzip -dc, xxd -r, unzip -p, tar -O, which are ordinary data tools without them. The command word is found past wrappers
 // and their options (sudo, env A=1, time, nice -n 5, a ( or {); a word later in the stage is an argument
-const FED_SOURCE_ALWAYS = new Set(['uudecode', 'rev', 'zcat', 'gzcat', 'bzcat', 'xzcat', 'lzcat', 'zstdcat', 'gunzip', 'bunzip2', 'unxz', 'unzstd', 'unlzma', 'openssl', 'curl', 'wget', 'nc', 'ncat', 'netcat', 'socat', 'telnet']);
+const FED_SOURCE_ALWAYS = new Set(['uudecode', 'rev', 'zcat', 'gzcat', 'bzcat', 'xzcat', 'lzcat', 'zstdcat', 'gunzip', 'bunzip2', 'unxz', 'unzstd', 'unlzma', 'openssl', 'curl', 'wget', 'nc', 'ncat', 'netcat', 'socat', 'telnet', 'gh', 'cb']);
 const DECODE_FLAG = /^(?:-[a-zA-Z]*d[a-zA-Z]*|--decode|--decompress|--uncompress)$/;
 const FED_SOURCE_FLAG = {
   base64: /^(?:-[a-zA-Z]*[dD][a-zA-Z]*|--decode)$/, base32: DECODE_FLAG, basenc: DECODE_FLAG, gzip: DECODE_FLAG, bzip2: DECODE_FLAG, xz: DECODE_FLAG, lzma: DECODE_FLAG, zstd: DECODE_FLAG, lz4: DECODE_FLAG,
