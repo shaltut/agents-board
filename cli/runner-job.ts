@@ -964,13 +964,13 @@ export async function originBranches(git: (args: string[], capture?: boolean) =>
 
 /** #6368: hands a job whose lane's port is taken (#6745: or that found Docker down; #6673: or that met too little free memory, not counted) back to the queue. True when the board queued it again; false when the caller
  *  ends it as an error (the 4th hand-back, a job that ended meanwhile, a refusal, a board from before job_requeue). */
-export async function handBack(board: Board, runner: string, id: number, r: Result, say: (m: string) => void): Promise<boolean> {
+export async function handBack(board: Board, runner: string, id: number, claimNo: number, r: Result, say: (m: string) => void): Promise<boolean> {
   const q = r.requeue;
   const docker = !!q && 'docker' in q;
   const memory = !!q && 'lane' in q && !!q.memory;
   try {
     // #6673: a memory hand-back is not counted toward the cap (rv455); a port or Docker hand-back sends the 3 arguments an older board takes
-    const answer = await board('job_requeue', { id, runner, reason: docker ? DOCKER_REQUEUED : r.summary, ...(memory ? { counted: false } : {}) });
+    const answer = await board('job_requeue', { id, runner, reason: docker ? DOCKER_REQUEUED : r.summary, ...(memory ? { counted: false } : {}), claim_no: claimNo });
     if (answer === 'queued') {
       say(`job #${id}: ${docker ? 'Docker is not running; back in the queue until it answers'
         : memory ? `${r.summary}; back in the queue, for a runner with free memory`
@@ -1011,7 +1011,7 @@ export async function finish(board: Board, runner: string, id: number, claimNo: 
   if (r.note) {
     let why: string | null = null;
     for (let k = 1; ; k++) {
-      try { why = await board('job_note', { id, runner, note: r.note }) === true ? null : 'the board no longer holds the job'; break; } catch (e: any) {
+      try { why = await board('job_note', { id, runner, note: r.note, claim_no: claimNo }) === true ? null : 'the board no longer holds the job'; break; } catch (e: any) {
         why = e?.message ?? String(e);
         const transient = e?.name !== 'PostgresError' || /^(08|40|53|57|25)/.test(e.code ?? ''); // as the finish loop below reads them
         if (!transient || k >= 3) break;

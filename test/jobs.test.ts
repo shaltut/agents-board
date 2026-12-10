@@ -1,5 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 
@@ -279,13 +280,14 @@ test('a stale ref job resets its resolved sha before it is resolved again', asyn
   await sql`update cb.jobs set ref = 'main', sha = ${'0'.repeat(40)} where id = ${id}`;
   await sql`update cb.runners set caps = array['ref'] where name = 'pc'`;
   const first = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
-  assert.equal((await runner`select cb.job_resolved(${id}, 'pc', ${'1'.repeat(40)}) as ok`)[0].ok, true);
+  assert.equal((await runner`select cb.job_resolved(${id}, 'pc', ${'1'.repeat(40)}, ${first.claim_no}) as ok`)[0].ok, true);
   await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
   assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
   assert.equal((await sql`select sha from cb.jobs where id = ${id}`)[0].sha, '0'.repeat(40));
   const second = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
   assert.notEqual(second.started_at, first.started_at);
-  assert.equal((await runner`select cb.job_resolved(${id}, 'pc', ${'2'.repeat(40)}) as ok`)[0].ok, true);
+  assert.equal((await runner`select cb.job_resolved(${id}, 'pc', ${'3'.repeat(40)}, ${first.claim_no}) as ok`)[0].ok, false);
+  assert.equal((await runner`select cb.job_resolved(${id}, 'pc', ${'2'.repeat(40)}, ${second.claim_no}) as ok`)[0].ok, true);
 });
 
 test('a delayed finish from before a same-name stale reclaim cannot end the new claim', async () => {
@@ -296,9 +298,29 @@ test('a delayed finish from before a same-name stale reclaim cannot end the new 
   assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
   const current = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
   assert.notEqual(current.claim_no, old.claim_no);
+  assert.equal((await runner`select cb.job_requeue(${id}, 'pc', 'late handback', true, ${old.claim_no}) as result`)[0].result, 'gone');
+  assert.equal((await sql`select state from cb.jobs where id = ${id}`)[0].state, 'running');
   assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'late', false, ${old.claim_no}) as ok`)[0].ok, false);
   assert.equal((await sql`select state from cb.jobs where id = ${id}`)[0].state, 'running');
   assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'current', false, ${current.claim_no}) as ok`)[0].ok, true);
+});
+
+test('schema reapply marks legacy running claims, then a reclaim fences their delayed completion', { timeout: 120_000 }, async () => {
+  const { sql, runner, add } = await setup();
+  const a = await add('B1@mac'), b = await add('B1@mac');
+  await runner`select cb.job_claim('pc', false)`;
+  await runner`select cb.job_claim('pc', false)`;
+  await sql`update cb.jobs set claim_no = 0 where id in (${a.id}, ${b.id})`;
+  execFileSync('node', ['db/setup.ts', '--test'], { encoding: 'utf8', env: { ...process.env, CB_TEST_DB: new URL(TEST_URL).pathname.slice(1) } });
+  assert.deepEqual((await sql`select claim_no from cb.jobs where id in (${a.id}, ${b.id}) order by id`).map((j: any) => j.claim_no), [1, 1]);
+  assert.equal((await runner`select cb.job_finish(${a.id}, 'pc', 'passed', 0, 'legacy completion') as ok`)[0].ok, true);
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
+  const current = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
+  assert.equal(current.claim_no, 2);
+  assert.equal((await runner`select cb.job_finish(${b.id}, 'pc', 'passed', 0, 'late legacy completion') as ok`)[0].ok, false);
+  assert.equal((await sql`select state from cb.jobs where id = ${b.id}`)[0].state, 'running');
+  assert.equal((await runner`select cb.job_finish(${b.id}, 'pc', 'passed', 0, 'new completion', false, ${current.claim_no}) as ok`)[0].ok, true);
 });
 
 test('a runner restart after a missed beat requeues its old jobs instead of ending them', async () => {

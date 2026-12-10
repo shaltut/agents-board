@@ -191,7 +191,7 @@ function start(slot: number, j: any, lane: number | undefined) {
   // answers 42883, a refusal, the network) runs the job as it always did: never a lost claim or a misleading end
   const supersede = async (branch: string, tip: string): Promise<'superseded' | 'run' | 'gone'> => {
     try {
-      const a = await board('job_supersede', { id: Number(j.id), runner: NAME, branch, tip });
+      const a = await board('job_supersede', { id: Number(j.id), runner: NAME, branch, tip, claim_no: Number(j.claim_no) });
       return a === 'superseded' || a === 'gone' ? a : 'run'; // gone: the board already ended or moved the job: nothing to start
     } catch (e: any) {
       say(`job #${j.id}: could not ask the board whether a newer job covers it (${e?.message ?? e}); running it`);
@@ -202,13 +202,13 @@ function start(slot: number, j: any, lane: number | undefined) {
   // network) is said and the job runs on: a job with none recorded is simply no proof of a merge
   const recordMerge = async (base: string, head: string) => {
     try {
-      if (await board('job_set_merge', { id: Number(j.id), runner: NAME, base, head }) !== true) say(`job #${j.id}: the board did not record its merge (the job is no longer running here)`);
+      if (await board('job_set_merge', { id: Number(j.id), runner: NAME, base, head, claim_no: Number(j.claim_no) }) !== true) say(`job #${j.id}: the board did not record its merge (the job is no longer running here)`);
     } catch (e: any) { say(`job #${j.id}: could not record its merge on the board (${e?.message ?? e}); running it`); }
   };
   // #6676: a ref job's commit, recorded for the page and the result. Best effort: a board from before job_resolved, or a refusal,
   // only leaves the zeros showing; the job runs either way
   const resolved = async (sha: string) => {
-    try { await board('job_resolved', { id: Number(j.id), runner: NAME, sha }); }
+    try { await board('job_resolved', { id: Number(j.id), runner: NAME, sha, claim_no: Number(j.claim_no) }); }
     catch (e: any) { if (e?.code !== '42883') say(`job #${j.id}: could not record the commit it runs (${e?.message ?? e})`); }
   };
   const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, resolved, recordMerge, memHeld: MIN_FREE_MB > 0 ? memHeld : undefined });
@@ -225,7 +225,7 @@ function start(slot: number, j: any, lane: number | undefined) {
           bench.add(r.requeue.lane);
           setTimeout(claim, LANE_ASIDE_MS + 1000); // the lane is offered again then, even when no notice, beat or job end asks before
         }
-        if (await handBack(board, NAME, Number(j.id), r, say)) return;
+        if (await handBack(board, NAME, Number(j.id), Number(j.claim_no), r, say)) return;
       }
       const done = await finish(board, NAME, Number(j.id), Number(j.claim_no), r, say);
       if (done === 'gave-up') lostClaim = true; // its end did not reach the board: the next claim loop ends it (I1)

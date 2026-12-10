@@ -20,7 +20,7 @@ async function setup() {
   const add = () => session`select cb.job_add('demo', 'itest', ${'abcdef' + (++n).toString(16).padStart(4, '0')}, '{}'::jsonb, null, 'B1@mac') as r`.then((r: any) => Number(r[0].r.id));
   const claim = () => runner`select cb.job_claim('pc', true) as j`.then((r: any) => r[0].j);
   const requeue = (id: number, runnerName = 'pc', why = 'DB lane 2 cannot start its test stack: host port 55442 is already in use') =>
-    runner`select cb.job_requeue(${id}, ${runnerName}, ${why}) as r`.then((r: any) => r[0].r);
+    runner`select cb.job_requeue(${id}, ${runnerName}, ${why}, true, (select claim_no from cb.jobs where id = ${id})) as r`.then((r: any) => r[0].r);
   return { sql, runner, session, add, claim, requeue };
 }
 
@@ -61,7 +61,7 @@ test('the third hand-back queues it, the fourth answers cap and leaves it runnin
 test('memory hand-backs (counted false) never count: after 4 the job is still queued with no requeues, and a port hand-back still counts', async () => {
   const { sql, runner, add, claim, requeue } = await setup();
   const id = await add();
-  const memory = () => runner`select cb.job_requeue(${id}, 'pc', 'DB lane 1 did not start its test stack: free memory 9.6 GB is under the 16 GB this runner keeps free', counted => false) as r`.then((r: any) => r[0].r);
+  const memory = () => runner`select cb.job_requeue(${id}, 'pc', 'DB lane 1 did not start its test stack: free memory 9.6 GB is under the 16 GB this runner keeps free', counted => false, (select claim_no from cb.jobs where id = ${id})) as r`.then((r: any) => r[0].r);
   for (let n = 1; n <= 4; n++) { await claim(); assert.equal(await memory(), 'queued', `memory hand-back ${n}`); }
   let [j] = await sql`select state, runner, requeues from cb.jobs where id = ${id}`;
   assert.deepEqual([j.state, j.runner, j.requeues], ['queued', null, 0]);

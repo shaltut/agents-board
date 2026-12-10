@@ -75,12 +75,13 @@ test('job_set_merge records the base and head the runner merged, once, only for 
 test('a job handed back to the queue forgets the merge it recorded (so its next run records its own), and a retry starts with none', async () => {
   const { sql, runners: { pc }, addPr } = await setup({ pc: ['pr', 'localmerge'] });
   const j = await addPr(12);
-  await pc`select cb.job_claim('pc', true)`;
-  await pc`select cb.job_set_merge(${j.id}, 'pc', ${B}, ${H})`;
-  assert.equal((await pc`select cb.job_requeue(${j.id}, 'pc', 'lane port taken') as r`)[0].r, 'queued');
+  const first = (await pc`select cb.job_claim('pc', true) as j`)[0].j;
+  await pc`select cb.job_set_merge(${j.id}, 'pc', ${B}, ${H}, ${first.claim_no})`;
+  assert.equal((await pc`select cb.job_requeue(${j.id}, 'pc', 'lane port taken', true, ${first.claim_no}) as r`)[0].r, 'queued');
   assert.deepEqual({ ...(await sql`select merge_base, merge_head from cb.jobs where id = ${j.id}`)[0] }, { merge_base: null, merge_head: null });
   const retry = (await pc`select cb.job_claim('pc', true) as j`)[0].j;
-  await pc`select cb.job_set_merge(${j.id}, 'pc', ${B}, ${H})`;
+  assert.equal((await pc`select cb.job_set_merge(${j.id}, 'pc', ${'e'.repeat(40)}, ${H}, ${first.claim_no}) as r`)[0].r, false, 'a stale claim cannot write replacement metadata');
+  await pc`select cb.job_set_merge(${j.id}, 'pc', ${B}, ${H}, ${retry.claim_no})`;
   await pc`select cb.job_finish(${j.id}, 'pc', 'passed', 0, 'ok', false, ${retry.claim_no})`;
   const n = (await sql`select cb.job_retry(${j.id}::bigint, 'ahmed') as n`)[0].n;
   assert.deepEqual({ ...(await sql`select merge_base, merge_head from cb.jobs where id = ${n.id}`)[0] }, { merge_base: null, merge_head: null });

@@ -70,11 +70,11 @@ test('handBack: queued means the job is back in the queue; cap, gone, a refusal 
     const calls: [string, Record<string, unknown>][] = [];
     const said: string[] = [];
     const board = async (fn: string, a: Record<string, unknown>) => { calls.push([fn, a]); if (answer instanceof Error) throw answer; return answer; };
-    return { back: await handBack(board, 'pc', 5, R2, (m) => said.push(m)), calls, said };
+    return { back: await handBack(board, 'pc', 5, 1, R2, (m) => said.push(m)), calls, said };
   };
   const q = await run('queued');
   assert.equal(q.back, true);
-  assert.deepEqual(q.calls, [['job_requeue', { id: 5, runner: 'pc', reason: msg }]]);
+  assert.deepEqual(q.calls, [['job_requeue', { id: 5, runner: 'pc', reason: msg, claim_no: 1 }]]);
   assert.match(q.said.join('\n'), /job #5.*back in the queue/);
   for (const a of ['cap', 'gone']) assert.equal((await run(a)).back, false, a);
   const cap = await run('cap');
@@ -92,9 +92,10 @@ test('handBack: a Docker hand-back tells the board why the job waits and sets no
   const calls: [string, Record<string, unknown>][] = [];
   const said: string[] = [];
   const board = async (fn: string, a: Record<string, unknown>) => { calls.push([fn, a]); return 'queued'; };
-  assert.equal(await handBack(board, 'pc', 9, R3, (m) => said.push(m)), true);
+  assert.equal(await handBack(board, 'pc', 9, 1, R3, (m) => said.push(m)), true);
   assert.equal(calls.length, 1);
   assert.equal(calls[0]![0], 'job_requeue');
+  assert.equal(calls[0]![1].claim_no, 1);
   assert.match(String(calls[0]![1].reason), /Docker was not running on the runner machine.*waits in the queue/);
   assert.match(said.join('\n'), /job #9.*back in the queue/);
   assert.doesNotMatch(said.join('\n'), /lane/);

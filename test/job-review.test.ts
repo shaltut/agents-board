@@ -79,19 +79,24 @@ test('job_note: the running review\'s runner puts its findings on the card as on
   const [{ j }] = await vps`select cb.job_claim('vps', true) as j`;
   assert.equal(j.id, r.id);
   const text = '[review output · untrusted] ri-claims-reviewer on PR #9 (head abc):\nFINDINGS: tier 2 pays twice';
-  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}) as ok`)[0].ok, true);
+  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}, ${j.claim_no}) as ok`)[0].ok, true);
   const [note] = await sql`select actor, kind, summary, data from cb.events where task_id = ${card} and kind = 'note' order by id desc limit 1`;
   assert.deepEqual([note.actor, note.kind, note.summary], ['runner', 'note', text]);
   assert.deepEqual(note.data, { job: r.id, untrusted: true });
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'vps'`;
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
+  const [{ j: current }] = await vps`select cb.job_claim('vps', true) as j`;
+  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}, ${j.claim_no}) as ok`)[0].ok, false, 'a stale claim cannot post replacement findings');
+  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}, ${current.claim_no}) as ok`)[0].ok, true);
   // not the runner's running job, another runner, too long, an unmarked text, a secret-shaped text, not a review
   assert.equal((await vps`select cb.job_note(${r.id + 1000}::bigint, 'vps', ${text}) as ok`)[0].ok, false);
   assert.equal((await conn('cb-runner/other')`select cb.job_note(${r.id}::bigint, 'other', ${text}) as ok`)[0].ok, false, 'another runner');
-  await assert.rejects(vps`select cb.job_note(${r.id}::bigint, 'vps', ${text + 'x'.repeat(4100)})`, refusal(/note is over 4000 characters/));
-  await assert.rejects(vps`select cb.job_note(${r.id}::bigint, 'vps', 'FINDINGS without the label')`, refusal(/must start with \[review output · untrusted\]/));
+  await assert.rejects(vps`select cb.job_note(${r.id}::bigint, 'vps', ${text + 'x'.repeat(4100)}, ${j.claim_no})`, refusal(/note is over 4000 characters/));
+  await assert.rejects(vps`select cb.job_note(${r.id}::bigint, 'vps', 'FINDINGS without the label', ${j.claim_no})`, refusal(/must start with \[review output · untrusted\]/));
   // a card moved to another project since: no note there
   await sql`select cb.ensure_project('other')`;
   await sql`update cb.tasks set project = 'other' where id = ${card}`;
-  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}) as ok`)[0].ok, false, 'the card moved away');
+  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}, ${current.claim_no}) as ok`)[0].ok, false, 'the card moved away');
   await assert.rejects(conn('claude-session3')`select cb.job_note(${r.id}::bigint, 'vps', ${text})`, refusal(/runner/));
 });
 
