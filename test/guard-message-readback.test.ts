@@ -19,6 +19,15 @@ test('#7334: a written script can capture output across a continued argument lis
   assert.equal(result.allow, true, result.reason);
 });
 
+test('#7334: a pipeline in an earlier condition cannot consume a quoted PR comment', () => {
+  const command = '[ "$(git ls-remote u r | cut -c1-12)" = abc ] && gh pr comment 5 --body-file - ' + "<<'EOF' && cb verdict GO 5 2>&1 | tail -1\n- `$(x -y)`\nEOF";
+  const request = { tool: 'shell', shell: 'bash', role: 'builder', freshShell: true };
+  const result = evaluate({ ...request, command });
+  assert.equal(result.allow, true, result.reason);
+  const pipe = command.replace("<<'EOF' &&", "<<'EOF' | bash &&");
+  assert.equal(evaluate({ ...request, command: pipe }).allow, false);
+});
+
 test('#7334: nice preserves the check on a Node script selected by caller arguments', () => {
   const command = ["cat > /tmp/w/run.sh <<'EOF'", 'for t in "$@"; do out=$(nice -n 10 node --test "tests/$t.test.ts" 2>&1 | head -8); echo "$t: $out"; done', 'EOF', 'bash /tmp/w/run.sh alpha beta'].join('\n');
   const result = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true, command });
