@@ -23,7 +23,7 @@ import { Epics } from '@/views/Epics'
 import { Memory } from '@/views/Memory'
 import { Pages } from '@/views/Pages'
 import { Goals } from '@/views/Goals'
-import { Settings } from '@/views/Settings'
+import { ReadOnlyPipeline, Settings } from '@/views/Settings'
 import { Runners } from '@/views/Runners'
 import { Roles } from '@/views/Roles'
 import { TagChip, TypeChip } from '@/components/Chips'
@@ -127,7 +127,9 @@ export default function App() {
           </div>
         )}
         {(route.view === 'board' || route.view === 'backlog' || route.view === 'sessions') && <StateBanner project={route.project} owner={owner} />}
-        {ownersOnly ? <p className="text-sm text-muted-foreground">This page is for the board's owner.</p> : <View route={route} />}
+        {ownersOnly && route.view === 'settings' && route.project && who?.role === 'admin'
+          ? <ReadOnlyPipeline project={route.project} />
+          : ownersOnly ? <p className="text-sm text-muted-foreground">This page is for the board's owner.</p> : <View route={route} />}
       </main>
       <CommandMenu open={menu} onOpenChange={setMenu} onNewTask={() => setNewTask(true)} pages={pages} />
       {hint && <GoHint pages={pages} />}

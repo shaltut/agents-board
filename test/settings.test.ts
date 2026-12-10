@@ -366,7 +366,7 @@ async function signIn(name: string, password: string) {
   return /cb_user=([^;]+)/.exec(r.headers.get('set-cookie') ?? '')?.[1]!;
 }
 
-test('the server: only Ahmed saves project settings; another admin reads them and keeps the pipeline and reminders', async () => {
+test('only the owner changes the pipeline; another admin reads settings and manages reminders', async () => {
   const sql = await db();
   await sql`select cb.user_add('ahmed', 'Ahmed', role => 'admin')`;
   await sql`select cb.user_password('ahmed', 'owner-pass-1')`;
@@ -375,6 +375,7 @@ test('the server: only Ahmed saves project settings; another admin reads them an
   await sql`select cb.ensure_project('demo')`;
   const cai = await signIn('cai', 'cai-pass-1'), ahmed = await signIn('ahmed', 'owner-pass-1');
   const writes: [string, object][] = [
+    ['project_pipeline', { project: 'demo', enabled: true }],
     ['squad_set', { project: 'demo', squad: SQUAD, base: 0 }],
     ['role_text_set', { role: 'builder', body: 'x' }],
     ['role_text_import', { texts: { qa: 'Check it on dev.' } }],
@@ -394,7 +395,7 @@ test('the server: only Ahmed saves project settings; another admin reads them an
   assert.equal((await sql`select squad from cb.projects where slug = 'demo'`)[0].squad, null);
   assert.equal((await sql`select count(*)::int as n from cb.project_role_settings`)[0].n, 0);
   for (const [fn, body] of [['squad_page', { project: 'demo' }], ['squad_options', {}], ['role_text_page', {}], ['project_role_page', { project: 'demo' }], ['github_watches', { project: 'demo' }],
-    ['project_pipeline', { project: 'demo', enabled: true }], ['task_ping_bulk', { project: 'demo', enabled: true }]] as [string, object][]) {
+    ['task_ping_bulk', { project: 'demo', enabled: true }]] as [string, object][]) {
     const r = await web(`/api/rpc/${fn}`, { cookie: cai, body });
     assert.equal(r.status, 200, `${fn}: ${await r.clone().text()}`);
   }

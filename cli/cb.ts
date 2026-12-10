@@ -23,6 +23,7 @@ import { refusalWords } from './relay-refusal.ts';
 import { readClaudeEndpoint, socketExists } from './agents/claude.ts';
 import { realRun, squadUp } from './squad-up.ts';
 import { currentPane, recordMove, rememberedPane, rememberPane, seatPane, type Self } from './pane-follow.ts';
+import { kindMismatchWords } from './relay-seat.ts';
 import { squadTrust } from './squad-trust.ts';
 import { modelDrift, quotaWords, squadShow } from './squad-show.ts';
 import { backupOn, mixWarnings } from './squad-mix.ts';
@@ -713,7 +714,7 @@ async function run(): Promise<unknown> {
         const lines: any[] = await call('huddle_lines', { id: Number(id) });
         const members: any[] = await call('huddle_member_names', { id: Number(id) });
         const head = `huddle #${h.id} [${h.status}] ${h.topic}${h.task_id ? ` (task #${h.task_id})` : ''} · ${h.project} · ${members.map((m: any) => m.actor).join(', ')}`;
-        return { out: [head, ...lines.map((l: any) => `  ${new Date(l.at).toISOString().slice(11, 16)} ${l.actor}${l.guest_project ? ` (guest from ${l.guest_project})` : ''}: ${l.summary}`)].join('\n'), json: { huddle: h, lines } };
+        return { out: [head, ...lines.map((l: any) => `  ${new Date(l.at).toISOString().slice(11, 16)} ${l.actor}${l.guest_project ? ` (guest from ${l.guest_project})` : ''}${l.mentions?.includes(actor) ? ' (Mentioned you)' : ''}: ${l.summary}`)].join('\n'), json: { huddle: h, lines } };
       }
       throw new Error(`unknown huddle command "${sub}": use open, say, add, close or show, e.g. cb huddle say ${id} "..." (cb help huddle)`);
     }
@@ -785,8 +786,9 @@ async function run(): Promise<unknown> {
     case 'relay': {
       if (!pane) throw new Error('cb relay needs a herdr pane ($HERDR_PANE_ID). Without a relay, run cb mine and cb pending between steps');
       // --agent, then $CB_AGENT, then the agent this pane is bound with, else claude
-      const agent: string = o.agent || process.env.CB_AGENT ||
-        (await call('session_binding', { machine: machine(), pane }).catch(() => []))[0]?.agent || 'claude';
+      const given = o.agent || process.env.CB_AGENT;
+      const bound = given ? undefined : (await call('session_binding', { machine: machine(), pane }).catch(() => []))[0];
+      const agent: string = given || bound?.agent || 'claude';
       // an agent cb cannot serve yet fails here, by name; an unknown name also says which input gave it (#6212)
       try { getAdapter(agent); } catch (e: any) {
         if (isAgentKind(agent)) throw e;
@@ -794,6 +796,12 @@ async function run(): Promise<unknown> {
       }
       if (agent === 'claude' && !claudeInbox()) throw new Error('no session inbox here (needs a Claude Code session, 2.1.234+). Without a relay, run cb mine and cb pending between steps');
       const here = await herePane(agent);
+      // #7507: the kind came from the binding, and herdr lists another kind in this pane (a seat moved from codex to agy): not "relay on"
+      if (!given) try {
+        const l = realRun(null, ['agent', 'list'], 10_000);
+        const words = l.status === 0 ? kindMismatchWords(JSON.parse(String(l.stdout ?? '')), here.pane, agent, bound?.actor) : null;
+        if (words) throw new Error(words);
+      } catch (e: any) { if (/^pane runs /.test(e?.message ?? '')) throw e; } // herdr unreadable: no check
       // through the path cb was started with, not its real one: a release flip then restarts the relay (started-as.ts)
       const relayFile = join(dirname(startedAs(process.argv[1], import.meta.filename)), 'relay.ts');
       const r = spawnSync(process.execPath, [relayFile, '--pane', here.pane, '--agent', agent, ...(o.restart ? ['--restart'] : [])], { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });

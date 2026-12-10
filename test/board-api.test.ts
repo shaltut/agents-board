@@ -82,6 +82,33 @@ test('the key is read for every call, so a new one takes effect at once; calls s
   assert.equal(s.connections(), 1);
 });
 
+test('board requests try IPv4 before an unusable IPv6 address', async () => {
+  const family = net.getDefaultAutoSelectFamily(), lookupOrders: unknown[] = [];
+  const s = await stub(() => ok('reached'));
+  try {
+    net.setDefaultAutoSelectFamily(false);
+    const url = `http://localhost:${new URL(s.url).port}`;
+    const lookup = (_host: string, options: any, callback: any) => {
+      lookupOrders.push(options.order);
+      const addresses = [{ address: '::1', family: 6 }, { address: '127.0.0.1', family: 4 }];
+      const ordered = options.order === 'ipv4first' ? addresses.reverse() : addresses;
+      if (options.all) callback(null, ordered);
+      else callback(null, ordered[0]!.address, ordered[0]!.family);
+    };
+    const board = client(url, { lookup });
+    assert.equal(await call('brief', {}, board), 'reached');
+    const stream = board.events([], () => {}, { retryMs: 20, silenceMs: 1000 });
+    const deadline = Date.now() + 1000;
+    while (s.seen.filter((r) => r.url.startsWith('/w/v1/events')).length < 2 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    stream.close();
+    assert.equal(s.seen.filter((r) => r.url.startsWith('/w/v1/events')).length >= 2, true);
+    assert.deepEqual(lookupOrders, ['ipv4first', 'ipv4first', 'ipv4first']);
+  } finally {
+    net.setDefaultAutoSelectFamily(family);
+  }
+});
+
 test('a time or bytes come back as such where the board marks them: the one value, or a row\'s own column', async () => {
   const at = '2026-01-02T03:04:05.000Z';
   const s = await stub((r) => ok(r.url.endsWith('task_row') // rows

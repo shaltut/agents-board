@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parse, resolve } from 'node:path';
 import { loadConfig, checkParams, excludedLanes, expand, freeLane, jobCwd, jobEnv, missingPaths, published, relPaths, withBoard } from '../cli/recipes.ts';
-import { boardHello } from '../cli/runner-board.ts';
+import { boardHello, boardStartSettings } from '../cli/runner-board.ts';
 
 const example = () => loadConfig(readFileSync('docs/ops/runner.example.json', 'utf8'));
 
@@ -312,32 +312,50 @@ test('freeLane: the lowest lane no running job holds, none when all are taken', 
 });
 
 // review M2/M3 (#4527): the runner's start against the board, with a stand-in for the database (no board needed)
+test('a failed settings read after registration leaves the runner its own drain receipt', async () => {
+  const text = cfgWith({ steps: [['a']] }), file = loadConfig(text);
+  let registered = false;
+  const board = async (fn: string) => {
+    if (fn === 'runner_hello_receipt') {
+      registered = true;
+      return { ended: 2, started_at: '2026-01-01T10:00:00.123456Z' };
+    }
+    if (registered) throw new Error('board unavailable');
+    return null;
+  };
+  const hello = await boardHello(board, 'pc', '', text, file, () => {});
+  assert.equal((await boardStartSettings(board, 'pc', () => {})).stackGap, 30);
+  assert.equal(hello.started, '2026-01-01T10:00:00.123456Z');
+  assert.equal(hello.ended, 2);
+});
+
 test('boardHello: a board older than the runner keeps runner.json and the 3-argument hello; a refused setting goes back to the board', async () => {
   const text = cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(2, { slots: 4 }));
   const file = loadConfig(text);
-  // a stand-in for the board: records each call, answers cb.runner_hello with 3 ended jobs and cb.runner_settings with row.
-  // #6698: hello is the parameters the board's cb.runner_hello takes, by name: a call naming one it does not take is
-  // refused as Postgres refuses it (42883, undefined function), whatever the count. Default: today's board
+  // Receipt and legacy hello have separate names and contracts.
   const HELLO_NOW = ['runner', 'log_url', 'recipes', 'slots', 'db_lanes', 'setting_refused', 'caps'];
-  const fake = (row: object | undefined, fail: { read?: string; hello?: string[] } = {}) => {
+  const fake = (row: object | undefined, fail: { read?: string; receipt?: string; hello?: string[] } = {}) => {
     const calls: { fn: string; args: Record<string, unknown> }[] = [];
     const takes = new Set(fail.hello ?? HELLO_NOW);
     const board = async (fn: string, args: Record<string, unknown>) => {
       calls.push({ fn, args });
       if (fn === 'runner_settings' && fail.read) throw Object.assign(new Error('x'), { code: fail.read });
+      if (fn === 'runner_hello_receipt' && fail.receipt) throw Object.assign(new Error('x'), { code: fail.receipt });
       if (fn === 'runner_hello' && Object.keys(args).some((k) => !takes.has(k))) throw Object.assign(new Error('x'), { code: '42883' });
-      return fn === 'runner_hello' ? 3 : row ?? null;
+      if (fn === 'runner_hello_receipt') return { ended: 3, started_at: '2026-01-01T10:00:00.123Z' };
+      if (fn === 'runner_hello') return 3;
+      return row ?? null;
     };
     return { board, calls };
   };
-  const helloArgs = (f: ReturnType<typeof fake>) => f.calls.filter((c) => c.fn === 'runner_hello').map((c) => Object.keys(c.args).sort().join(','));
+  const helloArgs = (f: ReturnType<typeof fake>, fn = 'runner_hello') => f.calls.filter((c) => c.fn === fn).map((c) => Object.keys(c.args).sort().join(','));
   const said: string[] = [], say = (m: string) => said.push(m);
   // the board's setting fits: run it, report it, no refusal
   let f = fake({ slots_set: 12, lanes_set: null });
   let r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
   assert.deepEqual([r.cfg.slots, r.cfg.dbLanes, r.ended, r.fromBoard], [12, 2, 3, true]);
   const sent = f.calls[1]!.args;
-  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'localmerge', 'fresh', 'train', 'review']]);
+  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'localmerge', 'fresh', 'train', 'review', 'ref', 'claim_no']]);
   assert.equal(f.calls.length, 2, 'one hello on a board that takes it');
   // a setting runner.json cannot take (9 lanes on a file with one shared stack): runner.json's counts, and the reason
   // in the hello for the page
@@ -355,12 +373,16 @@ test('boardHello: a board older than the runner keeps runner.json and the 3-argu
   assert.match(said[0]!, /board is older than this runner.*4 slots and 2 DB lane/);
   // the read there but the hello still the old one (undefined function): the same
   const OLD = 'log_url,recipes,runner';
+  f = fake({ slots_set: 12 }, { receipt: '42883' });
+  r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
+  assert.deepEqual([r.cfg.slots, r.ended, r.fromBoard, r.started], [12, 3, true, null]);
   for (const hello of [['runner', 'log_url', 'recipes'], HELLO_NOW.filter((p) => p !== 'caps')]) { // 3 parameters; before caps (#6388)
     said.length = 0;
-    f = fake({ slots_set: 12, lanes_set: null }, { hello });
+    f = fake({ slots_set: 12, lanes_set: null }, { receipt: '42883', hello });
     r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
     assert.deepEqual([r.cfg, r.ended, r.fromBoard], [file, 3, false], hello.join(','));
-    assert.deepEqual(helloArgs(f), [[...HELLO_NOW].sort().join(','), OLD], 'today\'s hello refused, then the old one taken');
+    assert.deepEqual(helloArgs(f, 'runner_hello_receipt'), ['caps,db_lanes,log_url,recipes,runner,setting_refused,slots']);
+    assert.deepEqual(helloArgs(f), [[...HELLO_NOW].sort().join(','), OLD]);
     assert.match(said.join('\n'), /board is older than this runner.*4 slots and 2 DB lane/);
   }
   // anything else still stops the start

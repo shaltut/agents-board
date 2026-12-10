@@ -500,18 +500,18 @@ test('#6233: a first signal drains: the running job finishes and passes, nothing
     writeFileSync(trace, '');
     writeFileSync(action, 'SIGTERM');
     await until('the runner to say it drains', () => /SIGTERM: draining: no new jobs; 1 running job/.test(runner.out) || undefined, 20_000);
-    const later = await add('ok'); // queued while draining: a claim would start it
+    await until('the board to show the runner draining', async () =>
+      (await sql`select cb.jobs_list('demo')->'runners' as runners`)[0].runners.some((r: any) => r.name === NAME && r.mode === 'draining' && !r.live));
+    await assert.rejects(add('ok'), /no runner is live/i);
     await sleep(1_500);
     assert.equal(runner.child.exitCode, null, 'the runner waits for the running job');
     assert.equal((await get(id)).state, 'running', 'the running job was not cut');
-    assert.equal((await get(later)).state, 'queued', 'nothing new is claimed while draining');
     writeFileSync(STOP, '');
     assert.equal(await runner.exited, 0);
     const done = await get(id);
     assert.equal(done.state, 'passed', done.summary);
     assert.equal(readFileSync(trace, 'utf8'), '', 'no process tree was stopped');
     assert.doesNotMatch(runner.out, /cancelled/);
-    await session`select cb.job_cancel(${later}, 'B1@mac')`;
   } finally {
     rmSync(STOP, { force: true });
     if (runner.child.exitCode === null && runner.child.signalCode === null) runner.child.kill('SIGKILL');
@@ -534,6 +534,9 @@ test('#6233: the drain file drains as a signal does, once', async () => {
     writeFileSync(STOP, '');
     assert.equal(await runner.exited, 0);
     assert.equal((await get(id)).state, 'passed');
+    const [{ runners }] = await sql`select cb.runner_queue()->'runners' as runners`;
+    const stopped = runners.find((r: any) => r.name === NAME);
+    assert.deepEqual([stopped.mode, stopped.alive], ['on', false]);
   } finally {
     rmSync(STOP, { force: true });
     if (runner.child.exitCode === null && runner.child.signalCode === null) runner.child.kill('SIGKILL');
@@ -1067,7 +1070,7 @@ const DHOME = join(TMP, 'dhome');
 const direct = (name: string, gitUrl: string, id: number, sha = MAIN, lockfile = 'lock.txt') => {
   const cfg = loadConfig(JSON.stringify({ slots: 1, log: { host: '127.0.0.1', port: 1, peers: [] },
     projects: { [name]: { ...project(gitUrl, { ok: recipes.ok }), base: join(TMP, 'direct'), lockfile } } }));
-  return runJob({ id, project: name, recipe: 'ok', sha, params: {} }, { cfg, home: DHOME, slot: 1, stop: new AbortController().signal });
+  return runJob({ id, project: name, recipe: 'ok', sha, params: {} }, { cfg, home: DHOME, slot: 1, stop: new AbortController().signal, fetchWaitsMs: [20, 20] });
 };
 const dlog = (id: number) => readFileSync(join(DHOME, 'logs', `${id}.log`), 'utf8');
 
@@ -1099,7 +1102,9 @@ test('an origin that does not answer keeps the slot clone and what is in it', as
   writeFileSync(marker, '1');
   rmSync(ORIGIN3, { recursive: true, force: true });
   const b = await direct('kept', ORIGIN3, 900005);
-  assert.equal(b?.summary, 'error: could not fetch from origin');
+  // #7420: tried again, then handed back to the queue for another runner (no longer an error at once)
+  assert.equal(b?.summary, 'error: origin could not be reached from this runner');
+  assert.deepEqual(b?.requeue, { origin: true });
   assert.ok(existsSync(marker), 'the slot was wiped for an outside problem');
 });
 

@@ -1,5 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 
@@ -252,6 +253,107 @@ test('jobs_list shows queued and running jobs and the runner\'s last beat', asyn
   assert.equal(l.runners[0].name, 'pc');
   assert.equal(l.runners[0].recipes.length, 2);
   assert.ok(Date.now() - new Date(l.runners[0].last_seen).getTime() < 60_000);
+});
+
+test('a runner with no beat for three minutes hands its jobs back to the queue', async () => {
+  const { sql, add, runner } = await setup();
+  const other = runnerConn();
+  await other`select cb.runner_hello('pc2', 'http://127.0.0.1:2', ${other.json(RECIPES as any)}, caps => ${other.json(['claim_no'])})`;
+  const a = await add('B1@mac'), b = await add('B1@mac'), c = await add('B1@mac');
+  assert.equal((await runner`select cb.job_claim('pc', false) as j`)[0].j.id, a.id);
+  assert.equal((await runner`select cb.job_claim('pc', false) as j`)[0].j.id, b.id);
+  assert.equal((await other`select cb.job_claim('pc2', false) as j`)[0].j.id, c.id);
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 0, 'a beating runner keeps its jobs');
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 2);
+  const jobs = await sql`select id, state, runner, started_at from cb.jobs where id in (${a.id}, ${b.id}, ${c.id}) order by id`;
+  assert.deepEqual(jobs.slice(0, 2).map((j: any) => [j.state, j.runner, j.started_at]), [['queued', null, null], ['queued', null, null]]);
+  assert.equal(jobs[2]!.state, 'running');
+  assert.equal(jobs[2]!.runner, 'pc2');
+  assert.ok(jobs[2]!.started_at);
+  assert.equal((await other`select cb.job_claim('pc2', false) as j`)[0].j.id, a.id, 'another live runner can claim a handed-back job');
+});
+
+test('a stale ref job resets its resolved sha before it is resolved again', async () => {
+  const { sql, runner, add } = await setup();
+  const { id } = await add('B1@mac');
+  await sql`update cb.jobs set ref = 'main', sha = ${'0'.repeat(40)} where id = ${id}`;
+  await sql`update cb.runners set caps = array['ref', 'claim_no'] where name = 'pc'`;
+  const first = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
+  assert.equal((await runner`select cb.job_resolved(${id}, 'pc', ${'1'.repeat(40)}, ${first.claim_no}) as ok`)[0].ok, true);
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
+  assert.equal((await sql`select sha from cb.jobs where id = ${id}`)[0].sha, '0'.repeat(40));
+  const second = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
+  assert.notEqual(second.started_at, first.started_at);
+  assert.equal((await runner`select cb.job_resolved(${id}, 'pc', ${'3'.repeat(40)}, ${first.claim_no}) as ok`)[0].ok, false);
+  assert.equal((await runner`select cb.job_resolved(${id}, 'pc', ${'2'.repeat(40)}, ${second.claim_no}) as ok`)[0].ok, true);
+});
+
+test('a delayed finish from before a same-name stale reclaim cannot end the new claim', async () => {
+  const { sql, runner, add } = await setup();
+  const { id } = await add('B1@mac');
+  await sql`update cb.runners set caps = array['claim_no'] where name = 'pc'`;
+  const old = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
+  const current = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
+  assert.notEqual(current.claim_no, old.claim_no);
+  assert.equal((await runner`select cb.job_requeue(${id}, 'pc', 'late handback', true, ${old.claim_no}) as result`)[0].result, 'gone');
+  assert.equal((await sql`select state from cb.jobs where id = ${id}`)[0].state, 'running');
+  assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'late', false, ${old.claim_no}) as ok`)[0].ok, false);
+  assert.equal((await sql`select state from cb.jobs where id = ${id}`)[0].state, 'running');
+  assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'current', false, ${current.claim_no}) as ok`)[0].ok, true);
+});
+
+test('a legacy runner may finish its first claim but cannot claim its requeued attempt', async () => {
+  const { runner, add } = await setup();
+  const capable = runnerConn();
+  await capable`select cb.runner_hello('pc-new', 'http://127.0.0.1:3', ${capable.json(RECIPES as any)}, caps => ${capable.json(['claim_no'])})`;
+  const first = await add('B1@mac'), retried = await add('B1@mac');
+  const a = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
+  assert.equal((await runner`select cb.job_finish(${first.id}, 'pc', 'passed', 0, 'legacy first finish') as ok`)[0].ok, true);
+  const b = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
+  assert.equal(b.id, retried.id);
+  assert.equal((await runner`select cb.job_requeue(${retried.id}, 'pc', 'legacy handback') as r`)[0].r, 'queued');
+  assert.equal((await runner`select cb.job_claim('pc', false) as j`)[0].j, null);
+  const next = (await capable`select cb.job_claim('pc-new', false) as j`)[0].j;
+  assert.equal(next.id, retried.id);
+  assert.equal((await capable`select cb.job_finish(${retried.id}, 'pc-new', 'passed', 0, 'new finish', false, ${next.claim_no}) as ok`)[0].ok, true);
+  assert.equal(a.claim_no, 1);
+});
+
+test('schema reapply marks legacy running claims, then a reclaim fences their delayed completion', { timeout: 120_000 }, async () => {
+  const { sql, runner, add } = await setup();
+  const a = await add('B1@mac'), b = await add('B1@mac'), queued = await add('B1@mac');
+  const capable = runnerConn();
+  await capable`select cb.runner_hello('pc-new', 'http://127.0.0.1:3', ${capable.json(RECIPES as any)}, caps => ${capable.json(['claim_no'])})`;
+  await runner`select cb.job_claim('pc', false)`;
+  await runner`select cb.job_claim('pc', false)`;
+  await sql`update cb.jobs set claim_no = 0 where id in (${a.id}, ${b.id})`;
+  await sql`update cb.jobs set summary = 'legacy counted-false memory handback' where id = ${queued.id}`;
+  execFileSync('node', ['db/setup.ts', '--test'], { encoding: 'utf8', env: { ...process.env, CB_TEST_DB: new URL(TEST_URL).pathname.slice(1) } });
+  assert.deepEqual((await sql`select claim_no from cb.jobs where id in (${a.id}, ${b.id}) order by id`).map((j: any) => j.claim_no), [1, 1]);
+  assert.equal((await sql`select claim_no from cb.jobs where id = ${queued.id}`)[0].claim_no, 1, 'a pre-upgrade requeued job also needs a capable runner');
+  assert.equal((await runner`select cb.job_finish(${a.id}, 'pc', 'passed', 0, 'legacy completion') as ok`)[0].ok, true);
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
+  assert.equal((await runner`select cb.job_claim('pc', false) as j`)[0].j, null, 'the legacy runner cannot take a reclaimed attempt');
+  const current = (await capable`select cb.job_claim('pc-new', false) as j`)[0].j;
+  assert.equal(current.claim_no, 2);
+  assert.equal((await runner`select cb.job_finish(${b.id}, 'pc', 'passed', 0, 'late legacy completion') as ok`)[0].ok, false);
+  assert.equal((await sql`select state from cb.jobs where id = ${b.id}`)[0].state, 'running');
+  assert.equal((await capable`select cb.job_finish(${b.id}, 'pc-new', 'passed', 0, 'new completion', false, ${current.claim_no}) as ok`)[0].ok, true);
+});
+
+test('a runner restart after a missed beat requeues its old jobs instead of ending them', async () => {
+  const { sql, add, runner } = await setup();
+  const { id } = await add('B1@mac');
+  await runner`select cb.job_claim('pc', false)`;
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
+  assert.equal((await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json(RECIPES as any)}) as n`)[0].n, 0);
+  const [job] = await sql`select state, runner, started_at from cb.jobs where id = ${id}`;
+  assert.deepEqual({ ...job }, { state: 'queued', runner: null, started_at: null });
 });
 
 // #3703: a project of several repos; the runner publishes its recipes per repo

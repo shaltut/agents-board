@@ -17,7 +17,7 @@ import { afterCounts, cut, mask, nothingRan, summarize, TestCounts } from './sum
 import { retryEbusy } from './test-retry.ts';
 import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
 import { reapWindows, stopOwnedWindows, type ReapRoot } from './runner-reap.ts';
-import { mergeOnMain } from './runner-merge.ts';
+import { FETCH_WAITS_MS, fetchOrigin, mergeOnMain, onOriginBranch, pullMissing } from './runner-merge.ts';
 
 const WIN = process.platform === 'win32';
 const SHA = /^[0-9a-f]{7,40}$/;
@@ -50,7 +50,9 @@ const REF = /^(?!.*\.\.)(?![-/])(?!.*(?:^|\/)\.)(?!.*\/\/)(?!.*\/$)(?!.*\.lock$)
 // not run; there is nothing to finish
 // note (#6654): a review job's findings, for the card (cb.job_note) before the job is finished
 // memory (#6673): handed back because free memory was under runner.json's minFreeMb at its stack turn; its lane is not at fault
-export type Requeue = { lane: number; port: string | null; memory?: true } | { docker: true };
+// requeue.origin (#7420): origin did not answer a fetch, tried again after each wait: the network's fault, not the job's. Handed back,
+// counted toward the board's cap, so another runner (or this one later) takes it
+export type Requeue = { lane: number; port: string | null; memory?: true } | { docker: true } | { origin: true };
 export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; nothing_ran?: true; requeue?: Requeue; superseded?: true; note?: string };
 // #6745: what a Docker hand-back says. The summary is the end an older board, or the 4th hand-back, gives the job; the reason is what
 // the queued job shows meanwhile
@@ -370,12 +372,15 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 /** Runs one claimed job. Returns its result, or null when it was cancelled (the board already holds its end). */
 // cacheCloneMs / cacheRetryMs: the limits below, for a test to shorten
 // dockerInfo: the Docker-is-running probe, for a test with no Docker
+// fetchWaitsMs (#7420): the waits before a failed fetch from origin is tried again, for a test to shorten; name: the runner's name, for
+// the words of a job handed back because origin did not answer
 // supersede (#6430): asks the board to end a job whose branch moved on: 'superseded' when it did (a newer job covers the sha), else
 // the job runs. Absent (a test, a runner without a board call): the job runs.
 // memHeld (#6673): why no DB stack may start now (free memory under the minimum), or null; absent: no memory check
 // recordMerge (#6652): tells the board the default branch's tip and the PR head a PR job's merge was built from, before the recipe runs. It never
 // throws (the caller logs a failure): the job runs on, and a job with none recorded is no proof for merge-on-green
 type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[];
+  fetchWaitsMs?: readonly number[]; name?: string;
   resolved?: (sha: string) => Promise<void>;
   memHeld?: () => string | null;
   supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'>; recordMerge?: (base: string, head: string) => Promise<void> };
@@ -438,6 +443,11 @@ async function steps(j: JobRow, o: RunOpts, io: Io, note: { text: string }): Pro
     } catch { return ''; }
   };
   const summary = (from: number) => summarize(tail(from)).text;
+  // #7420: a failed fetch from origin's lines in the log, the waits before its next tries, and the end of a job origin never answered:
+  // handed back to the queue for another runner (or this one, later)
+  const say = (line: string) => { writeSync(io.fd, line); };
+  const waits = o.fetchWaitsMs ?? FETCH_WAITS_MS;
+  const unreachable = (): Draft => ({ state: 'error', exit_code: null, text: `error: origin could not be reached from ${o.name ?? 'this runner'}`, requeue: { origin: true } });
 
   // 2. the slot clone at the sha. Git and docker run with the job's base env (the user's profile, so git's
   // credentials, but never the runner's CB_* or database URL) and no prompts.
@@ -539,36 +549,38 @@ async function steps(j: JobRow, o: RunOpts, io: Io, note: { text: string }): Pro
     // git no longer reads (a job emptied .git/HEAD) fails here like a failed fetch
     const u = await run([...G, 'config', 'remote.origin.url', p.git], { cwd: dir, env: genv, io, ms: GIT_MS, stop, show: 'git config remote.origin.url <origin>' });
     if (stop.aborted) return null;
+    // #7420: the fetch is tried again in place after each wait. Origin may list its refs while a fetch's transfer fails, so
+    // whether it answers is asked only after the last try
     let fetched = false;
     if (u.code === 0) {
       copyFileSync(join(gitDir, 'config'), saved);
-      const f = await git(['fetch', '--write-commit-graph', '--prune', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
+      const f = await fetchOrigin(git, ['fetch', '--write-commit-graph', '--prune', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*'], stop, say, waits);
       if (stop.aborted) return null;
       fetched = f.code === 0;
     }
     if (fetched) break;
-    if (again) return err('error: could not fetch from origin');
     // start over only when origin answers (the clone is what broke); an outside problem (network, credentials) keeps
-    // the slot and its install. Asked outside the clone, which may be what broke. --exit-code: 2 = origin answered with
-    // no HEAD (a bare origin's unborn default branch)
+    // the slot and its install, and hands the job back (#7420). Asked outside the clone, which may be what broke.
+    // --exit-code: 2 = origin answered with no HEAD (a bare origin's unborn default branch)
     const ls = await run([...G, 'ls-remote', '--exit-code', p.git, 'HEAD'], { cwd: p.base, env: genv, io, ms: GIT_MS, stop, capture: true, show: 'git ls-remote --exit-code <origin> HEAD' });
     if (stop.aborted) return null;
-    if (ls.code !== 0 && ls.code !== 2) return err('error: could not fetch from origin');
+    if (ls.code !== 0 && ls.code !== 2) return unreachable();
+    if (again) return err('error: could not fetch from origin');
   }
   let full: string;
   let review: Target | null = null;
   if (j.recipe === REVIEW) {
     // #6654: the review job: no merge ref, no install, no steps. The PR head is checked out below as any job's commit is
     if (!p.review || pr === null) return err('error: a review job needs a PR (cb run review --pr) and a review block for the repo in runner.json');
-    const t = await reviewTarget(git, stop, pr, params.agent![0]!, p.review);
+    const t = await reviewTarget(git, stop, pr, params.agent![0]!, p.review, { waits, log: say });
     if (t === null) return null;
-    if ('error' in t) return err(t.error);
+    if ('error' in t) return t.unreachable ? unreachable() : err(t.error);
     review = t;
     full = t.head;
   } else if (train) {
-    const t = await mergeOnMain(git, train, stop);
+    const t = await mergeOnMain(git, train, stop, { waits, log: say });
     if (t === null) return null;
-    if ('error' in t) return err(t.error);
+    if ('error' in t) return t.unreachable ? unreachable() : err(t.error);
     full = t.merge;
     note.text = t.note;
   } else if (ref !== null) {
@@ -612,9 +624,9 @@ async function steps(j: JobRow, o: RunOpts, io: Io, note: { text: string }): Pro
     // refs/pull/<n>/merge is never read: GitHub makes it when it gets to it, and one sat on a main 234 files behind while gh still said
     // MERGEABLE. The head must be on a branch of origin (#6388: a fork's is on none); main was fetched just above. Commits only: the
     // link drop, checkout and clean below then bring the slot to the merge
-    const t = await mergeOnMain(git, [pr], stop);
+    const t = await mergeOnMain(git, [pr], stop, { waits, log: say });
     if (t === null) return null;
-    if ('error' in t) return err(t.error);
+    if ('error' in t) return t.unreachable ? unreachable() : err(t.error);
     full = t.merge;
     const head = t.heads[0]!.sha;
     writeSync(io.fd, `runner: PR #${pr}: head ${head}, origin/${t.branch} ${t.base}, merge ${full}\n`);
@@ -853,18 +865,24 @@ const AGENT_SETUP = /(?:^|\/)(?:\.claude\/|CLAUDE(?:\.local)?\.md$)/i;
 /** The PR head (refs/pull/<n>/head, kept outside refs/remotes), which must be on a branch of origin (a fork's is on none, as for
  *  PR jobs); the main tip and its merge base with the head (not GitHub's merge ref: it goes stale); the diff between them; the
  *  agent's text from the main tip, so a PR cannot rewrite its own reviewer. null: stopped. */
-async function reviewTarget(git: Git, stop: AbortSignal, pr: number, agent: string, cfg: Review): Promise<Target | { error: string } | null> {
+export async function reviewTarget(git: Git, stop: AbortSignal, pr: number, agent: string, cfg: Review, retry: { waits: readonly number[]; log: (line: string) => void }): Promise<Target | { error: string; unreachable?: true } | null> {
   if (!cfg.agents.includes(agent)) return { error: `error: ${agent} is not one of the reviewers runner.json allows here` };
   const out = async (args: string[]) => { const r = await git(args, true); return stop.aborted ? null : r.code === 0 ? r.out : ''; };
-  const hf = await git(['fetch', '--no-tags', 'origin', `+refs/pull/${pr}/head:refs/cb-review/${pr}`]);
+  // #7420: tried again while it fails; "no head" only when origin answered so, else origin could not be reached
+  let answered: boolean | null = null;
+  const hf = await fetchOrigin(git, ['fetch', '--no-tags', 'origin', `+refs/pull/${pr}/head:refs/cb-review/${pr}`], stop, retry.log, retry.waits,
+    async () => (answered = await pullMissing(git, pr)) === true);
   if (stop.aborted) return null;
-  if (hf.code !== 0) return { error: `error: PR #${pr} has no head on origin (a wrong number, or GitHub has not made it yet)` };
+  if (hf.missing) return { error: `error: PR #${pr} has no head on origin (a wrong number, or GitHub has not made it yet)` };
+  if (hf.code !== 0) return answered === null ? { error: `error: PR #${pr}: origin could not be reached`, unreachable: true } : { error: `error: PR #${pr}: its head could not be fetched from origin` };
   const head = (await out(['rev-parse', '--verify', '--quiet', `refs/cb-review/${pr}^{commit}`]))?.trim();
   if (head === undefined) return null;
   if (!/^[0-9a-f]{40}$/.test(head)) return { error: `error: PR #${pr} has no head on origin` };
-  const on = await out(['for-each-ref', '--count=1', '--contains', head, '--format=%(refname)', 'refs/remotes/origin/']);
+  const on = await onOriginBranch(git, head, stop, retry); // #7436: a push in between is fetched, not refused
   if (on === null) return null;
-  if (!on.trim()) return { error: `error: PR #${pr} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): it is not reviewed` };
+  if (on === 'unreachable') return { error: `error: PR #${pr}: origin could not be reached`, unreachable: true };
+  if (on === 'failed') return { error: `error: PR #${pr}: could not tell whether its head is on a branch of origin: see the job log` };
+  if (on === 'fork') return { error: `error: PR #${pr} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): it is not reviewed` };
   // the default branch as origin says it now: the slot's own refs/remotes/origin/HEAD is never refreshed, and an earlier job's
   // code could point it at its branch, whose agent text would then be "main's". The branch ref itself the fetch above forced
   const sym = await out(['ls-remote', '--symref', 'origin', 'HEAD']);
@@ -964,15 +982,19 @@ export async function originBranches(git: (args: string[], capture?: boolean) =>
 
 /** #6368: hands a job whose lane's port is taken (#6745: or that found Docker down; #6673: or that met too little free memory, not counted) back to the queue. True when the board queued it again; false when the caller
  *  ends it as an error (the 4th hand-back, a job that ended meanwhile, a refusal, a board from before job_requeue). */
-export async function handBack(board: Board, runner: string, id: number, r: Result, say: (m: string) => void): Promise<boolean> {
+export async function handBack(board: Board, runner: string, id: number, claimNo: number, r: Result, say: (m: string) => void): Promise<boolean> {
   const q = r.requeue;
   const docker = !!q && 'docker' in q;
   const memory = !!q && 'lane' in q && !!q.memory;
+  const origin = !!q && 'origin' in q; // #7420: counted, so an origin no runner reaches ends the job after the cap
+  const words = r.summary.replace(/^error: /, '');
   try {
     // #6673: a memory hand-back is not counted toward the cap (rv455); a port or Docker hand-back sends the 3 arguments an older board takes
-    const answer = await board('job_requeue', { id, runner, reason: docker ? DOCKER_REQUEUED : r.summary, ...(memory ? { counted: false } : {}) });
+    const reason = docker ? DOCKER_REQUEUED : origin ? `${words}: the job waits in the queue for another try` : r.summary;
+    const answer = await board('job_requeue', { id, runner, reason, ...(memory ? { counted: false } : {}), claim_no: claimNo });
     if (answer === 'queued') {
       say(`job #${id}: ${docker ? 'Docker is not running; back in the queue until it answers'
+        : origin ? `${words}; back in the queue`
         : memory ? `${r.summary}; back in the queue, for a runner with free memory`
         : `${r.summary}; back in the queue, DB lane ${q && 'lane' in q ? q.lane : '?'} set aside for a while`}`);
       return true;
@@ -1002,7 +1024,7 @@ export function supersededBy(sha: string, held: string[], tips: Map<string, stri
  *  running job ('gone': it ended on the board, e.g. cancelled just before). A refusal (a `raise`, P0001) gets one resend: the summary becomes a pointer to the log (and the
  *  exit code is dropped unless the refusal was the summary's `looks like`); a second refusal is logged and given up ('gave-up'), so
  *  the slot frees. Any other board error (a missing function, no permission) is logged and given up the same way. */
-export async function finish(board: Board, runner: string, id: number, r: Result, say: (m: string) => void, wait = 30_000): Promise<'done' | 'gone' | 'gave-up'> {
+export async function finish(board: Board, runner: string, id: number, claimNo: number, r: Result, say: (m: string) => void, wait = 30_000): Promise<'done' | 'gone' | 'gave-up'> {
   const withheld = `summary withheld: see cb job log ${id}`;
   let { exit_code, summary } = r;
   // #6654: a review's findings go on its card first, while the job is still this runner's running job (job_note checks that).
@@ -1011,7 +1033,7 @@ export async function finish(board: Board, runner: string, id: number, r: Result
   if (r.note) {
     let why: string | null = null;
     for (let k = 1; ; k++) {
-      try { why = await board('job_note', { id, runner, note: r.note }) === true ? null : 'the board no longer holds the job'; break; } catch (e: any) {
+      try { why = await board('job_note', { id, runner, note: r.note, claim_no: claimNo }) === true ? null : 'the board no longer holds the job'; break; } catch (e: any) {
         why = e?.message ?? String(e);
         const transient = e?.name !== 'PostgresError' || /^(08|40|53|57|25)/.test(e.code ?? ''); // as the finish loop below reads them
         if (!transient || k >= 3) break;
@@ -1026,7 +1048,7 @@ export async function finish(board: Board, runner: string, id: number, r: Result
   for (;;) {
     try {
       const diagnostic = r.nothing_ran && summary === r.summary ? { nothing_ran: true } : {};
-      return await board('job_finish', { id, runner, state: r.state, exit_code, summary, ...diagnostic }) === true ? 'done' : 'gone';
+      return await board('job_finish', { id, runner, state: r.state, exit_code, summary, claim_no: claimNo, ...diagnostic }) === true ? 'done' : 'gone';
     } catch (e: any) {
       if (e?.name === 'PostgresError' && e.code !== 'P0001' && !/^(08|40|53|57|25)/.test(e.code ?? '')) {
         say(`job #${id}: the board cannot take its end (${e.message}); giving up, it stays running until the next runner start`);
