@@ -12137,7 +12137,8 @@ function leadOnlyRules(command, role, shell, psForeachValue = false) {
   if (can(role, 'merge')) return null;
   // #6980: apt reads hook commands from a config file named by -c, APT_CONFIG, or -o Dir:: (Dir::Etc and any Dir subkey)
   let aptFromExport;
-  const apt = scanCommands(unbrace(command), APT_NAMES, (w, i) => {
+  // Plain words without APT_CONFIG, options, or quoting cannot supply apt configuration.
+  const apt = /APT_CONFIG|[^\w\s=;$>]/i.test(command) && scanCommands(unbrace(command), APT_NAMES, (w, i) => {
     const named = (aptFromExport ??= aptConfigFromExport(command)) || w.slice(0, i).some((x) => /^APT_CONFIG=/i.test(x)) || aptOptionHidesConfig(w, i);
     return named ? `apt with a config file (-c, --config-file, APT_CONFIG, -o Dir::) can run any command from its hooks, which the guard cannot read: ${LEAD_MERGES}` : null;
   }, runnerArg);
