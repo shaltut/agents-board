@@ -13,6 +13,10 @@ const ask = (command: string, role: string) => evaluate({
 } as never) as { allow: boolean; reason?: string };
 
 const allowed = [
+  `n=$(grep -n "fn x" a.ts | cut -d: -f1); sed -n "$n,$((n+25))p" a.ts`,
+  `s=$(grep -n "y" a.ts | cut -d: -f1) && sed -i "\${s},$((s+5))d" a.ts`,
+  `s=$(grep -n "^/\\*\\* N" a.ts | cut -d: -f1) && sed -i "\${s},$((s+5))d" a.ts`,
+  `n=$(grep -n "function foo" a.ts | cut -d: -f1); sed -n "$n,$((n+9))p" a.ts`,
   // the card's four rows
   `n=$(grep -n "fn x" a.ts | cut -d: -f1); sed -n "$((n)),$((n+25))p" a.ts`,
   `n=$(wc -l < a.ts); head -n $((n-2)) a.ts`,
@@ -41,12 +45,7 @@ const allowed = [
 ];
 
 const refused = [
-  // #7311: sed requires an explicit numeric address when the name comes from command output or the environment.
-  `n=$(grep -n "fn x" a.ts | cut -d: -f1); sed -n "$n,$((n+25))p" a.ts`,
-  `s=$(grep -n "y" a.ts | cut -d: -f1) && sed -i "\${s},$((s+5))d" a.ts`,
-  `s=$(grep -n "^/\\*\\* N" a.ts | cut -d: -f1) && sed -i "\${s},$((s+5))d" a.ts`,
   `m=$(sed -n "$n,\\$p" a.ts | grep -n y | head -1 | cut -d: -f1); L=$((n+m-1))`,
-  `n=$(grep -n "function foo" a.ts | cut -d: -f1); sed -n "$n,$((n+9))p" a.ts`,
   // the #7489 hole stays shut
   `n=$(echo 'a[$(gh pr merge 5)]'); echo $((n))`, `L='a[$(gh pr merge 5)]'; echo $((L))`, `n=$(cat f); echo $((n+1))`, `n=$(printf '%s' 'a[$(gh pr merge 5)]'); echo $((n))`,
   // a command that prints a name too, or text, or anything beside the number

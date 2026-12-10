@@ -58,7 +58,7 @@ test('#7334: sed prints the line selected by a literal loop index', () => {
 test('#7334: a sed range needs known integer operands', () => {
   for (const role of ROLES) {
     assert.equal(ask('L=5; git show HEAD:f.txt | sed -n "$((L)),$((L+60))p"', role), true, role);
-    assert.equal(ask('L=$(grep -n x f.txt | head -1 | cut -d: -f1); sed -n "$L,$((L+40))p" f.txt', role), false, role);
+    assert.equal(ask('L=$(grep -n x f.txt | head -1 | cut -d: -f1); sed -n "$L,$((L+40))p" f.txt', role), true, role);
     assert.equal(ask('L="a[1]"; sed -n "$((L))p" f.txt', role), false, role);
   }
 });
@@ -121,15 +121,18 @@ for (const [command, allow] of [
   ['sed -n "$((n-5)),$((n+5))p" f', true],
   ['n=40; sed -n "$n,$((n+20))p" f', true],
   ['n=$((20+20)); sed -n "${n}p" f', true],
-  [lookup + 'sed -n "$n,$((n+20))p" f', false],
+  [lookup + 'sed -n "$n,$((n+20))p" f', true],
   [lookup + 'sed -n "$((n)),$((n+20))p" f', true],
   ['sed "s/^/$t /" f', false],
   ['t=tag; sed "s/^/$t /" f', true],
+  ['n=$(grep -n x f g | cut -d: -f1); sed -n "${n}p" f', false],
+  ['n=$(grep -Hn x f | cut -d: -f1); sed -n "$((n))p" f', false],
+  ['read n; sed -n "${n}p" f', false],
 ] as const) {
   test('#7311: ' + command, () => {
     const result = evaluate({ tool: 'shell', role: 'builder', shell: 'bash', freshShell: true, command });
     assert.equal(result.allow, allow, result.reason);
-    if (command === lookup + 'sed -n "$n,$((n+20))p" f') assert.ok(result.reason.includes('$((n))'), result.reason);
+    if (!allow) assert.doesNotMatch(result.reason, /for a numeric address, write/);
   });
 }
 
