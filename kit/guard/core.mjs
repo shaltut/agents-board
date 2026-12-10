@@ -8122,10 +8122,22 @@ function bashProgramScope(text, includeFileCalls = false) {
   const outside = text.slice(0, found[0]) + ' ' + text.slice(found[1]);
   return SCRIPT_LANG.test(outside) || SCRIPT_LANG.test(outside.replace(/["'\\^]/g, '')) ? text : text.slice(found[2], found[3]);
 }
+// Recognize the complete edit. Callers still judge its output file and the original sed programs.
+function literalSedEdit(stage) {
+  const head = /^[ \t]*sed[ \t]+-i(?=[ \t])/.exec(stage);
+  if (!head) return false;
+  const expression = /[ \t]+-e[ \t]+'([^'\r\n]*)'/y;
+  let at = head[0].length;
+  expression.lastIndex = at;
+  for (let m; (m = expression.exec(stage)); at = expression.lastIndex) {
+    if (!sedPlainList(m[1])) return false;
+  }
+  return at > head[0].length && /^[ \t]+[\w./][\w./-]*[ \t]*$/.test(stage.slice(at));
+}
 // Return complete Bash stages with their original offsets. A group stays one input, and a pipe into an
 // interpreter keeps the full reading so the producing stage's bindings are visible to its consumer.
 function bashScriptStages(text) {
-  if (!/[;\n]/.test(text) || /\x60|(?:\\|\|[ \t]*)\r?\n/.test(text)) return null;
+  if (!/[;\n]|&&/.test(text) || /(?:\\|\|[ \t]*)\r?\n/.test(text)) return null;
   if (text.includes('<<')) {
     const docs = [];
     text = replaceHeredocs(text, (all, line, _id, starts, _offset, at) => {
@@ -8142,7 +8154,10 @@ function bashScriptStages(text) {
     if (i === text.length || (!depth && /[;&|\n]/.test(c) && !(c === '&' && /[<>]/.test(text[i - 1])))) {
       if (depth || (i === text.length && braces)) return null;
       const part = text.slice(start, i);
-      const bare = part.replace(/["'\\]/g, '');
+      // Only the stage classifier omits literal, non-executing sed expressions. The file edit still gets the full guard.
+      const classified = literalSedEdit(part) ? 'sed' : part;
+      if (classified.includes('\x60')) return null;
+      const bare = classified.replace(/["'\\]/g, '');
       const program = SCRIPT_LANG.test(bare);
       if (piped && (program || COULD_RUN_STDIN.test(bare))) return null;
       stages.push({ part, start, program });
