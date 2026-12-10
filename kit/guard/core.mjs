@@ -17219,7 +17219,13 @@ function arithRefusal(source) {
   if (!/\$\(\(|\$\[|\(\(|\blet\b|\b(?:declare|typeset|local)\b|\[\[|\w\[|\$\{!|\$\{\w+:/.test(source)) return null;
   // the body of a heredoc with a quoted delimiter that a non-shell interpreter reads is that program's text (python, node, perl), not bash's: its subscripts and
   // names are no bash arithmetic. Any other body (bash, sh, ssh, cat | bash, an unclear recipient) is read as bash
-  const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id) => (HEREDOC_QUOTED.test(line) && heredocToInterpreter(line) ? `${line}\n${id}` : all)) : source;
+  const text = source.includes('<<') ? replaceHeredocs(source, (all, line, id, _starts, at) => {
+    if (!HEREDOC_QUOTED.test(line)) return all;
+    // A standalone cat or tee into a named file writes literal text. A later command could consume the file.
+    const note = at === 0 && !source.slice(all.length).trim() && /^[ \t]*(?:cat|tee)\b/.test(line)
+      && DATA_HEREDOC.test(line) && heredocFiles(line)?.every(file => /^[\w./-]+\.(?:md|txt)$/i.test(file));
+    return note || heredocToInterpreter(line) ? `${line}\n${id}` : all;
+  }) : source;
   const assigns = [];
   const numeric = !redefinesNames(source); // (#7515: only where nothing in the command can change what wc, grep and cut are)
   const literal = numeric ? literalNames(text) : NO_LITERAL;
