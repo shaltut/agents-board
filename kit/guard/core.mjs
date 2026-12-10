@@ -8102,7 +8102,7 @@ function bashProgramScope(text, includeFileCalls = false) {
 // Return complete Bash stages with their original offsets. A group stays one input, and a pipe into an
 // interpreter keeps the full reading so the producing stage's bindings are visible to its consumer.
 function bashScriptStages(text) {
-  if (!/[;\n]/.test(text) || /<<|\$\(|[<>]\(|\x60|(?:\\|\|[ \t]*)\r?\n/.test(text)) return null;
+  if (!/[;\n]/.test(text) || /<<|[<>]\(|\x60|(?:\\|\|[ \t]*)\r?\n/.test(text)) return null;
   const stages = [];
   let start = 0, depth = 0, piped = false;
   for (let i = 0; i <= text.length;) {
@@ -8151,17 +8151,20 @@ function scriptPayloads(command, shell, fresh = false, outer = false, separate) 
   // In a flat Bash list, quotes in different statements cannot form one interpreter argument.
   // Keep the conservative string check on other statements, with the bindings of their own command.
   const stages = outer && fresh && shell === 'bash' && separate && bashScriptStages(text);
+  const baseline = stages ? separate : out;
+  if (!scriptStringsOf(text, 3, baseline, room, !text.includes('\n'), js, echoQuotes)) return null;
+  let at = 0;
+  if (text.includes('\n')) for (const r of text.split('\n')) {
+    if (!scriptStringsOf(r, 3, baseline, room, true, js && [js[0] - at, js[1] - at], echoQuotes, at)) return null;
+    at += r.length + 1;
+  }
+  baseline.delete(text);
   if (stages) {
     for (const { part, start, program } of stages) {
-      if (!scriptStringsOf(part, 3, program ? out : separate, room, true, null, echoQuotes, start)) return null;
+      if (program && !scriptStringsOf(part, 3, out, room, true, null, echoQuotes, start)) return null;
     }
     for (const value of out) separate.delete(value);
     if (out.size + separate.size > SCRIPT_STRINGS_MAX) return null;
-  } else if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js, echoQuotes)) return null;
-  let at = 0;
-  if (!stages && text.includes('\n')) for (const r of text.split('\n')) {
-    if (!scriptStringsOf(r, 3, out, room, true, js && [js[0] - at, js[1] - at], echoQuotes, at)) return null;
-    at += r.length + 1;
   }
   if ((room.nonLiteralExe || room.filledExe) && room.longList) return EXE_UNREAD;
   out.delete(text);
@@ -9900,7 +9903,7 @@ function helperParts(text) {
   parts.push([tail, false]);
   return parts;
 }
-function positionalCode(text, script = false, scope = null, inheritedSource = false) {
+function positionalCode(text, script = false, scope = null, inheritedSource = false, shell) {
   if (!ARG_VALUE.test(text)) return null;
   const command = stripMessages(text);
   if (!ARG_VALUE.test(command)) return null;
@@ -9918,7 +9921,8 @@ function positionalCode(text, script = false, scope = null, inheritedSource = fa
   if (/\bBASH_FUNC_[^\s=]+%%=/.test(command)) return ARG_CODE;
   const generated = /(?:\bsource\b|(?:^|\s)\.)\s/i.test(command);
   // A completed .NET method call has no function body. Its arguments still receive the ordinary role and stdin checks.
-  const definition = scope ?? (STAND_IN.test(command.includes(']::') ? command.replace(/\[[\w.]+\]::\w+\([ \t]*\)(?=[ \t]*(?:;|$))/g, ' ') : command)
+  const definitionText = shell === 'powershell' ? command.replace(/\$[\w:]+(?:\.\w+)+\([ \t]*\)/g, ' ') : command;
+  const definition = scope ?? (STAND_IN.test(definitionText.includes(']::') ? definitionText.replace(/\[[\w.]+\]::\w+\([ \t]*\)(?=[ \t]*(?:;|$))/g, ' ') : definitionText)
     || /\bfunction\b/i.test(command));
   if (!script && !generated && !definition) return null;
   const segments = [...command.matchAll(SEGMENT)];
@@ -12383,7 +12387,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
     }
     } finally { scriptText = false; }
   }
-  const argCode = positionalCode(String(command ?? ''), false, null, inheritedSource);
+  const argCode = positionalCode(String(command ?? ''), false, null, inheritedSource, shell);
   if (argCode) return argCode;
   const secret = secretRead(String(command ?? ''), shell);
   if (secret) return secret;
