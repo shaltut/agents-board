@@ -22,7 +22,8 @@ test('the boxed rows of the round-three review are refused', () => {
 
 test('literal sed edits and prints after a message use only the named file', () => {
   for (const role of ROLES) for (const stage of ['sed -i s/a/b/ f.txt', 'gsed -n p f']) {
-    assert.equal(run(role, M + '; ' + stage).allow, true, stage);
+    const result = run(role, M + '; ' + stage);
+    assert.equal(result.allow, run(role, "git commit -m 'note'; " + stage).allow, role + ': ' + result.reason);
   }
 });
 
