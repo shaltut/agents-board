@@ -8116,6 +8116,9 @@ create index if not exists jobs_finished_idx on cb.jobs (finished_at desc) where
 alter table cb.runners add column if not exists mode text not null default 'on';
 alter table cb.runners add column if not exists mode_by text;
 alter table cb.runners add column if not exists mode_at timestamptz;
+-- A process can stop taking work independently of the owner's pause. Its next hello clears this state.
+alter table cb.runners add column if not exists local_state text;
+select cb._ensure_check('cb.runners', 'runners_local_state_check', $c$local_state in ('draining', 'stopped')$c$);
 alter table cb.runners add column if not exists slots int;
 alter table cb.runners add column if not exists db_lanes int;
 alter table cb.runners add column if not exists slots_set int;
@@ -8170,9 +8173,12 @@ drop function if exists cb.jobs_ended cascade;
 drop function if exists cb.job_cancel cascade;
 drop function if exists cb.job_cancel_many cascade;
 drop function if exists cb.job_supersede cascade;
+drop function if exists cb.runner_hello(text, text, jsonb, int, int, text, jsonb, boolean) cascade;
+drop function if exists cb.runner_hello_receipt cascade;
 drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
+drop function if exists cb.runner_drain cascade;
 drop function if exists cb.jobs_requeue_stale cascade;
 drop function if exists cb.job_pins_due cascade;
 drop function if exists cb.runner_memory cascade;
@@ -8334,7 +8340,7 @@ end $$;
 -- (cb.runner_beat every 30 s). A new job needs a live one that offers its recipe: queued for none, it sat or failed
 -- while its session waited.
 create function cb._runner_live(r cb.runners) returns boolean language sql stable as $$
-  select r.mode = 'on' and coalesce(r.last_seen > now() - interval '90 seconds', false)
+  select r.mode = 'on' and r.local_state is null and coalesce(r.last_seen > now() - interval '90 seconds', false)
 $$;
 -- Who may queue a job (#4943): a squad seat of the project. Its latest session there in the last day has a role that the
 -- project's squad lists, as the role is only what the session's own cb iam said. The lead of a project with a squad
@@ -8663,7 +8669,8 @@ begin
     'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by cb._job_place(j), j.low, coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527, #6841)
                       where j.state in ('queued','running') and (p is null or j.project = p)), '[]'::jsonb),
     -- live, by the board's clock (#4943): cb jobs says it first
-    'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'mode', r.mode, 'live', cb._runner_live(r), 'caps', r.caps,
+    'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen,
+                  'mode', case when r.mode = 'on' and r.local_state = 'draining' then 'draining' else r.mode end, 'live', cb._runner_live(r), 'caps', r.caps,
                   'db_held', case when r.db_held_free_mb is not null then jsonb_build_object('free_mb', r.db_held_free_mb, 'min_mb', r.db_held_min_mb) end, 'recipes',
                   coalesce((select jsonb_agg(jsonb_build_object('project', rr.project, 'repo', rr.repo, 'recipe', rr.recipe, 'params', rr.params, 'db', rr.db)
                             order by rr.project, rr.repo, rr.recipe) from cb.runner_recipes rr where rr.runner = r.name), '[]'::jsonb))
@@ -8824,11 +8831,12 @@ begin
   if jsonb_typeof(coalesce(recipes, '[]'::jsonb)) is distinct from 'array' then raise exception 'recipes must be a list'; end if;
   perform cb.jobs_requeue_stale(runner_hello.runner);
   insert into cb.runners (name, log_url, started_at, last_seen, slots, db_lanes, setting_refused, caps)
-  values (runner, log_url, now(), now(), slots, db_lanes, left(setting_refused, 300), coalesce(case when jsonb_typeof(runner_hello.caps) = 'array' then array(select jsonb_array_elements_text(runner_hello.caps)) end, '{}'))
-  on conflict (name) do update set log_url = excluded.log_url, started_at = now(), last_seen = now(),
+  values (runner, log_url, date_trunc('milliseconds', clock_timestamp()), now(), slots, db_lanes, left(setting_refused, 300), coalesce(case when jsonb_typeof(runner_hello.caps) = 'array' then array(select jsonb_array_elements_text(runner_hello.caps)) end, '{}'))
+  on conflict (name) do update set log_url = excluded.log_url, started_at = greatest(date_trunc('milliseconds', clock_timestamp()), date_trunc('milliseconds', cb.runners.started_at) + interval '1 millisecond'), last_seen = now(),
     slots = excluded.slots, db_lanes = excluded.db_lanes, setting_refused = excluded.setting_refused, caps = excluded.caps,
     db_held_free_mb = null, db_held_min_mb = null, db_held_since = null, -- #6673: a new start reads its memory afresh
     docker_down_at = null, -- #6745: a fresh start asks Docker again before its first DB claim
+    local_state = null,
     mode = case when cb.runners.mode = 'draining' then 'on' else cb.runners.mode end,
     mode_by = case when cb.runners.mode = 'draining' then null else cb.runners.mode_by end,
     mode_at = case when cb.runners.mode = 'draining' then now() else cb.runners.mode_at end;
@@ -8845,6 +8853,15 @@ begin
   return n;
 end $$;
 
+-- The upsert holds the row lock until this registration and its receipt commit together.
+create function cb.runner_hello_receipt(runner text, log_url text, recipes jsonb, slots int, db_lanes int,
+                                        setting_refused text, caps jsonb) returns jsonb language plpgsql as $$
+declare ended int;
+begin
+  ended := cb.runner_hello(runner, log_url, recipes, slots, db_lanes, setting_refused, caps);
+  return (select jsonb_build_object('ended', ended, 'started_at', r.started_at) from cb.runners r where r.name = runner_hello_receipt.runner);
+end $$;
+
 -- #3902 review I1: a claim whose reply was lost (the connection died after job_claim committed) leaves a job running
 -- that no slot of this runner holds. A restart used to end it (runner_hello); a runner that survives the drop calls this
 -- with the jobs its slots hold, from inside its one claim loop (so no claim is in flight), and the rest end.
@@ -8859,6 +8876,15 @@ begin
     perform cb._job_tell(j);
   end loop;
   return n;
+end $$;
+
+-- Exit can overtake a drain report, and a delayed report can arrive after a new runner has started.
+create function cb.runner_drain(runner text, started timestamptz, finished boolean) returns void language plpgsql as $$
+begin
+  perform cb._runner_only();
+  update cb.runners r set local_state = case when finished then 'stopped' else 'draining' end
+    where r.name = runner_drain.runner and r.started_at = started and r.local_state is distinct from 'stopped'
+      and (finished or r.local_state is null);
 end $$;
 
 create function cb.runner_beat(runner text) returns void language plpgsql as $$
@@ -8948,7 +8974,7 @@ declare j cb.jobs; jid bigint; d boolean; rn cb.runners; busy int; busy_db int;
 begin
   perform cb._runner_only();
   select * into rn from cb.runners r where r.name = job_claim.runner;
-  if found and rn.mode <> 'on' then return null; end if;
+  if found and (rn.mode <> 'on' or rn.local_state is not null) then return null; end if;
   if rn.slots_set is not null or rn.lanes_set is not null then
     select count(*)::int, count(*) filter (where rr.db)::int into busy, busy_db from cb.jobs x
     left join cb.runner_recipes rr on rr.runner = x.runner and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe
@@ -8981,7 +9007,8 @@ begin
     and (cb._recipe_takes(rr.params, x.params)
          or not exists (select 1 from cb.runner_recipes o join cb.runners orr on orr.name = o.runner
                          where o.project = x.project and o.repo = x.repo and o.recipe = x.recipe
-                           and o.runner <> job_claim.runner and coalesce(orr.last_seen > now() - interval '90 seconds', false)
+                           and o.runner <> job_claim.runner and orr.local_state is distinct from 'stopped'
+                           and coalesce(orr.last_seen > now() - interval '90 seconds', false)
                            and cb._recipe_takes(o.params, x.params)))
     -- #4559: a project that gets no work keeps its jobs waiting. Its own condition, not a job_holds row a lead could release
     and not exists (select 1 from cb.projects pr where pr.slug = x.project and pr.state <> 'enabled')
@@ -9250,10 +9277,12 @@ begin
       left join cb.runner_recipes rr on rr.runner = x.runner and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe
       where x.state = 'running' group by x.runner
     ), rs as (
-      select r.name, r.last_seen, r.started_at, r.mode, r.mode_by, r.mode_at, r.slots, r.db_lanes, r.slots_set, r.lanes_set, r.stack_gap_set, r.set_by, r.set_at, r.docker_down_at,
+      select r.name, r.last_seen, r.started_at, case when r.mode = 'on' and r.local_state = 'draining' then 'draining' else r.mode end as mode,
+        coalesce(r.local_state = 'draining', false) as local_draining, r.mode_by, r.mode_at, r.slots, r.db_lanes, r.slots_set, r.lanes_set, r.stack_gap_set, r.set_by, r.set_at, r.docker_down_at,
         r.db_held_free_mb, r.db_held_min_mb,
         coalesce(r.setting_refused is not null and r.started_at >= r.set_at, false) as setting_refused,
-        r.last_seen > now() - interval '3 minutes' as alive, coalesce(run.busy, 0) as busy, coalesce(run.busy_db, 0) as busy_db,
+        r.local_state is distinct from 'stopped' and coalesce(r.last_seen > now() - interval '3 minutes', false) as alive,
+        coalesce(run.busy, 0) as busy, coalesce(run.busy_db, 0) as busy_db,
         least(r.slots, r.slots_set) as cap, least(r.db_lanes, r.lanes_set) as lanes
       from cb.runners r left join run on run.runner = r.name
     ), q as (
@@ -9467,7 +9496,7 @@ begin
 end $$;
 create or replace trigger jobs_queue_notify after insert or update or delete on cb.jobs
   for each statement execute function cb.queue_notify();
-create or replace trigger runners_queue_notify after insert or delete or update of mode, slots, db_lanes, slots_set, lanes_set, stack_gap_set, setting_refused, docker_down_at, db_held_free_mb, db_held_min_mb on cb.runners
+create or replace trigger runners_queue_notify after insert or delete or update of mode, local_state, slots, db_lanes, slots_set, lanes_set, stack_gap_set, setting_refused, docker_down_at, db_held_free_mb, db_held_min_mb on cb.runners
   for each statement execute function cb.queue_notify();
 create or replace trigger job_holds_queue_notify after insert or update or delete on cb.job_holds
   for each statement execute function cb.queue_notify();

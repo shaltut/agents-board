@@ -234,7 +234,7 @@ export async function jobsCmd(sql: any, project: string | null): Promise<Result>
     else for (const [repo, rl] of m) lines.push(`recipes (${project ? repo : `${p}/${repo}`}): ${rl}`);
   }
   if (!l.runners.length) lines.push('no runner has connected: start cb runner on the PC');
-  else lines.push(`runners: ${l.runners.map((r: any) => `${shownRunner(r.name)} (seen ${new Date(r.last_seen).toISOString().slice(0, 19)}Z${heldWords(r.db_held)})`).join(', ')}`);
+  else lines.push(`runners: ${l.runners.map((r: any) => `${shownRunner(r.name)} (seen ${new Date(r.last_seen).toISOString().slice(0, 19)}Z${r.mode === 'draining' ? ', draining' : ''}${heldWords(r.db_held)})`).join(', ')}`);
   return { out: lines.join('\n'), json: l, code: 0 };
 }
 
