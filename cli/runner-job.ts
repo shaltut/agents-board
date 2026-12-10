@@ -1002,7 +1002,7 @@ export function supersededBy(sha: string, held: string[], tips: Map<string, stri
  *  running job ('gone': it ended on the board, e.g. cancelled just before). A refusal (a `raise`, P0001) gets one resend: the summary becomes a pointer to the log (and the
  *  exit code is dropped unless the refusal was the summary's `looks like`); a second refusal is logged and given up ('gave-up'), so
  *  the slot frees. Any other board error (a missing function, no permission) is logged and given up the same way. */
-export async function finish(board: Board, runner: string, id: number, r: Result, say: (m: string) => void, wait = 30_000): Promise<'done' | 'gone' | 'gave-up'> {
+export async function finish(board: Board, runner: string, id: number, claimStartedAt: string, r: Result, say: (m: string) => void, wait = 30_000): Promise<'done' | 'gone' | 'gave-up'> {
   const withheld = `summary withheld: see cb job log ${id}`;
   let { exit_code, summary } = r;
   // #6654: a review's findings go on its card first, while the job is still this runner's running job (job_note checks that).
@@ -1026,7 +1026,7 @@ export async function finish(board: Board, runner: string, id: number, r: Result
   for (;;) {
     try {
       const diagnostic = r.nothing_ran && summary === r.summary ? { nothing_ran: true } : {};
-      return await board('job_finish', { id, runner, state: r.state, exit_code, summary, ...diagnostic }) === true ? 'done' : 'gone';
+      return await board('job_finish', { id, runner, state: r.state, exit_code, summary, claim_started_at: claimStartedAt, ...diagnostic }) === true ? 'done' : 'gone';
     } catch (e: any) {
       if (e?.name === 'PostgresError' && e.code !== 'P0001' && !/^(08|40|53|57|25)/.test(e.code ?? '')) {
         say(`job #${id}: the board cannot take its end (${e.message}); giving up, it stays running until the next runner start`);

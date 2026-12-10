@@ -277,6 +277,7 @@ test('a stale ref job resets its resolved sha before it is resolved again', asyn
   const { sql, runner, add } = await setup();
   const { id } = await add('B1@mac');
   await sql`update cb.jobs set ref = 'main', sha = ${'0'.repeat(40)} where id = ${id}`;
+  await sql`update cb.runners set caps = array['ref'] where name = 'pc'`;
   const first = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
   assert.equal((await runner`select cb.job_resolved(${id}, 'pc', ${'1'.repeat(40)}) as ok`)[0].ok, true);
   await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;

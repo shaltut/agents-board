@@ -9,7 +9,7 @@ import { homedir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { connect, machine } from '../server/db.ts';
 import { allAsideNote, excludedLanes, freeLane, LaneBench, loadConfig, type RunnerConfig } from './recipes.ts';
-import { boardHello, boardStackGap, type Board } from './runner-board.ts';
+import { boardHello, boardStackGap, startupCall, type Board } from './runner-board.ts';
 import { apiBoard, call } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { logTail } from './summary.ts';
@@ -119,9 +119,16 @@ try { via = chooseTransport('runner'); } catch (e: any) {
 const sql = via.mode === 'db' ? connect(undefined, { app: `cb-runner/${VERSION}`, max: 4 }) : null;
 const api = via.mode === 'api' ? apiBoard({ url: via.url, keyFile: via.keyFile, code: VERSION, kind: 'runner' }) : null;
 const board: Board = (fn, args) => call(fn, args, api ?? sql); // every read and write
+const beatWatch = createBeatWatch({ onStale: () => {
+  beatStale = stopping = true;
+  say(`no successful board heartbeat for ${RUNNER_BEAT_STALE_MS / 60_000} minutes; stopping jobs and exiting for restart`);
+  for (const slot of slots.values()) slot.stop.abort();
+  if (!slots.size && !claiming) process.exit(1);
+  setTimeout(() => process.exit(1), 15_000);
+} });
 if (api) {
   // the board holds every call to the key's runner: say so now, not as a refusal of every claim
-  const who = await api.hello();
+  const who = await startupCall(api.hello());
   if (who.kind !== 'runner' || who.runner !== NAME) {
     console.error(`this machine's runner key is ${who.kind === 'runner' ? `runner ${who.runner}'s` : `a ${who.kind} key`}, and this runner is ${NAME}: install the key the owner issued for it (cb key install runner)`);
     process.exit(1);
@@ -133,13 +140,9 @@ if (api) {
 const hello = await boardHello(board, NAME, `http://${cfg.log.host}:${cfg.log.port}`, configText, cfg, say);
 cfg = hello.cfg;
 const fromBoard = hello.fromBoard;
-const beatWatch = createBeatWatch({ onStale: () => {
-  beatStale = stopping = true;
-  say(`no successful board heartbeat for ${RUNNER_BEAT_STALE_MS / 60_000} minutes; stopping jobs and exiting for restart`);
-  for (const slot of slots.values()) slot.stop.abort();
-  if (!slots.size && !claiming) process.exit(1);
-  setTimeout(() => process.exit(1), 15_000);
-} });
+setInterval(() => {
+  board('runner_beat', { runner: NAME }).then(() => beatWatch.beat()).catch((e: any) => say(`beat failed: ${e?.message ?? e}`));
+}, RUNNER_BEAT_MS);
 // #6673: no DB-lane job starts while free memory is under this (runner.json minFreeMb; else 16 GB, or a quarter of the
 // machine's memory when that is less; 0: no check, as for a runner with no DB recipe). Read at each claim that could take a DB
 // job, and again in its stack turn
@@ -224,7 +227,7 @@ function start(slot: number, j: any, lane: number | undefined) {
         }
         if (await handBack(board, NAME, Number(j.id), r, say)) return;
       }
-      const done = await finish(board, NAME, Number(j.id), r, say);
+      const done = await finish(board, NAME, Number(j.id), j.started_at, r, say);
       if (done === 'gave-up') lostClaim = true; // its end did not reach the board: the next claim loop ends it (I1)
       say(`job #${j.id} ${r.superseded ? 'superseded' : r.state}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${done === 'gone' ? '; the job had already ended on the board' : done === 'gave-up' ? '; the board did not take its end, the next start ends it' : ''}`);
     })
@@ -335,7 +338,6 @@ else {
   }, 10_000);
 }
 setInterval(() => {
-  board('runner_beat', { runner: NAME }).then(() => beatWatch.beat()).catch((e: any) => say(`beat failed: ${e?.message ?? e}`));
   tick();
 }, RUNNER_BEAT_MS);
 say(`runner ${NAME} up (cb-runner/${VERSION}${api ? ', on the worker API' : ''}), ${cfg.slots} slots and ${cfg.dbLanes} DB lane(s)${fromBoard ? ' (the board\'s setting)' : ''}, test stacks ${stackGap} s apart, ${MIN_FREE_MB > 0 ? `DB jobs start while ${gb(MIN_FREE_MB)} GB of memory is free` : 'no free-memory check for DB jobs'}, logs on http://${cfg.log.host}:${cfg.log.port}`);

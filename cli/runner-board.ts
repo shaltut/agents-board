@@ -2,6 +2,7 @@
 // so it can be tested without one. The board and the PC runner update apart: a board from before #4527 has no setting
 // columns and a 3-argument runner_hello, and the runner then starts on runner.json's counts, as before (review M2).
 import { published, withBoard, type RunnerConfig } from './recipes.ts';
+import { RUNNER_BEAT_STALE_MS } from './runner-beat.ts';
 
 /** Postgres undefined_column / undefined_function: the board's schema is older than this runner. */
 const OLDER = new Set(['42703', '42883']);
@@ -13,10 +14,20 @@ export type Board = (fn: string, args: Record<string, unknown>) => Promise<any>;
 /** #4710: seconds between two of this runner's DB test stack starts, unless the board sets cb.runners.stack_gap_set. */
 export const STACK_GAP_S = 30;
 
+/** Startup board calls must not hold runner startup forever before a job can be returned to the queue. */
+export async function startupCall<T>(call: Promise<T>, timeoutMs = RUNNER_BEAT_STALE_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  try {
+    return await Promise.race([call, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`runner startup board call timed out after ${timeoutMs / 1000} s`)), timeoutMs);
+    })]);
+  } finally { clearTimeout(timer!); }
+}
+
 /** The stack gap to run: the board's stack_gap_set (0-300) when set, else STACK_GAP_S. Any failure keeps the default. */
 export async function boardStackGap(board: Board, name: string, say: (m: string) => void): Promise<number> {
   try {
-    const v = (await board('runner_settings', { name }))?.stack_gap_set;
+    const v = (await startupCall(board('runner_settings', { name })))?.stack_gap_set;
     return Number.isInteger(v) && v >= 0 && v <= 300 ? v : STACK_GAP_S;
   } catch (e) {
     if (!older(e)) say(`could not read the board's stack gap (${(e as Error)?.message ?? e}): using ${STACK_GAP_S} s`);
@@ -36,9 +47,9 @@ export async function boardStackGap(board: Board, name: string, say: (m: string)
 const RUNNER_CAPS = ['pr', 'localmerge', 'fresh', 'train', 'review', 'ref'];
 
 export async function boardHello(board: Board, name: string, logUrl: string, text: string, file: RunnerConfig,
-  say: (m: string) => void): Promise<{ cfg: RunnerConfig; ended: number; fromBoard: boolean }> {
+  say: (m: string) => void, timeoutMs = RUNNER_BEAT_STALE_MS): Promise<{ cfg: RunnerConfig; ended: number; fromBoard: boolean }> {
   let set: { slots_set?: number | null; lanes_set?: number | null } | null = null, old = false;
-  try { set = await board('runner_settings', { name }); } catch (e) {
+  try { set = await startupCall(board('runner_settings', { name }), timeoutMs); } catch (e) {
     if (!older(e)) throw e;
     old = true;
   }
@@ -46,12 +57,12 @@ export async function boardHello(board: Board, name: string, logUrl: string, tex
     let refused: string | null = null;
     const cfg = withBoard(text, file, { slots: set?.slots_set, dbLanes: set?.lanes_set }, (m) => { refused = m; say(m); });
     try {
-      const n = await board('runner_hello', { runner: name, log_url: logUrl, recipes: published(cfg), slots: cfg.slots,
-        db_lanes: cfg.dbLanes, setting_refused: refused, caps: RUNNER_CAPS });
+      const n = await startupCall(board('runner_hello', { runner: name, log_url: logUrl, recipes: published(cfg), slots: cfg.slots,
+        db_lanes: cfg.dbLanes, setting_refused: refused, caps: RUNNER_CAPS }), timeoutMs);
       return { cfg, ended: Number(n ?? 0), fromBoard: refused === null && (set?.slots_set != null || set?.lanes_set != null) };
     } catch (e) { if (!older(e)) throw e; }
   }
   say(`the board is older than this runner (it has no slot setting yet): running runner.json's ${file.slots} slots and ${file.dbLanes} DB lane(s)`);
-  const n = await board('runner_hello', { runner: name, log_url: logUrl, recipes: published(file) });
+  const n = await startupCall(board('runner_hello', { runner: name, log_url: logUrl, recipes: published(file) }), timeoutMs);
   return { cfg: file, ended: Number(n ?? 0), fromBoard: false };
 }

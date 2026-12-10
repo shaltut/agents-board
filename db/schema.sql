@@ -8798,7 +8798,8 @@ begin
            order by x.id for update of x skip locked loop
     update cb.jobs x set state = 'queued', runner = null, started_at = null,
       summary = format('returned to queue: runner %s missed its heartbeat for 3 minutes', j.runner),
-      merge_base = null, merge_head = null
+      merge_base = null, merge_head = null, requeues = x.requeues + 1,
+      sha = case when j.ref is null then j.sha else repeat('0', 40) end
     where x.id = j.id;
     perform pg_notify('cb_jobs', j.id::text);
     n := n + 1;
@@ -9003,7 +9004,7 @@ create function cb._train_link(link text, part_repo text, job_repo text, train i
     from (select cb._pr_ref(link) as ref, substring(cb._pr_ref(link) from '#([0-9]{1,9})$')::int as n) ref
 $$;
 
-create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text, nothing_ran boolean default false) returns boolean language plpgsql as $$
+create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text, nothing_ran boolean default false, claim_started_at timestamptz default null) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; hit text; gh text;
 begin
@@ -9014,7 +9015,9 @@ begin
   if hit is not null then raise exception 'the summary looks like %; the board keeps no such text', hit; end if;
   update cb.jobs x set state = job_finish.state, exit_code = job_finish.exit_code, summary = job_finish.summary,
     nothing_ran = (job_finish.state = 'failed' and job_finish.nothing_ran is true), finished_at = now()
-  where x.id = job_finish.id and x.state = 'running' and x.runner = job_finish.runner returning x.* into j;
+  where x.id = job_finish.id and x.state = 'running' and x.runner = job_finish.runner
+    and (x.started_at = job_finish.claim_started_at or (job_finish.claim_started_at is null and x.requeues = 0))
+  returning x.* into j;
   if not found then return false; end if;
   perform cb._job_tell(j, true);
   -- #6647: one result for the whole train, linked from the card of every PR in it. #6683: the link's repo too, and a
