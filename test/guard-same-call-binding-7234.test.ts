@@ -47,3 +47,30 @@ test('#7234: text that only reads, prints or pipes to a harmless consumer stays 
 test('#7009: counting the printed result of a Node expression is allowed', () => {
   assert.equal(verdict(`F=$(node -e 'x' < f); echo "$F" | wc -w`, 'bash', true), true);
 });
+
+test('#7009: a substitution program cannot consume unrelated shell statements', () => {
+  const assignment = "F=$(cb help | node -e 'x'); ";
+  for (const tail of ['echo "$F" | wc -w; cb run guard --files $F 2>&1 | tail -3',
+    'echo "$F" | wc -w; echo ok', 'echo "$F" | head -1', 'echo "$F" | grep x']) {
+    assert.equal(verdict(assignment + tail, 'bash', true), true, tail);
+  }
+  for (const prefix of ['cd /x/r && ', 'cd /x/r; ']) {
+    assert.equal(verdict(prefix + assignment + 'echo "$F" | wc -w', 'bash', true), true, prefix);
+  }
+  const loop = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true,
+    command: "cd /tmp/w/app && for v in fix nofix; do if [ $v = nofix ]; then cp src/a.ts /tmp/w/a-fix.ts; git -C ../.. show origin/main:src/a.ts > src/a.ts; fi; nice -n 10 node --import tsx --test --test-concurrency=1 --test-reporter=spec tests/x.test.ts > /tmp/w/out-$v.txt 2>&1; echo \"$v exit $?\"; grep -E \"pass|fail\" /tmp/w/out-$v.txt | head -8; done; cp /tmp/w/a-fix.ts src/a.ts; grep -c word src/a.ts" } as never);
+  assert.equal(loop.allow, true, loop.reason);
+});
+
+test('#7009: program arguments, input and later shell consumers retain their checks', () => {
+  const assignment = "F=$(node -e 'x' < f); ";
+  for (const tail of ['echo "$F" | sh', 'eval "$F"', 'bash -c "$F"']) {
+    assert.equal(verdict(assignment + tail, 'bash', true), false, tail);
+  }
+  for (const line of [
+    `F=$(node -e 'eval(process.argv[1])' "$X"); echo "$F" | head -1`,
+    "F=$(node -e 'x' < .env); echo ok",
+    "F=$(node <<'END'\nx\nEND\n); eval \"$F\"",
+    "F=$(node -e 'x)\ny'); eval \"$F\"",
+  ]) assert.equal(verdict(line, 'bash', true), false, line);
+});

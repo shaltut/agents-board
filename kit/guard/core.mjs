@@ -7455,7 +7455,7 @@ const STANDS_ALONE = (s) => !/[\x22\x27\x60\\\n]|<<|\$\(/.test(s) && (s.match(/\
 // #7471: what an echo's quoted argument may hold to be no payload: variables and name=$var labels, blanks between
 const ECHO_VARIABLES = /^[ \t]*(?:(?:[\w.-]+=)?\$(?:\w+|\{\w+\}|[?#])(?:[ \t]+|$))+$/;
 const ECHO_PREFIX = /echo(?:[ \t]+-[neE]+)*[ \t]+(?=")/y;
-const ECHO_END = /[ \t]*(?:[;&\n]|\|\||(?:\|[ \t]*wc[ \t]+-w[ \t]*)?(?![\s\S])|>(?!\())/y;
+const ECHO_END = /[ \t]*(?:[;&\n]|\|\||(?![\s\S])|>(?!\())/y;
 // #7518: sed -n "ADDR,ADDRp" FILE: a print-only script whose addresses are digits, $name, ${name} or $((name+-digits)), the same
 // kind of quoted word as echo's variable. No e, w or r command can be spelled in it (what the names hold is the shell's, as for sed
 // alone); a word after the script is a file operand, and the command ends at ; & | or the end
@@ -7804,10 +7804,51 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQu
 const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1)[^\\\n]|\\.)*)\1/g;
 // the strings a command's scripts may hand to a shell, each to be judged as typed; [] when the command runs no script that can
 // start a process; null when there are too many to judge
+function bashProgramScope(text) {
+  if ((!text.includes(';') && !text.includes('&&') && !text.includes('\n')) || /\x60|<<|\|[ \t]*\r?\n/.test(text)) return text;
+  const assignment = /[A-Za-z_]\w*=\$\(/y;
+  const testFile = /node[ \t]+(?:--import[ \t]+[\w./-]+[ \t]+)?--test[ \t]+(?:--test-(?:concurrency=\d+|reporter=[\w-]+)[ \t]+)*[\w./][\w./-]*\.[cm]?[jt]s(?=[ \t;&\n]|$)/y;
+  let start = true, direct = -1, found;
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === ' ' || c === '\t') { i++; continue; }
+    if (c === ';' || c === '\n' || text.startsWith('&&', i)) {
+      if (direct >= 0) {
+        if (found) return text;
+        found = [direct, i, direct, i];
+        direct = -1;
+      }
+      start = true; i += c === '&' ? 2 : 1; continue;
+    }
+    if (c === '#' || '(){}'.includes(c)) return text;
+    const end = wordEnd(text, i, false);
+    if (end < 0) return text;
+    if (end === i) { start = false; i++; continue; }
+    const word = text.slice(i, end);
+    assignment.lastIndex = i;
+    testFile.lastIndex = i;
+    if (start && word === 'node' && testFile.test(text)) direct = i;
+    if (start && assignment.test(text) && word.endsWith(')') && scriptLangAt(text.slice(assignment.lastIndex, end - 1))) {
+      if (found || /[\r\n]/.test(word) || !/^[ \t]*(?:;|\r?\n|$)/.test(text.slice(end))) return text;
+      found = [i, end, assignment.lastIndex, end - 1];
+    }
+    start = start && /^(?:do|then|else)$/.test(word);
+    i = end;
+  }
+  if (direct >= 0) {
+    if (found) return text;
+    found = [direct, text.length, direct, text.length];
+  }
+  if (!found) return text;
+  const outside = text.slice(0, found[0]) + ' ' + text.slice(found[1]);
+  return SCRIPT_LANG.test(outside) || SCRIPT_LANG.test(outside.replace(/["'\\^]/g, '')) ? text : text.slice(found[2], found[3]);
+}
 function scriptPayloads(command, shell, fresh = false, outer = false) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
+  // Keep the interpreter's arguments and stdin together. Other Bash statements have their own checks.
+  if (outer && shell === 'bash') command = bashProgramScope(command);
   let text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (psToolStrings && shell === 'powershell' && fresh && !scriptText) {
     text = blankPsPrintedValues(text);
@@ -11834,8 +11875,10 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       const scriptWhy = scriptTextWhy(text, role, hostList, vps, protectedBranches, bodyShell);
       if (scriptWhy === TOO_MANY_STRINGS) return `running ${p.slice(0, 120)}: ${scriptWhy}`;
       if (scriptWhy) return `running ${p.slice(0, 120)}, whose text is ${scriptWhy}`;
-      const scopes = text.includes('<<') && shellScript(p, text) ? remoteScripts(text) : null;
-      const views = scopes ? [] : read.map(view => ({ view, remote: false }));
+      // Remove Bash comment quotes before deriving positional-input readings, while the original boundaries are known.
+      const inputText = bodyShell === 'bash' && !text.includes('<#') ? uncommented(text, true) : text;
+      const scopes = inputText.includes('<<') && shellScript(p, text) ? remoteScripts(inputText) : null;
+      const views = scopes ? [] : (inputText === text ? read : readings(inputText, bodyShell)).map(view => ({ view, remote: false }));
       scopes?.forEach((part, i) => {
         for (const view of readings(part, bodyShell)) views.push({ view, remote: i > 0 });
       });
