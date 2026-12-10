@@ -7659,8 +7659,8 @@ function procSubReadings(text) {
 const PRINT_CMD = /^(?:echo|printf|write-output|write-host|set-content|add-content|out-file|tee)$/i;
 const SINK_CMD = /^(?:set-content|add-content|out-file|tee)$/i;
 const BARE_WORD = /^[\w./:@%+=,~-]+$/;
-function printsOnly(command, shell) {
-  const n = command.length, ps = shell === 'powershell';
+function printsOnly(command, shell, out = null) {
+  const n = command.length, ps = shell === 'powershell', bodies = [];
   const apart = (k) => k === 0 || ' \t\r\n;|&>'.includes(command[k - 1]); // a word starts where the one before ended: echo"log" is one word, echolog (R4 on c49f43f6)
   let i = 0, stage = [], afterPipe = false;
   // a stage is done. Shapes: PRINT_CMD with literal or bare words (a sink after a pipe), or, as the first stage of a pipe, one literal ('text' | Set-Content)
@@ -7692,7 +7692,7 @@ function printsOnly(command, shell) {
       if (!open) return false;
       const from = i + 2 + open[0].length, close = command.indexOf('\n' + q + '@', from - 1);
       if (close < 0 || (q === '"' && /[$`]/.test(command.slice(from, close)))) return false;
-      stage.push({ lit: true }); i = close + 3; continue;
+      stage.push({ lit: true }); bodies.push(command.slice(from, close)); i = close + 3; continue;
     }
     if (c === '"' && !ps) { // bash: a backslash escapes only $ ` " \ here, so an escaped marker is text (echo "\$(curl x | node -)"); an active $ or a backtick is not data
       let k = i + 1;
@@ -7701,12 +7701,12 @@ function printsOnly(command, shell) {
         else if (command[k] === '$' || command[k] === '`') return false;
       }
       if (k >= n) return false;
-      stage.push({ lit: true }); i = k + 1; continue;
+      stage.push({ lit: true }); bodies.push(command.slice(i + 1, k)); i = k + 1; continue;
     }
     if (c === "'" || c === '"') {
       const close = command.indexOf(c, i + 1);
       if (close < 0 || (c === '"' && /[$`]/.test(command.slice(i + 1, close)))) return false;
-      stage.push({ lit: true }); i = close + 1; continue;
+      stage.push({ lit: true }); bodies.push(command.slice(i + 1, close)); i = close + 1; continue;
     }
     let j = i;
     while (j < n && !' \t\r\n;|&><\'"'.includes(command[j])) j++;
@@ -7714,7 +7714,48 @@ function printsOnly(command, shell) {
     if (!BARE_WORD.test(word)) return false;
     stage.push({ lit: false, text: word }); i = j;
   }
-  return done(false);
+  if (!done(false)) return false;
+  out?.push(...bodies);
+  return true;
+}
+// #7578 (R2 on a97e5c55): a command that is not print-only as a whole still holds print-only statements (echo "\"\$(curl x | python3)\"" && node --test t.ts): their
+// quoted strings are data, as they are alone. The command is cut into statements at ; && || and newlines outside quotes (a line with a substitution, a group, a
+// backtick or a redirect from a file is not cut at all: nothing is freed there), and each statement that is print-only gives its literal bodies, raw and as bash
+// reads them. A string is data when it is part of such a body and no other statement of the command holds that body or the string (eval 'x' after echo 'x'
+// runs it). More than 50 bodies: none.
+function printedStrings(command, shell) {
+  const ps = shell === 'powershell', n = command.length, parts = [];
+  let at = 0;
+  for (let i = 0; i < n; i++) {
+    const c = command[i];
+    if (c === "'") { i = command.indexOf("'", i + 1); if (i < 0) return null; }
+    else if (c === '"') {
+      if (ps) { i = command.indexOf('"', i + 1); if (i < 0) return null; }
+      else { let k = i + 1; for (; k < n && command[k] !== '"'; k++) if (command[k] === '\\') k++; if (k >= n) return null; i = k; }
+    } else if (c === '@' && ps && (command[i + 1] === "'" || command[i + 1] === '"')) { i = command.indexOf('\n' + command[i + 1] + '@', i); if (i < 0) return null; i += 2; }
+    else if (c === '\\' && !ps) i++;
+    else if (c === '`' || c === '(' || c === '{' || c === '<') return null;
+    else if (c === ';' || c === '\n' || (c === '&' && command[i + 1] === '&') || (c === '|' && command[i + 1] === '|')) {
+      parts.push(command.slice(at, i));
+      if (c === '&' || c === '|') i++;
+      at = i + 1;
+    }
+  }
+  parts.push(command.slice(at));
+  const data = [], other = [];
+  for (const part of parts) {
+    if (!part.trim()) continue;
+    const found = [];
+    if (printsOnly(part, shell, found)) data.push(...found); else other.push(part);
+  }
+  if (data.length === 0 || data.length > 50) return null;
+  const rest = other.join('\n'), texts = new Set();
+  for (const body of data) {
+    if (rest.includes(body)) continue;
+    texts.add(body);
+    if (!ps) texts.add(body.replace(/\\([$`"\\])/g, '$1')); // as bash reads a double-quoted body: the backslash of an escape goes
+  }
+  return { texts, rest };
 }
 function fedPayloads(command, strict = true, shellPayloads, strings = false) { // strings: the quoted strings of a command that only prints them (printsOnly): data
   // #6474: the command as written, and beside it each reading of its process substitutions as pipes
@@ -17224,6 +17265,13 @@ function evaluateOne(req) {
       let scriptEnv = false; // #7404: ... of a script that sets its own environment
       const parameterCommands = new Set(), substitutionCommands = new Set(), shellPayloads = new Set();
       let printed = null; // printsOnly of the whole command, once
+      let printedTexts; // printedStrings of the whole command, once
+      const dataString = (text) => { // a string of a print-only statement, not held by another statement (printedStrings)
+        printedTexts ??= printedStrings(String(req.command ?? ''), shell);
+        if (!printedTexts || printedTexts.rest.includes(text)) return false;
+        for (const body of printedTexts.texts) if (body.includes(text)) return true;
+        return false;
+      };
       const judge = (command, depth, fromScript = false) => {
       const reviewOperands = depth === 0 && !fromScript ? typedReviewOperands(command, shell, freshShell === true, req.psTool === true) : undefined;
       const literalExecMention = depth === 0 && command === req.command && literalExecPathMention(command, shell);
@@ -17298,7 +17346,7 @@ function evaluateOne(req) {
         const why = scriptTextWhy(body, role, Array.isArray(hosts) ? hosts : [], deployHost, Array.isArray(protectedBranches) ? protectedBranches : [], shell);
         if (why) return block(role ? 'role' : 'dangerous', `a heredoc body the command then runs is ${why}`);
       }
-      const fed = withMarkerShell(depth === 0 && (shell === 'bash' || shell === 'powershell') ? shell : 'any', () => fedPayloads(command, Boolean(role), shellPayloads, fromScript === true && (printed ??= printsOnly(String(req.command ?? ''), shell)))); // #5253: no role, the dangerous-command rules only
+      const fed = withMarkerShell(depth === 0 && (shell === 'bash' || shell === 'powershell') ? shell : 'any', () => fedPayloads(command, Boolean(role), shellPayloads, fromScript === true && ((printed ??= printsOnly(String(req.command ?? ''), shell)) || dataString(command)))); // #5253: no role, the dangerous-command rules only
       if (fed === null) return block('input', FED_UNREADABLE);
       // #7422: text fed into a shell inside a shell -c program is read as it is on a typed line
       for (const text of innerStrings) {
