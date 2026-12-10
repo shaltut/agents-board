@@ -8709,6 +8709,7 @@ begin
     -- live, by the board's clock (#4943): cb jobs says it first
     'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen,
                   'mode', case when r.mode = 'on' and r.local_state = 'draining' then 'draining' else r.mode end, 'live', cb._runner_live(r), 'caps', r.caps,
+                  'local_stopped', r.local_state = 'stopped',
                   'db_held', case when r.db_held_free_mb is not null then jsonb_build_object('free_mb', r.db_held_free_mb, 'min_mb', r.db_held_min_mb) end, 'recipes',
                   coalesce((select jsonb_agg(jsonb_build_object('project', rr.project, 'repo', rr.repo, 'recipe', rr.recipe, 'params', rr.params, 'db', rr.db)
                             order by rr.project, rr.repo, rr.recipe) from cb.runner_recipes rr where rr.runner = r.name), '[]'::jsonb))

@@ -481,6 +481,18 @@ test('runner: no beat and its port free, it is started in a herdr tab', async ()
   assert.equal(ev[0].data.note, 'started');
 });
 
+test('runner: an owner-paused or locally stopped runner is left off', async () => {
+  const { sql, sup } = await setup();
+  const cfg = runnerJson();
+  await sql`insert into cb.runners (name, last_seen, mode) values ('pc-test', now() - interval '10 minutes', 'paused')`;
+  const h = fakeHerdr(), d = deps(sup, h.run, { runnerConfig: cfg, probe: async () => false });
+  await tick(d);
+  assert.ok(!h.calls.some((c) => c.args[0] === 'tab'), 'the owner-paused runner must stay off');
+  await sql`update cb.runners set mode = 'on', local_state = 'stopped' where name = 'pc-test'`;
+  await tick({ ...d, now: d.now + 60_000 });
+  assert.ok(!h.calls.some((c) => c.args[0] === 'tab'), 'a completed local drain must stay off');
+});
+
 // #3902: the supervisor validates runner.json with the recipes.ts it loaded at start. After the slots cap went to 10 it
 // refused the new config ("slots: must be an integer 1-4") and so could not restart a dead runner. A config it refuses
 // still names the runner and its port; the runner, started fresh, checks the file with current code itself.
@@ -545,6 +557,67 @@ test('runner: a start that does not beat is not retried for 10 minutes; the lead
   const closes = h.calls.filter((c) => c.args[0] === 'pane' && c.args[1] === 'close');
   assert.deepEqual(closes.map((c) => c.args[2]), ['p1']);
   assert.ok(h.calls.indexOf(closes[0]!) < h.calls.indexOf(tabs[1]!));
+});
+
+test('runner: only the terminal start error is counted, and the same one twice stops retries', async () => {
+  const { sql, sup } = await setup();
+  await session(sql, 'orch@macbook', 'lead');
+  const h = fakeHerdr({ read: (pane) => ({ status: 0, stdout: pane === 'p1'
+    ? 'Error: EACCES: earlier diagnostic\nlog server: listen EADDRNOTAVAIL: endpoint unavailable'
+    : pane === 'p2' ? 'Error: EACCES: earlier diagnostic\nlog server: listen EACCES: endpoint unavailable'
+      : 'Error: ENOENT: earlier diagnostic\nlog server: listen EACCES: endpoint unavailable', stderr: '' }) });
+  const d = deps(sup, h.run, { runnerConfig: runnerJson(), probe: async () => false });
+  await tick(d);
+  await tick({ ...d, now: d.now + 4 * 60_000 });
+  await tick({ ...d, now: d.now + 11 * 60_000 });
+  const different = await tick({ ...d, now: d.now + 12 * 60_000 });
+  assert.ok(!different.some((line) => line.includes('failed twice')), different.join('\n'));
+  await tick({ ...d, now: d.now + 22 * 60_000 });
+  const failed = await tick({ ...d, now: d.now + 23 * 60_000 });
+  await tick({ ...d, now: d.now + 34 * 60_000 });
+  assert.equal(h.calls.filter((c) => c.args[0] === 'tab').length, 3);
+  assert.ok(failed.some((line) => line.includes('EACCES')), failed.join('\n'));
+  assert.equal((await tells(sql)).filter((row) => row.summary.includes('EACCES')).length, 1);
+});
+
+test('runner: an empty read from a new attempt does not erase the previous failure', async () => {
+  const { sql, sup } = await setup();
+  await session(sql, 'orch@macbook', 'lead');
+  let secondReads = 0;
+  const h = fakeHerdr({ read: (pane) => ({ status: 0, stdout: pane === 'p2' && ++secondReads === 1
+    ? '' : 'log server: listen EACCES: address unavailable', stderr: '' }) });
+  const d = deps(sup, h.run, { runnerConfig: runnerJson(), probe: async () => false });
+  await tick(d);
+  await tick({ ...d, now: d.now + 4 * 60_000 });
+  await tick({ ...d, now: d.now + 11 * 60_000 });
+  await tick({ ...d, now: d.now + 12 * 60_000 });
+  const failed = await tick({ ...d, now: d.now + 13 * 60_000 });
+  await tick({ ...d, now: d.now + 24 * 60_000 });
+  assert.ok(failed.some((line) => line.includes('failed twice with EACCES')), failed.join('\n'));
+  assert.equal(h.calls.filter((c) => c.args[0] === 'tab').length, 2);
+  assert.equal((await tells(sql)).filter((row) => row.summary.includes('failed twice with EACCES')).length, 1);
+});
+
+test('runner: a refused key while reporting a repeated start error propagates and retries the notice without restarting', async () => {
+  const { sql, sup } = await setup();
+  await session(sql, 'orch@macbook', 'lead');
+  let refuse = true;
+  const gated = gate(sup, (text, send, values) => {
+    if (text.includes('cb.tell(') && String(values[1]).includes('failed twice') && refuse) {
+      refuse = false;
+      return Promise.reject(Object.assign(new Error('key refused'), { code: 'CB_KEY_REFUSED' }));
+    }
+    return send();
+  });
+  const h = fakeHerdr({ read: () => ({ status: 0, stdout: 'log server: listen EADDRNOTAVAIL: endpoint unavailable', stderr: '' }) });
+  const d = deps(gated, h.run, { runnerConfig: runnerJson(), probe: async () => false });
+  await tick(d);
+  await tick({ ...d, now: d.now + 4 * 60_000 });
+  await tick({ ...d, now: d.now + 11 * 60_000 });
+  await assert.rejects(() => tick({ ...d, now: d.now + 12 * 60_000 }), (e: any) => e.code === 'CB_KEY_REFUSED');
+  await tick({ ...d, now: d.now + 13 * 60_000 });
+  assert.equal(h.calls.filter((c) => c.args[0] === 'tab').length, 2);
+  assert.equal((await tells(sql)).filter((row) => row.summary.includes('EADDRNOTAVAIL')).length, 1);
 });
 
 test('runner: a held port is told to the lead, hourly', async () => {
