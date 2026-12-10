@@ -65,10 +65,14 @@ test('#7009: a substitution program cannot consume unrelated shell statements', 
 for (const loop of ['for i in a b; do echo "$i"; done', 'while read i; do echo "$i"; done < f']) {
   test(`#7009: a completed Node command leaves the following report loop alone (${loop})`, () => {
     assert.equal(verdict('node a.mjs; ' + loop, 'bash', true), true);
+    assert.equal(verdict('cd /x/r && node a.mjs; ' + loop, 'bash', true), true);
   });
 }
 
 test('#7009: program arguments, input and later shell consumers retain their checks', () => {
+  for (const consumer of ['echo "$i" | sh', 'bash -c "$i"']) {
+    assert.equal(verdict('node a.mjs; while read i; do ' + consumer + '; done < f', 'bash', true), false, consumer);
+  }
   const assignment = "F=$(node -e 'x' < f); ";
   for (const tail of ['echo "$F" | sh', 'eval "$F"', 'bash -c "$F"']) {
     assert.equal(verdict(assignment + tail, 'bash', true), false, tail);

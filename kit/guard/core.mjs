@@ -7804,7 +7804,7 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQu
 const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1)[^\\\n]|\\.)*)\1/g;
 // the strings a command's scripts may hand to a shell, each to be judged as typed; [] when the command runs no script that can
 // start a process; null when there are too many to judge
-function bashProgramScope(text) {
+function bashProgramScope(text, includeFileCalls = false) {
   if ((!text.includes(';') && !text.includes('&&') && !text.includes('\n')) || /\x60|<<|\|[ \t]*\r?\n/.test(text)) return text;
   const assignment = /[A-Za-z_]\w*=\$\(/y;
   const testFile = /node[ \t]+(?:--import[ \t]+[\w./-]+[ \t]+)?--test[ \t]+(?:--test-(?:concurrency=\d+|reporter=[\w-]+)[ \t]+)*[\w./][\w./-]*\.[cm]?[jt]s(?=[ \t;&\n]|$)/y;
@@ -7827,7 +7827,7 @@ function bashProgramScope(text) {
     const word = text.slice(i, end);
     assignment.lastIndex = i;
     testFile.lastIndex = i;
-    if (start && word === 'node' && testFile.test(text)) direct = i;
+    if (start && (word === 'node' && testFile.test(text) || includeFileCalls && SCRIPT_LANG.test(word))) direct = i;
     if (start && assignment.test(text) && word.endsWith(')') && scriptLangAt(text.slice(assignment.lastIndex, end - 1))) {
       if (found || /[\r\n]/.test(word) || !/^[ \t]*(?:;|\r?\n|$)/.test(text.slice(end))) return text;
       found = [i, end, assignment.lastIndex, end - 1];
@@ -16331,11 +16331,8 @@ function evaluateOne(req) {
         if (fromScript && shell === 'bash') {
           // A filename-only invocation receives none of the quoted words in subsequent statements.
           if (literalFileOnly === undefined) {
-            const end = command.search(/[;&\n]/);
-            const first = end < 0 ? '' : command.slice(0, end).trim();
-            literalFileOnly = !!first && FILE_PROGRAM.exec(first)?.[0] === first
-              && /^(?:;|&&|\n)/.test(command.slice(end))
-              && !SCRIPT_LANG.test(command.slice(end).replace(/["'\\^`]/g, ''));
+            const scope = bashProgramScope(command, true).trim();
+            literalFileOnly = FILE_PROGRAM.exec(scope)?.[0] === scope;
           }
           if (literalFileOnly) return false;
         }
