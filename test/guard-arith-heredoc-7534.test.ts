@@ -9,6 +9,8 @@ test('#7534: arithmetic examples written to a note are literal data', () => {
     command: header + '\n' + body + tail,
   } as never).allow;
   assert.equal(allowed("cat > note.md <<'EOF'"), true);
+  assert.equal(allowed("tee note.txt <<'EOF'"), true);
+  assert.equal(allowed("tee note.txt script.sh <<'EOF'"), false);
   assert.equal(allowed("sh <<'EOF'"), false);
   assert.equal(allowed("cat > note.md <<'EOF'", '\nsh note.md'), false);
   assert.equal(allowed("cat > note.md <<EOF"), false);

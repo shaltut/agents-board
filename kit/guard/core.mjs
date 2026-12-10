@@ -15971,7 +15971,7 @@ function arithRefusal(source) {
     if (!HEREDOC_QUOTED.test(line)) return all;
     // A standalone cat or tee into a named file writes literal text. A later command could consume the file.
     const note = at === 0 && !source.slice(all.length).trim() && /^[ \t]*(?:cat|tee)\b/.test(line)
-      && DATA_HEREDOC.test(line) && heredocFiles(line);
+      && DATA_HEREDOC.test(line) && heredocFiles(line)?.every(file => /^[\w./-]+\.(?:md|txt)$/i.test(file));
     return note || heredocToInterpreter(line) ? `${line}\n${id}` : all;
   }) : source;
   const assigns = [];
