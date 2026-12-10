@@ -7515,7 +7515,8 @@ function conditionalSedChoices(before) {
   return choices;
 }
 
-function fillSedProgram(token, before, args, loopBody, finalUse) {
+function fillSedProgram(token, before, args, loopBody, source) {
+  const at = before.length;
   // Bash checks the expression separately (#7489). Only its numeric result reaches this sed address.
   if (/^"[\w$()+*,{} \t-]+[pd=]"$/.test(token)) {
     token = token.replace(SED_ARITH, '1');
@@ -7547,9 +7548,9 @@ function fillSedProgram(token, before, args, loopBody, finalUse) {
       return checkSedChoices(token, [[loop[3] ?? loop[1], choices]]);
     }
   }
-  if (finalUse && before.includes('&&') && before.includes('[')) {
+  if (source && before.includes('&&') && before.includes('[')) {
     const choices = conditionalSedChoices(before);
-    if (choices) return checkSedChoices(token, choices);
+    if (choices && !/[;&|\n]/.test(source.slice(at))) return checkSedChoices(token, choices);
   }
   if (loopBody) {
     const header = /(?:^|[;\n])[ \t]*for[ \t]+([a-zA-Z_]\w*)[ \t]+in((?:[ \t]+[\w.-]+)+)[ \t]*[;\n][ \t]*$/.exec(before);
@@ -7678,7 +7679,7 @@ function filterPayloads(command, positionalArgs, scriptSedFields = false) {
               const loopBody = i === 1 && words[0] === 'do';
               const directArgs = (i === 0 || loopBody) && words.scanned === command ? positionalArgs : null;
               const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at), directArgs, loopBody,
-                words.scanned === command && !/[;&|\n]/.test(command.slice(words.at)));
+                words.scanned === command ? command : null);
               if (filledToken === null) return FILTER_UNREAD;
               script = unquote(filledToken.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
               literal = true;

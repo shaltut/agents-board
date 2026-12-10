@@ -159,6 +159,7 @@ for (const [command, allow] of [
   ['[ -n "$Y" ] && d=apps/z/; sed "s#^$d##" l.txt', false],
   ['d=apps/x/; [ -n "$Y" ] && d=$Z; sed "s#^$d##" l.txt', false],
   ['flag=g; [ -n "$Y" ] && flag=e; sed "s/x/y/$flag" l.txt', false],
+  ['flag=e; [ -n "$Y" ] && flag=g; sed "s/x/y/$flag" l.txt', false],
   [overrides(3), true],
   [overrides(4), false],
   ['k=9a; grep -n "a:\\|b" f.txt | sed "s#$k:##"', true],
