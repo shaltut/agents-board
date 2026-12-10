@@ -183,6 +183,7 @@ for (const [command, allow] of [
   [positionalLoop(tuples(65)), false],
   [twoSedLoop(32), true],
   [twoSedLoop(33), false],
+  ['cd /reports && for n in 10 20; do end=$((n+40)); awk -v start=$n -v end=$end \'NR>=start && NR<=end\' f.txt | head -8 | sed "s/^/$n+/"; done', true],
   ['cat report.txt | cut -c1-30; cd /reports && for n in 10 20; do printer $n 2>/dev/null | grep -n "a b" | sed "s/^/$n /"; done', true],
   ['cd /reports && for f in alpha beta; do bash /tmp/report.sh $f; sed -n \'/results:/,$p\' log.txt | grep "^$f" | sed "s/.*$f:\\([0-9]*\\).*/ @\\1/"; done', true],
   ['cd /reports && for f in alpha beta; do read f; sed -n \'/results:/,$p\' log.txt | grep "^$f" | sed "s/^/$f /"; done', false],
