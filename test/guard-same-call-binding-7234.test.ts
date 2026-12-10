@@ -62,7 +62,17 @@ test('#7009: a substitution program cannot consume unrelated shell statements', 
   assert.equal(loop.allow, true, loop.reason);
 });
 
+for (const loop of ['for i in a b; do echo "$i"; done', 'while read i; do echo "$i"; done < f']) {
+  test(`#7009: a completed Node command leaves the following report loop alone (${loop})`, () => {
+    assert.equal(verdict('node a.mjs; ' + loop, 'bash', true), true);
+    assert.equal(verdict('cd /x/r && node a.mjs; ' + loop, 'bash', true), true);
+  });
+}
+
 test('#7009: program arguments, input and later shell consumers retain their checks', () => {
+  for (const consumer of ['echo "$i" | sh', 'bash -c "$i"']) {
+    assert.equal(verdict('node a.mjs; while read i; do ' + consumer + '; done < f', 'bash', true), false, consumer);
+  }
   const assignment = "F=$(node -e 'x' < f); ";
   for (const tail of ['echo "$F" | sh', 'eval "$F"', 'bash -c "$F"']) {
     assert.equal(verdict(assignment + tail, 'bash', true), false, tail);
@@ -74,3 +84,86 @@ test('#7009: program arguments, input and later shell consumers retain their che
     "F=$(node -e 'x)\ny'); eval \"$F\"",
   ]) assert.equal(verdict(line, 'bash', true), false, line);
 });
+
+for (const output of ['| tail -3', '| cut -c1-150', '2>&1 | tail -3', '> o.txt']) {
+  test(`#7009: redirecting report output leaves the following loop independent (${output})`, () => {
+    assert.equal(verdict('node a.mjs ' + output + '; for i in a b; do echo "$i"; done', 'bash', true), true);
+  });
+}
+
+for (const command of [
+  `node a.mjs | grep '^x'; for t in x y; do echo "$t ok" || echo "$t no"; done`,
+  `node a.mjs; node b.mjs | grep '^x'; for t in a b; do echo "$t"; done`,
+  `node a.mjs | sed 's/^/ /'; node b.mjs | grep '^x'; for t in a b; do echo "$t"; done`,
+  'for t in a b; do echo "$t"; done; node c.mjs "x y"',
+  'cd /tmp/w && node a.mjs; rm -f out.txt; for k in long short; do timeout 40 node /tmp/s/b.mjs $k || echo "$k TIMEOUT $?" >> out.txt; done; echo done',
+  'for k in a b; do echo "$k"; done; timeout 60 node /tmp/s/probe.mjs',
+  'for t in x y; do node d.mjs $t || echo "$t exit $?"; done; node d.mjs',
+  'node d.mjs; for t in x y; do node e.mjs $t || echo "$t exit $?"; done',
+  'for t in x y; do timeout 9 node d.mjs $t || echo "$t exit $?" >> o.txt; done; timeout 9 node d.mjs',
+  'for t in x; do echo "$t exit $?"; done; (cd "a b"); timeout 9 node d.mjs',
+  `node '^x'; for t in x; do [ "$t ok" ] && echo "$t no"; done`,
+  `node d.mjs | grep '^x'; for t in x y; do [ "$t" = "$u" ] && echo "$t ok" || echo "$t no"; done`,
+  `for t in x; do echo "$t exit $?"; done; (cd "a b"); timeout 9 node d.mjs "9 x $(grep 'y ' f.txt)"`,
+  'for t in x; do node "$t exit $?" f.txt; done; timeout 9 node d.mjs',
+  "cd /tmp/za-1000/s/12345/zb && sed -i -e 's#^  `for t in zc zd; do echo \"$t ze\"; done; node zf.mjs`,#  `for t in zc zd; do node zf.mjs $t || echo \"$t ze $?\"; done; node zf.mjs`,#' -e 's#^  `node zf.mjs; for t in zc zd; do echo \"$t ze\"; done`,#  `node zf.mjs; for t in zc zd; do node e.mjs $t || echo \"$t ze $?\"; done`,#' -e 's#^  `node zf.mjs; echo \"$t ze\"`,#  `node zf.mjs; echo \"$t ze $?\"`,#' -e 's#^  `echo \"$t ze\"; node zf.mjs`,#  `for t in zc zd; do node zf.mjs $t || echo \"$t ze $?\"; done`,#' zg604n.mjs && nice -n 19 node zg604n.mjs | head -4",
+  "S=/tmp/s && cat > $S/r.txt <<'EOF'\nA grep -q env \"$f\"\nEOF\nnode $S/p.mjs $S/r.txt | cut -c1-80; for f in $S/gc_*; do cb run guard --files $(cat \"$f\") 2>&1 | tail -1; done",
+  "cd /x/r && git show b1:k/c.mjs | grep -n \"HINT\" ; S=/tmp/s; for p in \"w1 b1\" \"w2 b2\"; do set -- $p; (cd $S/$1 && git checkout -q --detach $(git -C /x/r rev-parse $2)); done; cd $S && for f in p1 p2; do a=$(node $f.mjs $PWD/w0 2>&1 | md5sum); b=$(node $f.mjs $PWD/w1 2>&1 | md5sum); [ \"$a\" = \"$b\" ] && echo \"$f same\" || { echo \"$f DIFF\"; diff <(node $f.mjs $PWD/w0 2>&1) <(node $f.mjs $PWD/w1 2>&1) | head -6; }; done; echo 2; for f in p1 p2; do node $f.mjs $PWD/w2 | grep -E \"^BAD|ALLOWED|REFUSED\" | cut -c1-90; done",
+  'for t in x; do node a.mjs "$t rc: $?"; done; timeout 9 node d.mjs',
+  "> $S/n.txt <<'EOF'\nnode for t \"$t\")\nEOF",
+  "cat > $S/n.txt <<'EOF'\nnode for t \"$t\")",
+  'for p in "a b"; do set -- $p; (cd $(git -C /x/y rev-parse $2)); done; for f in q; do a=$(node m.mjs); echo "$f same" || { echo "$f DIFF"; }; done',
+  'for d in "wt5 pr5"; do b=$(node x.mjs "$d"); echo "$b"; done',
+  'for f in a b; do b=$(timeout 60 node t.mjs "$f"); echo "$b"; done',
+  'S=/tmp/s; for p in 5 6; do echo "$p"; done; node $S/probe.mjs',
+  'cd /tmp/w && node --test t.test.ts; for k in a b; do echo "$k: $(grep -c x $k.txt)"; done',
+]) {
+  test(`#7009: report text is separate from the interpreter program in ${command}`, () => {
+    for (const role of ['builder', 'lead']) {
+      const result = evaluate({ tool: 'shell', shell: 'bash', role, command, freshShell: true });
+      assert.equal(result.allow, true, role + ' ' + result.reason);
+    }
+  });
+}
+
+test('#7009: the conservative control retains main’s refusal', () => {
+  const command = 'for t in x y; do timeout 9 node d.mjs "$t"; echo "$t exit $?"; done; timeout 9 node d.mjs';
+  assert.equal(verdict(command, 'bash', true), false);
+});
+
+test('#7009: a PowerShell display pipeline does not supply arguments to a later SSH command', () => {
+  const command = String.raw`Get-Content 'C:\t\bu0s0kjr6.output' | ? { $_ -notmatch 'now ALLOWED|^\s*(builder|lead|reviewer|qa) : $|^\s*(thr|refusedOld).*|^}$' } | % { $s=$_.ToString(); $s.Substring(0,[Math]::Min(200,$s.Length)) }
+ssh -o BatchMode=yes h 'bash -lc "cd ~/w/x && for r in builder lead; do node relgrp.mjs t-\$r.txt 2>&1 | head -5; done; grep -E \"scripts:\" o.txt"' 2>&1 | % { $s=$_.ToString(); $s.Substring(0,[Math]::Min(200,$s.Length)) }`;
+  const r = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, role: 'builder', command, freshShell: true } as never);
+  assert.equal(r.allow, true, r.reason);
+});
+
+test('#7009: a SQL literal supplies data to a remote database client in a PowerShell loop', () => {
+  const command = `$sql = 'drop function if exists f(a, b);'
+foreach ($d in 'x','y') { $sql | ssh h "psql -d $d" }`;
+  for (const role of ['builder', 'lead']) {
+    const r = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, role, command, freshShell: true } as never);
+    assert.equal(r.allow, true, r.reason);
+  }
+});
+
+test('#7009: a quoted display word does not declare a PowerShell function', () => {
+  const check = (command: string) => evaluate({ tool: 'shell', shell: 'powershell', psTool: true, role: 'builder', command, freshShell: true } as never).allow;
+  const loop = `foreach ($d in 'x','y') { $sql | ssh h "psql -d $d" }`;
+  assert.equal(check(loop + "\necho 'give it its own function name'"), true);
+  assert.equal(check("$sql | ssh h\necho 'a function name'"), check('$sql | ssh h'));
+  assert.equal(check('function Send-Report { param($sql) $sql | ssh h }'), false);
+});
+
+for (const display of [
+  "cb tell r 'give it its own function name'",
+  "cb tell r 'give it its own function name' 2>&1 | Select-Object -First 1",
+  "echo 'give it its own function name' | Select-Object -First 1",
+  "cb tell r 'it''s its own function name'",
+]) {
+  test(`#7009: a quoted operand stays data in ${display}`, () => {
+    const command = `foreach ($d in 'x','y') { $sql | ssh h "psql -d $d" }\n${display}`;
+    const r = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, role: 'builder', command, freshShell: true } as never);
+    assert.equal(r.allow, true, r.reason);
+  });
+}

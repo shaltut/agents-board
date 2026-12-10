@@ -20,6 +20,10 @@ test('#7473: literal paths, ordinary commands and printed data stay allowed', ()
   ]) assert.equal(allowed(command), true, command);
 });
 
+test('#7473: a changed field separator leaves printed command words unresolved', () => {
+  assert.equal(allowed('IFS=/; $(echo /bin/date)'), false);
+});
+
 test('#7473: a report passed through head is still written before a later shell reads it', () => {
   const report = 'a=echo; b=status; echo "$a $b"';
   for (const command of [
