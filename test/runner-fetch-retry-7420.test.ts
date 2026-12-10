@@ -172,8 +172,8 @@ test('#7420: an origin hand-back goes to the board as a counted requeue; the 4th
   const said: string[] = [];
   const r = { state: 'error' as const, exit_code: null, summary: 'error: origin could not be reached from r7420', requeue: { origin: true as const } };
   const board = (answer: string) => (async (fn: string, args: unknown) => { asked.push([fn, args]); return answer; }) as never;
-  assert.equal(await handBack(board('queued'), 'r7420', 5, r, (m) => said.push(m)), true);
-  assert.deepEqual(asked[0], ['job_requeue', { id: 5, runner: 'r7420', reason: 'origin could not be reached from r7420: the job waits in the queue for another try' }]);
+  assert.equal(await handBack(board('queued'), 'r7420', 5, 2, r, (m) => said.push(m)), true);
+  assert.deepEqual(asked[0], ['job_requeue', { id: 5, runner: 'r7420', claim_no: 2, reason: 'origin could not be reached from r7420: the job waits in the queue for another try' }]);
   assert.match(said[0] ?? '', /back in the queue/);
-  assert.equal(await handBack(board('cap'), 'r7420', 5, r, (m) => said.push(m)), false);
+  assert.equal(await handBack(board('cap'), 'r7420', 5, 2, r, (m) => said.push(m)), false);
 });

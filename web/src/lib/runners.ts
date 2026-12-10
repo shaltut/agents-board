@@ -22,6 +22,7 @@ export interface Job {
 export interface Runner {
   name: string; last_seen: string | null; started_at: string | null; alive: boolean
   mode: 'on' | 'paused' | 'draining'; mode_by: string | null; mode_at: string | null
+  local_draining?: boolean
   slots: number | null; db_lanes: number | null // reported by the runner at start; null = not reported yet
   slots_set: number | null; lanes_set: number | null; set_by: string | null; set_at: string | null // Ahmed's setting
   stack_gap_set?: number | null // #6881: Ahmed's seconds between two database stack starts; null = the runner's 30; read at its start
