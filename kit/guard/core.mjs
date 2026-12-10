@@ -8058,6 +8058,7 @@ const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1
 function bashProgramScope(text, includeFileCalls = false) {
   if ((!text.includes(';') && !text.includes('&&') && !text.includes('\n')) || /\x60|<<|\|[ \t]*\r?\n/.test(text)) return text;
   const assignment = /[A-Za-z_]\w*=\$\(/y;
+  const launcher = /(?:nice(?:[ \t]+-n[ \t]+-?\d+)?|timeout[ \t]+\d+)[ \t]+/y;
   const testFile = /node[ \t]+(?:--import[ \t]+[\w./-]+[ \t]+)?--test[ \t]+(?:--test-(?:concurrency=\d+|reporter=[\w-]+)[ \t]+)*[\w./][\w./-]*\.[cm]?[jt]s(?=[ \t;&\n]|$)/y;
   let start = true, direct = -1, found;
   for (let i = 0; i < text.length;) {
@@ -8076,6 +8077,10 @@ function bashProgramScope(text, includeFileCalls = false) {
     if (end < 0) return text;
     if (end === i) { start = false; i++; continue; }
     const word = text.slice(i, end);
+    if (start && (word === 'nice' || word === 'timeout')) {
+      launcher.lastIndex = i;
+      if (launcher.test(text)) { i = launcher.lastIndex; continue; }
+    }
     assignment.lastIndex = i;
     testFile.lastIndex = i;
     if (start && (word === 'node' && testFile.test(text) || includeFileCalls && SCRIPT_LANG.test(word))) direct = i;
