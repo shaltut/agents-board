@@ -11672,9 +11672,10 @@ function nestedPowerShell(req) {
 // refused only when no other rule had a better reason. PowerShell's . $c is no bash source: its own rules read it
 // #7355: a script file's text held to the fence as the same text typed inline is: a shell's as a bash -c string (fenceWrite), a
 // PowerShell file's as pwsh -c's. Only what a fence rule already reads. Other languages' files are not read here (#7026's reader)
-function scriptFence(path, text, shell, cwd) {
+// explicit: the command named bash for the file (bash x.txt), so it is shell text whatever its name (R4, #2550); the name and shebang only decide when no interpreter was named
+function scriptFence(path, text, shell, cwd, explicit = false) {
   if (!RAW_HINT.test(text) && !standing(cwd)) return null;
-  if (shellScript(path, text)) return fenceWrite(text, cwd, shell === 'powershell' ? 'bash' : shell);
+  if (explicit || shellScript(path, text)) return fenceWrite(text, cwd, shell === 'powershell' ? 'bash' : shell);
   return /\.ps1$/i.test(path) ? fenceWrite(text, cwd, 'powershell') : null;
 }
 export function checkRole(command, role, options = {}) {
@@ -11731,7 +11732,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
       // #7355: and to the fence, as the same text typed inline is; bash -n only reads it
-      const fenced = checkOnly ? null : scriptFence(p, text, bodyShell, seatCwd);
+      const fenced = checkOnly ? null : scriptFence(p, text, bodyShell, seatCwd, pending[i].shell === 'bash');
       if (fenced) return `running ${p.slice(0, 120)}, whose text writes: ${fenced}`;
       // other languages quote their own way, so only a shell's script is held to this
       if (shellScript(p, text) && read.some((r) => unplacedRedirect(r, bodyShell))) return `running ${p.slice(0, 120)}: ${UNPLACED}`;
