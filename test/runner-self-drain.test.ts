@@ -7,7 +7,9 @@ const runner = postgres(TEST_URL, { connection: { application_name: 'cb-runner/t
 after(() => Promise.all([runner.end(), sql.end()]));
 
 test('#6284: a local drain stays visible through beats, exits offline and respects restart and owner pause', async () => {
-  const hello = async () => (await runner`select cb.runner_hello('pc', '', '[]', 1, 0, null, '[]', true)->>'started_at' as started`)[0].started;
+  const [{ helloCount }] = await sql`select count(*)::int as "helloCount" from pg_proc where pronamespace = 'cb'::regnamespace and proname = 'runner_hello'`;
+  assert.equal(helloCount, 1, 'runner_hello must not leave an overload in shared test databases');
+  const hello = async () => (await runner`select cb.runner_hello_receipt('pc', '', '[]', 1, 0, null, '[]')->>'started_at' as started`)[0].started;
   const status = async () => {
     const [{ jobs, page }] = await sql`select cb.jobs_list()->'runners'->0 as jobs, cb.runner_queue()->'runners'->0 as page`;
     return [jobs.mode, jobs.live, page.mode, page.alive];
