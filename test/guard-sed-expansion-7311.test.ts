@@ -26,12 +26,11 @@ function scriptAllows(body: string, command = 'bash ./s.sh') {
 for (const body of [
     'r=x; echo a | sed "s/^$r://"',
     'r=x; echo a | sed "s#^$r:##"',
-    'echo a | sed "s/^$r://"',
     'r=x; cat f | grep a | sed "s/^$r://"',
     'r=x; echo a && sed "s/^$r://" f',
     'VERSION=$1\n' + version,
     ['set -e', 'VERSION="$1"', 'echo "$VERSION"', version].join('\n'),
-    'sed "s/__HOST__/$HOST/g" tmpl > out',
+    'HOST=local; sed "s/__HOST__/$HOST/g" tmpl > out',
     'V=1.2\nsed -i "s/v: .*/v: $V/" f',
 ]) {
   test('#7311: typed sed edit: ' + body, () => {
@@ -103,19 +102,36 @@ test('#7311: sed treats an even backslash pair before a substitution as live', (
   }
 });
 
-test('#7311: inherited names in literal sed edits depend on shell freshness', () => {
+test('#7311: inherited text stays unread in either shell', () => {
   for (const command of [
     'sed -i "s/version: .*/version: $V/" chart.yaml',
     'sed "s/__HOST__/$HOST/g" tmpl > out',
     `sed "s/for (const id of \\[[^]]*\\]) {/for (const id of ['$ID']) {/" f.mjs > f2.mjs; node f2.mjs`,
   ]) {
     for (const freshShell of [false, true]) {
-      assert.equal(evaluate({ tool: 'shell', role: 'builder', shell: 'bash', freshShell, command }).allow, freshShell, command);
+      assert.equal(evaluate({ tool: 'shell', role: 'builder', shell: 'bash', freshShell, command }).allow, false, command);
     }
   }
   const command = 'V=$(printf text); sed -i "s/version: .*/version: $V/" chart.yaml';
   assert.equal(evaluate({ tool: 'shell', role: 'builder', shell: 'bash', freshShell: true, command }).allow, false);
 });
+
+const lookup = 'n=$(grep -n x f | cut -d: -f1); ';
+for (const [command, allow] of [
+  ['sed -n "$((n-5)),$((n+5))p" f', true],
+  ['n=40; sed -n "$n,$((n+20))p" f', true],
+  ['n=$((20+20)); sed -n "${n}p" f', true],
+  [lookup + 'sed -n "$n,$((n+20))p" f', false],
+  [lookup + 'sed -n "$((n)),$((n+20))p" f', true],
+  ['sed "s/^/$t /" f', false],
+  ['t=tag; sed "s/^/$t /" f', true],
+] as const) {
+  test('#7311: ' + command, () => {
+    const result = evaluate({ tool: 'shell', role: 'builder', shell: 'bash', freshShell: true, command });
+    assert.equal(result.allow, allow, result.reason);
+    if (command === lookup + 'sed -n "$n,$((n+20))p" f') assert.ok(result.reason.includes('$((n))'), result.reason);
+  });
+}
 
 // a program the shell fills in with something the guard cannot read, or not at all on this line
 const REFUSED = [
