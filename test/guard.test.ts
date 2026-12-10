@@ -43,6 +43,15 @@ test('#7450: posting a GitHub verdict requires a seat with capabilities', () => 
   }
 });
 
+test('#6871: a no-capability seat may read a complete gh api endpoint but not an incomplete or writing call', () => {
+  for (const role of ['watcher', 'reviewer']) {
+    const run = (command: string) => evaluate({ tool: 'shell', command, role, caps: 'none' }).allow;
+    assert.equal(run('gh api --method GET repos/o/r/pulls/5'), true);
+    assert.equal(run('gh api'), false);
+    assert.equal(run('gh api --method POST repos/o/r/issues'), false);
+  }
+});
+
 test('#7207: piping a board notification to Out-Null preserves its literal message boundary', () => {
   const message = "cb tell lead 'meeting notes'";
   assert.ok(!stripMessages(message).includes('meeting notes'));
