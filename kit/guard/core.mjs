@@ -7086,15 +7086,20 @@ const INTERP_CODE_OPT = {
 // substitution (< <(curl x): the fetched text itself) is the pipe again
 const STDIN_DEVICE = /^(?:\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0|\/dev\/fd\/\.\.?\/.*|\/proc\/self\/fd\/\.\.?\/.*)$/;
 function stdinIsAFile(rest) {
+  // redirects are applied in order, so the last one that sets the interpreter's stdin decides (R4 #2621): node - < f.js < /dev/stdin reads the pipe, node - < /dev/stdin < f.js reads f.js.
+  // <&0 leaves stdin as it is; any other <&N is a descriptor the guard cannot follow, so it counts as the pipe
+  let file = false;
   for (let k = 0; k < rest.length; k++) {
     const m = /^0?<(<<?|&|\()?(.*)$/s.exec(rest[k]);
     if (!m) continue;
-    if (m[1] === '<<' || m[1] === '<') return true; // << heredoc, <<< here-string
-    if (m[1] === '&' || m[1] === '(') continue; // <&0 is the pipe, <( is a process substitution
-    const target = (m[2] || (rest[k + 1] ?? '')).replace(/\/+/g, '/').replace(/\/\.(?=\/)/g, '');
-    if (target && !STDIN_DEVICE.test(target) && !/^<?\(|^&/.test(target)) return true;
+    if (m[1] === '<<' || m[1] === '<') { file = true; continue; } // << heredoc, <<< here-string
+    const target = (m[2] || (m[1] === '(' ? '' : rest[k + 1] ?? '')).replace(/\/+/g, '/').replace(/\/\.(?=\/)/g, '');
+    if (m[1] === '&') { if (target !== '0') file = false; continue; }
+    if (m[1] === '(') { file = false; continue; } // < ( is a process substitution
+    // (a < the segment ends on: the & of <&0 or <&3 cut the statement and the descriptor is not known, so it is not a file)
+    file = !!target && !STDIN_DEVICE.test(target) && !/^<?\(|^&/.test(target);
   }
-  return false;
+  return file;
 }
 function readsProgramFromStdin(seg) {
   const w = seg.match(GIT_TOKEN) ?? [];
@@ -7110,7 +7115,7 @@ function readsProgramFromStdin(seg) {
     if (a === '-') return true;
     if (a === '--') return j + 1 >= w.length || unquote(w[j + 1]) === '-';
     if (code?.test(a)) return false;
-    if (/^-[WXQI]$/.test(a)) { j++; continue; } // python's options with a value in the next word
+    if (/^-[WXQ]$/.test(a)) { j++; continue; } // python's options with a value in the next word (-I, isolated mode, is a switch: python3 -I x.py runs x.py)
     if (a.startsWith('-')) continue;
     if (/^(?:run|x|repl)$/.test(a) && /^(?:deno|bun)/i.test(name)) continue; // deno run - / bun run -: the subcommand
     return STDIN_DEVICE.test(a.replace(/\/+/g, '/').replace(/\/\.(?=\/)/g, '')); // the first operand is a script file, unless it is the stdin device (what <( ) is rewritten to)

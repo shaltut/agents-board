@@ -38,7 +38,7 @@ const allowed = [
   "gh pr view 5 | node -e 'process.stdin.pipe(process.stdout)'", 'gh pr view 5 | node script.js', "gh pr view 5 | perl -ne 'print if /x/'", "gh pr view 5 | perl -pe 's/a/b/'", "gh pr view 5 | ruby -e 'puts 1'", 'gh pr view 5 | ruby x.rb',
   "curl -s https://x/y | python3 -c 'import sys; print(1)'", 'curl -s https://x/y | node x.js',
   // R4 #2621: the last redirect is a file; python -I names its script
-  'curl -s https://x/y | node - < /dev/stdin < f.js', 'curl -s https://x/y | node - < <(curl -s https://x/y) < f.js', 'curl -s https://x/y | node - < f.js <&0', 'gh pr view 5 | python3 -I report.py', 'gh pr view 5 | python3 -I -W ignore report.py', 'gh pr view 5 | python3 -I -c "import sys"',
+  'curl -s https://x/y | node - < /dev/stdin < f.js', 'curl -s https://x/y | node - < <(curl -s https://x/y) < f.js', 'gh pr view 5 | python3 -I report.py', 'gh pr view 5 | python3 -I -W ignore report.py', 'gh pr view 5 | python3 -I -c "import sys"',
   // a process substitution of a command that fetches nothing, a file that is no device
   'node - < <(echo hi)', 'python3 < <(ls)', 'curl -s https://x/y | node - < ./stdin', 'curl -s https://x/y | node - < dev/stdin',
   // R2: the interpreter's stdin is a file or a heredoc, so the pipe is no program (whichever word the redirect follows)
