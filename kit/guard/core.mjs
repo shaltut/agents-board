@@ -7455,7 +7455,7 @@ const STANDS_ALONE = (s) => !/[\x22\x27\x60\\\n]|<<|\$\(/.test(s) && (s.match(/\
 // #7471: what an echo's quoted argument may hold to be no payload: variables and name=$var labels, blanks between
 const ECHO_VARIABLES = /^[ \t]*(?:(?:[\w.-]+=)?\$(?:\w+|\{\w+\}|[?#])(?:[ \t]+|$))+$/;
 const ECHO_PREFIX = /echo(?:[ \t]+-[neE]+)*[ \t]+(?=")/y;
-const ECHO_END = /[ \t]*(?:[;&\n]|\|\||(?:\|[ \t]*wc[ \t]+-w[ \t]*)?(?![\s\S])|>(?!\())/y;
+const ECHO_END = /[ \t]*(?:[;&\n]|\|\||(?![\s\S])|>(?!\())/y;
 // #7518: sed -n "ADDR,ADDRp" FILE: a print-only script whose addresses are digits, $name, ${name} or $((name+-digits)), the same
 // kind of quoted word as echo's variable. No e, w or r command can be spelled in it (what the names hold is the shell's, as for sed
 // alone); a word after the script is a file operand, and the command ends at ; & | or the end
@@ -7808,6 +7808,17 @@ function scriptPayloads(command, shell, fresh = false, outer = false) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
+  // An interpreter in a complete assignment substitution sees its arguments and stdin, not later Bash statements.
+  if (outer && shell === 'bash' && !/[\r\n`]|<</.test(command)) {
+    const assignment = /^[ \t]*[A-Za-z_]\w*=\$\(/.exec(command);
+    if (assignment) {
+      const end = wordEnd(command, assignment[0].length - 2, false);
+      if (end > 0 && command[end - 1] === ')' && /^[ \t]*;/.test(command.slice(end))) {
+        const scope = command.slice(0, end), tail = command.slice(end);
+        if (scriptLangAt(scope) && !SCRIPT_LANG.test(tail) && !SCRIPT_LANG.test(tail.replace(/["'\\^]/g, ''))) command = scope;
+      }
+    }
+  }
   let text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (psToolStrings && shell === 'powershell' && fresh && !scriptText) {
     text = blankPsPrintedValues(text);
