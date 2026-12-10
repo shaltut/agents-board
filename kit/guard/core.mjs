@@ -7807,6 +7807,7 @@ const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1
 function bashProgramScope(text) {
   if ((!text.includes(';') && !text.includes('&&') && !text.includes('\n')) || /\x60|<<|\|[ \t]*\r?\n/.test(text)) return text;
   const assignment = /[A-Za-z_]\w*=\$\(/y;
+  const testFile = /node[ \t]+(?:--import[ \t]+[\w./-]+[ \t]+)?--test[ \t]+(?:--test-(?:concurrency=\d+|reporter=[\w-]+)[ \t]+)*[\w./][\w./-]*\.[cm]?[jt]s(?=[ \t;&\n]|$)/y;
   let start = true, direct = -1, found;
   for (let i = 0; i < text.length;) {
     const c = text[i];
@@ -7825,7 +7826,8 @@ function bashProgramScope(text) {
     if (end === i) { start = false; i++; continue; }
     const word = text.slice(i, end);
     assignment.lastIndex = i;
-    if (start && SCRIPT_LANG.test(word) && /^[\w./-]+$/.test(word)) direct = i;
+    testFile.lastIndex = i;
+    if (start && word === 'node' && testFile.test(text)) direct = i;
     if (start && assignment.test(text) && word.endsWith(')') && scriptLangAt(text.slice(assignment.lastIndex, end - 1))) {
       if (found || /[\r\n]/.test(word) || !/^[ \t]*(?:;|\r?\n|$)/.test(text.slice(end))) return text;
       found = [i, end, assignment.lastIndex, end - 1];
