@@ -139,6 +139,8 @@ for (const [command, allow] of [
   ['cd /tmp/a-b && n=$(grep -n x c.ts | cut -d: -f1); sed -n "${n}p" c.ts', false],
   ['for t in a "$other"; do sed -n "/$t/p" f.txt; done', false],
   ['for t in abc; do grep x f.txt | sed "s/$t//"; done', true],
+  ['for t in abc; do grep x f.txt | sed "s/$t:\\([0-9]*\\)/\\1/"; done', true],
+  ['for t in abc; do grep x f.txt | sed "s/.*$t.test.ts:\\([0-9]*\\).*/ @\\1/"; done', true],
   ['for n in 1; do echo x | sed "s/^/$n /"; done', true],
   ["python3 - <<'EOF'\nprint(1)\nEOF\nt=a-b-c; grep x f.txt | sed \"s/$t//\"", true],
   ["python3 - <<'EOF'\nt='a-b-c'\nEOF\ngrep x f.txt | sed \"s/$t//\"", false],
