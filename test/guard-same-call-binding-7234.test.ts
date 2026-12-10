@@ -57,7 +57,9 @@ test('#7009: a substitution program cannot consume unrelated shell statements', 
   for (const prefix of ['cd /x/r && ', 'cd /x/r; ']) {
     assert.equal(verdict(prefix + assignment + 'echo "$F" | wc -w', 'bash', true), true, prefix);
   }
-  assert.equal(verdict('for f in example.mjs; do out=$(nice node --test "$f"); echo "$out" | head -1; done', 'bash', true), true);
+  const loop = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true,
+    command: 'for f in example.mjs; do out=$(nice node --test "$f"); echo "$out" | head -1; done' } as never);
+  assert.equal(loop.allow, true, loop.reason);
 });
 
 test('#7009: program arguments, input and later shell consumers retain their checks', () => {

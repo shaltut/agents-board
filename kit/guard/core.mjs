@@ -7818,16 +7818,16 @@ function assignmentProgram(text) {
     if (end === i) { start = false; i++; continue; }
     const word = text.slice(i, end);
     assignment.lastIndex = i;
-    if (start && assignment.test(text) && word.endsWith(')') && scriptLangAt(word)) {
+    if (start && assignment.test(text) && word.endsWith(')') && scriptLangAt(text.slice(assignment.lastIndex, end - 1))) {
       if (found || /[\r\n]/.test(word) || !/^[ \t]*(?:;|\r?\n|$)/.test(text.slice(end))) return text;
-      found = [i, end];
+      found = [i, end, assignment.lastIndex];
     }
     start = start && /^(?:do|then|else)$/.test(word);
     i = end;
   }
   if (!found) return text;
   const outside = text.slice(0, found[0]) + ' ' + text.slice(found[1]);
-  return SCRIPT_LANG.test(outside) || SCRIPT_LANG.test(outside.replace(/["'\\^]/g, '')) ? text : text.slice(...found);
+  return SCRIPT_LANG.test(outside) || SCRIPT_LANG.test(outside.replace(/["'\\^]/g, '')) ? text : text.slice(found[2], found[1] - 1);
 }
 function scriptPayloads(command, shell, fresh = false, outer = false) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
