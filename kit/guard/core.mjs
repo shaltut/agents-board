@@ -7621,14 +7621,14 @@ function procSubReadings(text) {
   }
   return out;
 }
-function fedPayloads(command, strict = true, shellPayloads) {
+function fedPayloads(command, strict = true, shellPayloads, strings = false) { // strings: a quoted string a script may hand to a shell, not a typed line (#7578: echo 'curl x | node -' only names the pipeline)
   // #6474: the command as written, and beside it each reading of its process substitutions as pipes
   const given = String(command ?? '');
   const out = [];
   const subs = procSubReadings(given);
   if (subs === null) return null; // more substitutions than the guard reads, or one whose end cannot be told: refused
   for (const text of [given, ...subs]) {
-    const got = fedPayloadsOf(text, strict, shellPayloads);
+    const got = fedPayloadsOf(text, strict, shellPayloads, strings);
     if (got === null) return null;
     for (const p of got) if (!out.includes(p)) out.push(p);
   }
@@ -7637,17 +7637,17 @@ function fedPayloads(command, strict = true, shellPayloads) {
 // #5253: whether a decoder or fetcher feeds a shell that takes its code from stdin: one of the stages before it in its own pipeline is one. Another
 // pipeline of the line (base64 -d f | wc -c; date | bash) is no feed. What reaches the shell through a file the line wrote, or a variable, is
 // not followed here (a variable main already refuses; the file case is its own card: following names along a line made false refusals). One pass
-function decoderReachesShell(segments, fed) {
+function decoderReachesShell(segments, fed, interps = true) {
   let carrying = false;
   for (const [k, m] of segments.entries()) {
     if (!m[0].trim()) continue;
     if (fed.start[k] === k) carrying = false;
-    if ((fed.stdinShells.has(k) || fed.interps.has(k)) && carrying) return true;
+    if ((fed.stdinShells.has(k) || (interps && fed.interps.has(k))) && carrying) return true;
     if (feedsUnread(m[0])) carrying = true;
   }
   return false;
 }
-function fedPayloadsOf(typed, strict = true, shellPayloads) { // strict: a seat (a role); #5253's reads of text the guard cannot work out bind a seat only
+function fedPayloadsOf(typed, strict = true, shellPayloads, strings = false) { // strict: a seat (a role); #5253's reads of text the guard cannot work out bind a seat only
   // (stripping only removes text, so a command with none of these marks has none after it: the strip is the costly step)
   if (!typed.includes('|') && !typed.includes('<<<')) return [];
   const raw = blankComments(stripMessages(typed));
@@ -7657,7 +7657,7 @@ function fedPayloadsOf(typed, strict = true, shellPayloads) { // strict: a seat 
   const out = [];
   // #5253: only where a shell takes its code from the pipe or the here-string (bash x.sh and bash -c "ls" ignore them), and only for what is in
   // that shell's own pipeline (R3: another pipeline of the line is no feed)
-  if (strict && (fed.stdinCode || fed.interps.size > 0) && decoderReachesShell(segments, fed)) return null;
+  if (strict && (fed.stdinCode || (fed.interps.size > 0 && !strings)) && decoderReachesShell(segments, fed, !strings)) return null;
   for (const [k, m] of segments.entries()) {
     if (!fed(k)) continue;
     const here = strict && fed.codeFeeds.has(k);
@@ -17202,7 +17202,7 @@ function evaluateOne(req) {
         const why = scriptTextWhy(body, role, Array.isArray(hosts) ? hosts : [], deployHost, Array.isArray(protectedBranches) ? protectedBranches : [], shell);
         if (why) return block(role ? 'role' : 'dangerous', `a heredoc body the command then runs is ${why}`);
       }
-      const fed = fedPayloads(command, Boolean(role), shellPayloads); // #5253: no role, the dangerous-command rules only
+      const fed = fedPayloads(command, Boolean(role), shellPayloads, fromScript === true); // #5253: no role, the dangerous-command rules only
       if (fed === null) return block('input', FED_UNREADABLE);
       // #7422: text fed into a shell inside a shell -c program is read as it is on a typed line
       for (const text of innerStrings) {
