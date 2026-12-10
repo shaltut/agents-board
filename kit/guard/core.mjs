@@ -16886,7 +16886,7 @@ function evaluateOne(req) {
         if (role) {
           for (const text of [written, ...layers]) {
             const ps = psCodeStrings(text, freshShell === true, shell !== 'powershell', inScript > 0 && (scriptEnv ? 'env' : 'fields'));
-            if (ps === PS_UNREAD || ps === PS_CALLED) unreadVar = ps;
+            if (ps === PS_UNREAD || ps === PS_CALLED) { unreadVar = ps; console.log('UNREAD', depth, command === text, text.slice(0, 100), new Error().stack.split('\n').slice(2,5)); }
             else if (ps !== null && !psJudged.has(ps)) {
               psJudged.add(ps);
               if (depth >= 3 || --budget.left < 0) return block('input', FED_TOO_DEEP);
