@@ -8099,6 +8099,37 @@ function bashProgramScope(text, includeFileCalls = false) {
   const outside = text.slice(0, found[0]) + ' ' + text.slice(found[1]);
   return SCRIPT_LANG.test(outside) || SCRIPT_LANG.test(outside.replace(/["'\\^]/g, '')) ? text : text.slice(found[2], found[3]);
 }
+// Return complete Bash stages with their original offsets. A group stays one input, and a pipe into an
+// interpreter keeps the full reading so the producing stage's bindings are visible to its consumer.
+function bashScriptStages(text) {
+  if (!/[;\n]/.test(text) || /<<|\$\(|[<>]\(|\x60|(?:\\|\|[ \t]*)\r?\n/.test(text)) return null;
+  const stages = [];
+  let start = 0, depth = 0, piped = false;
+  for (let i = 0; i <= text.length;) {
+    const c = text[i];
+    if (i === text.length || (!depth && /[;&|\n]/.test(c) && !(c === '&' && /[<>]/.test(text[i - 1])))) {
+      if (depth) return null;
+      const part = text.slice(start, i);
+      const bare = part.replace(/["'\\]/g, '');
+      const program = SCRIPT_LANG.test(bare);
+      if (piped && (program || COULD_RUN_STDIN.test(bare))) return null;
+      stages.push({ part, start, program });
+      if (i === text.length) break;
+      const double = (c === '|' || c === '&') && text[i + 1] === c;
+      piped = c === '|' && !double;
+      i += double ? 2 : 1;
+      start = i;
+    } else if (c === '(') { depth++; i++; }
+    else if (c === ')') { if (!depth) return null; depth--; i++; }
+    else {
+      if (c === '#' || c === '{' || c === '}') return null;
+      const end = wordEnd(text, i, false);
+      if (end < 0) return null;
+      i = Math.max(end, i + 1);
+    }
+  }
+  return stages.length > 1 ? stages : null;
+}
 function scriptPayloads(command, shell, fresh = false, outer = false, separate) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
@@ -8119,29 +8150,16 @@ function scriptPayloads(command, shell, fresh = false, outer = false, separate) 
   const echoQuotes = outer && fresh && shell === 'bash' && !redefinesPrint(command) ? bashEchoQuotes(text) : null;
   // In a flat Bash list, quotes in different statements cannot form one interpreter argument.
   // Keep the conservative string check on other statements, with the bindings of their own command.
-  const parts = [];
-  let hasFile = false;
-  if (outer && fresh && shell === 'bash' && separate && text.includes(';') && !/[(){}`\\#\r\n]|[<>]&|<</.test(text)) {
-    let offset = 0;
-    for (const part of quotedSegments(text)) {
-      const start = text.indexOf(part, offset);
-      offset = start + part.length;
-      const program = SCRIPT_LANG.test(part.replace(/["']/g, ''));
-      // Input piped into an interpreter belongs with its consumer. Keep that pipeline's full reading.
-      if (program && text[start - 1] === '|' && text[start - 2] !== '|') { hasFile = false; break; }
-      hasFile ||= FILE_PROGRAM.test(part.trimStart());
-      parts.push({ part, start, program });
-    }
-  }
-  if (hasFile) {
-    for (const { part, start, program } of parts) {
+  const stages = outer && fresh && shell === 'bash' && separate && bashScriptStages(text);
+  if (stages) {
+    for (const { part, start, program } of stages) {
       if (!scriptStringsOf(part, 3, program ? out : separate, room, true, null, echoQuotes, start)) return null;
     }
     for (const value of out) separate.delete(value);
     if (out.size + separate.size > SCRIPT_STRINGS_MAX) return null;
   } else if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js, echoQuotes)) return null;
   let at = 0;
-  if (text.includes('\n')) for (const r of text.split('\n')) {
+  if (!stages && text.includes('\n')) for (const r of text.split('\n')) {
     if (!scriptStringsOf(r, 3, out, room, true, js && [js[0] - at, js[1] - at], echoQuotes, at)) return null;
     at += r.length + 1;
   }
