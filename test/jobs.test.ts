@@ -296,6 +296,7 @@ test('a delayed finish from before a same-name stale reclaim cannot end the new 
   assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
   const current = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
   assert.notEqual(current.started_at, old.started_at);
+  assert.equal((await sql`select started_at = ${current.started_at}::timestamptz as same from cb.jobs where id = ${id}`)[0].same, true);
   assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'late', false, ${old.started_at}) as ok`)[0].ok, false);
   assert.equal((await sql`select state from cb.jobs where id = ${id}`)[0].state, 'running');
   assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'current', false, ${current.started_at}) as ok`)[0].ok, true);
