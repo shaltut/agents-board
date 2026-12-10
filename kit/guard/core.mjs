@@ -7848,7 +7848,7 @@ function bashProgramScope(text, includeFileCalls = false) {
   for (let i = 0; i < text.length;) {
     const c = text[i];
     if (c === ' ' || c === '\t') { i++; continue; }
-    if (c === ';' || c === '\n' || text.startsWith('&&', i)) {
+    if (c === ';' || c === '\n' || text.startsWith('&&', i) || (includeFileCalls && c === '|')) {
       if (direct >= 0) {
         if (found) return text;
         found = [direct, i, direct, i];
@@ -7864,7 +7864,7 @@ function bashProgramScope(text, includeFileCalls = false) {
     assignment.lastIndex = i;
     testFile.lastIndex = i;
     if (start && (word === 'node' && testFile.test(text) || includeFileCalls && SCRIPT_LANG.test(word))) direct = i;
-    if (start && assignment.test(text) && word.endsWith(')') && scriptLangAt(text.slice(assignment.lastIndex, end - 1))) {
+    if (start && assignment.test(text) && word.endsWith(')') && scriptLangAt(text.slice(assignment.lastIndex, end - 1).replace(/^timeout[ \t]+\d+[ \t]+/, ''))) {
       if (found || /[\r\n]/.test(word) || !/^[ \t]*(?:;|\r?\n|$)/.test(text.slice(end))) return text;
       found = [i, end, assignment.lastIndex, end - 1];
     }
@@ -7884,7 +7884,11 @@ function scriptPayloads(command, shell, fresh = false, outer = false) {
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
   // Keep the interpreter's arguments and stdin together. Other Bash statements have their own checks.
-  if (outer && shell === 'bash') command = bashProgramScope(command);
+  if (outer && shell === 'bash') {
+    const scope = bashProgramScope(command);
+    if (scope !== command && onlyScriptFiles(scope.replace(/^timeout[ \t]+\d+[ \t]+/, ''))) return [];
+    command = scope;
+  }
   let text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (psToolStrings && shell === 'powershell' && fresh && !scriptText) {
     text = blankPsPrintedValues(text);
@@ -16567,7 +16571,8 @@ function evaluateOne(req) {
           // A quote from another statement is still judged, but its variable is not supplied to this interpreter.
           if (scriptInputNames === undefined) {
             const scope = bashProgramScope(command, true);
-            scriptInputNames = scope !== command && FILE_PROGRAM.test(scope.trimStart()) && !/["'\\`]/.test(scope)
+            const fileCall = scope.trimStart().replace(/^(\w+[ \t]+)\$(?:\w+|\{\w+\})\//, '$1./');
+            scriptInputNames = scope !== command && FILE_PROGRAM.test(fileCall) && !/["'\\`]/.test(scope)
               ? new Set(Array.from(scope.matchAll(/[A-Za-z_]\w*/g), match => psKey(match[0]))) : null;
           }
           if (scriptInputNames && !scriptInputNames.has(key)) return false;
