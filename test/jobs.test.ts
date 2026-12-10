@@ -273,6 +273,33 @@ test('a runner with no beat for three minutes hands its jobs back to the queue',
   assert.equal((await other`select cb.job_claim('pc2', false) as j`)[0].j.id, a.id, 'another live runner can claim a handed-back job');
 });
 
+test('a stale ref job resets its resolved sha before it is resolved again', async () => {
+  const { sql, runner, add } = await setup();
+  const { id } = await add('B1@mac');
+  await sql`update cb.jobs set ref = 'main', sha = ${'0'.repeat(40)} where id = ${id}`;
+  const first = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
+  assert.equal((await runner`select cb.job_resolved(${id}, 'pc', ${'1'.repeat(40)}) as ok`)[0].ok, true);
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
+  assert.equal((await sql`select sha from cb.jobs where id = ${id}`)[0].sha, '0'.repeat(40));
+  const second = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
+  assert.notEqual(second.started_at, first.started_at);
+  assert.equal((await runner`select cb.job_resolved(${id}, 'pc', ${'2'.repeat(40)}) as ok`)[0].ok, true);
+});
+
+test('a delayed finish from before a same-name stale reclaim cannot end the new claim', async () => {
+  const { sql, runner, add } = await setup();
+  const { id } = await add('B1@mac');
+  const old = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
+  const current = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
+  assert.notEqual(current.started_at, old.started_at);
+  assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'late', false, ${old.started_at}) as ok`)[0].ok, false);
+  assert.equal((await sql`select state from cb.jobs where id = ${id}`)[0].state, 'running');
+  assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'current', false, ${current.started_at}) as ok`)[0].ok, true);
+});
+
 test('a runner restart after a missed beat requeues its old jobs instead of ending them', async () => {
   const { sql, add, runner } = await setup();
   const { id } = await add('B1@mac');
