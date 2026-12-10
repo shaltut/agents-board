@@ -32,6 +32,9 @@ for (const body of [
     ['set -e', 'VERSION="$1"', 'echo "$VERSION"', version].join('\n'),
     'HOST=local; sed "s/__HOST__/$HOST/g" tmpl > out',
     'V=1.2\nsed -i "s/v: .*/v: $V/" f',
+    'for a in x y; do\n d=apps/$a/; [ $a = y ] && d=apps/z/; grep "^$d" l.txt | sed "s#^$d##"; done',
+    'for a in x y; do d=apps/$a/; [ $a = y ] && d=apps/z/\n grep "^$d" l.txt | sed "s#^$d##"; done',
+    'for a in x y; do\n d=apps/$a/\n grep "^$d" l.txt | sed "s#^$d##"\ndone',
 ]) {
   test('#7311: typed sed edit: ' + body, () => {
     assert.equal(evaluate({ tool: 'shell', command: body, role: 'builder', shell: 'bash', freshShell: true }).allow, true, body);
