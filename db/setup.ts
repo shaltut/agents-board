@@ -39,6 +39,10 @@ if (process.argv.includes('--list') || process.argv.includes('--reap')) {
 }
 const url = new URL(isTest ? testDbUrl() : databaseUrl());
 const dbName = url.pathname.slice(1);
+if (isTest && !/^claude_board_test\w*$/.test(dbName)) {
+  console.error('--test only accepts database names beginning with claude_board_test');
+  process.exit(1);
+}
 
 if (isTest) ensureTestPg(url.toString());
 else if (ownsPg(url.toString())) ensurePg();
@@ -51,7 +55,7 @@ await admin.end();
 
 // one connection, so the lock timeout holds for the whole apply: a wait that long is given up and retried (#4726)
 const sql = postgres(url.toString(), { ...localAuth(url.toString()), max: 1, connection: { lock_timeout: 5000 }, onnotice: () => {} });
-await applySchema(sql, join(ROOT, 'db', 'schema.sql'));
+await applySchema(sql, join(ROOT, 'db', 'schema.sql'), { clearFunctionOverloads: isTest });
 await recordSchema(sql, schemaSha(join(ROOT, 'db', 'schema.sql'))); // after the whole file applied (#4352)
 await loadRoleTexts(sql, join(ROOT, 'prompts', 'roles'));
 await sql.end();
