@@ -7400,7 +7400,6 @@ function plainNamesBefore(before, args) {
   // A standalone Python process cannot assign a shell variable in its parent.
   if (before.includes('<<')) before = replaceHeredocs(before, (all, line) =>
     /^[ \t]*(?:cd[ \t]+\/[\w./-]*[ \t]*&&[ \t]*)?python(?:3)?[ \t]+-[ \t]+<<[ \t]*'[\w]+'[ \t]*$/.test(line) ? '' : all);
-  if (before.startsWith('#!')) before = before.replace(/^#![^\n]*\n/, '');
   if ((before.includes('$(') || before.includes('>')) && !redefinesNames(before)) {
     before = before.replace(/^[ \t]*cd[ \t]+[\w./-]+[ \t]*;/, '');
     const literal = literalNames(before);
@@ -7525,6 +7524,7 @@ function conditionalSedChoices(before) {
 
 function fillSedProgram(token, before, args, loopBody, source, budget) {
   const at = before.length;
+  if (before.startsWith('#!')) before = before.replace(/^#![^\n]*\n/, '');
   if (before.includes('for ')) {
     let start = 0;
     do { SED_REPORT_END.lastIndex = start; if (!SED_REPORT_END.test(before)) break; start = SED_REPORT_END.lastIndex; } while (start < before.length);
