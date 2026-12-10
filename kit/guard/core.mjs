@@ -7398,7 +7398,8 @@ function plainNamesBefore(before, args) {
     const binding = /[ \t\n]*([A-Za-z_]\w*)=/y;
     const separator = /[ \t]*(?:[;\n]|&&[ \t]*$)/y;
     const prefix = [];
-    let at = 0;
+    const cd = /^[ \t]*cd[ \t]+[\w./-]+[ \t]*&&/.exec(before);
+    let at = cd?.[0].length ?? 0;
     for (;;) {
       binding.lastIndex = at;
       const m = binding.exec(before);
@@ -7409,10 +7410,12 @@ function plainNamesBefore(before, args) {
       if (!value) break;
       separator.lastIndex = start + value.length;
       if (!separator.test(before)) break;
+      // After a conditional cd, the assignment is guaranteed only on the same successful chain.
+      if (cd && (!numeric || separator.lastIndex !== before.length || !before.trimEnd().endsWith('&&'))) break;
       prefix.push(m[1] + '=' + (numeric ? '1' : value) + ';');
       at = separator.lastIndex;
     }
-    if (at) before = prefix.join('') + before.slice(at);
+    if (prefix.length) before = prefix.join('') + before.slice(at);
   }
   if (args) {
     // Only whole, self-contained lines may be discarded. Keep unknown syntax for the conservative prefix check.
@@ -7457,16 +7460,18 @@ function plainNamesBefore(before, args) {
         else if (SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, eq), value);
         else vars.set(w.slice(0, eq), null); // a computed binding is distinct from an inherited name
       }
-    } else if (!SAFE_BEFORE_SED.test(piece) || /^[ \t]*printf[ \t]+-v/.test(piece)) return null;
+    } else if (/^echo\b/.test(t) && SED_OUTPUT_ARGS.test(t.slice(4))) continue;
+    else if (!SAFE_BEFORE_SED.test(piece) || /^[ \t]*printf[ \t]+-v/.test(piece)) return null;
   }
   return vars;
 }
 function fillSedProgram(token, before, args, loopBody) {
-  // Every iteration supplies a decimal address; no word from the list can change sed's command.
+  // A literal list can supply a pattern without a slash, or a decimal line address.
   if (loopBody) {
-    const header = /(?:^|[;\n])[ \t]*for[ \t]+([a-zA-Z_]\w*)[ \t]+in(?:[ \t]+\d+)+[ \t]*[;\n][ \t]*$/.exec(before);
-    if (header && token === '"${' + header[1] + '}p"') {
-      if (plainNamesBefore(before.slice(0, header.index) + '\n', args) !== null) return '"1p"';
+    const header = /(?:^|[;\n])[ \t]*for[ \t]+([a-zA-Z_]\w*)[ \t]+in((?:[ \t]+[\w.-]+)+)[ \t]*[;\n][ \t]*$/.exec(before);
+    if (header && plainNamesBefore(before.slice(0, header.index) + '\n', args) !== null) {
+      if (token === '"/$' + header[1] + '/p"') return '"/word/p"';
+      if (token === '"${' + header[1] + '}p"' && /^[\d \t]+$/.test(header[2])) return '"1p"';
     }
   }
   // Bash checks the expression separately (#7489). Only its numeric result reaches this sed address.
@@ -7487,7 +7492,7 @@ function fillSedProgram(token, before, args, loopBody) {
     if (field.startsWith('\\')) return field;
     const name = braced ?? bare;
     const value = vars.get(name);
-    if (value == null || !SED_PLAIN.test(value)) { bad = true; return ''; }
+    if (value == null || !(SED_PLAIN.test(value) || (/^"s[^\w\s/\\.-]/.test(token) && /^[\w./-]+$/.test(value)))) { bad = true; return ''; }
     return value;
   });
   return bad ? null : filled;
