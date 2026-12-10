@@ -46,6 +46,12 @@ test('#7334: a finished pipeline cannot receive a later quoted file write', () =
   }
 });
 
+test('#7334: a quoted file write under a directory variable keeps its own pipeline', () => {
+  const command = ["S=/tmp/demo; echo report | tail -1; cat > $S/report.mjs <<'EOF'", 'const examples = ["`$(x -y)`"];', 'console.log(examples.length);', 'EOF', 'node $S/report.mjs'].join('\n');
+  const result = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true, command });
+  assert.equal(result.allow, true, result.reason);
+});
+
 test('#7334: nice preserves the check on a Node script selected by caller arguments', () => {
   const command = ["cat > /tmp/w/run.sh <<'EOF'", 'for t in "$@"; do out=$(nice -n 10 node --test "tests/$t.test.ts" 2>&1 | head -8); echo "$t: $out"; done', 'EOF', 'bash /tmp/w/run.sh alpha beta'].join('\n');
   const result = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true, command });
