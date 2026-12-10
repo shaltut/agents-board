@@ -127,9 +127,9 @@ const TIP = 'f'.repeat(40);
 async function claimed() {
   const t = await setup();
   const id = await t.add('B1@mac', 'abcdef1111');
-  await t.runner`select cb.job_claim('pc', true)`;
+  const [{ j }] = await t.runner`select cb.job_claim('pc', true) as j`;
   const ask = (n = id, runnerName = 'pc', branch = 'feat', tip = TIP) =>
-    t.runner`select cb.job_supersede(${n}, ${runnerName}, ${branch}, ${tip}) as r`.then((r: any) => r[0].r);
+    t.runner`select cb.job_supersede(${n}, ${runnerName}, ${branch}, ${tip}, ${j.claim_no}) as r`.then((r: any) => r[0].r);
   return { ...t, id, ask };
 }
 
