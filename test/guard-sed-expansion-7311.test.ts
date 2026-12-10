@@ -117,6 +117,13 @@ test('#7311: inherited text stays unread in either shell', () => {
 });
 
 const lookup = 'n=$(grep -n x f | cut -d: -f1); ';
+test('#7311: sed arithmetic in a script uses the same producer proof', () => {
+  for (const address of ['$n', '$((n))']) {
+    const print = 'sed -n "' + address + ',$((n+20))p" f';
+    assert.equal(scriptAllows(lookup + print), true, address);
+    assert.equal(scriptAllows('n=$(grep -n x f g | cut -d: -f1); ' + print), false, address);
+  }
+});
 for (const [command, allow] of [
   ['sed -n "$((n-5)),$((n+5))p" f', true],
   ['n=40; sed -n "$n,$((n+20))p" f', true],
