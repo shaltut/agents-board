@@ -7394,16 +7394,21 @@ const SED_INPUT_PIPE = /^[ \t]*(?:do[ \t]+)?(?:[\w./-]+(?:[ \t]+(?:(?:[12]>)?[\w
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 // Match complete report commands, including quoted arguments, before treating a separator as the end of a statement.
-const SED_REPORT_ARGS = String.raw`(?:[ \t]+(?:[\w./:^*-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*`;
+const sedReportArgs = parameter => String.raw`(?:[ \t]+(?:[\w./:^*-]+|\$${parameter}|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$${parameter})*"))*`;
+const SED_REPORT_ARGS = sedReportArgs(String.raw`[A-Za-z_]\w*`);
 const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)${SED_REPORT_ARGS}`;
 const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*(?:[ \t]+>[ \t]*(?:/|\$[A-Za-z_]\w*/)[\w./-]+)?[ \t]*[;\n]`, 'y');
 // Consume whole setup statements. Only a newline can end a shell comment.
 const SED_SETUP_NAME = String.raw`(?!IFS\b)[A-Za-z_]\w*`;
 const SED_LOOP_INIT = String.raw`(?:(?:export|declare|readonly)[ \t]+)?(${SED_SETUP_NAME})\+?=(?:""|\$[1-9]|[\w./:-]+)`;
 const SED_SETUP_END = String.raw`[ \t]*(?:[;\n]|&&|\|\|?|$)`;
-const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|echo[ \t]+"\$@"|([a-z][\w-]*)\(\)[ \t]*\{([^{}]*)\}|alias[ \t]+([a-z][\w-]*)='[^'\r\n]*')${SED_SETUP_END})`, 'y');
+const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|alias[ \t]+([a-z][\w-]*)='[^'\r\n]*')${SED_SETUP_END})`, 'y');
+const SED_SETUP_GROUP = /[ \t\n]*(?:(?:if|then|else|elif|while|until|do)[ \t]+)*(?:([a-z][\w-]*)\(\)[ \t]*)?\{(?=[ \t\n])/y;
 const SED_SETUP_PROGRAM = String.raw`(?:[a-zA-Z_][\w-]*|(?:/|\.{1,2}/)[\w./-]+|\[|\})`;
-const SED_SETUP_COMMAND = new RegExp(String.raw`[ \t\n]*(?:(?:if|then|else|elif|while|until|do|\{)[ \t]+)*(?:(${SED_SETUP_NAME})=[\w./:-]+[ \t]+)?(?:(builtin|command)[ \t]+)?(${SED_SETUP_PROGRAM})(${SED_REPORT_ARGS})(?:[ \t]+\])?(?:[ \t]+(?:>>?[ \t]*[\w./-]+|>&[12]))?${SED_SETUP_END}`, 'y');
+const SED_SETUP_COMMAND = new RegExp(String.raw`[ \t\n]*(?:(?:if|then|else|elif|while|until|do)[ \t]+)*(?:(${SED_SETUP_NAME})=[\w./:-]+[ \t]+)?(?:(builtin|command)[ \t]+)?(${SED_SETUP_PROGRAM})`, 'y');
+const SED_SETUP_ARGS = new RegExp(sedReportArgs(String.raw`(?:[A-Za-z_]\w*|[1-9@])`), 'y');
+const SED_QUOTED_CHILD = /[ \t]+"\$\((?!\()/y;
+const SED_COMMAND_END = new RegExp(String.raw`(?:[ \t]+\])?(?:[ \t]+(?:>>?[ \t]*[\w./-]+|>&[12]))?${SED_SETUP_END}`, 'y');
 const SED_SETUP_CHILD = new RegExp(String.raw`[ \t\n]*(?:(${SED_SETUP_NAME})=\$)?\((?!\()`, 'y');
 const SED_CHILD_END = new RegExp(SED_SETUP_END, 'y');
 
@@ -7447,25 +7452,28 @@ function sedSetupCommand(cmd, args, writes, external) {
     (external !== null && !BASH_INTERNAL.has(cmd) && !external.has(cmd));
 }
 function sedBindingPrefix(text, start, writes, defined, external) {
-  let reader;
+  let reader, groups = 0;
+  function childEnd(open) {
+    reader ??= bashReader(text, true);
+    reader.skip(open);
+    do { reader.read(reader.at() + 1); }
+    while (!reader.unsure && reader.open.length && reader.at() < text.length);
+    return !reader.unsure && !reader.open.length && text[reader.at() - 1] === ')' ? reader.at() : -1;
+  }
   while (start < text.length) {
     SED_LOOP_SETUP.lastIndex = start;
     const init = SED_LOOP_SETUP.exec(text);
-    if (init) {
-      start = SED_LOOP_SETUP.lastIndex;
-      if (init[1]) writes.add(init[1]);
-      const name = init[2] ?? init[4];
+    SED_SETUP_GROUP.lastIndex = start;
+    const group = !init && SED_SETUP_GROUP.exec(text);
+    if (init || group) {
+      start = init ? SED_LOOP_SETUP.lastIndex : SED_SETUP_GROUP.lastIndex;
+      if (init?.[1]) writes.add(init[1]);
+      if (group) groups++;
+      const name = init?.[2] ?? group?.[1];
       if (name) {
         if (PLAIN_PROGRAMS.has(name) || WRITES_NAMES.has(name) || DECLARES.has(name) ||
             /^(?:for|in|do|done|if|then|else|elif|fi|while|until|builtin|command|alias|set|shift|sed)$/.test(name)) return -1;
         defined.add(name);
-      }
-      if (init[2]) {
-        // The helper may run downstream. Count its possible writes, and require a complete body.
-        const body = init[3];
-        if (!/[;\n][ \t]*$/.test(body)) return -1;
-        const end = sedBindingPrefix(body, 0, writes, defined, external);
-        if (end < 0 || body.slice(end).trim()) return -1;
       }
       continue;
     }
@@ -7473,12 +7481,9 @@ function sedBindingPrefix(text, start, writes, defined, external) {
     const child = SED_SETUP_CHILD.exec(text);
     if (child) {
       // Only a complete child group is isolated. Its assignment destination belongs to the parent.
-      reader ??= bashReader(text, true);
-      reader.skip(SED_SETUP_CHILD.lastIndex - 1);
-      do { reader.read(reader.at() + 1); }
-      while (!reader.unsure && reader.open.length && reader.at() < text.length);
-      if (reader.unsure || reader.open.length || text[reader.at() - 1] !== ')') return -1;
-      SED_CHILD_END.lastIndex = reader.at();
+      const end = childEnd(SED_SETUP_CHILD.lastIndex - 1);
+      if (end < 0) return -1;
+      SED_CHILD_END.lastIndex = end;
       if (!SED_CHILD_END.test(text)) return -1;
       if (child[1]) writes.add(child[1]);
       start = SED_CHILD_END.lastIndex;
@@ -7486,12 +7491,27 @@ function sedBindingPrefix(text, start, writes, defined, external) {
     }
     SED_SETUP_COMMAND.lastIndex = start;
     const command = SED_SETUP_COMMAND.exec(text);
-    if (!command || defined.has(command[3]) ||
-        !sedSetupCommand(command[3], command[4], writes, command[2] === 'builtin' ? null : external)) break;
+    if (!command || defined.has(command[3])) break;
+    const argsAt = SED_SETUP_COMMAND.lastIndex;
+    let at = argsAt;
+    for (;;) {
+      SED_SETUP_ARGS.lastIndex = at;
+      SED_SETUP_ARGS.test(text);
+      at = SED_SETUP_ARGS.lastIndex;
+      SED_QUOTED_CHILD.lastIndex = at;
+      if (!SED_QUOTED_CHILD.test(text)) break;
+      const end = childEnd(SED_QUOTED_CHILD.lastIndex - 1);
+      if (end < 0 || text[end] !== '"') return -1;
+      at = end + 1;
+    }
+    SED_COMMAND_END.lastIndex = at;
+    if (!SED_COMMAND_END.test(text) ||
+        !sedSetupCommand(command[3], text.slice(argsAt, at), writes, command[2] === 'builtin' ? null : external)) break;
+    if (command[3] === '}' && --groups < 0) return -1;
     if (command[1]) writes.add(command[1]);
-    start = SED_SETUP_COMMAND.lastIndex;
+    start = SED_COMMAND_END.lastIndex;
   }
-  return start;
+  return groups === 0 ? start : -1;
 }
 function plainNamesBefore(before, args) {
   // A standalone Python process cannot assign a shell variable in its parent.
