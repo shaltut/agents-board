@@ -8099,7 +8099,7 @@ function bashProgramScope(text, includeFileCalls = false) {
   const outside = text.slice(0, found[0]) + ' ' + text.slice(found[1]);
   return SCRIPT_LANG.test(outside) || SCRIPT_LANG.test(outside.replace(/["'\\^]/g, '')) ? text : text.slice(found[2], found[3]);
 }
-function scriptPayloads(command, shell, fresh = false, outer = false) {
+function scriptPayloads(command, shell, fresh = false, outer = false, separate) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
@@ -8117,7 +8117,28 @@ function scriptPayloads(command, shell, fresh = false, outer = false) {
   const out = new Set(), room = { left: 16 * text.length + 4000, fresh, ps: shell === 'powershell' };
   const js = jsBody(text);
   const echoQuotes = outer && fresh && shell === 'bash' && !redefinesPrint(command) ? bashEchoQuotes(text) : null;
-  if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js, echoQuotes)) return null;
+  // In a flat Bash list, quotes in different statements cannot form one interpreter argument.
+  // Keep the conservative string check on other statements, with the bindings of their own command.
+  const parts = [];
+  let hasFile = false;
+  if (outer && fresh && shell === 'bash' && separate && text.includes(';') && !/[(){}`\\#\r\n]|[<>]&|<</.test(text)) {
+    let offset = 0;
+    for (const part of quotedSegments(text)) {
+      const start = text.indexOf(part, offset);
+      offset = start + part.length;
+      const file = FILE_PROGRAM.test(part.trimStart());
+      if (file ? text[start - 1] === '|' : SCRIPT_LANG.test(part.replace(/["']/g, ''))) { hasFile = false; break; }
+      hasFile ||= file;
+      parts.push({ part, start, file });
+    }
+  }
+  if (hasFile) {
+    for (const { part, start, file } of parts) {
+      if (!scriptStringsOf(part, 3, file ? out : separate, room, true, null, echoQuotes, start)) return null;
+    }
+    for (const value of out) separate.delete(value);
+    if (out.size + separate.size > SCRIPT_STRINGS_MAX) return null;
+  } else if (!scriptStringsOf(text, 3, out, room, !text.includes('\n'), js, echoQuotes)) return null;
   let at = 0;
   if (text.includes('\n')) for (const r of text.split('\n')) {
     if (!scriptStringsOf(r, 3, out, room, true, js && [js[0] - at, js[1] - at], echoQuotes, at)) return null;
@@ -17321,7 +17342,7 @@ function evaluateOne(req) {
         if (HAS_C_FLAG.test(written)) innerCommands(stripMessages(written), shell, layers);
         if (role) {
           for (const text of [written, ...layers]) {
-            const ps = psCodeStrings(text, freshShell === true, shell !== 'powershell', inScript > 0 && (scriptEnv ? 'env' : 'fields'), fromScript ? key => boundInCall(key, true) : boundInCall);
+            const ps = psCodeStrings(text, freshShell === true, shell !== 'powershell', inScript > 0 && (scriptEnv ? 'env' : 'fields'), fromScript === 'separate' ? undefined : fromScript ? key => boundInCall(key, true) : boundInCall);
             if (ps === PS_UNREAD || ps === PS_CALLED) unreadVar = ps;
             else if (ps !== null && !psJudged.has(ps)) {
               psJudged.add(ps);
@@ -17376,7 +17397,8 @@ function evaluateOne(req) {
       // string is judged without reading its own strings again
       if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(stripMessages(command))) return block('role', REFLECTION_REASON);
       if (fromScript) return null;
-      const scripted = scriptPayloads(reviewOperands?.scriptOperands ?? command, shell, freshShell === true, depth === 0 && command === req.command);
+      const separate = new Set();
+      const scripted = scriptPayloads(reviewOperands?.scriptOperands ?? command, shell, freshShell === true, depth === 0 && command === req.command, separate);
       if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
       // #7077: a JS template's field that is the program word of the string (it starts it) is the script's own program, as
@@ -17391,18 +17413,18 @@ function evaluateOne(req) {
       const envWas = scriptEnv;
       scriptEnv ||= SETS_ENV.test(command);
       try {
-      for (const [list, unread] of [[scripted.map((s) => lead(s, 'x')), true], [led.map((s) => lead(s, '$X')), false]]) {
+      for (const [list, unread, source] of [[scripted.map((s) => lead(s, 'x')), true, true], [led.map((s) => lead(s, '$X')), false, true], [[...separate], true, 'separate']]) {
         if (!list.length) continue;
         const alone = list.filter((s) => !STANDS_ALONE(s));
         if (alone.length > SCRIPT_ALONE_MAX) return block('input', SCRIPT_UNREADABLE);
         const lines = list.filter(STANDS_ALONE);
         for (const payload of lines.length ? [...alone, lines.join('\n')] : alone) {
           const was = unreadVar;
-          const why = judge(payload, depth + 1, true);
+          const why = judge(payload, depth + 1, source);
           if (!unread) unreadVar = was;
           if (!why) continue;
           // the string itself, or the one line of the joined text that is refused alone (only on the way to a refusal)
-          const named = alone.includes(payload) ? payload : lines.find((l) => judge(l, depth + 1, true)) ?? payload;
+          const named = alone.includes(payload) ? payload : lines.find((l) => judge(l, depth + 1, source)) ?? payload;
           return { ...why, reason: `${why.reason} (a string the script here may hand to a shell: ${JSON.stringify(named.slice(0, 80))})` };
         }
       }
