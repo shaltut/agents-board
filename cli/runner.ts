@@ -227,7 +227,7 @@ function start(slot: number, j: any, lane: number | undefined) {
         }
         if (await handBack(board, NAME, Number(j.id), r, say)) return;
       }
-      const done = await finish(board, NAME, Number(j.id), Number(j.requeues), r, say);
+      const done = await finish(board, NAME, Number(j.id), Number(j.claim_no), r, say);
       if (done === 'gave-up') lostClaim = true; // its end did not reach the board: the next claim loop ends it (I1)
       say(`job #${j.id} ${r.superseded ? 'superseded' : r.state}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${done === 'gone' ? '; the job had already ended on the board' : done === 'gave-up' ? '; the board did not take its end, the next start ends it' : ''}`);
     })

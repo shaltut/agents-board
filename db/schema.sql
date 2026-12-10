@@ -8077,6 +8077,7 @@ alter table cb.jobs add column if not exists pin text;
 alter table cb.jobs add column if not exists pin_told_at timestamptz;
 -- #6368: how many times a runner handed the job back to the queue (a DB lane's host port was taken)
 alter table cb.jobs add column if not exists requeues int not null default 0;
+alter table cb.jobs add column if not exists claim_no int not null default 0;
 -- #6673: when the requester was told its DB job waits on a runner short of free memory (once a job; cb.runner_beat)
 alter table cb.jobs add column if not exists memory_told_at timestamptz;
 -- #6388: a pull request number: the runner runs it merged (#6652: refs/pull/<n>/head merged on the current origin main, built by the
@@ -8798,7 +8799,7 @@ begin
            order by x.id for update of x skip locked loop
     update cb.jobs x set state = 'queued', runner = null, started_at = null,
       summary = format('returned to queue: runner %s missed its heartbeat for 3 minutes', j.runner),
-      merge_base = null, merge_head = null, requeues = x.requeues + 1,
+      merge_base = null, merge_head = null,
       sha = case when j.ref is null then j.sha else repeat('0', 40) end
     where x.id = j.id;
     perform pg_notify('cb_jobs', j.id::text);
@@ -8983,7 +8984,7 @@ begin
     and not cb._job_deferred(x)
   order by cb._job_claim_key(x, job_claim.runner) limit 1 for update of x skip locked;
   if not found then return null; end if;
-  update cb.jobs x set state = 'running', runner = job_claim.runner, started_at = now() where x.id = jid returning x.* into j;
+  update cb.jobs x set state = 'running', runner = job_claim.runner, started_at = now(), claim_no = x.claim_no + 1 where x.id = jid returning x.* into j;
   return to_jsonb(j) || jsonb_build_object('db', d);
 end $$;
 
@@ -9004,7 +9005,7 @@ create function cb._train_link(link text, part_repo text, job_repo text, train i
     from (select cb._pr_ref(link) as ref, substring(cb._pr_ref(link) from '#([0-9]{1,9})$')::int as n) ref
 $$;
 
-create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text, nothing_ran boolean default false, claim_requeues int default null) returns boolean language plpgsql as $$
+create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text, nothing_ran boolean default false, claim_no int default null) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; hit text; gh text;
 begin
@@ -9016,7 +9017,7 @@ begin
   update cb.jobs x set state = job_finish.state, exit_code = job_finish.exit_code, summary = job_finish.summary,
     nothing_ran = (job_finish.state = 'failed' and job_finish.nothing_ran is true), finished_at = now()
   where x.id = job_finish.id and x.state = 'running' and x.runner = job_finish.runner
-    and (x.requeues = job_finish.claim_requeues or (job_finish.claim_requeues is null and x.requeues = 0))
+    and (x.claim_no = job_finish.claim_no or (job_finish.claim_no is null and x.claim_no = 1))
   returning x.* into j;
   if not found then return false; end if;
   perform cb._job_tell(j, true);
