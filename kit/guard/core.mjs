@@ -8160,8 +8160,14 @@ function scriptPayloads(command, shell, fresh = false, outer = false, separate) 
   }
   baseline.delete(text);
   if (stages) {
-    for (const { part, start, program } of stages) {
-      if (program && !scriptStringsOf(part, 3, out, room, true, null, echoQuotes, start)) return null;
+    for (let i = 0; i < stages.length; i++) {
+      const { part, start, program } = stages[i];
+      if (!program) continue;
+      // A literal loop value at the start of Node's entry filename cannot select an inline-code option.
+      const entry = /^[ \t]*do[ \t]+node[ \t]+"\$([A-Za-z_]\w*)(?:[ \t]+(?:[\w.-]+|\$\?))*"(?=[ \t]|$)/.exec(part);
+      const header = entry && i && /^[ \t]*for[ \t]+([A-Za-z_]\w*)[ \t]+in(?:[ \t]+[\w.][\w.-]*)+[ \t]*$/.exec(stages[i - 1].part);
+      const offset = header && header[1] === entry[1] ? entry[0].length : 0;
+      if (!scriptStringsOf(part.slice(offset), 3, out, room, true, null, echoQuotes, start + offset)) return null;
     }
     for (const value of out) separate.delete(value);
     if (out.size + separate.size > SCRIPT_STRINGS_MAX) return null;
