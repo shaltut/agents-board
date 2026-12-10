@@ -7394,7 +7394,7 @@ const SED_INPUT_PIPE = /^[ \t]*(?:do[ \t]+)?(?:[\w./-]+(?:[ \t]+(?:(?:[12]>)?[\w
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 // Match complete report commands, including quoted arguments, before treating a separator as the end of a statement.
-const sedReportArgs = parameter => String.raw`(?:[ \t]+(?:[\w./:^*-]+|\$${parameter}|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$${parameter})*"))*`;
+const sedReportArgs = quotedParameter => String.raw`(?:[ \t]+(?:[\w./:^*-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$${quotedParameter})*"))*`;
 const SED_REPORT_ARGS = sedReportArgs(String.raw`[A-Za-z_]\w*`);
 const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)${SED_REPORT_ARGS}`;
 const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*(?:[ \t]+>[ \t]*(?:/|\$[A-Za-z_]\w*/)[\w./-]+)?[ \t]*[;\n]`, 'y');
@@ -7446,7 +7446,14 @@ function sedSetupCommand(cmd, args, writes, external) {
     for (const name of operands) writes.add(name);
     return true;
   }
-  if (cmd === '[' || cmd === 'test') return !/(?:-v|-R)/.test(args);
+  if (cmd === '[' || cmd === 'test') {
+    // Expanded setup arguments must not supply a test operator.
+    if (/\$(?:[1-9@]|\()/.test(args)) {
+      const words = args.match(ASSIGN_WORD) ?? [];
+      return words.length === 2 && /^-[nz]$/.test(words[0]) && !args.includes('$@');
+    }
+    return !/(?:-v|-R)/.test(args);
+  }
   return cmd.includes('/') || cmd === 'exit' || cmd === 'fi' || cmd === 'done' || cmd === '}' || cmd === 'date' || cmd === 'sed' ||
     (PLAIN_PROGRAMS.has(cmd) && cmd !== 'printf' && cmd !== '[[') ||
     (external !== null && !BASH_INTERNAL.has(cmd) && !external.has(cmd));

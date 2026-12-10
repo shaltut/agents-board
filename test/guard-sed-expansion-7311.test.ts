@@ -70,6 +70,8 @@ for (const body of [
 test('#7311: only statements that preserve the report bindings may precede the loop or its sed', () => {
   for (const [statement, allowed] of [
     ['ls -la', true], ['echo ok | cat', true], ['./report-helper', true],
+    ['[ -n "$1" ] && { echo "$(echo a | head -1)"; }', true],
+    ['{ echo "$(echo a)"; read d; }', false],
     ['(read d)', true], ['x=$(date)', true], ['read other', true],
     ['( d=$(cat f) )', true], ['x=$(d=$(cat f); echo)', true],
     ['d=$(x=$(cat f); echo)', false], ['( d=$(cat f) ); read d', false],
