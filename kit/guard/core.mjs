@@ -7390,7 +7390,7 @@ const SED_OPTION_LINE = /^set(?:[ \t]+[-+][euxf]+)*(?:[ \t]+[-+][euxf]*o[ \t]+(?
 // Simple output arguments have no substitutions, assignments, redirections or statement separators.
 const SED_OUTPUT_ARGS = /^(?:[ \t]+(?:[\w./:%-]+|\$[A-Za-z_]\w*|"[\w ./:%$-]*"|'[\w ./:%$-]*'))*[ \t]*$/;
 // Match complete producer words before considering a pipe as a stage separator.
-const SED_INPUT_PIPE = /^[ \t]*(?:do[ \t]+)?(?:[\w./-]+(?:[ \t]+(?:(?:[12]>)?[\w./:-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*[ \t]*\|[ \t]*)+$/;
+const SED_INPUT_PIPE = /^[ \t]*(?:do[ \t]+)?(?:[\w./-]+(?:[ \t]+(?:(?:[12]>)?[\w./:-]+|(?:[A-Za-z_]\w*=)?\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*[ \t]*\|[ \t]*)+$/;
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 // Match complete report commands, including quoted arguments, before treating a separator as the end of a statement.
@@ -7563,6 +7563,11 @@ function fillSedProgram(token, before, args, loopBody, source, budget) {
       /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true|git[ \t]+show)(?:[ \t]+(?:[\w./:-]+|"\^?\$[a-zA-Z_]\w*"))*[ \t]*$/.test(stage)))) {
       before = before.slice(0, start);
       loopBody ||= inLoop;
+      const endpoint = /^[ \t]*for[ \t]+([A-Za-z_]\w*)[ \t]+in(?:[ \t]+\d+)+;[ \t]*do[ \t]+([A-Za-z_]\w*)=\$\(\(([A-Za-z_]\w*)[+-]\d+\)\);[ \t]*$/.exec(before);
+      if (endpoint && endpoint[1] === endpoint[3] && endpoint[1] !== endpoint[2]) {
+        before = before.slice(0, before.indexOf(';') + 1);
+        loopBody = true;
+      }
       // An external Bash script cannot rebind the enclosing loop's word.
       if (/^[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in(?:[ \t]+[\w./-]+)+;[ \t]*do[ \t]+bash[ \t]+\/[\w./-]+[ \t]+\$[A-Za-z_]\w*;[ \t]*$/.test(before)) {
         before = before.slice(0, before.indexOf(';') + 1);
