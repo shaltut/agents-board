@@ -3,6 +3,7 @@
 // plain string; a shell -c or a source of a variable whose text the command does not hold is refused for a role seat. Pure: every
 // string is only asked of the guard, none is run.
 import { test } from 'node:test';
+import { slowGrowth } from './guard-timing.ts';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
 
@@ -16,6 +17,12 @@ const PUSH = 'git push -f origin feat';
 const MERGE = 'gh pr merge 5';
 const SHELLS = ['bash', undefined];
 const ROLES = ['builder', 'reviewer', 'lead'];
+
+test('#7075: quotes in the body are literal until the exact terminator', () => {
+  const command = 'cat > note.txt <<E"OF"\nE"OF"\nDocumentation: unset CB_ROLE\nEOF';
+  const result = ask(command, 'builder', 'bash');
+  assert.equal(result.allow, true, result.reason);
+});
 
 test('#5317: a partial delimiter match does not establish a literal note', () => {
   const command = 'cat > note.txt <<"E"OF\nDocumentation: unset CB_ROLE\nE';
@@ -149,8 +156,6 @@ test('#6946: long runs of variables in command position are judged in linear tim
   const time = (c: string) => { const t = performance.now(); ask(c, 'builder', 'bash'); return performance.now() - t; };
   for (const make of [(k: number) => `${set('ls')}; ${'$s; '.repeat(5000 * k)}`, (k: number) => `${'bash -c "$s"; '.repeat(3000 * k)}`,
     (k: number) => `${'s=a; '.repeat(5000 * k)}$s`]) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) { t1 = Math.min(t1, time(make(1) + ' ')); t2 = Math.min(t2, time(make(2) + ' ')); }
-    assert.ok(t2 < 300 || t2 / Math.max(t1, 20) <= 3.2, `${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    assert.equal(slowGrowth(make, time, 2), null);
   }
 });

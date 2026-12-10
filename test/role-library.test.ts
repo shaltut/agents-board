@@ -4,11 +4,15 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { freshDb } from './cb-run.ts';
+import { postgres, TEST_URL } from './helpers.ts';
 import { resolve } from 'node:path';
 import { applySchema } from '../db/apply.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
+// #7314: 'github' is the poller's own name: a fixture that writes as it uses a cb-github connection
+let gh: any;
+const github = () => (gh ??= (clients.push(postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-github/test' } })), clients.at(-1)));
 
 async function setup(pipeline = true) {
   const sql = await freshDb(); clients.push(sql);
@@ -28,13 +32,13 @@ test('the built-ins are library rows with today\'s capabilities, scope, letter a
   const sql = await setup(false);
   const rows = await sql`select name, caps, scope, letter, model from cb.roles order by name`;
   assert.deepEqual(rows.map((r: any) => ({ ...r })), [
-    { name: 'architect', caps: ['design', 'steer', 'write'], scope: 'project', letter: 'A', model: 'opus' },
-    { name: 'builder', caps: ['build', 'write'], scope: 'repo', letter: 'B', model: 'sonnet' },
-    { name: 'investigator', caps: ['research'], scope: 'project', letter: 'I', model: 'opus' },
-    { name: 'lead', caps: ['lead', 'merge', 'write'], scope: 'single', letter: null, model: 'opus' },
-    { name: 'owner', caps: ['design', 'write'], scope: 'area', letter: 'O', model: 'opus' },
-    { name: 'qa', caps: ['qa'], scope: 'project', letter: 'Q', model: 'sonnet' },
-    { name: 'reviewer', caps: ['review'], scope: 'repo', letter: 'R', model: 'opus' },
+    { name: 'architect', caps: ['design', 'steer', 'write', 'move', 'ask'], scope: 'project', letter: 'A', model: 'opus' },
+    { name: 'builder', caps: ['build', 'write', 'move', 'ask'], scope: 'repo', letter: 'B', model: 'sonnet' },
+    { name: 'investigator', caps: ['research', 'move', 'ask'], scope: 'project', letter: 'I', model: 'opus' },
+    { name: 'lead', caps: ['lead', 'merge', 'write', 'move', 'ask'], scope: 'single', letter: null, model: 'opus' },
+    { name: 'owner', caps: ['design', 'write', 'move', 'ask'], scope: 'area', letter: 'O', model: 'opus' },
+    { name: 'qa', caps: ['qa', 'move', 'ask'], scope: 'project', letter: 'Q', model: 'sonnet' },
+    { name: 'reviewer', caps: ['review', 'move', 'ask'], scope: 'repo', letter: 'R', model: 'opus' },
   ]);
   assert.equal((await sql`select cb._role_model('builder') as r`)[0].r, 'sonnet');
   assert.equal((await sql`select cb._role_model('lead') as r`)[0].r, 'opus');
@@ -61,7 +65,7 @@ test('iam takes a library role and refuses one that is not in the library', asyn
 
 test('a role Ahmed defines works by its capabilities: a qa-capable role takes and passes qa', async () => {
   const sql = await setup();
-  await sql`insert into cb.roles (name, caps, scope, letter) values ('tester', '{qa}', 'project', 'T')`;
+  await sql`insert into cb.roles (name, caps, scope, letter) values ('tester', '{qa,move}', 'project', 'T')`;
   await seat(sql, 'p1', 'T1@mac', 'tester');
   const qa = await addCard(sql); await toStage(sql, qa, 'qa');
   const build = await addCard(sql); await toStage(sql, build, 'build');
@@ -83,7 +87,7 @@ test('a role with no capabilities reads and reports: it takes no card that is no
   const sql = await setup();
   await sql`insert into cb.roles (name, caps, scope, letter) values ('watcher', '{}', 'project', 'W')`;
   await seat(sql, 'p1', 'W1@mac', 'watcher');
-  const plain = Number((await sql`select cb.task_add(project => 'demo', title => 'pr', type => 'feature', status => 'next', actor => 'github') as id`)[0].id);
+  const plain = Number((await github()`select cb.task_add(project => 'demo', title => 'pr', type => 'feature', status => 'next', actor => 'github') as id`)[0].id);
   for (const st of ['design', 'build', 'review', 'merge', 'qa']) { const id = await addCard(sql); await toStage(sql, id, st); }
   await addCard(sql, { type: 'research' });
   assert.deepEqual(await take(sql, 'W1@mac'), []);
@@ -132,4 +136,19 @@ test('a capability word outside the list is refused', async () => {
   const sql = await setup(false);
   await assert.rejects(() => sql`insert into cb.roles (name, caps, scope) values ('odd', '{fly}', 'project')`, /check|capabilit/);
   await assert.rejects(() => sql`insert into cb.roles (name, caps, scope) values ('odd', '{}', 'galaxy')`, /check|scope/);
+});
+
+test('#6874: upgrade edited built-ins once and preserve later removals', async () => {
+  const sql = await setup(false);
+  await sql`update cb.roles set caps = array_remove(array_remove(caps, 'move'), 'ask')`;
+  await sql`update cb.roles set caps = '{research}' where name = 'builder'`;
+  await sql`insert into cb.roles (name) values ('watcher')`;
+  await sql`alter table cb.roles drop constraint roles_caps_check`;
+  await applySchema(sql, resolve('db/schema.sql'));
+  const caps = async (name: string) => (await sql`select caps from cb.roles where name = ${name}`)[0].caps;
+  assert.deepEqual(await caps('builder'), ['research', 'move', 'ask']);
+  assert.deepEqual(await caps('watcher'), []);
+  await sql`update cb.roles set caps = '{research}' where name = 'builder'`;
+  await applySchema(sql, resolve('db/schema.sql'));
+  assert.deepEqual(await caps('builder'), ['research']);
 });

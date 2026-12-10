@@ -15,6 +15,7 @@ export type Why =
 export interface Job {
   id: number; project: string; repo: string; recipe: string; params: Record<string, string[]>; sha: string; requester: string
   task_id: number | null; state: JobState; summary: string | null; runner: string | null; retry_of: number | null
+  pr?: number | null; ref?: string | null // a pull request job (cb run --pr); a branch job (a schedule, #6648)
   created_at: string; started_at: string | null; finished_at: string | null
   db?: boolean; place?: number; why?: Why; nothing_ran?: boolean
 }
@@ -34,6 +35,32 @@ export interface Queue {
   runners: Runner[]; holds: { project: string; held_by: string; held_at: string }[]
   counts: { waiting: number; running: number; waiting_here: number; running_here: number; passed_hour: number; failed_hour: number }
   running: Job[]; waiting: Job[]; finished: Job[]
+  schedules?: Schedule[] // #6676: a board from before schedules sends none
+}
+/** A schedule (#6648) as cb._schedule_json gives it: a recipe queued once a day on a branch. */
+export interface Schedule {
+  id: number; project: string; repo: string; recipe: string; params: Record<string, string[]>; ref: string
+  at: string; tz: string; every: 'day'; created_by: string; created_at: string; bug_id: number | null; next_at: string | null
+  last: { period: string; job_id: number | null; state: JobState | null; note: string | null } | null
+}
+
+const ZEROS = /^0+$/
+/** What a job runs, on its row: a commit, a pull request, or a branch and (once the runner read it) the commit it ran (#6676). */
+export function commitLabel(j: Pick<Job, 'sha'> & { pr?: number | null; ref?: string | null }): string {
+  if (j.pr) return `PR #${j.pr}`
+  if (j.ref) return ZEROS.test(j.sha) ? `${j.ref} (its commit is read when it starts)` : `${j.ref} at ${j.sha.slice(0, 12)}`
+  return j.sha.slice(0, 7)
+}
+
+/** "Every day at 02:00 Asia/Riyadh, on main" */
+export const scheduleWhen = (s: Pick<Schedule, 'at' | 'tz' | 'ref'>) => `Every day at ${s.at} ${s.tz}, on ${s.ref}`
+
+/** The schedule's last day: the job it queued and where that stands, or why none was queued. */
+export function scheduleLast(s: Pick<Schedule, 'last'>): string {
+  const l = s.last
+  if (!l) return 'Not run yet'
+  if (l.job_id == null) return `Last run ${l.period}: no job${l.note ? ` (${l.note})` : ''}`
+  return `Last run ${l.period}: job #${l.job_id}${l.state ? `, ${STATE_WORDS[l.state].toLowerCase()}` : ''}`
 }
 
 /** Recipe names are what sessions type (cb run <recipe>); the common ones get a plain label, any other shows as the
@@ -74,6 +101,7 @@ const KNOWN: [JobState, RegExp, (m: RegExpExecArray) => string, number?][] = [
   ['error', /^error: could not start (\S+)$/, (m) => `Could not start ${m[1]} on the runner machine.`],
   ['error', /^error: the runner lost the board connection/, () => 'The runner lost its link to the board while starting it.'],
   ['error', /^error: a DB job got no DB lane$|^error: bad job row|^error: runner fault/, () => 'The runner could not start it. Its log on the PC says why.'],
+  ['error', /^error: no branch (\S+) on origin$/, (m) => `The branch ${m[1]} is not on GitHub, so there was nothing to run.`], // #6676: a scheduled job's branch
 ]
 
 // The two merge descriptions prepended by runJob and mergeOnMain.
@@ -191,6 +219,7 @@ export function actionError(e: unknown): string {
   if (/^(only (Ahmed|the requester)|Only Ahmed)/.test(m)) return m.replace(/\s*\(.*$/, '')
   if (/already waiting or running as job #\d+$/.test(m)) return `The same check is already waiting or running (job #${/#(\d+)$/.exec(m)![1]}).`
   if (/not waiting any more|already ended|has not ended/.test(m)) return 'That job has moved on since the page loaded. The list is up to date now.'
+  if (/^no schedule #\d+/.test(m)) return 'That schedule is already gone. The list is up to date now.'
   if (/^no recipe /.test(m)) return 'No runner offers that check any more, so it cannot run again.'
   if (/^no runner is live /.test(m)) return 'No runner can take this check right now, so it was not queued. Resume or start the runner first.'
   if (/^no live runner offers /.test(m)) return 'No live runner offers this check, so it was not queued. Resume or start the runner that offers it.'

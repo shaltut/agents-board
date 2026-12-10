@@ -186,6 +186,8 @@ test('a supervisor key runs the supervisor: its lease, reads, writes and tells; 
   // the database's own refusal, so the call reached it
   const refused = await call(sup, 'seat_switch', { project: 'demo', actor: 'W1@boxa', n: 1, planned: {} });
   assert.match(((await refused.json()) as any).error, /automatic backup is off for demo/);
+  const returnArgs = { project: 'demo', actor: 'W1@boxa', reset_at: new Date().toISOString(), step: 'claim', pane: 'p1', idle: true };
+  assert.equal(await result(await call(sup, 'seat_return', returnArgs)), false);
 
   // everything else it writes, it writes as the supervisor
   await result(await call(sup, 'tell', { to_actor: 'W1@boxa', message: 'synthetic', actor: 'supervisor' }));
@@ -199,6 +201,7 @@ test('a supervisor key runs the supervisor: its lease, reads, writes and tells; 
     ['lease_release', { name: 'supervisor', token: lease.token }], ['board_now', {}], ['supervised_projects', {}], ['sessions_live', {}],
     ['squad_history', { project: 'demo' }], ['supervise_state', { project: 'demo' }], ['supervise_log', { project: 'demo', what: 'start', session: 'W1@boxa' }],
     ['supervise_mark', { actor: 'W1@boxa', closing: true }], ['seat_switch', { project: 'demo', actor: 'W1@boxa', n: 1, planned: {} }]];
+  own.push(['seat_return', returnArgs]);
   for (const [fn, args] of own) assert.equal((await call(seat, fn, args)).status, 403, `a machine key: ${fn}`);
   assert.equal(await closing(), false);
   // and the supervisor's key opens nothing of a seat's besides the two it calls
@@ -270,6 +273,7 @@ test('keys: issued and revoked from the dashboard only, stored hashed, two live 
 test('a body over 1 MB is refused, except where pictures travel', async () => {
   const { sql } = await board();
   const key = await issue(sql);
+  await sql`select cb.iam('boxa', 'worker', 'W1@boxa', 'demo', 'builder')`;
   const big = 'x'.repeat(1_100_000);
   assert.equal((await call(key, 'task_add', { ...task, body: big })).status, 413);
   assert.equal((await call(key, 'ask_post', { project: 'demo', body: 'synthetic question', context: big, actor: 'W1@boxa' })).status, 200);
@@ -566,6 +570,8 @@ test('one key has 8 calls in flight at most, and all keys 64', async () => {
 test('bodies over 1 MB are held two at a time for a key and four in all; small ones are not counted', async () => {
   const { sql } = await board();
   const [a, b, c] = [await proven(sql, 'boxa'), await proven(sql, 'boxb'), await proven(sql, 'boxc')];
+  for (const machine of ['boxa', 'boxb', 'boxc'])
+    await sql`select cb.iam(${machine}, 'worker', ${'W1@' + machine}, 'demo', 'builder')`;
   const ask = (n: string) => ({ project: 'demo', body: `synthetic question ${n}?`, actor: `W1@${n}` });
   const over = ' '.repeat(1_100_000);
   const held = [[a, 'boxa'], [a, 'boxa'], [b, 'boxb'], [b, 'boxb']].map(([key, m]) => slowCall(key!, 'ask_post', ask(m!), over));

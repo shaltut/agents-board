@@ -1,5 +1,6 @@
 // #7001: a message command reads the file it is given and sends the content on (a PR comment, an issue, a commit message, a
 // board log), so a secret file there is a read under the secret-file rule (#4347), as cat .env is
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -71,9 +72,9 @@ test('#7001: an ordinary message file, and a flag of another command, stay allow
 // 16-command cap never stops the row, and 300 KB of it took about 14 s
 test('#7001: a long run of git-like words is read in linear time', () => {
   const command = 'echo ' + ':git x '.repeat(32000);
-  const t0 = performance.now();
+  const t0 = cpuNow();
   const got = evaluate({ tool: 'shell', command, role: 'builder', shell: 'bash', protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
-  const ms = performance.now() - t0;
+  const ms = cpuNow() - t0;
   assert.equal(got.allow, true, got.reason);
   assert.ok(ms < 2000, `32000 git-like words took ${Math.round(ms)} ms`);
 });

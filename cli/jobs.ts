@@ -47,7 +47,9 @@ export function recipesNone(list: { runners: { name: string; last_seen?: string 
 const oneRepo = (m: Map<string, string>) => m.size === 1 && m.has('main');
 const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
-const sha7 = (j: any) => (Array.isArray(j.train) ? `train ${j.train.join(',')}` : j.pr ? `PR #${j.pr}` : String(j.sha).slice(0, 7));
+const sha7 = (j: any) => (Array.isArray(j.train) ? `train ${j.train.join(',')}` : j.pr ? `PR #${j.pr}`
+  : j.ref ? (/^0+$/.test(String(j.sha)) ? String(j.ref) : `${j.ref} (${String(j.sha).slice(0, 7)})`) // #6676: and the commit it ran
+  : String(j.sha).slice(0, 7));
 
 /** #6647: the files a pull request changes, as GitHub lists them. #6683: --repo when this train's GitHub repo is
  *  known, so a seat whose folder is another checkout does not list that folder's PR. Without it, gh uses the current
@@ -181,7 +183,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
     // #6388: a pinned job waits for that runner alone: say so when it cannot come, or this sits silent for the 30 minutes
     if (j.state === 'queued' && j.pin) {
       const why = pinProblem(j, (await call('jobs_list', { project: o.project }, sql)).runners);
-      if (why) return { out: `job #${added.id} is pinned to ${shownRunner(j.pin)}, which ${why}: cb job cancel ${added.id} and queue again (without --runner or on a live runner)`, json: j, code: 1 };
+      if (why) return { out: `job #${added.id} is pinned to ${shownRunner(j.pin)}, which ${why}: cb job move ${added.id} --unpin (any runner that offers it takes it) or cb job move ${added.id} --runner <a live runner from cb jobs>`, json: j, code: 1 };
     }
     if (Date.now() > until) return { out: `still running: cb job ${added.id}`, json: j, code: 1 };
     await sleep(o.pollMs ?? 3000);
@@ -257,8 +259,8 @@ async function cancelMany(sql: any, bulk: { sha?: string; card?: string; stale?:
 }
 
 export async function jobCmd(sql: any, sub: string | undefined, id: string | undefined, actor: string, tail?: string, place?: string, here = '',
-                             bulk: { sha?: string; card?: string; stale?: boolean } = {}): Promise<Result> {
-  const usage = 'usage: cb job show|cancel|log|retry <id> [--tail <lines>] · cb job move <id> next|up|down|back · cb job hold|release <project>';
+                             bulk: { sha?: string; card?: string; stale?: boolean } = {}, repin: { unpin?: boolean; runner?: string } = {}): Promise<Result> {
+  const usage = 'usage: cb job show|cancel|log|retry <id> [--tail <lines>] · cb job move <id> next|up|down|back | --unpin | --runner <machine> · cb job hold|release <project>';
   // #4527: a project's lead (or Ahmed) holds and releases its project's waiting jobs
   if (sub === 'hold' || sub === 'release') {
     if (!id) throw new Error(usage);
@@ -280,7 +282,18 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
     return { out: `job #${r.id} queued (${r.ahead} ahead), again for job #${id}`, json: r, code: 0 };
   }
   if (sub === 'move') {
-    if (!['next', 'up', 'down', 'back'].includes(place ?? '')) throw new Error('usage: cb job move <id> next|up|down|back');
+    // #6712: --unpin and --runner change where a waiting job may run, in place (it keeps its place in the queue)
+    const moveUsage = 'usage: cb job move <id> next|up|down|back | --unpin | --runner <machine> (one of them)';
+    if ([place !== undefined, !!repin.unpin, repin.runner !== undefined].filter(Boolean).length !== 1) throw new Error(moveUsage);
+    if (repin.unpin || repin.runner !== undefined) {
+      const to = repin.unpin ? null : repin.runner!;
+      const r = await call('job_pin', { id, runner: to, actor }, sql);
+      const was = r.was ? ` (was ${shownRunner(r.was)})` : '';
+      const out = !r.changed ? (to ? `job #${id} is already pinned to ${shownRunner(to)}` : `job #${id} is not pinned`)
+        : to ? `job #${id} pinned to ${shownRunner(to)}${was}` : `job #${id} is no longer pinned${was}: any runner that offers the recipe takes it`;
+      return { out, json: r, code: 0 };
+    }
+    if (!['next', 'up', 'down', 'back'].includes(place ?? '')) throw new Error(moveUsage);
     const r = await call('job_move', { id, place, actor }, sql);
     return { out: r.moved ? `job #${id} moved ${place}` : `job #${id} is already ${place === 'up' || place === 'next' ? 'first' : 'last'}`, json: r, code: 0 };
   }
@@ -288,6 +301,39 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
   if (!j) throw new Error(`no job #${id}: cb jobs lists queued and running jobs, cb jobs --ended the ended ones`);
   if (sub === 'show') return { out: `${endLine(j)}\n${j.project} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}, params ${JSON.stringify(j.params)}`, json: markedJson(j), code: 0 };
   return logCmd(sql, j, tail, here);
+}
+
+// #6648: "#4 demo test on main every day at 02:00 UTC" (+ the repo when not main, and the parameters)
+const schedLine = (s: any) => `#${s.id} ${s.project}${repoTag(s)} ${s.recipe} on ${s.ref} every ${s.every} at ${s.at} ${s.tz}`
+  + (Object.keys(s.params ?? {}).length ? ` (${Object.entries(s.params).map(([k, v]) => `${k}: ${(v as string[]).join(' ')}`).join('; ')})` : '');
+const utc = (t: string | null) => (t ? `${new Date(t).toISOString().slice(0, 16).replace('T', ' ')}Z` : 'unknown');
+
+/** cb schedule add|list|rm (#6648): a recipe the board queues once a day on a branch's current commit. */
+export async function scheduleCmd(sql: any, sub: string | undefined, args: string[],
+                                  o: { at?: string; tz?: string; ref?: string; every?: string; repo?: string; params: Record<string, string[]>; actor: string }): Promise<Result> {
+  const usage = 'usage: cb schedule add <project> <recipe> --at HH:MM [--tz <zone>] [--ref <branch>] [--every day] [--repo <repo>] [--<param> <value>...] · cb schedule list [<project>] · cb schedule rm <id>';
+  if (sub === 'add') {
+    const [project, recipe] = args;
+    if (!project || !recipe || args.length > 2 || o.at === undefined) throw new Error(usage);
+    const s = await call('schedule_add', { project, recipe, at_time: o.at, tz: o.tz ?? null, ref: o.ref ?? null, every: o.every ?? null,
+      repo: o.repo ?? null, params: o.params, actor: o.actor }, sql);
+    return { out: `schedule #${s.id}: ${schedLine(s).replace(/^#\d+ /, '')}, next ${utc(s.next_at)}, as ${s.created_by}. A failed run files one bug card to ${s.project}`, json: s, code: 0 };
+  }
+  if (sub === 'list') {
+    if (args.length > 1) throw new Error(usage);
+    const l = await call('schedule_list', { project: args[0] ?? null }, sql);
+    const lines = l.schedules.map((s: any) => `${schedLine(s)}, next ${utc(s.next_at)}, by ${s.created_by}`
+      + (s.last ? `; last ${s.last.period}: ${s.last.job_id ? `job #${s.last.job_id} ${s.last.state ?? 'gone'}` : s.last.note ?? 'no job'}` : '')
+      + (s.bug_id ? `; failing, card #${s.bug_id}` : ''));
+    return { out: lines.join('\n') || `no schedule${l.project ? ` for ${l.project}` : ''}`, json: l, code: 0 };
+  }
+  if (sub === 'rm') {
+    const id = args[0]?.replace(/^#/, '');
+    if (!id || !/^\d+$/.test(id) || args.length > 1) throw new Error('usage: cb schedule rm <id> (cb schedule list shows the ids)');
+    const r = await call('schedule_rm', { id, actor: o.actor }, sql);
+    return { out: `schedule #${r.id} removed (a job it queued carries on)`, json: r, code: 0 };
+  }
+  throw new Error(usage);
 }
 
 const LOG_CAP = 1024 * 1024;
