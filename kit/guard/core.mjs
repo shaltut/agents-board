@@ -14455,7 +14455,8 @@ function computedExpressionInput(text, spans, vars, created) {
   let stage = frame();
   const parents = [];
   const word = /[^\s;|(){}'"`]+/y;
-  const lookup = /[ \t]*\([ \t]*(?:gcm|get-command)[ \t]+(?:iex|invoke-expression)[ \t]*\)/iy;
+  const groupedTarget = /[ \t]*\(/y;
+  const literalLookup = /[ \t]*(?:gcm|get-command)[ \t]+(['"]?)([a-z][\w-]*)\1[ \t]*\)(?=$|[\s;|)])/iy;
   for (let i = 0; i < text.length;) {
     const c = text[i], end = spans.get(i);
     if (end !== undefined) {
@@ -14504,9 +14505,13 @@ function computedExpressionInput(text, spans, vars, created) {
     i = Math.max(i, word.lastIndex);
     const runner = /^(?:iex|invoke-expression)$/i.test(token);
     if (stage.first && stage.piped && !stage.literalHead && runner) return true;
-    if (stage.first && stage.piped && !stage.literalHead && token === '&') {
-      lookup.lastIndex = i;
-      if (lookup.test(text)) return true;
+    if (stage.first && stage.piped && token === '&') {
+      groupedTarget.lastIndex = i;
+      if (groupedTarget.test(text)) {
+        literalLookup.lastIndex = groupedTarget.lastIndex;
+        const target = literalLookup.exec(text);
+        if (!target || /^(?:iex|invoke-expression)$/i.test(target[2])) return true;
+      }
     }
     if (stage.runner && (token === '$' || token === '@') && text[i] === '(') return true;
     stage.join = stage.argument && stage.literal && token === '+';
@@ -14615,7 +14620,7 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     }
     done = Math.max(done, to);
   };
-  if (!bash && PS_EXPRESSION_NAME.test(t) && computedExpressionInput(t, spans, vars, created)) return PS_UNREAD;
+  if (!bash && (PS_EXPRESSION_NAME.test(t) || /&[ \t]*\(/.test(unmasked) && t.includes('|')) && computedExpressionInput(t, spans, vars, created)) return PS_UNREAD;
   const carriers = [], piped = new Set(), printed = []; // printed: [start, end, text] a source runs as written
   const functions = new Set();
   if (!bash && PS_EXPRESSION_NAME.test(unmasked)) {
