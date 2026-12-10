@@ -14519,7 +14519,7 @@ function literalPrintedInvocation(text) {
   if (!words.every(w => typeof w === 'string' && /^[\w./-]+(?:[ \t]+[\w./-]+)*$/.test(w))) return null;
   const output = words.join(' ');
   const program = output.split(/[ \t]/, 1)[0].replace(/^\/(?:usr\/)?bin\//, '');
-  if (!NO_STDIN_CODE.has(program)) return null;
+  if (!NO_STDIN_CODE.has(program) || (end && redefinesNames(text.slice(0, end)))) return null;
   const resolved = output + print[3];
   return text.slice(0, end) + (wrapper ? wrapper[1] + '"' + resolved + '"' : resolved);
 }
