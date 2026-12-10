@@ -87,3 +87,22 @@ test('#7355: an explicit bash on a file with another name only checked (bash -n)
     if (!ask(command, body)) shut.push(`${command}: ${body}`);
   assert.deepEqual(shut, []);
 });
+
+// R4 (#2557): every shell the command names carries, not only bash (sh, zsh, dash, ksh, source, .), and a second call of the same file that names
+// no interpreter (./x.txt) must not hide the one that does
+test('#7355: a file any shell is told to run is held to the fence whatever its name, and a plain call of it beside does not hide that', () => {
+  const open: string[] = [];
+  for (const name of ['x.txt', 'x.py', 'x.ps1', 'x.conf', '.hidden', 'x'])
+    for (const body of [`echo '{}' > ${S}`, 'echo x >> ~/.bashrc'])
+      for (const command of ['sh', 'zsh', 'dash', 'ksh', 'source', '.'].map((s) => `${s} ./${name}`)
+        .concat([`sh ${name}`, `cd sub && sh ${name}`, `cat a | sh ${name}`, `./${name}; sh ./${name}`, `sh ./${name}; ./${name}`, `bash ./${name}; sh ./${name}`]))
+        if (ask(command, body)) open.push(`${command}: ${body}`);
+  assert.deepEqual(open, []);
+});
+
+test('#7355: sh on a file only checked (sh -n), read or written elsewhere is allowed as before', () => {
+  const shut: string[] = [];
+  for (const [command, body] of [['sh -n x.txt', `echo '{}' > ${S}`], ['sh x.txt', `cat ${S}`], ['zsh x.py', 'echo x > out.log'], ['source x.tmpl', `echo "see ${S}"`], ['. x.txt', 'cp a b']])
+    if (!ask(command, body)) shut.push(`${command}: ${body}`);
+  assert.deepEqual(shut, []);
+});
