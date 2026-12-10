@@ -117,6 +117,9 @@ test('#7311: inherited text stays unread in either shell', () => {
 });
 
 const lookup = 'n=$(grep -n x f | cut -d: -f1); ';
+const overrides = (count: number) => Array.from({ length: count }, (_, i) =>
+  'v' + i + '=x; [ -n "$Y" ] && v' + i + '=y; ').join('') +
+  'sed "s#' + Array.from({ length: count }, (_, i) => '$v' + i).join('/') + '##" f';
 test('#7311: sed arithmetic in a script uses the same producer proof', () => {
   for (const address of ['$n', '$((n))']) {
     const print = 'sed -n "' + address + ',$((n+20))p" f';
@@ -150,6 +153,14 @@ for (const [command, allow] of [
   ['for t in a-b; do ./run.sh "$t" | sed "s/$t//"; done', true],
   ['k=abc; read k && mytool -n | sed "s#$k:##"', false],
   ['mytool -n | sed "s#$k:##"', false],
+  ['for a in x y; do grep "^apps/$a/" l.txt | sed "s#^apps/$a/##"; done', true],
+  ['for a in x y; do d=apps/$a/; grep "^$d" l.txt | sed "s#^$d##"; done', true],
+  ['d=apps/x/; [ -n "$Y" ] && d=apps/z/; grep "^$d" l.txt | sed "s#^$d##"', true],
+  ['[ -n "$Y" ] && d=apps/z/; sed "s#^$d##" l.txt', false],
+  ['d=apps/x/; [ -n "$Y" ] && d=$Z; sed "s#^$d##" l.txt', false],
+  ['flag=g; [ -n "$Y" ] && flag=e; sed "s/x/y/$flag" l.txt', false],
+  [overrides(3), true],
+  [overrides(4), false],
   ['k=9a; grep -n "a:\\|b" f.txt | sed "s#$k:##"', true],
   ['k=a; grep -E "a|b|c-d" f.txt | sed "s/^$k://"', true],
   ['for n in 9; do log "^x" "a b" | sed "s/^/$n /"; done', true],
