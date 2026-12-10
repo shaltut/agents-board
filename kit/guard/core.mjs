@@ -8102,7 +8102,16 @@ function bashProgramScope(text, includeFileCalls = false) {
 // Return complete Bash stages with their original offsets. A group stays one input, and a pipe into an
 // interpreter keeps the full reading so the producing stage's bindings are visible to its consumer.
 function bashScriptStages(text) {
-  if (!/[;\n]/.test(text) || /<<|[<>]\(|\x60|(?:\\|\|[ \t]*)\r?\n/.test(text)) return null;
+  if (!/[;\n]/.test(text) || /\x60|(?:\\|\|[ \t]*)\r?\n/.test(text)) return null;
+  if (text.includes('<<')) {
+    const docs = [];
+    text = replaceHeredocs(text, (all, line, _id, starts, _offset, at) => {
+      if (!QUOTED_HEADER_END.test(line.slice(at)) || !writesText(line, starts) ||
+          !/^[ \t]*cat[ \t]*>>?[ \t]*(?:\$\w+\/)?[\w./-]+[ \t]*$/.test(heredocSegment(line, at).text.split('<<')[0])) return all;
+      return all.slice(0, at) + ' '.repeat(all.length - at);
+    }, docs, false, true);
+    if (text.includes('<<') || docs.some(doc => doc.lost)) return null;
+  }
   const stages = [];
   let start = 0, depth = 0, braces = 0, piped = false;
   for (let i = 0; i <= text.length;) {
