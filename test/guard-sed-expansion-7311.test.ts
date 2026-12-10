@@ -117,6 +117,9 @@ test('#7311: inherited text stays unread in either shell', () => {
 });
 
 const lookup = 'n=$(grep -n x f | cut -d: -f1); ';
+const positionalLoop = (list: string, extra = '') => 'for f in ' + list +
+  '; do set -- $f; ' + extra + 'sed -n "$2,$3p" src/$1; done';
+const tuples = (count: number) => Array.from({ length: count }, (_, i) => '"a.ts ' + (i + 1) + ' 90"').join(' ');
 const overrides = (count: number) => Array.from({ length: count }, (_, i) =>
   'v' + i + '=x; [ -n "$Y" ] && v' + i + '=y; ').join('') +
   'sed "s#' + Array.from({ length: count }, (_, i) => '$v' + i).join('/') + '##" f';
@@ -162,6 +165,16 @@ for (const [command, allow] of [
   ['flag=e; [ -n "$Y" ] && flag=g; sed "s/x/y/$flag" l.txt', false],
   [overrides(3), true],
   [overrides(4), false],
+  ['cd /x/y; n=$(grep -n "a" e.ts | cut -d: -f1); sed -n "$n,$((n+12))p" e.ts', true],
+  ['for n in 10 20; do sed -n "$n,$((n+40))p" f.ts | sed "s/^/$n+/"; done', true],
+  ['cd /x; f=a.ts && grep -n x $f; s=$(grep -n "b c" $f | cut -d: -f1); sed -n "$s,$((s+9))p" $f', true],
+  ['for a in x y; do d=apps/$a/; [ $a = y ] && d=apps/z/; grep "^$d" l.txt | sed "s#^$d##"; done', true],
+  [positionalLoop('"a.ts 315 340" "b.ts 130 151"'), true],
+  [positionalLoop('"*.ts 315 340"'), false],
+  ['IFS=:; ' + positionalLoop('"a.ts 315 340"'), false],
+  [positionalLoop('"a.ts 315 340"', 'shift; '), false],
+  [positionalLoop(tuples(64)), true],
+  [positionalLoop(tuples(65)), false],
   ['k=9a; grep -n "a:\\|b" f.txt | sed "s#$k:##"', true],
   ['k=a; grep -E "a|b|c-d" f.txt | sed "s/^$k://"', true],
   ['for n in 9; do log "^x" "a b" | sed "s/^/$n /"; done', true],
