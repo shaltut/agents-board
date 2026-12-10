@@ -11,4 +11,11 @@ test('#7572: PowerShell judges the program passed to the invocation method', () 
   assert.equal(allows("Write-Output '" + method + "(example)'"), true);
   assert.equal(allows(method + '((Get-Date))'), false);
   assert.equal(allows(method + "('git push --force')"), false);
+  for (const call of [
+    '$ic = $ExecutionContext.InvokeCommand; $ic.InvokeScript',
+    '$e.InvokeCommand.InvokeScript',
+    '$ExecutionContext.SessionState.InvokeCommand.InvokeScript',
+    '$ic.InvokeScript.Invoke',
+  ]) assert.equal(allows(call + '((Get-Date))'), false, call);
+  assert.equal(allows('$ic.NewScriptBlock((Get-Date)).Invoke()'), false);
 });
