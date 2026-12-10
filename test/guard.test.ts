@@ -16,6 +16,11 @@ import { PAIRS, cpuNow, machineBudget, loadReference, loadBudget, bestRun, withi
 import { longCommandRows } from './guard-long-command-rows.ts';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+test('#7224: a Windows host named by a PowerShell FilePath operand requires merge rights', () => {
+  const command = 'Start-Process -FilePath:msbuild.exe';
+  assert.equal(evaluate({ tool: 'shell', command, role: 'reviewer', shell: 'powershell' }).allow, false);
+});
+
 test('#7175: a quoted Node config check may read a static path pattern', () => {
   const command = [
     "node --input-type=module <<'JS'",

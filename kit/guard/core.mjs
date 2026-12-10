@@ -6205,9 +6205,33 @@ function seatVarChangeOne(command, takerText, typed = true, ps = false) {
 // an interpreter runs: a child given an env of its own (env: {} or env= without process.env or os.environ, clearEnv,
 // unsetenv_others, os.exec*e and os.spawn*e), a delete or pop of a name the guard cannot read, EnvironmentVariables.Clear().
 const FRESH_WRAP = new Set(['nohup', 'time', 'nice', 'command', 'builtin', 'exec', 'xargs', 'setsid', 'stdbuf', 'ionice', 'taskset', 'chrt', 'then', 'do', 'else', 'if', 'while',
-  'until', '!', '{', 'call', 'start', 'start-process', 'saps', 'busybox', 'coproc']);
+  'until', '!', '{', 'call', 'start', 'start-process', 'saps', 'busybox', 'coproc', 'conhost']);
 // a cheap first test: a segment that names none of the launchers is not walked word by word
-const FRESH_NAME = /sudo|doas|su\b|runuser|pkexec|runas|psexec|ssh|mosh|systemd-run|\bat\b|batch|crontab|launchctl|wsl|schtasks|scheduled|explorer|tmux|screen|herdr/i;
+const WINDOWS_HOSTS = new Set(['mshta', 'cscript', 'wscript', 'rundll32', 'regsvr32', 'msbuild', 'installutil', 'msiexec', 'forfiles', 'pcalua', 'cmstp', 'regsvcs', 'regasm', 'odbcconf']);
+const ASSOCIATION = /\.(?:hta|jse?|vbs|vbe|wsf|wsh|sct|msi)/i;
+const ASSOCIATED_FILE = new RegExp(ASSOCIATION.source + '$', 'i');
+const ITEM_FILTERS = [['ex', 'exclude'], ['inc', 'include'], ['fi', 'filter']];
+// The segment walker splits braces. Remember where the suffix of a literal file operand actually starts.
+function copyOperandSuffixes(text) {
+  const suffixes = new Set();
+  if (/[^\S \t\r\n]/.test(text)) return suffixes;
+  let head = true, copy = false;
+  for (const word of commandWords(text)) {
+    if (word.sep) { head = true; copy = false; continue; }
+    if (head) {
+      head = false;
+      copy = (word.raw === 'cp' || word.raw === 'mv') && /[ \t]/.test(text[word.end] ?? '');
+    } else if (copy) {
+      if (/^(?:'[^']*'|"[^"$\x60\\]*")$/.test(word.raw)) continue;
+      if (!/^(?:[\w./=+:,@%~-]|\{[\w.-]+(?:,[\w.-]+)+\})+$/.test(word.raw)) { copy = false; continue; }
+      const brace = word.raw.lastIndexOf('}');
+      if (brace >= 0) suffixes.add(word.at + brace + 1);
+    }
+  }
+  return suffixes;
+}
+const FRESH_NAME = new RegExp(/sudo|doas|su\b|runuser|pkexec|runas|psexec|ssh|mosh|systemd-run|\bat\b|batch|crontab|launchctl|wsl|schtasks|scheduled|explorer|tmux|screen|herdr/.source + '|' + [...WINDOWS_HOSTS].join('|') + '|' + ASSOCIATION.source + '\\b', 'i');
+const windowsHostReason = (name, role) => (WINDOWS_HOSTS.has(name) || ASSOCIATED_FILE.test(name)) && role && !can(role, 'merge') ? name + ' is a restricted Windows launcher: running it requires merge rights' : null;
 const OTHER_USER = new Set(['sudo', 'doas', 'su', 'runuser', 'pkexec', 'runas', 'psexec', 'psexec64']);
 const LOCAL_HOST = /^(?:localhost|[\w.-]*\.localhost|127(?:\.\d{1,3}){3}|::1|\[::1\]|0|0\.0\.0\.0|::|ip6-localhost)$/i;
 const SSH_ARG = new Set(['-b', '-B', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m', '-O', '-o', '-p', '-Q', '-R', '-S', '-W', '-w']);
@@ -6702,9 +6726,9 @@ const countLost = (text, bash = false) => quoteMiscounts(text, bash && !REDEFINE
 // walked: the strings already followed, over all levels of one command. Two ways to find one (eval's words joined, and
 // a quoted one of them alone) lead to the same strings below, so without it the work doubles at every level of nesting.
 // One seen before was walked and passed: a block would have ended the whole walk
-function freshRead(command, hosts, role, deployHost, depth = 0, walked = new Set()) {
-  return freshEnvOne(command, hosts, role, deployHost, depth, false, walked)
-    ?? (countLost(stripMessages(String(command ?? ''), depth > 0), depth === 0 && walked.bash === true) ? freshEnvOne(command, hosts, role, deployHost, depth, true, walked) : null);
+function freshRead(command, hosts, role, deployHost, depth = 0, walked = new Set(), windowsJS = !bashOnly || process.platform === 'win32') {
+  return freshEnvOne(command, hosts, role, deployHost, depth, false, walked, windowsJS)
+    ?? (countLost(stripMessages(String(command ?? ''), depth > 0), depth === 0 && walked.bash === true) ? freshEnvOne(command, hosts, role, deployHost, depth, true, walked, windowsJS) : null);
 }
 // #4823: the words that reach a shell on its stdin. A segment before a stage that is piped into a shell (or iex) feeds it,
 // whatever lies between (tee, a ( ) or { } group): failing closed costs only a quoted line that starts with a launcher.
@@ -7536,6 +7560,11 @@ const JS_STARTS =/child_process|exec|spawn|fork|dlopen|binding|worker|\b(?:requi
 const JS_EVAL_BEFORE =/(?<![\w.\/-])(?:node|nodejs|bun)(?:\.exe)?(?:[ \t]+--?[\w-]+(?:=[^\s'"]+)?)*?[ \t]+(?:-e|-p|--eval|--print)[ \t]+$/;
 // a code flag right before a quote: python -c, node -e/-p/--eval, perl -e/-pe/-E, ruby -e, php -r, pwsh -Command
 const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[ \t]+$/i;
+// In a complete literal read/import expression the filename is data. Any additional code keeps the conservative string walk.
+const FILE_READERS = [
+  [/(?:^|[;&|\n])[ \t]*python(?:3(?:\.\d+)?)?[ \t]+-c[ \t]+$/i, /^(?:import os;[ \t]*)?print\([ \t]*open\([ \t]*(["'])([\w./ -]+)\1[ \t]*\)\.read\(\)[ \t]*\);?$/],
+  [/(?:^|[;&|\n])[ \t]*node(?:js)?[ \t]+(?:-e|--eval)[ \t]+$/i, /^require\([ \t]*(["'])([\w./ -]+)\1[ \t]*\);?$/],
+];
 // a script language as a program: the word starts a command (after a separator, an opening quote or a wrapper word such as
 // env, sudo or xargs and their options), not a word of a message (cb log 1 "pkill node")
 const SCRIPT_LANG_ALL = new RegExp(SCRIPT_LANG.source, 'gi');
@@ -7756,6 +7785,13 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQu
     // the code argument itself (python -c '...', node -e "..."): the script, whose own strings are read, not a string of it
     if (!prefix && CODE_FLAG_BEFORE.test(text.slice(Math.max(0, m.index - 24), m.index))) {
       close();
+      if (ASSOCIATION.test(raw) && to < text.length && /^(?:\s|[;&|]|$)/.test(text[to + 1] ?? '')) {
+        const before = text.slice(Math.max(0, m.index - 64), m.index);
+        if (FILE_READERS.some(([program, expression]) => program.test(before) && ASSOCIATED_FILE.test(expression.exec(raw.trim())?.[2] ?? ''))) {
+          end = LITERAL_OPEN.lastIndex = to + 1;
+          continue;
+        }
+      }
       groups.push({ raw, decoded, code: true, js: jsProgram });
     } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
     else if (run?.execPath && /^\s*(?:,\s*[[(]?|})\s*$/.test(gap)) {
@@ -7845,10 +7881,11 @@ function freshWords(seg, flat) {
   return { tokens, w, u, names, runsQuote: runnerArg(w, u, names, false), cut: flat && leftOpen(seg) };
 }
 const flatFreshWords = (seg) => freshWords(seg, true);
-function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
+function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked, windowsJS) {
   if (depth > 8) return FRESH_ENV('commands nested deeper than the guard reads');
   const stripped = stripMessages(String(command ?? ''), depth > 0); // past 0 it is the inside of a followed string
   const raw = flat ? stripped : blankComments(stripped);
+  let copySuffixes;
   const vars = new Map(deployHost === undefined ? [] : [['VPS', deployHost]]);
   // variables are tracked on the text without comments in both readings (same positions): what is set is bash's to say
   let writes;
@@ -7858,25 +7895,25 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   // kind: as runnerArg answers. 'code' and 'shell' are strings a shell runs for certain; true is one it may run (a word
   // after ssh or xargs may be data, as in xargs grep "env -i")
   // #6622: what a bash -c or eval string runs holds backtick pairs bash runs too: read as written, then with them as $( )
-  const followWith = (text, kind = 'code') => {
+  const followWith = (text, kind = 'code', associations = windowsJS) => {
     const ticked = ticksRead(text);
-    return followText(text, kind) ?? (ticked === null ? null : followText(ticked, kind));
+    return followText(text, kind, associations) ?? (ticked === null ? null : followText(ticked, kind, associations));
   };
-  const followText = (text, kind) => {
+  const followText = (text, kind, associations) => {
     if (walked.leaves) walked.follows++;
     // #4844: the seat-variable walk of env reads the words as typed, where a command string is one word
     if (kind === 'code' && envCleared(stripMessages(text, true))) return SEAT_VARS_CHANGE;
-    const key = `${flat}\0${kind === 'shell'}\0${vars.get('VPS')}\0${text}`; // the reading and the deploy host change the verdict
+    const key = `${flat}\0${associations}\0${kind === 'shell'}\0${vars.get('VPS')}\0${text}`;
     if (walked.has(key)) return null;
     walked.add(key);
     // A leaf that consumed no walk budget depends only on its entry state. Keep visits and budget checks for every non-leaf.
-    const leaf = walked.leaves && text.length <= 2048 && JSON.stringify([depth, flat, kind, vars.get('VPS'), text]);
+    const leaf = walked.leaves && text.length <= 2048 && JSON.stringify([depth, flat, associations, kind, vars.get('VPS'), text]);
     if (leaf && walked.leaves.has(leaf)) return null;
     const follows = walked.follows, unsure = walked.unsure;
     // #5116: nothing else reads what script, flock or watch hand a shell, so it gets the whole seat-variable rule
     const changes = kind === 'shell' ? seatVarChangeOne(text, text, false) : null;
     if (changes) return changes;
-    const why = flat ? freshEnvOne(text, hosts, role, vars.get('VPS'), depth + 1, true, walked) : freshRead(text, hosts, role, vars.get('VPS'), depth + 1, walked);
+    const why = flat ? freshEnvOne(text, hosts, role, vars.get('VPS'), depth + 1, true, walked, associations) : freshRead(text, hosts, role, vars.get('VPS'), depth + 1, walked, associations);
     if (!why && leaf && follows === walked.follows && unsure === walked.unsure && walked.leaves.size < 1024) walked.leaves.add(leaf);
     return why;
   };
@@ -7896,7 +7933,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       while (written < writes.length && writes[written].at <= segment.index) applyWrite(vars, writes[written++]);
       const text = scriptPart(fedLines, seg);
       if (text === null) return FRESH_ENV('a printf into a shell whose output is longer than the guard reads');
-      const why = text && text !== seg ? followWith(text) : null;
+      const why = text && text !== seg ? followWith(text, 'code', true) : null;
       if (why) return why;
     }
     const parsed = scriptPart(flat ? flatFreshWords : freshWords, seg);
@@ -7906,7 +7943,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     const follow = followWith;
     // find's ; ends an action's words, so each word is read once; open: actions since the last one
     const ends = (k) => finds && shellValue(w[k]) === ';';
-    let cmd = true, open = 0;
+    let cmd = true, open = 0, windowsLaunch = windowsJS;
     for (let i = 0; i < w.length; i++) {
       while (written < writes.length && writes[written].at <= segment.index + tokens[i].index) applyWrite(vars, writes[written++]);
       if (finds && FRESH_FIND_EXEC.test(shellValue(w[i]))) {
@@ -7932,12 +7969,34 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       if (!cmd) continue;
       const originalName = names[i], name = FRESH_NAME.test(originalName) ? originalName : cmdName(unhide(u[i]));
       if (ASSIGNMENT.test(u[i])) continue;
+      // Local POSIX Bash does not use a Windows file association to execute JavaScript.
+      const at = segment.index + tokens[i].index;
+      const localJS = !windowsLaunch && /\.js$/i.test(name);
+      const fileOperand = raw[at - 1] === '}' && ASSOCIATED_FILE.test(name) && (copySuffixes ??= copyOperandSuffixes(raw)).has(at);
+      const hostReason = localJS || fileOperand ? null : windowsHostReason(name, role);
+      if (hostReason) return hostReason;
+      if ((name === 'invoke-item' || name === 'ii') && role && !can(role, 'merge')) {
+        for (let j = i + 1; j < w.length && !/^[()\x60{}]$/.test(w[j]) && !ends(j); j++) {
+          const param = /^-([a-z]+)(:.*)?$/.exec(w[j].toLowerCase());
+          if (param && ITEM_FILTERS.some(([min, full]) => param[1].startsWith(min) && full.startsWith(param[1]))) {
+            if ((!param[2] || param[2] === ':') && w[j + 1] && !/^[-()\x60{}]/.test(w[j + 1]) && !ends(j + 1)) j++;
+            continue;
+          }
+          if (ASSOCIATED_FILE.test(u[j])) return windowsHostReason(u[j], role);
+        }
+      }
       if (u[i] === '!') continue; // cmdName takes the ! off, so the set below never saw it (#4823)
       if (name === 'find') finds = true; // (find is a wrapper too: its -exec words are a command of their own, read above)
       if (FRESH_WRAP.has(name)) {
+        if (STARTS.has(name) || name === 'conhost' || name === 'call') windowsLaunch = true;
         // Wrapper option values (xargs -a file sudo) are not command words.
         while (u[i + 1]?.startsWith('-')) {
           const opt = u[++i];
+          const colon = opt.indexOf(':');
+          if (STARTS.has(name) && colon > 1 && '-filepath'.startsWith(opt.slice(0, colon).toLowerCase())) {
+            const why = windowsHostReason(cmdName(opt.slice(colon + 1)), role);
+            if (why) return why;
+          }
           if (FRESH_OPT_ARG.has(opt) || (name === 'xargs' && XARGS_OPT_ARG.test(opt))) i++;
         }
         continue;
@@ -8000,7 +8059,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       while (end < w.length && !/^[(){}`]$/.test(w[end]) && !ends(end)) end++;
       const kind = name === 'watch' || STRING_RUNNERS.has(name) ? 'shell' : 'code';
       for (const code of codeStrings(name, w.slice(i + 1, end), cut)) {
-        const inner = follow(code, kind);
+        const inner = follow(code, kind, windowsLaunch || WINDOWS_SHELL.test(name) || name === 'iex' || name === 'invoke-expression' || name === 'ssh');
         if (inner) return inner;
       }
       cmd = false;
@@ -15690,7 +15749,10 @@ function savedFolderReport(text) {
   const statement = first.replace(list[0], '[]');
   if (!/^if\(e\.isDirectory\(\)\)\{if\(\[\]\.includes\(e\.name\)\)continue;\}$/.test(statement) &&
       !/^const (?!OUT=|res=|fs=|JSON=)[a-zA-Z_]\w*=\[\];$/.test(statement)) return;
-  return { gitConfig: text.replace(list[0], list[0].replaceAll("''.git''", "''folder''")) };
+  // The validated WriteAllText destination is a filename. Only the script-string
+  // collector elides that argument; launch and write checks keep the full command.
+  const scriptOperands = text.replace(/(\n\[IO\.File\]::WriteAllText\()"[a-z0-9_-]+\.js",/i, '$1null,');
+  return { gitConfig: text.replace(list[0], list[0].replaceAll("''.git''", "''folder''")), scriptOperands };
 }
 function typedReviewOperands(text, shell, fresh, psTool) {
   if (shell === 'bash') {
@@ -16341,7 +16403,7 @@ function evaluateOne(req) {
       // string is judged without reading its own strings again
       if (shell !== 'bash' && role && !can(role, 'merge') && psReflection(stripMessages(command))) return block('role', REFLECTION_REASON);
       if (fromScript) return null;
-      const scripted = scriptPayloads(command, shell, freshShell === true, depth === 0 && command === req.command);
+      const scripted = scriptPayloads(reviewOperands?.scriptOperands ?? command, shell, freshShell === true, depth === 0 && command === req.command);
       if (scripted === EXE_UNREAD) return block('input', EXE_UNREAD);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
       // #7077: a JS template's field that is the program word of the string (it starts it) is the script's own program, as
