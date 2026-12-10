@@ -146,3 +146,11 @@ foreach ($d in 'x','y') { $sql | ssh h "psql -d $d" }`;
     assert.equal(r.allow, true, r.reason);
   }
 });
+
+test('#7009: a quoted display word does not declare a PowerShell function', () => {
+  const check = (command: string) => evaluate({ tool: 'shell', shell: 'powershell', psTool: true, role: 'builder', command, freshShell: true } as never).allow;
+  const loop = `foreach ($d in 'x','y') { $sql | ssh h "psql -d $d" }`;
+  assert.equal(check(loop + "\necho 'give it its own function name'"), true);
+  assert.equal(check("$sql | ssh h\necho 'a function name'"), check('$sql | ssh h'));
+  assert.equal(check('function Send-Report { param($sql) $sql | ssh h }'), false);
+});
