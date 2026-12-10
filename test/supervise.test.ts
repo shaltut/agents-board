@@ -481,6 +481,18 @@ test('runner: no beat and its port free, it is started in a herdr tab', async ()
   assert.equal(ev[0].data.note, 'started');
 });
 
+test('runner: an owner-paused or locally stopped runner is left off', async () => {
+  const { sql, sup } = await setup();
+  const cfg = runnerJson();
+  await sql`insert into cb.runners (name, last_seen, mode) values ('pc-test', now() - interval '10 minutes', 'paused')`;
+  const h = fakeHerdr(), d = deps(sup, h.run, { runnerConfig: cfg, probe: async () => false });
+  await tick(d);
+  assert.ok(!h.calls.some((c) => c.args[0] === 'tab'), 'the owner-paused runner must stay off');
+  await sql`update cb.runners set mode = 'on', local_state = 'stopped' where name = 'pc-test'`;
+  await tick({ ...d, now: d.now + 60_000 });
+  assert.ok(!h.calls.some((c) => c.args[0] === 'tab'), 'a completed local drain must stay off');
+});
+
 // #3902: the supervisor validates runner.json with the recipes.ts it loaded at start. After the slots cap went to 10 it
 // refused the new config ("slots: must be an integer 1-4") and so could not restart a dead runner. A config it refuses
 // still names the runner and its port; the runner, started fresh, checks the file with current code itself.
@@ -545,6 +557,21 @@ test('runner: a start that does not beat is not retried for 10 minutes; the lead
   const closes = h.calls.filter((c) => c.args[0] === 'pane' && c.args[1] === 'close');
   assert.deepEqual(closes.map((c) => c.args[2]), ['p1']);
   assert.ok(h.calls.indexOf(closes[0]!) < h.calls.indexOf(tabs[1]!));
+});
+
+test('runner: the same start error twice stops retries and tells the lead once', async () => {
+  const { sql, sup } = await setup();
+  await session(sql, 'orch@macbook', 'lead');
+  const h = fakeHerdr({ read: () => ({ status: 0, stdout: 'log server: listen EADDRNOTAVAIL: address not available', stderr: '' }) });
+  const d = deps(sup, h.run, { runnerConfig: runnerJson(), probe: async () => false });
+  await tick(d);
+  await tick({ ...d, now: d.now + 4 * 60_000 });
+  await tick({ ...d, now: d.now + 11 * 60_000 });
+  const failed = await tick({ ...d, now: d.now + 12 * 60_000 });
+  await tick({ ...d, now: d.now + 23 * 60_000 });
+  assert.equal(h.calls.filter((c) => c.args[0] === 'tab').length, 2);
+  assert.ok(failed.some((line) => line.includes('EADDRNOTAVAIL')), failed.join('\n'));
+  assert.equal((await tells(sql)).filter((row) => row.summary.includes('EADDRNOTAVAIL')).length, 1);
 });
 
 test('runner: a held port is told to the lead, hourly', async () => {
