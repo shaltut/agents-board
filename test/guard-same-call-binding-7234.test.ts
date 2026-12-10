@@ -90,3 +90,15 @@ for (const output of ['| tail -3', '| cut -c1-150', '2>&1 | tail -3', '> o.txt']
     assert.equal(verdict('node a.mjs ' + output + '; for i in a b; do echo "$i"; done', 'bash', true), true);
   });
 }
+
+for (const command of [
+  `node a.mjs | grep '^x'; for t in x y; do echo "$t ok" || echo "$t no"; done`,
+  'for d in "wt5 pr5"; do b=$(node x.mjs "$d"); echo "$b"; done',
+  'for f in a b; do b=$(timeout 60 node t.mjs "$f"); echo "$b"; done',
+  'S=/tmp/s; for p in 5 6; do echo "$p"; done; node $S/probe.mjs',
+  'cd /tmp/w && node --test t.test.ts; for k in a b; do echo "$k: $(grep -c x $k.txt)"; done',
+]) {
+  test(`#7009: report text is separate from the interpreter program in ${command}`, () => {
+    for (const role of ['builder', 'lead']) assert.equal(verdict(command, 'bash', true, role), true, role);
+  });
+}
