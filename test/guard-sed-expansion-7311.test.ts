@@ -46,7 +46,9 @@ for (const body of [
     'echo hi\n' + pathLoop + report + '\ndone',
     '# report; exclude generated files\n\nx=1; echo hi\n' + pathLoop + report + '\ndone',
     ...['FOO=1', 'K=1', 'Foo=1', 'LC_ALL=C', 'IFSX=1', 'PATH=/x', 'export foo=1',
-      'export FOO=1', 'export K', 'declare K=v', 'readonly K=v'].map(setup => setup + '\n' + pathLoop + report + '\ndone'),
+      'export FOO=1', 'export K', 'declare K=v', 'readonly K=v', 'k=a:b', 'K=v:p',
+      'export K=v:p', 'export K=v6:p2', 'true', 'x=1; true', 'true; X=1', 'X=1 true'
+    ].map(setup => setup + '\n' + pathLoop + report + '\ndone'),
 ]) {
   test('#7311: typed sed edit: ' + body, () => {
     assert.equal(evaluate({ tool: 'shell', command: body, role: 'builder', shell: 'bash', freshShell: true }).allow, true, body);
@@ -54,7 +56,7 @@ for (const body of [
   test('#7311: script sed edit: ' + body, () => assert.equal(scriptAllows(body), true, body));
 }
 test('#7311: unresolved script bindings stay unread', () => {
-  for (const setup of ['IFS=x', 'export IFS=/', 'declare IFS=/', 'readonly d=old', 'readonly a=old']) {
+  for (const setup of ['IFS=x', 'IFS=: true', 'export IFS=/', 'declare IFS=/', 'readonly d=old', 'readonly a=old']) {
     const body = setup + '\n' + pathLoop + report + '\ndone';
     assert.equal(ask(body, 'builder'), false, setup);
     assert.equal(scriptAllows(body), false, setup);
