@@ -14449,24 +14449,59 @@ const createdIn = new Map();
 // #5253 (R3): a -c word that is one substitution of a plain echo or printf whose every word is a literal (quoted, or plain letters, digits and . / : = , @ % + -: no
 // expansion, glob, tilde or escape), matched where the word stands (sticky: no slice, so a long literal is no different from a short one). Its output is fixed text, read as on main
 const ECHO_LITERAL_C = /"?\$\([ \t]*(?:echo|printf)(?:[ \t]+(?:"[^"$\x60\\]*"|'[^']*'|[\w.\/:=,@%+-]+))+[ \t]*\)"?(?![\w$\x60])/y;
-function selectedComputedInput(text, unmasked, vars) {
-  for (const m of unmasked.matchAll(/(?<!\|)\|[ \t]*(?:iex|invoke-expression)(?![\w./\\-])/gi)) {
-    let end = m.index;
-    for (;;) {
-      let start = end - 1;
-      while (start >= 0 && !/[;\r\n|{}&]/.test(unmasked[start])) start--;
-      const stage = text.slice(start + 1, end);
-      if (start >= 0 && unmasked[start] === '|' && unmasked[start - 1] !== '|'
-          && /^[ \t]*(?:select-object|select)(?=[ \t]|$)/i.test(stage)) {
-        end = start;
-        continue;
-      }
-      if (end !== m.index) {
-        const input = /^[ \t]*\$(?:\{([\w:]+)\}|([\w:]+))[ \t]*$/.exec(stage);
-        if (input && vars.get(psKey(input[1] ?? input[2])) === null) return true;
-      }
-      break;
+// Track the first stage across pipes. A nested group has its own pipeline and is one computed word in its parent.
+function computedExpressionInput(text, spans) {
+  const frame = (argument = false) => ({ argument, piped: false, literalHead: false, first: true, literal: false, runner: false });
+  let stage = frame();
+  const parents = [];
+  const word = /[^\s;|(){}'"`]+/y;
+  for (let i = 0; i < text.length;) {
+    const c = text[i], end = spans.get(i);
+    if (end !== undefined) {
+      stage.literal = stage.first && psLiteral(text, i, end) !== null;
+      stage.first = stage.runner = false;
+      i = end;
+      continue;
     }
+    i++;
+    if (c === ' ' || c === '\t') continue;
+    if (c === '#' && (i === 1 || /\s/.test(text[i - 2]))) {
+      const newline = text.indexOf('\n', i);
+      i = newline < 0 ? text.length : newline;
+      continue;
+    }
+    if (c === '|' && text[i] !== '|') {
+      if (!stage.piped) stage.literalHead = stage.literal;
+      stage.piped = stage.first = true;
+      stage.literal = stage.runner = false;
+      continue;
+    }
+    if (c === '|' || c === ';' || c === '\n' || c === '\r') {
+      if (c === '|') i++;
+      if ((c === '\n' || c === '\r') && stage.piped && stage.first) continue;
+      if (stage.argument && !(stage.piped ? stage.literalHead : stage.literal)) return true;
+      stage = frame(stage.argument);
+      continue;
+    }
+    if (c === '(' || c === '{') {
+      const argument = c === '(' && stage.runner;
+      stage.first = stage.literal = stage.runner = false;
+      parents.push(stage);
+      stage = frame(argument);
+      continue;
+    }
+    if (c === ')' || c === '}') {
+      if (stage.argument && !(stage.piped ? stage.literalHead : stage.literal)) return true;
+      stage = parents.pop() ?? frame();
+      continue;
+    }
+    word.lastIndex = i - 1;
+    const token = word.exec(text)?.[0] ?? c;
+    i = Math.max(i, word.lastIndex);
+    const runner = /^(?:iex|invoke-expression)$/i.test(token);
+    if (stage.first && stage.piped && !stage.literalHead && runner) return true;
+    stage.runner = (stage.first && runner) || (stage.runner && /^-command$/i.test(token));
+    stage.first = stage.literal = false;
   }
   return false;
 }
@@ -14566,21 +14601,7 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
     }
     done = Math.max(done, to);
   };
-  // A quoted subexpression can consume a value assigned outside its quotes.
-  if (!bash && assigns.size && /\bselect\b/i.test(t) && PS_EXPRESSION_NAME.test(t)) {
-    if (selectedComputedInput(t, unmasked, vars)) return PS_UNREAD;
-    if (subexpr) for (const body of substitutionBodies(t, true, true)) {
-      if (!PS_EXPRESSION_NAME.test(body)) continue;
-      const parts = [];
-      let cursor = 0;
-      for (const [from, to] of psSpans(body)) {
-        parts.push(body.slice(cursor, from), ' '.repeat(to - from));
-        cursor = to;
-      }
-      parts.push(body.slice(cursor));
-      if (selectedComputedInput(body, parts.join(''), vars)) return PS_UNREAD;
-    }
-  }
+  if (!bash && PS_EXPRESSION_NAME.test(t) && computedExpressionInput(t, spans)) return PS_UNREAD;
   const carriers = [], piped = new Set(), printed = []; // printed: [start, end, text] a source runs as written
   const functions = new Set();
   if (!bash && PS_EXPRESSION_NAME.test(unmasked)) {
