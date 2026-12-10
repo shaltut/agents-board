@@ -9,7 +9,7 @@ import { homedir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { connect, machine } from '../server/db.ts';
 import { allAsideNote, excludedLanes, freeLane, LaneBench, loadConfig, type RunnerConfig } from './recipes.ts';
-import { boardHello, boardStackGap, startupCall, type Board } from './runner-board.ts';
+import { boardHello, boardStartSettings, startupCall, type Board } from './runner-board.ts';
 import { apiBoard, call } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { logTail } from './summary.ts';
@@ -95,15 +95,6 @@ if (settled.unsettled) {
 // signal stops them, as the first one used to. No job is cut by a restart for a runner.json change or a release.
 const DRAIN = drainFile(HOME);
 rmSync(DRAIN, { force: true }); // a request left from before this start is not for it
-const drain = createDrain({
-  running: () => slots.size + (claiming ? 1 : 0), // a claim in flight may hold a job: not an exit under it
-  abortAll: () => { for (const slot of slots.values()) slot.stop.abort(); },
-  exit: (code) => process.exit(code),
-  say,
-  begin: () => { stopping = true; },
-});
-for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => drain.ask(s));
-setInterval(() => { if (existsSync(DRAIN)) drain.request('drain requested'); }, 2_000);
 
 // the version covers all of the runner's own code
 const VERSION = createHash('sha1')
@@ -139,7 +130,7 @@ if (api) {
 // (cli/runner-board.ts: a setting runner.json cannot take, or a board older than this runner, keeps runner.json's).
 const hello = await boardHello(board, NAME, `http://${cfg.log.host}:${cfg.log.port}`, configText, cfg, say);
 cfg = hello.cfg;
-const fromBoard = hello.fromBoard;
+const { fromBoard, started } = hello;
 setInterval(() => {
   board('runner_beat', { runner: NAME }).then(() => beatWatch.beat()).catch((e: any) => say(`beat failed: ${e?.message ?? e}`));
 }, RUNNER_BEAT_MS);
@@ -151,7 +142,35 @@ const MIN_FREE_MB = offersDb ? minFreeMbFor(cfg.minFreeMb, totalmem()) : 0;
 const memHeld = () => memoryHeld(freeMemoryMb(), MIN_FREE_MB);
 if (hello.ended) say(`${hello.ended} job(s) left running by the last run ended as runner restarted`);
 // #4710: this runner's DB test stacks start at least this many seconds apart (the board's stack_gap_set, else 30)
-const stackGap = await boardStackGap(board, NAME, say);
+const { stackGap } = await boardStartSettings(board, NAME, say);
+let exiting = false, drainReported = false, reportingDrain = false;
+async function reportDrain(finished: boolean) {
+  if (!started || (!finished && (reportingDrain || drainReported))) return;
+  if (!finished) reportingDrain = true;
+  try {
+    await board('runner_drain', { runner: NAME, started, finished });
+    drainReported = true;
+  } catch (e: any) {
+    say(`could not report runner ${finished ? 'exit' : 'drain'}: ${e?.message ?? e}`);
+  } finally {
+    if (!finished) reportingDrain = false;
+  }
+}
+const drain = createDrain({
+  running: () => slots.size + (claiming ? 1 : 0), // a claim in flight may still return a job
+  abortAll: () => { for (const slot of slots.values()) slot.stop.abort(); },
+  exit: (code) => {
+    if (exiting) return;
+    exiting = true;
+    // An unreachable board must not hold up a restart after the jobs finish.
+    setTimeout(() => process.exit(code), 3_000).unref();
+    void reportDrain(true).finally(() => process.exit(code));
+  },
+  say,
+  begin: () => { stopping = true; void reportDrain(false); },
+});
+for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => drain.ask(s));
+setInterval(() => { if (existsSync(DRAIN)) drain.request('drain requested'); }, 2_000);
 const stackTurn = stackGate(stackGap * 1000);
 // #6424: a DB lane whose host port Windows keeps out of reach (an excluded port range, often reserved by Hyper-V at boot) gets
 // no job in this run: docker could never bind it. Read once; a range that appears later is #6368's taken port (set aside a while)
@@ -211,13 +230,14 @@ function start(slot: number, j: any, lane: number | undefined) {
     try { await board('job_resolved', { id: Number(j.id), runner: NAME, sha, claim_no: Number(j.claim_no) }); }
     catch (e: any) { if (e?.code !== '42883') say(`job #${j.id}: could not record the commit it runs (${e?.message ?? e})`); }
   };
-  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, resolved, recordMerge, memHeld: MIN_FREE_MB > 0 ? memHeld : undefined });
+  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, resolved, recordMerge, memHeld: MIN_FREE_MB > 0 ? memHeld : undefined, name: NAME });
   work
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);
       if (r.superseded) return say(`job #${j.id} superseded: ${r.summary}; the board ended it, nothing was run`); // #6430: the board holds its end
       if (r.requeue) {
         if ('docker' in r.requeue) docker.lost(); // #6745: Docker is down: claim no DB job until it answers, and queue this one again
+        else if ('origin' in r.requeue) { /* #7420: origin did not answer: queue it again for another runner; no lane is at fault */ }
         // #6673: held from now on, so DB jobs start again only 1 GB over the minimum (rv455); too little free memory is the
         // machine's, not the lane's: the claim's memory check holds DB jobs instead
         else if (r.requeue.memory) memSaid = true;
@@ -338,6 +358,7 @@ else {
   }, 10_000);
 }
 setInterval(() => {
+  if (stopping && !exiting) void reportDrain(false);
   tick();
 }, RUNNER_BEAT_MS);
 say(`runner ${NAME} up (cb-runner/${VERSION}${api ? ', on the worker API' : ''}), ${cfg.slots} slots and ${cfg.dbLanes} DB lane(s)${fromBoard ? ' (the board\'s setting)' : ''}, test stacks ${stackGap} s apart, ${MIN_FREE_MB > 0 ? `DB jobs start while ${gb(MIN_FREE_MB)} GB of memory is free` : 'no free-memory check for DB jobs'}, logs on http://${cfg.log.host}:${cfg.log.port}`);
