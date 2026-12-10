@@ -295,12 +295,10 @@ test('a delayed finish from before a same-name stale reclaim cannot end the new 
   await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
   assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
   const current = (await runner`select cb.job_claim('pc', false) as j`)[0].j;
-  assert.notEqual(current.started_at, old.started_at);
-  const saved = (await sql`select started_at::text as started_at from cb.jobs where id = ${id}`)[0].started_at;
-  assert.equal((await sql`select started_at = ${current.started_at}::timestamptz as same from cb.jobs where id = ${id}`)[0].same, true, `claim=${current.started_at} stored=${saved}`);
-  assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'late', false, ${old.started_at}) as ok`)[0].ok, false);
+  assert.notEqual(current.requeues, old.requeues);
+  assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'late', false, ${old.requeues}) as ok`)[0].ok, false);
   assert.equal((await sql`select state from cb.jobs where id = ${id}`)[0].state, 'running');
-  assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'current', false, ${current.started_at}) as ok`)[0].ok, true);
+  assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'current', false, ${current.requeues}) as ok`)[0].ok, true);
 });
 
 test('a runner restart after a missed beat requeues its old jobs instead of ending them', async () => {

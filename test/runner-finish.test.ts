@@ -9,7 +9,7 @@ function fakeBoard(script: (Error | boolean)[]) {
   const calls: unknown[][] = [];
   const board = async (fn: string, a: Record<string, unknown>) => {
     assert.equal(fn, 'job_finish');
-    calls.push([a.id, a.runner, a.state, a.exit_code, a.summary, a.claim_started_at]);
+    calls.push([a.id, a.runner, a.state, a.exit_code, a.summary, a.claim_requeues]);
     const next = script.shift();
     if (next instanceof Error) throw next;
     return next;
@@ -17,7 +17,7 @@ function fakeBoard(script: (Error | boolean)[]) {
   return { board, calls };
 }
 const R: Result = { state: 'failed', exit_code: 3, summary: '1 passed, 1 failed. Failing: breaks' };
-const CLAIMED = '2026-12-10T00:00:00.000Z';
+const CLAIMED = 0;
 
 test('a looks-like refusal is resent once with the summary withheld, the exit code kept', async () => {
   const { board, calls } = fakeBoard([pgError('P0001', 'the summary looks like an email; the board keeps no such text'), true]);
