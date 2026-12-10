@@ -14,7 +14,7 @@ async function setup(steps: unknown[]) {
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.project_pipeline('demo', true, 'ahmed')`;
   await sql`insert into cb.flows (project, version, steps, updated_by) values ('demo', 2, ${sql.json(steps as any)}, 'ahmed')`;
-  await sql`insert into cb.roles (name, caps, scope, letter) values ('dual', '{build,review}', 'repo', 'D')`;
+  await sql`insert into cb.roles (name, caps, scope, letter) values ('dual', '{build,review,move}', 'repo', 'D')`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values
     ('mac', 'p1', 'B1@mac', 'demo', 'builder'), ('mac', 'p2', 'R1@mac', 'demo', 'reviewer'), ('mac', 'p3', 'D1@mac', 'demo', 'dual'),
     ('pc', 'p4', 'orch@pc', 'demo', null)`;
