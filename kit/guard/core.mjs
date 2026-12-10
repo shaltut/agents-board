@@ -7804,37 +7804,49 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null, echoQu
 const EXECUTABLE_KW = /(?<![\w.])executable\s*=\s*[rbuRBU]?(["'])(?!\1)((?:(?!\1)[^\\\n]|\\.)*)\1/g;
 // the strings a command's scripts may hand to a shell, each to be judged as typed; [] when the command runs no script that can
 // start a process; null when there are too many to judge
-function assignmentProgram(text) {
-  if (!text.includes('=$(') || /\x60|<</.test(text)) return text;
+function bashProgramScope(text) {
+  if ((!text.includes(';') && !text.includes('&&') && !text.includes('\n')) || /\x60|<<|\|[ \t]*\r?\n/.test(text)) return text;
   const assignment = /[A-Za-z_]\w*=\$\(/y;
-  let start = true, found;
+  let start = true, direct = -1, found;
   for (let i = 0; i < text.length;) {
     const c = text[i];
     if (c === ' ' || c === '\t') { i++; continue; }
-    if (c === ';' || c === '\n' || text.startsWith('&&', i)) { start = true; i += c === '&' ? 2 : 1; continue; }
+    if (c === ';' || c === '\n' || text.startsWith('&&', i)) {
+      if (direct >= 0) {
+        if (found) return text;
+        found = [direct, i, direct, i];
+        direct = -1;
+      }
+      start = true; i += c === '&' ? 2 : 1; continue;
+    }
     if (c === '#' || '(){}'.includes(c)) return text;
     const end = wordEnd(text, i, false);
     if (end < 0) return text;
     if (end === i) { start = false; i++; continue; }
     const word = text.slice(i, end);
     assignment.lastIndex = i;
+    if (start && SCRIPT_LANG.test(word) && /^[\w./-]+$/.test(word)) direct = i;
     if (start && assignment.test(text) && word.endsWith(')') && scriptLangAt(text.slice(assignment.lastIndex, end - 1))) {
       if (found || /[\r\n]/.test(word) || !/^[ \t]*(?:;|\r?\n|$)/.test(text.slice(end))) return text;
-      found = [i, end, assignment.lastIndex];
+      found = [i, end, assignment.lastIndex, end - 1];
     }
     start = start && /^(?:do|then|else)$/.test(word);
     i = end;
   }
+  if (direct >= 0) {
+    if (found) return text;
+    found = [direct, text.length, direct, text.length];
+  }
   if (!found) return text;
   const outside = text.slice(0, found[0]) + ' ' + text.slice(found[1]);
-  return SCRIPT_LANG.test(outside) || SCRIPT_LANG.test(outside.replace(/["'\\^]/g, '')) ? text : text.slice(found[2], found[1] - 1);
+  return SCRIPT_LANG.test(outside) || SCRIPT_LANG.test(outside.replace(/["'\\^]/g, '')) ? text : text.slice(found[2], found[3]);
 }
 function scriptPayloads(command, shell, fresh = false, outer = false) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
-  // An interpreter in a complete assignment substitution sees its arguments and stdin, not later Bash statements.
-  if (outer && shell === 'bash') command = assignmentProgram(command);
+  // Keep the interpreter's arguments and stdin together. Other Bash statements have their own checks.
+  if (outer && shell === 'bash') command = bashProgramScope(command);
   let text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (psToolStrings && shell === 'powershell' && fresh && !scriptText) {
     text = blankPsPrintedValues(text);
