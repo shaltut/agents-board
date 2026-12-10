@@ -14,14 +14,14 @@ const refusal = (re: RegExp) => (e: any) => { assert.match(String(e.message), re
 const PATTERN = '^(?:direct-claims-reviewer|international-claims-reviewer|ri-claims-reviewer)$';
 const REVIEW = { project: 'demo', recipe: 'review', params: { agent: { min: 1, max: 1, pattern: PATTERN, paths: false } }, db: false };
 
-async function setup(caps: string[] = ['pr', 'localmerge', 'review']) {
+async function setup(caps: string[] = ['pr', 'localmerge', 'review', 'claim_no']) {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
   await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('vps','p2','B1@vps','demo','builder')`;
   const card = (await sql`select cb.task_add(project => 'demo', title => 'claims change', actor => 'B1@vps') as id`)[0].id;
   const vps = conn('cb-runner/vps');
-  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW, { project: 'demo', recipe: 'test', params: {}, db: false }] as any)}, caps => ${vps.json(caps as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW, { project: 'demo', recipe: 'test', params: {}, db: false }] as any)}, caps => ${vps.json(caps.includes('claim_no') ? caps : [...caps, 'claim_no'] as any)})`;
   const session = conn('claude-session');
   const add = (o: { pr?: number | null; card?: number | null; agent?: string } = {}) =>
     session`select cb.job_add('demo', 'review', null, ${session.json({ agent: [o.agent ?? 'ri-claims-reviewer'] } as any)}, ${o.card === undefined ? card : o.card}, 'B1@vps', null, null, ${o.pr === undefined ? 9 : o.pr}) as r`.then((r: any) => r[0].r);
@@ -45,12 +45,12 @@ test('a review job needs a pull request and a card of its project, and only an a
 test('only a runner that says it runs reviews takes one; queued with none live, it is refused in words', async () => {
   const { sql, vps, add } = await setup(['pr', 'localmerge']);
   await assert.rejects(add(), refusal(/no live runner of demo runs review jobs yet/));
-  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'review'] as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'review', 'claim_no'] as any)})`;
   const r = await add();
   // an older runner (no review cap) that still offers a recipe called review never claims it
-  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge'] as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'claim_no'] as any)})`;
   assert.equal((await vps`select cb.job_claim('vps', true) as j`)[0].j, null);
-  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'review'] as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'review', 'claim_no'] as any)})`;
   assert.equal((await vps`select cb.job_claim('vps', true) as j`)[0].j.id, r.id, 'once it says so, it takes it');
 });
 
@@ -79,19 +79,24 @@ test('job_note: the running review\'s runner puts its findings on the card as on
   const [{ j }] = await vps`select cb.job_claim('vps', true) as j`;
   assert.equal(j.id, r.id);
   const text = '[review output · untrusted] ri-claims-reviewer on PR #9 (head abc):\nFINDINGS: tier 2 pays twice';
-  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}) as ok`)[0].ok, true);
+  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}, ${j.claim_no}) as ok`)[0].ok, true);
   const [note] = await sql`select actor, kind, summary, data from cb.events where task_id = ${card} and kind = 'note' order by id desc limit 1`;
   assert.deepEqual([note.actor, note.kind, note.summary], ['runner', 'note', text]);
   assert.deepEqual(note.data, { job: r.id, untrusted: true });
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'vps'`;
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 1);
+  const [{ j: current }] = await vps`select cb.job_claim('vps', true) as j`;
+  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}, ${j.claim_no}) as ok`)[0].ok, false, 'a stale claim cannot post replacement findings');
+  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}, ${current.claim_no}) as ok`)[0].ok, true);
   // not the runner's running job, another runner, too long, an unmarked text, a secret-shaped text, not a review
   assert.equal((await vps`select cb.job_note(${r.id + 1000}::bigint, 'vps', ${text}) as ok`)[0].ok, false);
   assert.equal((await conn('cb-runner/other')`select cb.job_note(${r.id}::bigint, 'other', ${text}) as ok`)[0].ok, false, 'another runner');
-  await assert.rejects(vps`select cb.job_note(${r.id}::bigint, 'vps', ${text + 'x'.repeat(4100)})`, refusal(/note is over 4000 characters/));
-  await assert.rejects(vps`select cb.job_note(${r.id}::bigint, 'vps', 'FINDINGS without the label')`, refusal(/must start with \[review output · untrusted\]/));
+  await assert.rejects(vps`select cb.job_note(${r.id}::bigint, 'vps', ${text + 'x'.repeat(4100)}, ${j.claim_no})`, refusal(/note is over 4000 characters/));
+  await assert.rejects(vps`select cb.job_note(${r.id}::bigint, 'vps', 'FINDINGS without the label', ${j.claim_no})`, refusal(/must start with \[review output · untrusted\]/));
   // a card moved to another project since: no note there
   await sql`select cb.ensure_project('other')`;
   await sql`update cb.tasks set project = 'other' where id = ${card}`;
-  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}) as ok`)[0].ok, false, 'the card moved away');
+  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}, ${current.claim_no}) as ok`)[0].ok, false, 'the card moved away');
   await assert.rejects(conn('claude-session3')`select cb.job_note(${r.id}::bigint, 'vps', ${text})`, refusal(/runner/));
 });
 
