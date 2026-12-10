@@ -13,8 +13,9 @@ test('#6284: a local drain stays visible through beats, exits offline and respec
     return [jobs.mode, jobs.live, page.mode, page.alive];
   };
   const started = await hello();
-  const [{ started_at: rowStarted, matches }] = await runner`select started_at, started_at = ${started}::timestamptz as matches from cb.runners where name = 'pc'`;
-  assert.equal(matches, true, `receipt ${started} does not match registered timestamp ${rowStarted}`);
+  const [{ stored, receipt, matches }] = await runner`select started_at::text as stored, ${started}::timestamptz::text as receipt,
+    started_at = ${started}::timestamptz as matches from cb.runners where name = 'pc'`;
+  assert.equal(matches, true, `receipt ${receipt} does not match registered timestamp ${stored}`);
   await assert.rejects(sql`select cb.runner_drain('pc', ${started}, false)`, /only the runner/);
   await runner`select cb.runner_drain('pc', ${started}, false)`;
   await runner`select cb.runner_beat('pc')`;
