@@ -96,6 +96,8 @@ for (const command of [
   `node a.mjs; node b.mjs | grep '^x'; for t in a b; do echo "$t"; done`,
   `node a.mjs | sed 's/^/ /'; node b.mjs | grep '^x'; for t in a b; do echo "$t"; done`,
   'for t in a b; do echo "$t"; done; node c.mjs "x y"',
+  'cd /tmp/w && node a.mjs; rm -f out.txt; for k in long short; do timeout 40 node /tmp/s/b.mjs $k || echo "$k TIMEOUT $?" >> out.txt; done; echo done',
+  'for k in a b; do echo "$k"; done; timeout 60 node /tmp/s/probe.mjs',
   'for d in "wt5 pr5"; do b=$(node x.mjs "$d"); echo "$b"; done',
   'for f in a b; do b=$(timeout 60 node t.mjs "$f"); echo "$b"; done',
   'S=/tmp/s; for p in 5 6; do echo "$p"; done; node $S/probe.mjs',
