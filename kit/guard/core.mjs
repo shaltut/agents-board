@@ -8381,8 +8381,8 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
       if (out.length >= 32) throw new Error(TOO_MANY_SCRIPTS);
       // #7046: bash file.sh is bash text whatever shell the hook named, including none.
       // PR 618 review: checkOnly marks a script a shell is given with -n (bash -n x.sh): read, never run
-      // (#7355, R4: explicit = the command named a shell for the file, whichever; shell: 'bash' is only the quoting flag above)
-      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, ...(via === 'bash' ? { shell: 'bash' } : {}), ...(via ? { explicit: true } : {}), ...(checkOnly ? { checkOnly } : {}), ...(soft ? { soft } : {}) });
+      // (#7355, R4: explicit = the language of the interpreter the command named for the file, 'shell' or 'powershell'; shell: 'bash' is only the quoting flag above)
+      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, ...(via === 'bash' ? { shell: 'bash' } : {}), ...(via ? { explicit: via === 'pwsh' ? 'powershell' : 'shell' } : {}), ...(checkOnly ? { checkOnly } : {}), ...(soft ? { soft } : {}) });
     };
     let i = 0;
     for (;;) {
@@ -8435,7 +8435,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
       }
     } else if (n === 'pwsh' || n === 'powershell') {
       const f = a.findIndex((x) => /^[-/]f(?:ile)?$/i.test(x));
-      if (f >= 0) add(a[f + 1]); else if (a[0] && SCRIPT_EXT.test(a[0])) add(a[0]);
+      if (f >= 0) add(a[f + 1], 'pwsh'); else if (a[0] && SCRIPT_EXT.test(a[0])) add(a[0]); // (-File names PowerShell for any file name: pwsh tries other extensions off Windows, #7355)
     } else if (n === 'cmd') {
       const c = a.findIndex((x) => /^\/[ck]$/i.test(x));
       if (c >= 0 && a[c + 1] && SCRIPT_EXT.test(a[c + 1])) add(a[c + 1]);
@@ -11674,8 +11674,9 @@ function nestedPowerShell(req) {
 // #7355: a script file's text held to the fence as the same text typed inline is: a shell's as a bash -c string (fenceWrite), a
 // PowerShell file's as pwsh -c's. Only what a fence rule already reads. Other languages' files are not read here (#7026's reader)
 // explicit: the command named bash for the file (bash x.txt), so it is shell text whatever its name (R4, #2550); the name and shebang only decide when no interpreter was named
-function scriptFence(path, text, shell, cwd, explicit = false) {
+function scriptFence(path, text, shell, cwd, explicit = null) {
   if (!RAW_HINT.test(text) && !standing(cwd)) return null;
+  if (explicit === 'powershell') return fenceWrite(text, cwd, 'powershell');
   if (explicit || shellScript(path, text)) return fenceWrite(text, cwd, shell === 'powershell' ? 'bash' : shell);
   return /\.ps1$/i.test(path) ? fenceWrite(text, cwd, 'powershell') : null;
 }
@@ -11702,7 +11703,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
     try {
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
-      const { path: p, cwd, deployHost: vps, checkOnly, soft } = pending[i], key = `${cwd}\n${p}\n${vps}\n${checkOnly === true}\n${soft === true}\n${pending[i].explicit === true}`;
+      const { path: p, cwd, deployHost: vps, checkOnly, soft } = pending[i], key = `${cwd}\n${p}\n${vps}\n${checkOnly === true}\n${soft === true}\n${pending[i].explicit ?? ''}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const text = readScript(p);
@@ -11733,7 +11734,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
       // #7355: and to the fence, as the same text typed inline is; bash -n only reads it
-      const fenced = checkOnly ? null : scriptFence(p, text, bodyShell, seatCwd, pending[i].explicit === true);
+      const fenced = checkOnly ? null : scriptFence(p, text, bodyShell, seatCwd, pending[i].explicit ?? null);
       if (fenced) return `running ${p.slice(0, 120)}, whose text writes: ${fenced}`;
       // other languages quote their own way, so only a shell's script is held to this
       if (shellScript(p, text) && read.some((r) => unplacedRedirect(r, bodyShell))) return `running ${p.slice(0, 120)}: ${UNPLACED}`;
@@ -14097,7 +14098,7 @@ const outputOnly = (redirect) => (/^(?:\d+|\*|&|\{\w+\})?>/.test(redirect) ? ' '
 function calledIn(text, cwd, deployHost) {
   const calls = scriptCalls(text, cwd, deployHost), [, ...bare] = unredirected(text);
   if (bare.length === 0) return calls;
-  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}\n${c.checkOnly === true}\n${c.explicit === true}`, listed = new Set(calls.map(key));
+  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}\n${c.checkOnly === true}\n${c.explicit ?? ''}`, listed = new Set(calls.map(key));
   for (const call of bare.flatMap((b) => scriptCalls(b, cwd, deployHost))) {
     if (listed.has(key(call))) continue;
     listed.add(key(call));
