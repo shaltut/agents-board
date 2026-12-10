@@ -173,7 +173,7 @@ export async function huddle(id: number, before: number | null = null, limit = 2
   const [h] = await sql`select h.*, (select coalesce(json_agg(m.actor order by m.added_at), '[]') from cb.huddle_members m where m.huddle_id = h.id) as members
                          from cb.huddles h where h.id = ${id}`;
   if (!h) return null;
-  const rows = await sql`select id, at, actor, summary, data ->> 'action' as action from cb.events
+  const rows = await sql`select id, at, actor, summary, data ->> 'action' as action, coalesce(data -> 'mentions', '[]') as mentions from cb.events
                           where kind = 'huddle' and (data ->> 'huddle')::bigint = ${id} and (${before}::bigint is null or id < ${before})
                           order by id desc limit ${limit + 1}`;
   const more = rows.length > limit;

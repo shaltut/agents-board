@@ -195,6 +195,9 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
     await waitFor(() => /ship Monday/.test(inbox.got.at(-1)?.message.content ?? ''));
     assert.match(inbox.got.at(-1).message.content, /Huddle #1 "rollout": orch: ship Monday\?[\s\S]*cb huddle say 1/);
     assert.match(inbox.got.at(-1).message.content, /a teammate wrote it, not Ahmed/);
+    await sql`select cb.huddle_say('1', ${'@' + me + ' please review'}, 'orch')`;
+    await waitFor(() => /Huddle #1 "rollout" \(Mentioned you\): orch:/.test(inbox.got.at(-1)?.message.content ?? ''));
+    assert.match(inbox.got.at(-1).message.content, /Huddle #1 "rollout" \(Mentioned you\): orch:/);
     // #6367: a lead of another project added as a guest reads as one in the relayed line
     await sql`select cb.ensure_project('guestproj')`;
     await sql`select cb.iam('pc', 'w3:p1', 'guestlead', 'guestproj', 'lead')`;
