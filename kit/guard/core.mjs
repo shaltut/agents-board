@@ -14905,7 +14905,7 @@ function redirectsOf(seg) {
 function statementOf(seg, pipedText) {
   const { targets, rest } = redirectsOf(seg);
   const words = rest.trim().split(/[ \t]+/).filter(Boolean);
-  const out = { writes: [], runs: [], producesText: false, usesDefaultMakefile: false, changesDirectory: false };
+  const out = { writes: [], runs: [], interpRuns: [], outside: false, producesText: false, usesDefaultMakefile: false, changesDirectory: false };
   // command position, past assignments and wrappers with their option values
   let i = 0, wrapped = false;
   for (; i < words.length; i++) {
@@ -14946,14 +14946,36 @@ function statementOf(seg, pipedText) {
     }
     return out; // a redirect on the run's own statement is never the writer
   }
+  // #7578: a run by an interpreter (node x.js, python3 x.py) is held only for a file this command wrote from outside text (the lead's ruling on #7578): the file of a literal write
+  // that an interpreter runs stays unheld (#4669), as above
+  if (INTERP_WORDS.test(name) && !PS_HOSTS.test(name)) {
+    for (const m of words.slice(i + 1).join(' ').replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, ' ').matchAll(PATH_TOKEN)) {
+      if (m[0].startsWith('-') || m[0].length > 400) continue;
+      out.interpRuns.push(m[0]);
+      if (/[.\\/]/.test(m[0])) break;
+    }
+    return out;
+  }
   if (scriptPath) {
     out.runs.push(first);
     return out;
   }
   const add = (t) => { if (t && !NOT_A_FILE.test(t) && !UNREADABLE.test(t)) out.writes.push(t); };
-  out.producesText = TEXT_WRITERS.test(lower) || readsPane(words, i) || (pipedText && lower === 'head') || lower === 'gh' || lower === 'cb'; // #7578: gh and cb output (outside text, #7577) is text a file can hold; curl, wget and decoders stay a known gap (#5348)
+  out.producesText = TEXT_WRITERS.test(lower) || readsPane(words, i) || (pipedText && lower === 'head');
+  // #7578 (the lead's ruling): what a program prints that the guard cannot read, a download, a decoder, gh or cb output, is text a file can hold; the file counts as written from outside text
+  out.outside = feedsUnread(seg);
+  out.producesText ||= out.outside;
   if (out.producesText) targets.forEach(add);
   if (lower === 'tee') words.slice(i + 1).filter((a) => !a.startsWith('-')).forEach(add);
+  // curl -o FILE (also -so FILE, --output FILE) and wget -O FILE (-qO FILE, --output-document FILE) write what they fetch into the file
+  if (lower === 'curl' || lower === 'wget') {
+    const flag = lower === 'curl' ? /^-[A-Za-z]*o$/ : /^-[A-Za-z]*O$/, long = lower === 'curl' ? '--output' : '--output-document';
+    for (let j = i + 1; j < words.length; j++) {
+      const a = words[j].replace(/^["']|["']$/g, '');
+      if (flag.test(a) || a === long) add(words[j + 1]?.replace(/^["']|["']$/g, ''));
+      else if (a.startsWith(long + '=')) add(a.slice(long.length + 1));
+    }
+  }
   return out;
 }
 // #7571: what opens a function body, a brace group or a subshell, taken off the front of a statement before it is read: in f() { echo "$1" > x.sh the
@@ -14970,7 +14992,7 @@ function expandsPositional(body) {
 function writtenAndRun(command) {
   const none = { bodies: [], refuse: null };
   const text = String(command ?? '');
-  if (!/>|<<|\btee\b/.test(text)) return none;
+  if (!/>|<<|\btee\b|\b(?:curl|wget)\b/.test(text)) return none;
   const lines = text.split('\n'), bodies = [], outside = [];
   let definesFn; // the command-wide function check, made once and only where a heredoc body expands a parameter
   const scripts = new Set(scriptRuns(text.replace(SH_CHECK_ONLY, ' ')).map(BASE_OF)); // a cd is not followed: names only
@@ -14999,7 +15021,7 @@ function writtenAndRun(command) {
   }
   // in order: only a statement after the write runs what was written (a file the heredoc wrote and >> adds to is no longer
   // the body judged, and counts as written)
-  const written = new Set();
+  const written = new Set(), fromOutside = new Set(); // fromOutside: the files written from text the guard cannot read (#7578)
   const segments = quotedBlank(outside.join('\n')).replace(/>\|/g, '> ').replace(/&>/g, '> ').split(/(&&|\|\||\|&|[;&|\n])/);
   let pipedText = false, localMakefile;
   for (let i = 0; i < segments.length; i += 2) {
@@ -15008,13 +15030,14 @@ function writtenAndRun(command) {
     pipedText = st.producesText && (segments[i + 1] === '|' || segments[i + 1] === '|&');
     // Across a directory change keep the existing conservative basename match.
     if (st.changesDirectory && !localMakefile) localMakefile = ['makefile', 'gnumakefile'].find((name) => written.has(name));
-    const ran = st.runs.find((r) => written.has(BASE_OF(r))) ?? (st.usesDefaultMakefile ? localMakefile : undefined);
+    const ran = st.runs.find((r) => written.has(BASE_OF(r))) ?? st.interpRuns.find((r) => fromOutside.has(BASE_OF(r))) ?? (st.usesDefaultMakefile ? localMakefile : undefined);
     if (ran !== undefined) {
       return { bodies, refuse: `${ran.slice(0, 120)} is written and run by the same command: the guard reads a script before the command runs, so it cannot see this one's text. Write the file in one command and run it in the next, or use your file editing tool` };
     }
     for (const w of st.writes) {
       const base = BASE_OF(w);
       written.add(base);
+      if (st.outside) fromOutside.add(base);
       if ((base === 'makefile' || base === 'gnumakefile') && normalPath(FILE_WORD(w)).toLowerCase() === base) localMakefile = w;
     }
   }
