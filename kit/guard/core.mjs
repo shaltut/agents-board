@@ -7490,7 +7490,7 @@ function fillSedProgram(token, before, args, loopBody) {
     const header = /(?:^|[;\n])[ \t]*for[ \t]+([a-zA-Z_]\w*)[ \t]+in((?:[ \t]+[\w.-]+)+)[ \t]*[;\n][ \t]*$/.exec(before);
     if (header && plainNamesBefore(before.slice(0, header.index) + '\n', args) !== null) {
       // Only pattern and replacement text receive a loop value; flags stay literal.
-      if (/^"s\/[^/"\\\r\n]*\/[^/"\\\r\n]*\/[gp0-9]*"$/.test(token)) {
+      if (/^"s\/(?:[^/"\\\r\n]|\\[()])*\/(?:[^/"\\\r\n]|\\[1-9])*\/[gp0-9]*"$/.test(token)) {
         const filled = token.replace(SED_FIELD, (field, braced, bare) => (braced ?? bare) === header[1] ? 'word' : field);
         if (!SED_EXPANDS.test(filled)) return filled;
       }
