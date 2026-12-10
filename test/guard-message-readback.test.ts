@@ -36,6 +36,14 @@ test('#7334: a finished pipeline cannot receive a later quoted file write', () =
   const command = ["git log -1 2>&1 | tail -1; cat > /tmp/w/n.txt <<'EOF'", "Rows: `eval 'gh 5')\"`], `eval 5')\"`],", " `alias 5'`], 5'`],", " `bash 5)\"`], `sh -c \"x; $(echo 'gh 5')\"`], }", 'EOF', ''].join('\n');
   const result = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true, command });
   assert.equal(result.allow, true, result.reason);
+  const request = { tool: 'shell', shell: 'bash', role: 'builder', freshShell: true };
+  for (const separator of [';', ' &&']) {
+    const prefix = 'echo a | wc -l' + separator + ' ';
+    const note = prefix + "cat > n.txt <<'EOF'\n- `$(x -y)`\nEOF";
+    assert.equal(evaluate({ ...request, command: note }).allow, true);
+    const shell = prefix + "cat <<'EOF' | sh\n$(x -y)\nEOF";
+    assert.equal(evaluate({ ...request, command: shell }).allow, false);
+  }
 });
 
 test('#7334: nice preserves the check on a Node script selected by caller arguments', () => {
