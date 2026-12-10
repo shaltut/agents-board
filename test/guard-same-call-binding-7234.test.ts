@@ -58,7 +58,7 @@ test('#7009: a substitution program cannot consume unrelated shell statements', 
     assert.equal(verdict(prefix + assignment + 'echo "$F" | wc -w', 'bash', true), true, prefix);
   }
   const loop = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', freshShell: true,
-    command: 'for f in example.mjs; do out=$(nice node --test "$f"); echo "$out" | head -1; done' } as never);
+    command: "cd /tmp/w/app && for v in fix nofix; do if [ $v = nofix ]; then cp src/a.ts /tmp/w/a-fix.ts; git -C ../.. show origin/main:src/a.ts > src/a.ts; fi; nice -n 10 node --import tsx --test --test-concurrency=1 --test-reporter=spec tests/x.test.ts > /tmp/w/out-$v.txt 2>&1; echo \"$v exit $?\"; grep -E \"pass|fail\" /tmp/w/out-$v.txt | head -8; done; cp /tmp/w/a-fix.ts src/a.ts; grep -c word src/a.ts" } as never);
   assert.equal(loop.allow, true, loop.reason);
 });
 
