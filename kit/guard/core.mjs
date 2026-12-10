@@ -7390,18 +7390,18 @@ const SED_OPTION_LINE = /^set(?:[ \t]+[-+][euxf]+)*(?:[ \t]+[-+][euxf]*o[ \t]+(?
 // Simple output arguments have no substitutions, assignments, redirections or statement separators.
 const SED_OUTPUT_ARGS = /^(?:[ \t]+(?:[\w./:%-]+|\$[A-Za-z_]\w*|"[\w ./:%$-]*"|'[\w ./:%$-]*'))*[ \t]*$/;
 // Match complete producer words before considering a pipe as a stage separator.
-const SED_INPUT_PIPE = /^[ \t]*(?:do[ \t]+)?(?:[\w./-]+(?:[ \t]+(?:[\w./:-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*[ \t]*\|[ \t]*)+$/;
+const SED_INPUT_PIPE = /^[ \t]*(?:do[ \t]+)?(?:[\w./-]+(?:[ \t]+(?:(?:[12]>)?[\w./:-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*[ \t]*\|[ \t]*)+$/;
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 // Match complete report commands, including quoted arguments, before treating a separator as the end of a statement.
 const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)(?:[ \t]+(?:[\w./:^*-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*`;
-const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*(?:[ \t]+>[ \t]*/[\w./-]+)?[ \t]*[;\n]`, 'y');
+const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*(?:[ \t]+>[ \t]*(?:/|\$[A-Za-z_]\w*/)[\w./-]+)?[ \t]*[;\n]`, 'y');
 function plainNamesBefore(before, args) {
   // A standalone Python process cannot assign a shell variable in its parent.
   if (before.includes('<<')) before = replaceHeredocs(before, (all, line) =>
     /^[ \t]*python(?:3)?[ \t]+-[ \t]+<<[ \t]*'[\w]+'[ \t]*$/.test(line) ? '' : all);
   if (before.startsWith('#!')) before = before.replace(/^#![^\n]*\n/, '');
-  if (before.includes('$(') && !redefinesNames(before)) {
+  if ((before.includes('$(') || before.includes('>')) && !redefinesNames(before)) {
     before = before.replace(/^[ \t]*cd[ \t]+[\w./-]+[ \t]*;/, '');
     const literal = literalNames(before);
     const binding = /[ \t\n]*([A-Za-z_]\w*)=/y;
@@ -7525,6 +7525,11 @@ function conditionalSedChoices(before) {
 
 function fillSedProgram(token, before, args, loopBody, source, budget) {
   const at = before.length;
+  if (before.includes('for ')) {
+    let start = 0;
+    do { SED_REPORT_END.lastIndex = start; if (!SED_REPORT_END.test(before)) break; start = SED_REPORT_END.lastIndex; } while (start < before.length);
+    if (start && /^[ \t]*(?:cd[ \t]+[\w./-]+[ \t]*&&[ \t]*)?for[ \t]/.test(before.slice(start))) before = before.slice(start);
+  }
   before = before.replace(/^[ \t]*cd[ \t]+[\w./-]+[ \t]*&&[ \t]*(?=for[ \t])/, '');
   const positional = /^for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+"[\w./ -]+")+);[ \t]*do[ \t]+set[ \t]+--[ \t]+\$([A-Za-z_]\w*);[ \t]*(?:echo[ \t]+"(?:[\w ./=:~-]|\$[1-9])*";[ \t]*)?$/.exec(before.trimStart());
   if (positional) {
@@ -7558,6 +7563,11 @@ function fillSedProgram(token, before, args, loopBody, source, budget) {
       /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true|git[ \t]+show)(?:[ \t]+(?:[\w./:-]+|"\^?\$[a-zA-Z_]\w*"))*[ \t]*$/.test(stage)))) {
       before = before.slice(0, start);
       loopBody ||= inLoop;
+      // An external Bash script cannot rebind the enclosing loop's word.
+      if (/^[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in(?:[ \t]+[\w./-]+)+;[ \t]*do[ \t]+bash[ \t]+\/[\w./-]+[ \t]+\$[A-Za-z_]\w*;[ \t]*$/.test(before)) {
+        before = before.slice(0, before.indexOf(';') + 1);
+        loopBody = true;
+      }
       // A single literal iteration has the same binding before and after a plain echo.
       const iteration = /(^|[;\n])[ \t]*for[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+([\w./-]+)[ \t]*;[ \t]*do[ \t]+echo[ \t]+"[\w .:=$/-]*"[ \t]*;[ \t]*$/.exec(before);
       if (iteration) before = before.slice(0, iteration.index) + iteration[1] + iteration[2] + '=' + iteration[3] + ';';
