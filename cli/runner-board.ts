@@ -61,7 +61,7 @@ export async function boardHello(board: Board, name: string, logUrl: string, tex
       db_lanes: cfg.dbLanes, setting_refused: refused, caps: RUNNER_CAPS };
     const fromBoard = refused === null && (set?.slots_set != null || set?.lanes_set != null);
     try {
-      const registration = await startupCall(board('runner_hello', { ...args, receipt: true }), timeoutMs);
+      const registration = await startupCall(board('runner_hello_receipt', args), timeoutMs);
       return { cfg, fromBoard, ended: registration.ended, started: registration.started_at };
     } catch (e) { if (!older(e)) throw e; }
     try {

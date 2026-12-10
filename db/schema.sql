@@ -8174,6 +8174,7 @@ drop function if exists cb.job_cancel cascade;
 drop function if exists cb.job_cancel_many cascade;
 drop function if exists cb.job_supersede cascade;
 drop function if exists cb.runner_hello(text, text, jsonb, int, int, text, jsonb, boolean) cascade;
+drop function if exists cb.runner_hello_receipt cascade;
 drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
@@ -8853,13 +8854,12 @@ begin
 end $$;
 
 -- The upsert holds the row lock until this registration and its receipt commit together.
-create function cb.runner_hello(runner text, log_url text, recipes jsonb, slots int, db_lanes int,
-                                setting_refused text, caps jsonb, receipt boolean) returns jsonb language plpgsql as $$
+create function cb.runner_hello_receipt(runner text, log_url text, recipes jsonb, slots int, db_lanes int,
+                                        setting_refused text, caps jsonb) returns jsonb language plpgsql as $$
 declare ended int;
 begin
   ended := cb.runner_hello(runner, log_url, recipes, slots, db_lanes, setting_refused, caps);
-  if not receipt then return to_jsonb(ended); end if;
-  return (select jsonb_build_object('ended', ended, 'started_at', r.started_at) from cb.runners r where r.name = runner_hello.runner);
+  return (select jsonb_build_object('ended', ended, 'started_at', r.started_at) from cb.runners r where r.name = runner_hello_receipt.runner);
 end $$;
 
 -- #3902 review I1: a claim whose reply was lost (the connection died after job_claim committed) leaves a job running
