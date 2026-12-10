@@ -3339,7 +3339,7 @@ function gitHides(w, i, j, role, text) {
 const GH_API_LONG_VALUE = new Set(['--header', '--jq', '--template', '--hostname', '--cache', '--preview']);
 const GH_API_LONG_BOOL = new Set(['--paginate', '--slurp', '--include', '--silent', '--verbose', '--allow-escape-sequences', '--help']);
 const GH_WRITES = 'gh api that writes (a method other than GET, or -f/-F/--input fields, which make gh POST) can merge, move a branch or commit past the merge rule: read with GET, comment with gh pr comment or gh pr review, and ' + LEAD_MERGES;
-function ghApiWrites(w, j) {
+function ghApiWrites(w, j, requireEndpoint = false) {
   let method = null, body = false, unseen = false, endpoint = null;
   const fields = [];
   for (let k = j + 1; k < w.length; k++) {
@@ -3370,6 +3370,7 @@ function ghApiWrites(w, j) {
     }
     endpoint ??= x;
   }
+  if (requireEndpoint && endpoint === null) return true;
   if (/^(?:https?:\/\/[^/]+(?:\/api)?)?\/?graphql$/i.test(endpoint ?? '')) {
     // a read only with its query readable here: given inline (not a file or stdin), not a value the shell fills in (no
     // { in it), and no mutation anywhere
@@ -3831,7 +3832,9 @@ const GH_READ_COMMANDS = /^(?:search|api|co|status|help|version|completion|acces
 // #7450: seats without capabilities use only the named reads within the existing command/verb pairs.
 function ghSeatRead(w, i, j) {
   const sub = w[j];
-  if (ghStrayOpt(w, i + 1) >= 0 || w.grouped?.has(j)) return false;
+  if (w.grouped?.has(j)) return false;
+  if (sub === 'api') return !ghApiWrites(w, j, true);
+  if (ghStrayOpt(w, i + 1) >= 0) return false;
   if (sub === 'status') return true;
   if (ghStrayOpt(w, j + 1) >= 0) return false;
   const at = pastOpts(w, j + 1, GH_OPT_ARG), verb = w[at];
