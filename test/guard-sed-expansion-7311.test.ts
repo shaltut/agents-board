@@ -49,6 +49,12 @@ for (const body of [
       'export FOO=1', 'export K', 'declare K=v', 'readonly K=v', 'k=a:b', 'K=v:p',
       'export K=v:p', 'export K=v6:p2', 'true', 'x=1; true', 'true; X=1', 'X=1 true'
     ].map(setup => setup + '\n' + pathLoop + report + '\ndone'),
+    ...['echo "hi"', "echo 'hi'", 'echo $x', 'echo hi > o.txt', 'echo hi >&2', 'echo a | cat',
+      'echo a && echo b', 'ls -la', 'mkdir -p o', 'set -e', 'exit 0', '{ echo hi; }',
+      'if [ 1 ]; then echo a; fi', '[ -z "$X" ] && echo a', '[ "$n" -gt 400 ]',
+      'x=$(date)', 'n=$(grep -c . "$f")',
+      'n=$(grep -c . "$f"); [ "$n" -gt 400 ] && { echo "too many" >&2; exit 1; }'
+    ].map(setup => setup + '\n' + pathLoop + report + '\ndone'),
 ]) {
   test('#7311: typed sed edit: ' + body, () => {
     assert.equal(evaluate({ tool: 'shell', command: body, role: 'builder', shell: 'bash', freshShell: true }).allow, true, body);
@@ -60,6 +66,9 @@ test('#7311: unresolved script bindings stay unread', () => {
     const body = setup + '\n' + pathLoop + report + '\ndone';
     assert.equal(ask(body, 'builder'), false, setup);
     assert.equal(scriptAllows(body), false, setup);
+  }
+  for (const setup of ['read d', 'unset IFS', '. ./settings', 'run() { echo "$@"; }; run hello']) {
+    assert.equal(scriptAllows(setup + '\n' + pathLoop + report + '\ndone'), false, setup);
   }
   assert.equal(scriptAllows('declare -n d=other\n' + pathLoop + report + '\ndone'), false);
   assert.equal(scriptAllows(pathLoop + report + ' > o.txt\nread d\n' + report + ' >> o.txt\ndone'), false);
