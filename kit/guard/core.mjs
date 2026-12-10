@@ -7392,6 +7392,27 @@ const SED_OUTPUT_ARGS = /^(?:[ \t]+(?:[\w./:%-]+|\$[A-Za-z_]\w*|"[\w ./:%$-]*"|'
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 function plainNamesBefore(before, args) {
+  if (before.includes('$(') && !redefinesNames(before)) {
+    const literal = literalNames(before);
+    const binding = /[ \t\n]*([A-Za-z_]\w*)=/y;
+    const separator = /[ \t]*(?:[;\n]|&&[ \t]*$)/y;
+    const prefix = [];
+    let at = 0;
+    for (;;) {
+      binding.lastIndex = at;
+      const m = binding.exec(before);
+      if (!m) break;
+      const start = binding.lastIndex;
+      const numeric = numberSubstAt(before, start, literal);
+      const value = numeric ?? /^[\w./-]+/.exec(before.slice(start))?.[0];
+      if (!value) break;
+      separator.lastIndex = start + value.length;
+      if (!separator.test(before)) break;
+      prefix.push(m[1] + '=' + (numeric ? '1' : value) + ';');
+      at = separator.lastIndex;
+    }
+    if (at) before = prefix.join('') + before.slice(at);
+  }
   if (args) {
     // Only whole, self-contained lines may be discarded. Keep unknown syntax for the conservative prefix check.
     const lines = before.split('\n');
@@ -7573,10 +7594,7 @@ function filterPayloads(command, positionalArgs, scriptSedFields = false) {
               const loopBody = i === 1 && words[0] === 'do';
               const directArgs = (i === 0 || loopBody) && words.scanned === command ? positionalArgs : null;
               const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at), directArgs, loopBody);
-              if (filledToken === null) {
-                const address = /^"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(?=,|[pd=]")/.exec(token);
-                return address ? FILTER_UNREAD + '; for a numeric address, write $((' + (address[1] ?? address[2]) + '))' : FILTER_UNREAD;
-              }
+              if (filledToken === null) return FILTER_UNREAD;
               script = unquote(filledToken.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
               literal = true;
               filled = true;
