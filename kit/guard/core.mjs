@@ -7300,12 +7300,17 @@ function readsPane(words, i) {
 }
 // a stage that opens a substitution (echo "$(curl x) is also the stage curl x: its output goes down the pipe the substitution holds (R2 on ee232460). The stage as
 // written is read first and each nested reading is added to it (from every marker on), so a marker inside an argument (curl -d '$(x)' url) cannot hide the producer
-// (R4 on 581c0261). More markers than FED_NESTED_MAX is read as a producer: a stage that opens that many substitutions is not worth reading further
+// (R4 on 581c0261). Only a shell-active marker counts: one that all three readings of the quotes (bash, PowerShell's backtick, bash's $'..') mask is literal text
+// (echo '# $(curl x)' names a command, it runs none; R4 on 37921a0a) and neither opens a nested reading nor uses up the cap. More active markers than
+// FED_NESTED_MAX is read as a producer: a stage that opens that many substitutions is not worth reading further
 const FED_NESTED_MAX = 16;
 function feedsUnread(seg) {
   if (feedsUnreadAt(seg)) return true;
-  let at = seg.indexOf('$('), count = 0;
-  for (; at >= 0; at = seg.indexOf('$(', at + 2)) {
+  let at = seg.indexOf('$(');
+  if (at < 0) return false;
+  const masks = [maskLiteral(seg), maskLiteral(seg, true), maskLiteral(seg, false, true)];
+  for (let count = 0; at >= 0; at = seg.indexOf('$(', at + 2)) {
+    if (masks.every((m) => m[at] === GLUE_MASK)) continue;
     if (++count > FED_NESTED_MAX) return true;
     if (feedsUnreadAt(seg.slice(at + 2))) return true;
   }
