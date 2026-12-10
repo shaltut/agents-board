@@ -120,6 +120,8 @@ const lookup = 'n=$(grep -n x f | cut -d: -f1); ';
 const positionalLoop = (list: string, extra = '') => 'for f in ' + list +
   '; do set -- $f; ' + extra + 'sed -n "$2,$3p" src/$1; done';
 const tuples = (count: number) => Array.from({ length: count }, (_, i) => '"a.ts ' + (i + 1) + ' 90"').join(' ');
+const twoSedLoop = (count: number) => 'for n in ' + Array.from({ length: count }, (_, i) => i + 1).join(' ') +
+  '; do sed -n "$n,$((n+40))p" f.ts | sed "s/^/$n+/"; done';
 const overrides = (count: number) => Array.from({ length: count }, (_, i) =>
   'v' + i + '=x; [ -n "$Y" ] && v' + i + '=y; ').join('') +
   'sed "s#' + Array.from({ length: count }, (_, i) => '$v' + i).join('/') + '##" f';
@@ -175,6 +177,8 @@ for (const [command, allow] of [
   [positionalLoop('"a.ts 315 340"', 'shift; '), false],
   [positionalLoop(tuples(64)), true],
   [positionalLoop(tuples(65)), false],
+  [twoSedLoop(32), true],
+  [twoSedLoop(33), false],
   ['k=9a; grep -n "a:\\|b" f.txt | sed "s#$k:##"', true],
   ['k=a; grep -E "a|b|c-d" f.txt | sed "s/^$k://"', true],
   ['for n in 9; do log "^x" "a b" | sed "s/^/$n /"; done', true],
