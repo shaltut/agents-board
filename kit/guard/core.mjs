@@ -7393,6 +7393,9 @@ const SED_OUTPUT_ARGS = /^(?:[ \t]+(?:[\w./:%-]+|\$[A-Za-z_]\w*|"[\w ./:%$-]*"|'
 const SED_INPUT_PIPE = /^[ \t]*(?:do[ \t]+)?(?:[\w./-]+(?:[ \t]+(?:[\w./:-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*[ \t]*\|[ \t]*)+$/;
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
+// Match complete report commands, including quoted arguments, before treating a separator as the end of a statement.
+const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)(?:[ \t]+(?:[\w./:^*-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*`;
+const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*[ \t]*[;\n]`, 'y');
 function plainNamesBefore(before, args) {
   // A standalone Python process cannot assign a shell variable in its parent.
   if (before.includes('<<')) before = replaceHeredocs(before, (all, line) =>
@@ -7404,9 +7407,12 @@ function plainNamesBefore(before, args) {
     const binding = /[ \t\n]*([A-Za-z_]\w*)=/y;
     const separator = /[ \t]*(?:[;\n]|&&[ \t]*$|&&[ \t]*grep[ \t]+-n[ \t]+[\w.-]+[ \t]+\$[A-Za-z_]\w*[ \t]*;)/y;
     const prefix = [];
-    const cd = /^[ \t]*cd[ \t]+[\w./-]+[ \t]*&&/.exec(before);
-    let at = cd?.[0].length ?? 0;
+    SED_REPORT_END.lastIndex = 0;
+    const cd = !SED_REPORT_END.test(before) && /^[ \t]*cd[ \t]+[\w./-]+[ \t]*&&/.exec(before);
+    let at = cd ? cd[0].length : 0;
     for (;;) {
+      SED_REPORT_END.lastIndex = at;
+      if (!cd && SED_REPORT_END.test(before)) { at = SED_REPORT_END.lastIndex; continue; }
       binding.lastIndex = at;
       const m = binding.exec(before);
       if (!m) break;
@@ -7519,7 +7525,8 @@ function conditionalSedChoices(before) {
 
 function fillSedProgram(token, before, args, loopBody, source, budget) {
   const at = before.length;
-  const positional = /^for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+"[\w./ -]+")+);[ \t]*do[ \t]+set[ \t]+--[ \t]+\$([A-Za-z_]\w*);[ \t]*$/.exec(before.trimStart());
+  before = before.replace(/^[ \t]*cd[ \t]+[\w./-]+[ \t]*&&[ \t]*(?=for[ \t])/, '');
+  const positional = /^for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+"[\w./ -]+")+);[ \t]*do[ \t]+set[ \t]+--[ \t]+\$([A-Za-z_]\w*);[ \t]*(?:echo[ \t]+"(?:[\w ./=:~-]|\$[1-9])*";[ \t]*)?$/.exec(before.trimStart());
   if (positional) {
     if (!source || positional[1] !== positional[3] || /\bIFS\b/.test(source)) return null;
     let filled;
