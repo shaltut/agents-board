@@ -14173,6 +14173,9 @@ function statementOf(seg, pipedText) {
   if (lower === 'tee') words.slice(i + 1).filter((a) => !a.startsWith('-')).forEach(add);
   return out;
 }
+// #7571: what opens a function body, a brace group or a subshell, taken off the front of a statement before it is read: in f() { echo "$1" > x.sh the
+// first word was f(), so the write after it was never seen and a script a function wrote and ran was never refused. One anchored pass, bounded names.
+const GROUP_OPEN = /^[ \t]*(?:(?:(?:function[ \t]+[\w.:-]{1,128}[ \t]*(?:\([ \t]*\))?|[\w.:-]{1,128}[ \t]*\([ \t]*\))[ \t\r\n]*)?(?:[{(][ \t]*)+)+/;
 function writtenAndRun(command) {
   const none = { bodies: [], refuse: null };
   const text = String(command ?? '');
@@ -14205,7 +14208,7 @@ function writtenAndRun(command) {
   let pipedText = false, localMakefile;
   for (let i = 0; i < segments.length; i += 2) {
     if (pipedText && !segments[i].trim() && segments[i + 1] === '\n') continue;
-    const st = statementOf(segments[i], pipedText);
+    const st = statementOf(segments[i].replace(GROUP_OPEN, ''), pipedText);
     pipedText = st.producesText && (segments[i + 1] === '|' || segments[i + 1] === '|&');
     // Across a directory change keep the existing conservative basename match.
     if (st.changesDirectory && !localMakefile) localMakefile = ['makefile', 'gnumakefile'].find((name) => written.has(name));
