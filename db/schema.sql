@@ -8830,8 +8830,8 @@ begin
   if jsonb_typeof(coalesce(recipes, '[]'::jsonb)) is distinct from 'array' then raise exception 'recipes must be a list'; end if;
   perform cb.jobs_requeue_stale(runner_hello.runner);
   insert into cb.runners (name, log_url, started_at, last_seen, slots, db_lanes, setting_refused, caps)
-  values (runner, log_url, now(), now(), slots, db_lanes, left(setting_refused, 300), coalesce(case when jsonb_typeof(runner_hello.caps) = 'array' then array(select jsonb_array_elements_text(runner_hello.caps)) end, '{}'))
-  on conflict (name) do update set log_url = excluded.log_url, started_at = greatest(clock_timestamp(), cb.runners.started_at + interval '1 microsecond'), last_seen = now(),
+  values (runner, log_url, date_trunc('milliseconds', clock_timestamp()), now(), slots, db_lanes, left(setting_refused, 300), coalesce(case when jsonb_typeof(runner_hello.caps) = 'array' then array(select jsonb_array_elements_text(runner_hello.caps)) end, '{}'))
+  on conflict (name) do update set log_url = excluded.log_url, started_at = greatest(date_trunc('milliseconds', clock_timestamp()), cb.runners.started_at + interval '1 millisecond'), last_seen = now(),
     slots = excluded.slots, db_lanes = excluded.db_lanes, setting_refused = excluded.setting_refused, caps = excluded.caps,
     db_held_free_mb = null, db_held_min_mb = null, db_held_since = null, -- #6673: a new start reads its memory afresh
     docker_down_at = null, -- #6745: a fresh start asks Docker again before its first DB claim
