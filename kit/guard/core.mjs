@@ -8135,11 +8135,13 @@ function scriptPayloads(command, shell, fresh = false, outer = false, separate) 
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
   // Keep the interpreter's arguments and stdin together. Other Bash statements have their own checks.
+  let redirectOnly = false;
   if (outer && shell === 'bash') {
     // With only two redirects there is no interpreter. Require the parser to place the quoted body over the entire input.
     if (/^[ \t]*>>?[ \t]*(?:\$[A-Za-z_]\w*\/)?[\w./-]+[ \t]+<<[ \t]*(['"])\w+\1[ \t]*\r?\n/.test(command)) {
-      const remainder = replaceHeredocs(command, (_all, _line, _id, _starts, offset) => offset === 0 ? '' : _all, [], false, true);
-      if (!remainder.trim()) return [];
+      const docs = [];
+      const remainder = replaceHeredocs(command, (all, _line, _id, _starts, offset) => offset === 0 ? '' : all, docs, false, true);
+      redirectOnly = docs.length === 1 && !docs[0].lost && /^[ \t\r\n]*$/.test(remainder);
     }
     const scope = bashProgramScope(command);
     if (scope !== command && onlyScriptFiles(scope.replace(/^timeout[ \t]+\d+[ \t]+/, ''))) return [];
@@ -8156,7 +8158,7 @@ function scriptPayloads(command, shell, fresh = false, outer = false, separate) 
   // In a flat Bash list, quotes in different statements cannot form one interpreter argument.
   // Keep the conservative string check on other statements, with the bindings of their own command.
   const stages = outer && fresh && shell === 'bash' && separate && bashScriptStages(text);
-  const baseline = stages ? separate : out;
+  const baseline = stages || redirectOnly ? separate : out;
   if (!scriptStringsOf(text, 3, baseline, room, !text.includes('\n'), js, echoQuotes)) return null;
   let at = 0;
   if (text.includes('\n')) for (const r of text.split('\n')) {
