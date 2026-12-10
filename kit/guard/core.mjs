@@ -3342,17 +3342,22 @@ const GH_WRITES = 'gh api that writes (a method other than GET, or -f/-F/--input
 function ghApiWrites(w, j, watcherRead = false) {
   let method = null, methodSeen = false, body = false, unseen = false, endpoint = null, endpointAt = -1, extraEndpoint = false;
   const fields = [];
+  const unquotedGlob = (value, at) => /[*?\[\]]/.test(value) && !/^(?:--[A-Za-z-]+=|-[A-Za-z])?(['"]).*\1$/.test(w.raw?.[at] ?? value);
   for (let k = j + 1; k < w.length; k++) {
     const x = w[k];
     if (/^\d*[<>]/.test(x)) continue; // a redirection
     if (x.startsWith('--')) {
       const eq = x.indexOf('='), name = eq < 0 ? x : x.slice(0, eq);
-      const val = () => (eq < 0 ? (w[++k] ?? '') : x.slice(eq + 1));
+      const val = () => {
+        const at = eq < 0 ? k + 1 : k, value = eq < 0 ? (w[++k] ?? '') : x.slice(eq + 1);
+        return watcherRead && (!value || unquotedGlob(value, at)) ? null : value;
+      };
       if (watcherRead && !['--method', '--hostname', '--jq', '--template', '--paginate'].includes(name)) return true;
-      if (name === '--method') { if (watcherRead && methodSeen) return true; method = val(); methodSeen = true; }
+      if (name === '--method') { if (watcherRead && methodSeen) return true; method = val(); if (watcherRead && method === null) return true; methodSeen = true; }
       else if (name === '--field' || name === '--raw-field') { body = true; fields.push(val()); }
       else if (name === '--input') { body = true; unseen = true; val(); }
-      else if (GH_API_LONG_VALUE.has(name)) val();
+      else if (GH_API_LONG_VALUE.has(name)) { if (watcherRead && val() === null) return true; else if (!watcherRead) val(); }
+      else if (watcherRead && name === '--paginate' && eq >= 0) return true;
       else if (!GH_API_LONG_BOOL.has(name)) return true;
       continue;
     }
@@ -3362,7 +3367,8 @@ function ghApiWrites(w, j, watcherRead = false) {
         if (watcherRead && !'Xqt'.includes(letter)) return true;
         if (letter === 'i') continue; // --include, the one boolean short flag
         const rest = x.slice(c + 1).replace(/^=/, '');
-        const val = rest !== '' ? rest : (w[++k] ?? '');
+        const at = rest !== '' ? k : k + 1, val = rest !== '' ? rest : (w[++k] ?? '');
+        if (watcherRead && (!val || unquotedGlob(val, at))) return true;
         if (letter === 'X') { if (watcherRead && methodSeen) return true; method = val; methodSeen = true; }
         else if (letter === 'f' || letter === 'F') { body = true; fields.push(val); }
         else if (!'Hqtp'.includes(letter)) return true;
@@ -3374,7 +3380,7 @@ function ghApiWrites(w, j, watcherRead = false) {
     else extraEndpoint = true;
   }
   if (watcherRead && (endpoint === null || extraEndpoint || endpoint.toLowerCase() === 'graphql' || body
-      || (method !== null && !/^get$/i.test(method)) || w.grouped?.has(endpointAt) || /[$@`*?{}]/.test(endpoint))) return true;
+      || (method !== null && !/^get$/i.test(method)) || w.grouped?.has(endpointAt) || /[$@`{}]/.test(endpoint) || unquotedGlob(endpoint, endpointAt))) return true;
   if (/^(?:https?:\/\/[^/]+(?:\/api)?)?\/?graphql$/i.test(endpoint ?? '')) {
     // a read only with its query readable here: given inline (not a file or stdin), not a value the shell fills in (no
     // { in it), and no mutation anywhere
