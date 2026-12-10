@@ -1,6 +1,6 @@
 // #7240 (found by R1 on PR 718): an unread variable run as code is refused at a command position (#6946, #7230), and was allowed behind
-// a launcher that takes its own arguments (timeout 5 bash -c "$s"). The command is judged a second time with the launchers taken off, and a
-// refusal of either reading stands. Stricter only. Pure: strings are only asked of the guard.
+// a launcher that takes its own arguments (timeout 5 bash -c "$s"), or with its code word glued to the flag (python3 -c"$s"). The wrapped
+// command is judged as if it stood at the command position, with the same rule. Stricter only. Pure: strings are only asked of the guard.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -10,7 +10,7 @@ const ask = (command: string, role: string, shell?: string, freshShell = false) 
 const SHELLS = ['bash', undefined];
 const merge = 'gh pr ' + 'merge 5';
 
-test('#7240: an unread variable run as code behind a launcher is refused', () => {
+test('#7240: an unread variable run as code behind a launcher, or glued to the code flag, is refused', () => {
   const open: string[] = [];
   for (const c of [
     'timeout 5 bash -c "$s"', 'timeout 5 node -e "$s"', 'timeout -s KILL 5 sh -c "$s"', 'timeout --signal=KILL 5s bash -c "$s"', 'timeout -k 2 10 python3 -c "$s"',
@@ -21,12 +21,12 @@ test('#7240: an unread variable run as code behind a launcher is refused', () =>
     'parallel sh -c "$s" ::: a', 'parallel -j4 bash -c "$s" ::: a b', 'xargs -n1 timeout 5 sh -c "$s"', 'watch -n 5 sh -c "$s"',
     // behind a launcher, after another command, or a prefix assignment
     'cd /tmp && timeout 5 bash -c "$s"', 'X=1 timeout 5 bash -c "$s"', 'true; stdbuf -oL node -e "$s"', 'echo hi | timeout 5 sh -c "$s"',
+    // the code word glued to its flag
+    'python3 -c"$s"', 'python3 -c$s', 'node -e"$s"', 'perl -e"$s"', 'ruby -e$s', 'bash -c"$s"', 'sh -c$s', 'timeout 5 python3 -c"$s"', 'python3 -I -c"$s"',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
   // a variable set to one quoted string is that text: its merge is refused
-  for (const c of [`s='${merge}'; timeout 5 bash -c "$s"`, `s='${merge}'; stdbuf -oL sh -c "$s"`, `s='${merge}'; find . -exec sh -c "$s" \\;`])
+  for (const c of [`s='${merge}'; timeout 5 bash -c "$s"`, `s='${merge}'; stdbuf -oL sh -c "$s"`, `s='${merge}'; find . -exec sh -c "$s" \\;`, `s='import os; os.system("${merge}")'; python3 -c"$s"`, `s='import os; os.system("${merge}")'; timeout 5 python3 -c"$s"`])
     for (const shell of SHELLS) if (ask(c, 'builder', shell)) open.push(`builder/${shell ?? 'unnamed'}: ${c}`);
-  // under freshShell the glued spelling keeps main's verdict (a #6957 glue rule refuses it behind stdbuf's -o word): never looser than main
-  for (const c of ['stdbuf -oL bash -c"$S"', 'stdbuf -oL python3 -c"$S"', 'stdbuf -o0 bash -c"$S"', 'stdbuf -oL python3 -c"$S" \\;']) if (ask(c, 'builder', 'bash', true)) open.push(`fresh: ${c}`);
   // the same hole with no variable: the strings of a script's code are judged behind a launcher too (#6629 read only a bare program or a short wrapper list)
   for (const c of [`timeout 5 python3 -c 'import os; os.system("${merge}")'`, `stdbuf -oL node -e 'require("child_process").execSync("${merge}")'`,
     `nice -n 5 perl -e 'system("${merge}")'`, `find /tmp -exec ruby -e 'system("${merge}")' \\;`, `flock -n /tmp/l python3 -c 'import os; os.system("${merge}")'`])
@@ -34,21 +34,20 @@ test('#7240: an unread variable run as code behind a launcher is refused', () =>
   assert.deepEqual(open, []);
 });
 
-// (a variable set to one quoted string behind a launcher is not read as that text, as on main for nice, env, time: it stays refused, which is
-// never looser; reading it is a loosening for its own PR)
-test('#7240: literal code, a script and a launcher that starts no shell stay allowed', () => {
+test('#7240: literal code, a script, a set variable and a launcher that starts no shell stay allowed', () => {
   const shut: string[] = [];
   for (const c of [
     'timeout 5 bash -c "echo hi"', "timeout 5 node -e 'console.log(1)'", 'timeout 5 bash ./build.sh "$TARGET"', 'timeout 5 echo bash -c "$s"', 'timeout 5 grep sh -c "$s" f',
     'stdbuf -oL echo "$s"', 'nice -n 5 make test', 'env X=1 node server.js', 'find . -name "$s" -print', 'find . -exec echo "$s" \\;',
-    'find . -name sh -exec grep -l "$s" {} +', 'parallel echo "$s" ::: a',
+    'find . -name sh -exec grep -l "$s" {} +', 'parallel echo "$s" ::: a', "s='console.log(1)'; timeout 5 node -e \"$s\"", "s='echo hi'; stdbuf -oL sh -c \"$s\"",
     'python3 -c"print(1)"', "python3 -c'print(1)'", 'node -e"console.log(1)"', 'bash -c"echo hi"',
     // command -v only prints where a name is: a lookup, never a launcher (the lead and R1 on PR 720: guard-pi's command -v pi)
     'command -v pi', 'command -v pi >/dev/null && echo ok', 'nohup command -v pi', 'timeout 5 command -v pi',
   ]) for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (!ask(c, role, shell)) shut.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
-  // freshShell: an unbound name is the seat's environment, as at a command position (#6946). (find's own . reads as a source here, as on
-  // main: `find . -exec sh -c "$s"` stays refused when s is unbound or set; the exemption is its own PR, a loosening)
-  for (const c of ['timeout 5 bash -c "$SCRIPT"', 'find /tmp -exec sh -c "$CMD" \\;', 'python3 -c"$PY_SNIPPET"']) if (!ask(c, 'builder', 'bash', true)) shut.push(`fresh: ${c}`);
+  // find's own . (its start folder) is no source command: a variable set to one string behind find -exec reads as that text (R1 on PR 720)
+  for (const c of [`s='ls'; find . -exec bash -c "$s" \\;`, `s='ls'; find . -type f -exec sh -c "$s" {} +`]) for (const shell of SHELLS) if (!ask(c, 'builder', shell)) shut.push(`builder/${shell ?? 'unnamed'}: ${c}`);
+  // freshShell: an unbound name is the seat's environment, as at a command position (#6946)
+  for (const c of ['timeout 5 bash -c "$SCRIPT"', 'find /tmp -exec sh -c "$CMD" \\;', 'find . -exec sh -c "$CMD" \\;', 'python3 -c"$PY_SNIPPET"']) if (!ask(c, 'builder', 'bash', true)) shut.push(`fresh: ${c}`);
   // a real source of a file can set any name: an unbound name after it is not the environment's own
   // (a . after if, while, until, !, elif, a backtick or a launcher is a source too: R1 on PR 720)
   for (const c of ['. ./env.sh; bash -c "$S"', 'X=1 . ./env.sh; timeout 5 bash -c "$S"', 'true && . ./env.sh; sh -c "$S"', 'if true; then . ./e.sh; fi; bash -c "$S"',
@@ -60,4 +59,16 @@ test('#7240: literal code, a script and a launcher that starts no shell stay all
     'find . -name x; . ./e.sh; bash -c "$S"', 'find . -exec true \\; ; . ./e.sh; sh -c "$S"', 'nice . ./e.sh; sh -c "$S"', '{ . ./e.sh; }; bash -c "$S"', '( . ./e.sh ); bash -c "$S"'])
     if (ask(c, 'builder', 'bash', true)) shut.push(`source then unbound, fresh: ${c}`);
   assert.deepEqual(shut, []);
+});
+
+// R1 on PR 724: bash names are case-sensitive, so a name set in another letter case binds nothing: behind a launcher the read of a variable
+// set to one quoted string takes only the same spelling (the same mistake without a launcher is main's #7247). Never looser than main
+test('#7240: behind a launcher, a name set in another letter case is not bound', () => {
+  const open: string[] = [];
+  for (const c of ['s=ls; timeout 5 bash -c "$S"', 's=ls; stdbuf -oL sh -c $S', 's=ls; time perl -e "$S"', 's=ls; nice -n 5 python3 -c "$S"', 's=ls; find . -exec sh -c "$S" \;',
+    's=ls; timeout 5 eval "$S"', 's=ls; time $S', 's=ls; nohup $S', 's=ls; env bash -c "$S"', 's=ls; S2=a; timeout 5 bash -c "$S"', 'S=ls; timeout 5 bash -c "$s"'])
+    for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) if (ask(c, role, shell)) open.push(`${role}/${shell ?? 'unnamed'}: ${c}`);
+  assert.deepEqual(open, []);
+  // the same spelling is still the set text
+  for (const c of [`S='echo hi'; timeout 5 bash -c "$S"`, `s='echo hi'; stdbuf -oL sh -c "$s"`]) assert.equal(ask(c, 'builder', 'bash'), true, c);
 });
