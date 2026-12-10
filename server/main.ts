@@ -247,10 +247,10 @@ async function signInRule(admin: Who, fn: string, args: Record<string, unknown>)
 // The project settings page (#4332): the squad, the role texts and the GitHub watches are the owner's to change. Another
 // admin sees the page read-only; the local dashboard (no admin) is Ahmed. The SQL guards stay as they are (squad_set
 // also lets the lead's cb squad set through; the rest are dashboard_only): this narrows only which signed-in admin may
-// call them. The pipeline switch and the reminders keep their guard (any admin, as on Board and Backlog).
+// call them. Any admin can still change reminders on Board and Backlog.
 // #4559: a project's state (enabled, disabled, archived) is Ahmed's alone too
 const OWNER_ONLY = new Set(['squad_set', 'role_text_set', 'role_text_import', 'project_role_set', 'github_watch_add', 'github_watch_remove', 'github_mute',
-  'project_state', 'project_auto_backup', 'project_wip_set', 'project_close_on_merge', 'merge_green_set', 'host_health_set', 'supervisor_rule_set',
+  'project_state', 'project_pipeline', 'project_auto_backup', 'project_wip_set', 'project_close_on_merge', 'merge_green_set', 'host_health_set', 'supervisor_rule_set',
   'role_set', 'role_drop']); // #6854: the role library
 // The Runners page (#4527) is for every admin to read (Q2978); managing the queue is Ahmed's and each project's lead's
 // (Q2982), and an architect moves that project's waiting jobs (#6674). A lead or architect is a session (cb job ...),

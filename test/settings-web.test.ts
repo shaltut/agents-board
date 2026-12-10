@@ -153,6 +153,10 @@ test('Project settings is owner-only: registered as a screen, hidden from anothe
   const app = readFileSync(join(root, 'web', 'src', 'App.tsx'), 'utf8');
   const screens = app.match(/const SCREENS[^=]*= \{([^}]*)\}/)?.[1] ?? '';
   assert.match(screens, /\bsettings: Settings\b/, 'App.tsx SCREENS has the settings screen');
+  assert.match(app, /ownersOnly && route\.view === 'settings' && route\.project && who\?\.role === 'admin'\s*\? <ReadOnlyPipeline/);
+  const settings = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
+  assert.match(settings, /aria-label="Squad pipeline" checked=\{p\.pipeline\} disabled/);
+  assert.match(settings, /Only the board owner can turn the pipeline on or off/);
 });
 
 test('a stale save shows the server\'s own first sentence and offers a reload; the owner-only refusal shows as is; nothing else does', () => {
@@ -336,7 +340,8 @@ test('a gear beside the project switcher opens Project settings, owner only, not
   assert.match(readFileSync(join(root, 'web', 'src', 'components', 'TopBar.tsx'), 'utf8'), /<ProjectSwitcher project=\{route\.project\} settings=\{pages\.some\(\(p\) => p\.view === 'settings'\)\} \/>/);
   const board = readFileSync(join(root, 'web', 'src', 'views', 'Board.tsx'), 'utf8');
   assert.doesNotMatch(board, /pipeline/i, 'PR 73: no pipeline switch or line on the Board');
-  assert.match(schema, /perform cb\.dashboard_only\('Project settings'\);\s+a := cb\.set_actor\(coalesce\(actor, 'ahmed'\)\);\s+update cb\.projects pr set pipeline/,
+  const pipeline = schema.split('create function cb.project_pipeline(')[1].split('end $$;')[0];
+  assert.match(pipeline, /perform cb\.dashboard_only\('Project settings'\)/,
     'project_pipeline\'s refusal names the page the switch is on');
 });
 

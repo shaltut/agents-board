@@ -16,6 +16,25 @@ test('project_pipeline: only the dashboard switches it, and roles read from sess
   await sql`select cb.ensure_project('demo')`;
   const session = postgres(TEST_URL, { onnotice: () => {} }); clients.push(session);
   await assert.rejects(() => session`select cb.project_pipeline('demo', true, 'W1@mac')`, /only Ahmed can do this, on the Project settings page/);
+  await sql`select cb.user_add('cai', 'Cai', role => 'admin')`;
+  await assert.rejects(() => sql`select cb.project_pipeline('demo', true, 'cai')`, /only the owner/i);
+  const audit = () => sql`select id, actor, summary from cb.events where project = 'demo' and summary like 'pipeline %' order by id`;
+  const before = await audit();
+  const unbound = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-web' } }); clients.push(unbound);
+  await assert.rejects(() => unbound`select cb.project_pipeline('demo', true)`, /only the owner/i);
+  assert.deepEqual(await audit(), before);
+  assert.equal((await sql`select cb._pipeline('demo') as r`)[0].r, false);
+  await assert.rejects(sql.begin(async tx => {
+    await tx`select cb.set_actor('cai')`;
+    await tx`select cb.project_pipeline('demo', true)`;
+  }), /only the owner/i);
+  assert.deepEqual(await audit(), before);
+  assert.equal((await sql`select cb._pipeline('demo') as r`)[0].r, false);
+  await sql.begin(async tx => {
+    await tx`select cb.set_actor('ahmed')`;
+    assert.equal((await tx`select cb.project_pipeline('demo', true) as r`)[0].r, true);
+  });
+  assert.equal((await audit()).at(-1)?.actor, 'ahmed');
   assert.equal((await sql`select cb.project_pipeline('demo', true, 'ahmed') as r`)[0].r, true);
   assert.equal((await sql`select cb._pipeline('demo') as r`)[0].r, true);
   await sql`insert into cb.sessions (machine, pane, actor, project, role, area) values ('mac','p1','W1@mac','demo','builder',null), ('pc','p2','orch@pc','demo',null,null)`;
