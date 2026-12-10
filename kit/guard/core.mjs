@@ -7399,7 +7399,7 @@ const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)${
 const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*(?:[ \t]+>[ \t]*(?:/|\$[A-Za-z_]\w*/)[\w./-]+)?[ \t]*[;\n]`, 'y');
 // Consume whole setup statements. Only a newline can end a shell comment.
 const SED_SETUP_NAME = String.raw`(?!IFS\b)[A-Za-z_]\w*`;
-const SED_LOOP_INIT = String.raw`(?:(export|declare|readonly)[ \t]+)?(${SED_SETUP_NAME})=(?:""|\$[1-9]|[\w./:-]+)|export[ \t]+${SED_SETUP_NAME}`;
+const SED_LOOP_INIT = String.raw`(?:(?:export|declare|readonly)[ \t]+)?(${SED_SETUP_NAME})\+?=(?:""|\$[1-9]|[\w./:-]+)`;
 const SED_SETUP_END = String.raw`[ \t]*(?:[;\n]|&&|\|\|?|$)`;
 const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|([a-z][\w-]*)\(\)[ \t]*\{[ \t]*echo[ \t]+"\$@";[ \t]*\}|alias[ \t]+([a-z][\w-]*)='[^'\r\n]*')${SED_SETUP_END})`, 'y');
 const SED_SETUP_PROGRAM = String.raw`(?:[a-zA-Z_][\w-]*|(?:/|\.{1,2}/)[\w./-]+|\[|\})`;
@@ -7437,8 +7437,8 @@ function sedBindingPrefix(text, start, writes, defined) {
     SED_LOOP_SETUP.lastIndex = start;
     const init = SED_LOOP_SETUP.exec(text);
     if (init) {
-      if (init[2]) writes.add(init[2]);
-      const name = init[3] ?? init[4];
+      if (init[1]) writes.add(init[1]);
+      const name = init[2] ?? init[3];
       if (name) {
         if (PLAIN_PROGRAMS.has(name) || WRITES_NAMES.has(name) || DECLARES.has(name) ||
             /^(?:for|in|do|done|if|then|else|elif|fi|while|until|builtin|command|alias|set|shift|sed)$/.test(name)) return -1;
@@ -7597,16 +7597,24 @@ function fillSedProgram(token, before, args, loopBody, source, budget) {
     if (start && /^[ \t]*(?:cd[ \t]+[\w./-]+[ \t]*&&[ \t]*)?for[ \t]/.test(before.slice(start))) before = before.slice(start);
   }
   before = before.replace(/^[ \t]*cd[ \t]+[\w./-]+[ \t]*&&[ \t]*(?=for[ \t])/, '');
-  const positional = /^for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+"[\w./ -]+")+);[ \t]*do[ \t]+set[ \t]+--[ \t]+\$([A-Za-z_]\w*);[ \t]*(?:echo[ \t]+"(?:[\w ./=:~-]|\$[1-9])*";[ \t]*)?$/.exec(before.trimStart());
-  if (positional) {
-    if (!source || positional[1] !== positional[3] || /\bIFS\b/.test(source)) return null;
-    let filled;
-    for (const [, word] of positional[2].matchAll(/"([^"]+)"/g)) {
-      const values = word.trim().split(/ +/);
-      filled = checkSedChoices(token, values.map((value, i) => [String(i + 1), [value]]), budget);
-      if (filled === null) return null;
+  if (before.includes('set --')) {
+    const writes = new Set(), defined = new Set();
+    const start = sedBindingPrefix(before, 0, writes, defined);
+    if (start < 0) return null;
+    const body = before.slice(start).trimStart();
+    const positional = /^for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+"[\w./ -]+")+);[ \t]*do[ \t]+set[ \t]+--[ \t]+\$([A-Za-z_]\w*);[ \t]*(?:echo[ \t]+"(?:[\w ./=:~-]|\$[1-9])*";[ \t]*)?/.exec(body);
+    if (positional) {
+      const end = sedBindingPrefix(body, positional[0].length, writes, defined);
+      if (end < 0 || body.slice(end).trim() || !source || positional[1] !== positional[3] ||
+          writes.has(positional[1]) || writes.has('#') || /\bIFS\b/.test(source)) return null;
+      let filled;
+      for (const [, word] of positional[2].matchAll(/"([^"]+)"/g)) {
+        const values = word.trim().split(/ +/);
+        filled = checkSedChoices(token, values.map((value, i) => [String(i + 1), [value]]), budget);
+        if (filled === null) return null;
+      }
+      return filled;
     }
-    return filled;
   }
   // Bash checks the expression separately (#7489). Only its numeric result reaches this sed address.
   if (token.startsWith('"$((') && SED_DQ_WORD.test(token)) {
