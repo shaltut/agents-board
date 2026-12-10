@@ -16324,9 +16324,22 @@ function evaluateOne(req) {
       const budget = { left: 32 };
       // A recursive payload sees only the printed text. Keep the bindings from the entire original call.
       let inputNames;
-      const boundInCall = (key) => {
+      let literalFileOnly;
+      const boundInCall = (key, fromScript = false) => {
         inputNames ??= new Set(Array.from(boundVars(command), psKey));
-        return inputNames.has(key);
+        if (!inputNames.has(key)) return false;
+        if (fromScript && shell === 'bash') {
+          // A filename-only invocation receives none of the quoted words in subsequent statements.
+          if (literalFileOnly === undefined) {
+            const end = command.search(/[;&\n]/);
+            const first = end < 0 ? '' : command.slice(0, end).trim();
+            literalFileOnly = !!first && FILE_PROGRAM.exec(first)?.[0] === first
+              && /^(?:;|&&|\n)/.test(command.slice(end))
+              && !SCRIPT_LANG.test(command.slice(end).replace(/["'\\^`]/g, ''));
+          }
+          if (literalFileOnly) return false;
+        }
+        return true;
       };
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
       let inScript = 0; // #7101: judging a string a script hands to a shell (every reading below it too)
@@ -16379,7 +16392,7 @@ function evaluateOne(req) {
         if (HAS_C_FLAG.test(written)) innerCommands(stripMessages(written), shell, layers);
         if (role) {
           for (const text of [written, ...layers]) {
-            const ps = psCodeStrings(text, freshShell === true, shell !== 'powershell', inScript > 0 && (scriptEnv ? 'env' : 'fields'), boundInCall);
+            const ps = psCodeStrings(text, freshShell === true, shell !== 'powershell', inScript > 0 && (scriptEnv ? 'env' : 'fields'), fromScript ? key => boundInCall(key, true) : boundInCall);
             if (ps === PS_UNREAD || ps === PS_CALLED) unreadVar = ps;
             else if (ps !== null && !psJudged.has(ps)) {
               psJudged.add(ps);
