@@ -7587,7 +7587,7 @@ function fillSedProgram(token, before, args, loopBody, source, budget) {
   }
   // A literal list can supply a pattern without a slash, or a decimal line address.
   if (token.startsWith('"s#') || loopBody) {
-    const loop = /^[ \t]*for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+[\w./-]+)+)[ \t]*;[ \t]*(?:do[ \t]+([A-Za-z_]\w*)=([\w./-]*)\$([A-Za-z_]\w*)([\w./-]*)[ \t]*;[ \t]*(?:\[[ \t]+\$([A-Za-z_]\w*)[ \t]+=[ \t]+[\w./-]+[ \t]*\][ \t]*&&[ \t]*([A-Za-z_]\w*)=([\w./-]+)[ \t]*;[ \t]*)?)?$/.exec(before.trim());
+    const loop = /^for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+[\w./-]+)+)[ \t]*[;\n][ \t\n]*(?:do[ \t\n]+([A-Za-z_]\w*)=([\w./-]*)\$([A-Za-z_]\w*)([\w./-]*)[ \t]*[;\n][ \t\n]*(?:\[[ \t]+\$([A-Za-z_]\w*)[ \t]+=[ \t]+[\w./-]+[ \t]*\][ \t]*&&[ \t]*([A-Za-z_]\w*)=([\w./-]+)[ \t]*[;\n][ \t\n]*)?)?$/.exec(before.trimStart());
     if (loop && (loop[3] ? loop[5] === loop[1] : loopBody)) {
       if (loop[7] && (loop[7] !== loop[1] || loop[8] !== loop[3])) return null;
       let filled;
