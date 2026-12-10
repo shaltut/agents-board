@@ -30,6 +30,8 @@ const allowed = [
   "gh pr view 5 | python3 -c 'import sys; print(len(sys.stdin.read()))'", "gh pr view 5 | python3 -c \"import json,sys; print(json.load(sys.stdin))\"", 'gh pr view 5 | python3 script.py', 'gh pr view 5 | python3 -m json.tool',
   "gh pr view 5 | node -e 'process.stdin.pipe(process.stdout)'", 'gh pr view 5 | node script.js', "gh pr view 5 | perl -ne 'print if /x/'", "gh pr view 5 | perl -pe 's/a/b/'", "gh pr view 5 | ruby -e 'puts 1'", 'gh pr view 5 | ruby x.rb',
   "curl -s https://x/y | python3 -c 'import sys; print(1)'", 'curl -s https://x/y | node x.js',
+  // R2: the interpreter's stdin is a file or a heredoc, so the pipe is no program (whichever word the redirect follows)
+  'curl -s https://x/y | node - < f.js', 'gh pr view 5 | python3 - < f.py', 'curl -s https://x/y | node < f.js', 'gh pr view 5 | perl <f.pl', "curl -s https://x/y | python3 - <<'EOF'\nprint(1)\nEOF",
   // a pipe into a filter; a pipeline of its own before the interpreter reads stdin
   'gh pr view 5 | head -3', 'gh pr view 5 | jq .title', 'gh pr view 5; python3 -', 'ls; node -', 'echo hi | node -', 'cat run.js | node -',
   // a file filled from outside text and never run, run by another name, or read
