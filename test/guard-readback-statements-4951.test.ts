@@ -23,7 +23,14 @@ const rows = [
 
 for (const [index, command] of rows.entries()) {
   test(`#4951: independent review text stays data (row ${index + 1})`, () => {
-    const result = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command, freshShell: true } as never);
+    const readScript = (path: string) => /(?:^|\/)t5?\.mjs$/.test(path) ? 'console.log("done")' : null;
+    const result = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command, freshShell: true, readScript } as never);
     assert.equal(result.allow, true, result.reason);
   });
 }
+
+test('#4951: an earlier unreadable script can still observe the command line', () => {
+  const command = "node task.mjs; cb log 5 'git reset --hard'";
+  const result = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command, freshShell: true } as never);
+  assert.equal(result.allow, false);
+});
