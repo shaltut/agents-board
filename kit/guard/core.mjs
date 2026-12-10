@@ -7057,13 +7057,40 @@ function runsStdin(segment) {
   const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(segment) || sshReadsStdin(segment);
   return shell && !SEARCHES.has(names[0]) && !runsOwnCode(segment.match(GIT_TOKEN) ?? []);
 }
+// #7578: an interpreter that reads its PROGRAM from its stdin: node -, python3 -, a bare python3 / perl / ruby / php / lua, deno run -, bun run -. Its own code (-c, -e, -m,
+// -r and the like) or a script file means the pipe is data. A redirect of its stdin (< file, a heredoc) is no pipe. Run after a stage that fetches or decodes text, it runs outside text
+const INTERP_STDIN = /^(?:python[\d.]*|py|pypy[\d.]*|node|nodejs|perl|ruby|php|lua|luajit|deno|bun)(?:\.exe)?$/i;
+const INTERP_CODE_OPT = {
+  python: /^-[A-Za-z]*[cm]$/, py: /^-[A-Za-z]*[cm]$/, pypy: /^-[A-Za-z]*[cm]$/, node: /^(?:-[A-Za-z]*[epc]|--eval|--print|--check)$/, nodejs: /^(?:-[A-Za-z]*[epc]|--eval|--print|--check)$/,
+  perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, php: /^-[A-Za-z]*[rRBEF]$/, lua: /^-[A-Za-z]*e$/, luajit: /^-[A-Za-z]*e$/, deno: /^(?:-[A-Za-z]*e|--eval)$/, bun: /^(?:-[A-Za-z]*e|--eval)$/,
+};
+function readsProgramFromStdin(seg) {
+  const w = seg.match(GIT_TOKEN) ?? [];
+  const i = commandStart(w);
+  const name = cmdName((w[i] ?? '').replace(/^[({!]+/, ''));
+  if (!INTERP_STDIN.test(name)) return false;
+  const code = INTERP_CODE_OPT[name.toLowerCase().replace(/(?:\.exe|[\d.]+)$/, '')];
+  for (let j = i + 1; j < w.length; j++) {
+    const a = unquote(w[j]);
+    if (/^0?</.test(a)) return false; // its stdin is a file or a heredoc, not the pipe
+    if (/^\d*>/.test(a)) continue;
+    if (a === '-') return true;
+    if (a === '--') return j + 1 >= w.length || unquote(w[j + 1]) === '-';
+    if (code?.test(a)) return false;
+    if (/^-[WXQI]$/.test(a)) { j++; continue; } // python's options with a value in the next word
+    if (a.startsWith('-')) continue;
+    if (/^(?:run|x|repl)$/.test(a) && /^(?:deno|bun)/i.test(name)) continue; // deno run - / bun run -: the subcommand
+    return false; // the first operand is a script file
+  }
+  return !/^(?:deno|bun)/i.test(name); // no operand: it reads its program from stdin (deno and bun need run -)
+}
 function stdinFed(raw, segments, psStatements = false) {
   const runs = new Set();
   // #5253: start[k] is where segment k's pipeline begins (a segment piped into continues the one before it); codeFeeds are the segments whose
   // output reaches a shell that takes its CODE from stdin (the stages before it in its pipeline, or a here-string's own stage); stdinShells are the
   // shells that do (piped into, or fed a here-string)
   let lastPiped = 0, pending = false, end = 0, stdinCode = false, pipeStart = 0, added = 0, cut = false;
-  const start = [], codeFeeds = new Set(), stdinShells = new Set();
+  const start = [], codeFeeds = new Set(), stdinShells = new Set(), interps = new Set();
   for (const [k, m] of segments.entries()) {
     // #7403: a script block's closing brace continues the stage only until the statement ends.
     if (pending && psStatements && raw[end] === '}') {
@@ -7081,6 +7108,7 @@ function stdinFed(raw, segments, psStatements = false) {
     if (!m[0].trim()) continue;
     const here = m[0].includes('<<<');
     if (!pending && !here) continue;
+    if (pending && readsProgramFromStdin(m[0])) interps.add(k); // #7578: a stage a pipe feeds
     // script runs a shell on its input; further on in a stage the word is only a name (tee script)
     // (and source or . of the stdin device, which runs what it is given)
     if (scriptPart(runsStdin, m[0])) {
@@ -7097,7 +7125,7 @@ function stdinFed(raw, segments, psStatements = false) {
     pending &&= /[<>]$/.test(m[0]) || raw[end] === '{' || raw[end] === '}';
   }
   const fed = (k) => k < lastPiped || runs.has(k);
-  Object.assign(fed, { stdinCode, start, codeFeeds, stdinShells });
+  Object.assign(fed, { stdinCode, start, codeFeeds, stdinShells, interps });
   return fed;
 }
 // the command lines a fed segment hands over: each quoted word, each here-string word (quoted or not), and what echo or
@@ -7577,7 +7605,7 @@ function decoderReachesShell(segments, fed) {
   for (const [k, m] of segments.entries()) {
     if (!m[0].trim()) continue;
     if (fed.start[k] === k) carrying = false;
-    if (fed.stdinShells.has(k) && carrying) return true;
+    if ((fed.stdinShells.has(k) || fed.interps.has(k)) && carrying) return true;
     if (feedsUnread(m[0])) carrying = true;
   }
   return false;
@@ -7592,7 +7620,7 @@ function fedPayloadsOf(typed, strict = true, shellPayloads) { // strict: a seat 
   const out = [];
   // #5253: only where a shell takes its code from the pipe or the here-string (bash x.sh and bash -c "ls" ignore them), and only for what is in
   // that shell's own pipeline (R3: another pipeline of the line is no feed)
-  if (strict && fed.stdinCode && decoderReachesShell(segments, fed)) return null;
+  if (strict && (fed.stdinCode || fed.interps.size > 0) && decoderReachesShell(segments, fed)) return null;
   for (const [k, m] of segments.entries()) {
     if (!fed(k)) continue;
     const here = strict && fed.codeFeeds.has(k);
@@ -14923,7 +14951,7 @@ function statementOf(seg, pipedText) {
     return out;
   }
   const add = (t) => { if (t && !NOT_A_FILE.test(t) && !UNREADABLE.test(t)) out.writes.push(t); };
-  out.producesText = TEXT_WRITERS.test(lower) || readsPane(words, i) || (pipedText && lower === 'head');
+  out.producesText = TEXT_WRITERS.test(lower) || readsPane(words, i) || (pipedText && lower === 'head') || lower === 'gh' || lower === 'cb'; // #7578: gh and cb output (outside text, #7577) is text a file can hold; curl, wget and decoders stay a known gap (#5348)
   if (out.producesText) targets.forEach(add);
   if (lower === 'tee') words.slice(i + 1).filter((a) => !a.startsWith('-')).forEach(add);
   return out;
