@@ -7400,15 +7400,67 @@ const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(
 // Consume whole setup statements. Only a newline can end a shell comment.
 const SED_SETUP_NAME = String.raw`(?!IFS\b)[A-Za-z_]\w*`;
 const SED_LOOP_INIT = String.raw`(?:(export|declare|readonly)[ \t]+)?(${SED_SETUP_NAME})=(?:""|\$[1-9]|[\w./:-]+)|export[ \t]+${SED_SETUP_NAME}`;
-const SED_LOOP_TRUE = String.raw`(?:${SED_SETUP_NAME}=[\w./:-]+[ \t]+)?true`;
-const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|${SED_LOOP_TRUE}|echo(?:[ \t]+[\w./-]+)+|[a-z][\w-]*\(\)[ \t]*\{[ \t]*echo[ \t]+"\$@";[ \t]*\})[ \t]*[;\n])`, 'y');
-const SED_LOOP_REPORT = new RegExp(String.raw`[ \t]*grep${SED_REPORT_ARGS}[ \t]*\|[ \t]*sed${SED_REPORT_ARGS}[ \t]*>>?[ \t]*[\w./-]+[ \t]*[;\n][ \t\n]*`, 'y');
-function onlySedLoopReports(text, start) {
-  SED_LOOP_REPORT.lastIndex = start;
-  while (SED_LOOP_REPORT.lastIndex < text.length) {
-    if (!SED_LOOP_REPORT.test(text)) return false;
+const SED_SETUP_END = String.raw`[ \t]*(?:[;\n]|&&|\|\|?|$)`;
+const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|([a-z][\w-]*)\(\)[ \t]*\{[ \t]*echo[ \t]+"\$@";[ \t]*\}|alias[ \t]+([a-z][\w-]*)='[^'\r\n]*')${SED_SETUP_END})`, 'y');
+const SED_SETUP_PROGRAM = String.raw`(?:[a-zA-Z_][\w-]*|(?:/|\.{1,2}/)[\w./-]+|\[|\})`;
+const SED_SETUP_COMMAND = new RegExp(String.raw`[ \t\n]*(?:(?:if|then|else|elif|while|until|do|\{)[ \t]+)*(?:(${SED_SETUP_NAME})=[\w./:-]+[ \t]+)?(?:(?:builtin|command)[ \t]+)?(${SED_SETUP_PROGRAM})(${SED_REPORT_ARGS})(?:[ \t]+\])?(?:[ \t]+(?:>>?[ \t]*[\w./-]+|>&[12]))?${SED_SETUP_END}`, 'y');
+const SED_SETUP_CHILD = new RegExp(String.raw`[ \t\n]*(?:(${SED_SETUP_NAME})=\$)?\(${SED_SETUP_PROGRAM}${SED_REPORT_ARGS}\)${SED_SETUP_END}`, 'y');
+
+// A child process cannot assign a name in its parent. Builtins that can write shell state need an operand check.
+function sedSetupCommand(cmd, args, writes) {
+  if (cmd === 'for' || cmd === 'select' || cmd === 'let') return false;
+  if (cmd === 'set' || cmd === 'shift') {
+    writes.add('#');
+    return cmd === 'shift' || SED_OPTION_LINE.test(cmd + args) || /^\s+--(?:\s|$)/.test(args);
   }
-  return true;
+  if (WRITES_NAMES.has(cmd) || DECLARES.has(cmd)) {
+    const operands = args.trim().split(/[ \t]+/);
+    if (cmd === 'printf') {
+      if (operands[0] !== '-v' || !/^(?:%s|[\w.-]+)$/.test(operands[2] ?? '')) return false;
+      operands.splice(2);
+      operands.shift();
+    } else if (cmd === 'getopts') {
+      if (!/^[a-zA-Z:]+$/.test(operands.shift() ?? '')) return false;
+      writes.add('OPTIND'); writes.add('OPTARG');
+    } else if (cmd === 'read' && operands[0] === '-r') operands.shift();
+    else if (/^(?:mapfile|readarray)$/.test(cmd) && operands[0] === '-t') operands.shift();
+    if (!operands.length || operands.some(name => !/^[a-zA-Z_]\w*$/.test(name))) return false;
+    for (const name of operands) writes.add(name);
+    return true;
+  }
+  if (cmd === '[' || cmd === 'test') return !/(?:-v|-R)/.test(args);
+  return cmd.includes('/') || cmd === 'exit' || cmd === 'fi' || cmd === 'done' || cmd === '}' || cmd === 'date' || cmd === 'sed' ||
+    (PLAIN_PROGRAMS.has(cmd) && cmd !== 'printf' && cmd !== '[[');
+}
+function sedBindingPrefix(text, start, writes, defined) {
+  while (start < text.length) {
+    SED_LOOP_SETUP.lastIndex = start;
+    const init = SED_LOOP_SETUP.exec(text);
+    if (init) {
+      if (init[2]) writes.add(init[2]);
+      const name = init[3] ?? init[4];
+      if (name) {
+        if (PLAIN_PROGRAMS.has(name) || WRITES_NAMES.has(name) || DECLARES.has(name) ||
+            /^(?:for|in|do|done|if|then|else|elif|fi|while|until|builtin|command|alias|set|shift|sed)$/.test(name)) return -1;
+        defined.add(name);
+      }
+      start = SED_LOOP_SETUP.lastIndex;
+      continue;
+    }
+    SED_SETUP_CHILD.lastIndex = start;
+    const child = SED_SETUP_CHILD.exec(text);
+    if (child) {
+      if (child[1]) writes.add(child[1]);
+      start = SED_SETUP_CHILD.lastIndex;
+      continue;
+    }
+    SED_SETUP_COMMAND.lastIndex = start;
+    const command = SED_SETUP_COMMAND.exec(text);
+    if (!command || defined.has(command[2]) || !sedSetupCommand(command[2], command[3], writes)) break;
+    if (command[1]) writes.add(command[1]);
+    start = SED_SETUP_COMMAND.lastIndex;
+  }
+  return start;
 }
 function plainNamesBefore(before, args) {
   // A standalone Python process cannot assign a shell variable in its parent.
@@ -7601,16 +7653,15 @@ function fillSedProgram(token, before, args, loopBody, source, budget) {
   }
   // A literal list can supply a pattern without a slash, or a decimal line address.
   if (token.startsWith('"s#') || loopBody) {
-    let start = 0;
-    const readonly = new Set();
-    SED_LOOP_SETUP.lastIndex = 0;
-    for (let m; (m = SED_LOOP_SETUP.exec(before)); start = SED_LOOP_SETUP.lastIndex) {
-      if (m[1] === 'readonly') readonly.add(m[2]);
-    }
+    const unavailable = new Set();
+    const defined = new Set();
+    const start = sedBindingPrefix(before, 0, unavailable, defined);
+    if (start < 0) return null;
     const body = before.slice(start).trimStart();
     const loop = /^for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+[\w./-]+)+)[ \t]*[;\n][ \t\n]*(?:do[ \t\n]+([A-Za-z_]\w*)=([\w./-]*)\$([A-Za-z_]\w*)([\w./-]*)[ \t]*[;\n][ \t\n]*(?:\[[ \t]+\$([A-Za-z_]\w*)[ \t]+=[ \t]+[\w./-]+[ \t]*\][ \t]*&&[ \t]*([A-Za-z_]\w*)=([\w./-]+)[ \t]*[;\n][ \t\n]*)?)?/.exec(body);
-    if (loop && (loop[3] ? loop[5] === loop[1] : loopBody) && onlySedLoopReports(body, loop[0].length)) {
-      if (readonly.has(loop[1]) || readonly.has(loop[3])) return null;
+    if (loop && (loop[3] ? loop[5] === loop[1] : loopBody)) {
+      const end = sedBindingPrefix(body, loop[0].length, unavailable, defined);
+      if (end < 0 || body.slice(end).trim() || unavailable.has('IFS') || unavailable.has(loop[1]) || unavailable.has(loop[3])) return null;
       if (loop[7] && (loop[7] !== loop[1] || loop[8] !== loop[3])) return null;
       let filled;
       for (const word of loop[2].trim().split(/[ \t]+/)) {
