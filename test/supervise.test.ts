@@ -559,18 +559,46 @@ test('runner: a start that does not beat is not retried for 10 minutes; the lead
   assert.ok(h.calls.indexOf(closes[0]!) < h.calls.indexOf(tabs[1]!));
 });
 
-test('runner: the same start error twice stops retries and tells the lead once', async () => {
+test('runner: only the terminal start error is counted, and the same one twice stops retries', async () => {
   const { sql, sup } = await setup();
   await session(sql, 'orch@macbook', 'lead');
-  const h = fakeHerdr({ read: () => ({ status: 0, stdout: 'log server: listen EADDRNOTAVAIL: address not available', stderr: '' }) });
+  const h = fakeHerdr({ read: (pane) => ({ status: 0, stdout: pane === 'p1'
+    ? 'Error: EACCES: earlier diagnostic\nlog server: listen EADDRNOTAVAIL: endpoint unavailable'
+    : pane === 'p2' ? 'Error: EACCES: earlier diagnostic\nlog server: listen EACCES: endpoint unavailable'
+      : 'Error: ENOENT: earlier diagnostic\nlog server: listen EACCES: endpoint unavailable', stderr: '' }) });
   const d = deps(sup, h.run, { runnerConfig: runnerJson(), probe: async () => false });
   await tick(d);
   await tick({ ...d, now: d.now + 4 * 60_000 });
   await tick({ ...d, now: d.now + 11 * 60_000 });
-  const failed = await tick({ ...d, now: d.now + 12 * 60_000 });
-  await tick({ ...d, now: d.now + 23 * 60_000 });
+  const different = await tick({ ...d, now: d.now + 12 * 60_000 });
+  assert.ok(!different.some((line) => line.includes('failed twice')), different.join('\n'));
+  await tick({ ...d, now: d.now + 22 * 60_000 });
+  const failed = await tick({ ...d, now: d.now + 23 * 60_000 });
+  await tick({ ...d, now: d.now + 34 * 60_000 });
+  assert.equal(h.calls.filter((c) => c.args[0] === 'tab').length, 3);
+  assert.ok(failed.some((line) => line.includes('EACCES')), failed.join('\n'));
+  assert.equal((await tells(sql)).filter((row) => row.summary.includes('EACCES')).length, 1);
+});
+
+test('runner: a refused key while reporting a repeated start error propagates and retries the notice without restarting', async () => {
+  const { sql, sup } = await setup();
+  await session(sql, 'orch@macbook', 'lead');
+  let refuse = true;
+  const gated = gate(sup, (text, send) => {
+    if (text.includes('cb.tell(') && refuse) {
+      refuse = false;
+      return Promise.reject(Object.assign(new Error('key refused'), { code: 'CB_KEY_REFUSED' }));
+    }
+    return send();
+  });
+  const h = fakeHerdr({ read: () => ({ status: 0, stdout: 'log server: listen EADDRNOTAVAIL: endpoint unavailable', stderr: '' }) });
+  const d = deps(gated, h.run, { runnerConfig: runnerJson(), probe: async () => false });
+  await tick(d);
+  await tick({ ...d, now: d.now + 4 * 60_000 });
+  await tick({ ...d, now: d.now + 11 * 60_000 });
+  await assert.rejects(() => tick({ ...d, now: d.now + 12 * 60_000 }), (e: any) => e.code === 'CB_KEY_REFUSED');
+  await tick({ ...d, now: d.now + 13 * 60_000 });
   assert.equal(h.calls.filter((c) => c.args[0] === 'tab').length, 2);
-  assert.ok(failed.some((line) => line.includes('EADDRNOTAVAIL')), failed.join('\n'));
   assert.equal((await tells(sql)).filter((row) => row.summary.includes('EADDRNOTAVAIL')).length, 1);
 });
 
