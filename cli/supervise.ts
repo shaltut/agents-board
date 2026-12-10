@@ -46,7 +46,7 @@ const BOARD = join(import.meta.dirname, '..'); // the board checkout on this PC:
 export type Memory = { failedAt: Map<string, number>; blockedTold: Set<string>; launched: Set<string>; runnerToldAt: number; runnerStartedAt: number;
   closeSkipAt: Map<string, number>; elsewhereToldAt: Map<string, number>; leavingTold: Map<string, string>; restartTried: Map<string, string>;
   unreadTold: Set<string>; sighted: Map<string, string>; capacityTold?: Map<string, string>; actsOnTold?: string; runnerPane?: { pane: string; terminal?: string };
-  runnerFailure?: { code: string; count: number; attempt: number; told?: boolean };
+  runnerFailure?: { code: string; count: number; attempt: number; told?: boolean; toldTo?: string[] };
   pausedTold?: Map<string, string>; // #6857: per paused project, the would-do lines last printed
   restored?: boolean }; // #6902: failedAt and restartTried were taken back from the board at the first tick
 // #6902: what a restart must not forget, as each project's view carries it (the whole supervisor's: small, and a seat's
@@ -677,23 +677,35 @@ async function runnerCheck(d: Deps, out: string[], log: Log, leads: string[]) {
     return true;
   };
   const since = d.now - d.memory.runnerStartedAt;
-  if (d.memory.runnerFailure?.told) return;
+  if (d.memory.runnerFailure?.count && d.memory.runnerFailure.count >= 2) {
+    const failure = d.memory.runnerFailure, text = `runner start failed twice with ${failure.code}; leaving it stopped`;
+    if (failure.told) return;
+    out.push(text);
+    for (const to of leads) {
+      if (failure.toldTo?.includes(to)) continue;
+      if (await tell(d, to, `supervisor: ${text}`, out)) failure.toldTo = [...(failure.toldTo ?? []), to];
+      else return;
+    }
+    await log(null, 'runner', name, `stopped retrying after ${failure.code}`);
+    failure.told = true;
+    return;
+  }
+  let screen = '';
   if (d.memory.runnerPane) try {
     const r = d.run(null, ['pane', 'read', d.memory.runnerPane.pane, '--source', 'recent', '--lines', '40', '--format', 'text'], 10_000);
-    const code = r.status === 0 ? r.stdout.match(/\b(?:listen|error|failed)[^\n]*\b(E[A-Z0-9_]+)\b/i)?.[1] : undefined;
-    if (code && d.memory.runnerFailure?.attempt !== d.memory.runnerStartedAt) {
-      const count = d.memory.runnerFailure?.code === code ? d.memory.runnerFailure.count + 1 : 1;
-      d.memory.runnerFailure = { code, count, attempt: d.memory.runnerStartedAt };
-      if (count >= 2) {
-        d.memory.runnerFailure.told = true;
-        const text = `runner start failed twice with ${code}; leaving it stopped`;
-        out.push(text);
-        for (const to of leads) await tell(d, to, `supervisor: ${text}`, out);
-        await log(null, 'runner', name, `stopped retrying after ${code}`);
-        return;
-      }
-    }
+    if (r.status === 0) screen = r.stdout;
   } catch {} // pane may have exited or disappeared before its output can be read
+  let code: string | undefined;
+  for (const line of screen.split(/\r?\n/).reverse()) {
+    if (!/\b(?:listen|error|failed)\b/i.test(line)) continue;
+    code = line.match(/\bE[A-Z][A-Z0-9_]+\b/)?.[0];
+    if (code) break;
+  }
+  if (d.memory.runnerFailure && d.memory.runnerFailure.attempt !== d.memory.runnerStartedAt && !code) d.memory.runnerFailure = undefined;
+  if (code && d.memory.runnerFailure?.attempt !== d.memory.runnerStartedAt) {
+    const count = d.memory.runnerFailure?.code === code ? d.memory.runnerFailure.count + 1 : 1;
+    d.memory.runnerFailure = { code, count, attempt: d.memory.runnerStartedAt };
+  }
   if (since < RUNNER_RETRY) {
     const text = `runner started ${Math.round(since / 60_000)} min ago and still not beating`;
     out.push(text);
