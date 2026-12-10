@@ -108,6 +108,7 @@ for (const command of [
   'for t in x; do node "$t exit $?" f.txt; done; timeout 9 node d.mjs',
   'for t in x; do node a.mjs "$t rc: $?"; done; timeout 9 node d.mjs',
   "> $S/n.txt <<'EOF'\nnode for t \"$t\")\nEOF",
+  "cat > $S/n.txt <<'EOF'\nnode for t \"$t\")",
   'for d in "wt5 pr5"; do b=$(node x.mjs "$d"); echo "$b"; done',
   'for f in a b; do b=$(timeout 60 node t.mjs "$f"); echo "$b"; done',
   'S=/tmp/s; for p in 5 6; do echo "$p"; done; node $S/probe.mjs',
