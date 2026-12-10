@@ -6187,21 +6187,31 @@ create function cb._claimable_role(t cb.tasks, a text) returns boolean language 
     when t.stage is null then
       case when t.type = 'research' then cb._can(a, 'research') or t.assignee = a
            else cb._role(a) is null or cb._can(a, 'lead') or t.assignee = a end
-    else coalesce(case t.stage
-      when 'design' then
-        (cb._can(a, 'design') and cb._area(a) = any(t.labels))
-        or (cb._can(a, 'design') and (t.assignee = a
-              or (cb._area(a) is null and (t.stage_since < now() - make_interval(mins => cb._rule_min(t.project, 'architect_after_min')) -- #6857
-                  or not exists (select 1 from cb.sessions s where cb._role_can(s.role, 'design') and s.area is not null and s.project = t.project and s.area = any(t.labels)
-                                    and s.last_seen > now() - interval '10 minutes')))))
-      when 'build' then cb._can(a, 'build') and cb._repo_fits(t, a)
-      when 'review' then cb._can(a, 'review') and a is distinct from t.crew ->> 'build' and a is distinct from t.crew ->> 'design'
-                         and cb._repo_fits(t, a)
-      when 'merge' then cb._can(a, 'merge')
-      when 'qa' then cb._can(a, 'qa') and a is distinct from t.crew ->> 'build'
-                     -- a parts card keeps its builders on the parts (#3703)
-                     and not exists (select 1 from cb.task_parts p where p.task_id = t.id and p.crew ->> 'build' = a)
-      else false end, false)
+    -- #7447: the card's step in its project's flow, under any key: its capability, its crew rule (not_by), and by kind the repo
+    -- fit. A stage that is no step of the flow, an approval (Ahmed's alone) or a step with no capability: nobody
+    else coalesce((select case
+      when st ->> 'kind' = 'approve' or st ->> 'cap' is null then false
+      -- review #2044: a saved not_by that is no list (JSON null, a string, an object) is a crew rule nobody can read: the card
+      -- waits, and the claim never raises for the rest of the queue (a missing not_by is no rule)
+      when jsonb_typeof(coalesce(st -> 'not_by', '[]'::jsonb)) <> 'array' then false
+      else
+        -- the design capability goes to the card's area owner first, an architect after architect_after_min or when no owner is live
+        case when st ->> 'cap' = 'design' then
+          (cb._can(a, 'design') and cb._area(a) = any(t.labels))
+          or (cb._can(a, 'design') and (t.assignee = a
+                or (cb._area(a) is null and (t.stage_since < now() - make_interval(mins => cb._rule_min(t.project, 'architect_after_min')) -- #6857
+                    or not exists (select 1 from cb.sessions s where cb._role_can(s.role, 'design') and s.area is not null and s.project = t.project and s.area = any(t.labels)
+                                      and s.last_seen > now() - interval '10 minutes')))))
+        else cb._can(a, st ->> 'cap') end
+        -- change and verdict steps run per repo (a parts card's part)
+        and (st ->> 'kind' not in ('change', 'verdict') or cb._repo_fits(t, a))
+        -- never whoever did the steps not_by names; past a card's per-part steps, nor whoever did them on a part (#3703)
+        and not exists (select 1 from jsonb_array_elements_text(coalesce(st -> 'not_by', '[]'::jsonb)) k(key)
+                         where a is not distinct from t.crew ->> k.key
+                            or (st ->> 'kind' not in ('change', 'verdict', 'merge')
+                                and exists (select 1 from cb.task_parts p where p.task_id = t.id and p.crew ->> k.key = a)))
+      end
+      from cb._flow_step(t.project, t.stage) st), false)
     end
 $$;
 
@@ -6754,16 +6764,17 @@ begin
       when 'build' then format('cb pass %s "<summary>" --pr <url> --repo %s', t.id, h.repo)
       when 'review' then format('cb pass %s "<verdict>" --repo %s or cb fail %s "<what is wrong>" --repo %s', t.id, h.repo, t.id, h.repo) end
     from cb._held_parts() h where h.task_id = t.id and h.assignee = a and cb._pipeline(t.project) order by h.repo limit 1),
-  case when not cb._pipeline(t.project) then format('cb done %s "<summary>"', t.id) else case t.stage
-    when 'design' then format('cb page set %s -f page.md, %sthen cb pass %s "<summary>"', t.id,
+  -- #7447: by the kind of the card's step in its project's flow, so a step under its own key gets its own command
+  case when not cb._pipeline(t.project) then format('cb done %s "<summary>"', t.id) else case cb._flow_step(t.project, t.stage) ->> 'kind'
+    when 'page' then format('cb page set %s -f page.md, %sthen cb pass %s "<summary>"', t.id,
       case when t.repos is null and cb._multi_repo(t.project) then format('cb edit %s --repo <repo,repo>, ', t.id) else '' end, t.id)
-    when 'build' then format('cb pass %s "<summary>" --pr <url>', t.id)
-    when 'review' then format('cb pass %s "<verdict>" or cb fail %s "<what is wrong>"', t.id, t.id)
+    when 'change' then format('cb pass %s "<summary>" --pr <url>', t.id)
+    when 'verdict' then format('cb pass %s "<verdict>" or cb fail %s "<what is wrong>"', t.id, t.id)
     when 'merge' then case when exists (select 1 from cb.task_parts p where p.task_id = t.id)
       then format('merge each repo''s PR in the design''s order, then cb pass %s "<what merged>" --repo <repo> --commit <sha>', t.id)
       else format('merge it, then cb pass %s "<what merged>" --commit <sha>', t.id) end
-    when 'qa' then format('cb pass %s "<checked on dev>" or cb fail %s "<what fails>"', t.id, t.id)
-    when 'approval' then format('waiting for Ahmed (Q%s)',
+    when 'check' then format('cb pass %s "<checked on dev>" or cb fail %s "<what fails>"', t.id, t.id)
+    when 'approve' then format('waiting for Ahmed (Q%s)',
       (select max(q.id) from cb.questions q where q.approval_for = t.id and q.status in ('open', 'answered')))
     else format('cb done %s "<summary>"', t.id) end end));
 end
