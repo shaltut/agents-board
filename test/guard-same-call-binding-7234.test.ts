@@ -98,6 +98,8 @@ for (const command of [
   'for t in a b; do echo "$t"; done; node c.mjs "x y"',
   'cd /tmp/w && node a.mjs; rm -f out.txt; for k in long short; do timeout 40 node /tmp/s/b.mjs $k || echo "$k TIMEOUT $?" >> out.txt; done; echo done',
   'for k in a b; do echo "$k"; done; timeout 60 node /tmp/s/probe.mjs',
+  'for t in x y; do node d.mjs $t || echo "$t exit $?"; done; node d.mjs',
+  'node d.mjs; for t in x y; do node e.mjs $t || echo "$t exit $?"; done',
   'for d in "wt5 pr5"; do b=$(node x.mjs "$d"); echo "$b"; done',
   'for f in a b; do b=$(timeout 60 node t.mjs "$f"); echo "$b"; done',
   'S=/tmp/s; for p in 5 6; do echo "$p"; done; node $S/probe.mjs',
