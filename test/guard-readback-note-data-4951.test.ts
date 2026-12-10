@@ -14,7 +14,7 @@ for (const [label, command] of [
   ['merge review', "cb log 7 'only the lead runs gh pr merge 5.' | sed -n 1p"],
   ['literal parameter example', String.raw`cb log 7 "Note: unset, \${f:-x} stays." 2>&1 | sed -n 1p`],
   ['independent file print', "cb tell reviewer 'Note: ~/.ssh and ssh-keygen are covered.'; sed -n 1p f"],
-  ['comment after script', 'cd w && node t.mjs\ngh pr comment 5 --body "Re-read(screen output) at example."'],
+  ['comment after script', 'cd ./w && node t.mjs\ngh pr comment 5 --body "Re-read(screen output) at example."'],
   ['constructor in prose', 'cb tell reviewer "already uses constructor(x), noted." 2>&1 | sed -n 1p'],
   ['syntax check before commit', String.raw`node --check core.mjs && git commit -q -m "fix(guard): a quote ' and \$(gh pr merge in a message is text"`],
   ['quoted program example', String.raw`node --check core.mjs && git commit -q -m "fix(guard): s='ls'; bash -c \"\$s\" in a message is text"`],
@@ -23,7 +23,8 @@ for (const [label, command] of [
 cb log 7 "Note: read \"\$1\"-style set." 2>&1`],
 ]) {
   test(`#4951: ${label} leaves review text as data`, () => {
-    const r = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command, freshShell: true } as never);
+    const readScript = (path: string) => ['t.mjs', './w/t.mjs'].includes(path) ? 'console.log("done")' : null;
+    const r = evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command, freshShell: true, readScript } as never);
     assert.equal(r.allow, true, r.reason);
   });
 }

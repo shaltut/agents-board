@@ -5915,10 +5915,13 @@ function messageReadback(command, judge, shell, readScript) {
   const first = outside.search(READBACK_MESSAGE);
   const prefix = first > 0 ? outside.slice(0, first) : '';
   // An earlier process still sees its parent's command line. Only discard a run when its input proves it merely prints data.
-  const file = /^\s*(?:timeout[ \t]+\d+[ \t]+)?node[ \t]+([\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*$/.exec(prefix);
-  const script = file && readScript?.(file[1]);
+  const file = /^\s*(?:cd[ \t]+((?:\/|\.\.?\/)[\w./-]*)[ \t]+&&[ \t]+)?(?:timeout[ \t]+\d+[ \t]+)?node[ \t]+([\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*$/.exec(prefix);
+  const script = file && readScript?.(file[1] && !file[2].startsWith('/') ? file[1] + '/' + file[2] : file[2]);
   const printed = typeof script === 'string' && /^\s*console\.log\(\s*(?:"[^"\\\r\n]*"|'[^'\\\r\n]*')\s*\)\s*;?\s*$/.test(script);
-  const prior = printed || /^\s*(?:(?:cd[ \t]+[\w./][\w./-]*|node[ \t]+--check[ \t]+[\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*)+$/.test(prefix)
+  const doc = prefix.includes('<<') && scriptBody(prefix);
+  const printedDoc = doc && /^python3?[ \t]+-[ \t]+<<[ \t]*(['"])(\w+)\1[ \t]*\r?\n\2\r?\n[ \t]*$/.test(doc.outside)
+    && /^[ \t]*print\([ \t]*(?:"[^"\\\r\n]*"|'[^'\\\r\n]*')[ \t]*\)[ \t]*\r?\n$/.test(doc.body);
+  const prior = printed || printedDoc || /^\s*(?:(?:cd[ \t]+[\w./][\w./-]*|node[ \t]+--check[ \t]+[\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*)+$/.test(prefix)
     || (shell === 'powershell' && /^\s*\$env:CB_ACTOR='[\w.@-]+'[ \t]*(?:;|\r?\n)\s*$/i.test(prefix));
   const remaining = prior ? outside.slice(first) : outside;
   const active = shell === 'bash' ? remaining.replace(SEGMENT, seg => READBACK_LITERAL_CALL.test(seg) ? ' cb log ' : seg) : remaining;
