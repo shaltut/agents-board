@@ -6127,7 +6127,9 @@ function messageReadback(command, judge, shell) {
     return line + '\n' + id;
   }, docs) : command;
   const masked = stripMessageArgs(text, docs, false, [], undefined, bodies);
-  const outside = MAY_HOLD_TEXT.test(masked) ? withoutCallText(masked, bodies) : masked;
+  // A leading literal assignment before a message is data during consumer discovery.
+  const statements = shell === 'powershell' ? masked : masked.replace(/^([ \t]*[a-zA-Z_]\w*=)'[^']*'(?=[ \t]*;)/, "$1''");
+  const outside = MAY_HOLD_TEXT.test(statements) ? withoutCallText(statements, bodies) : statements;
   if (!bodies.size) return null;
   const blocked = { allow: false, kind: 'role', reason: READBACK_REASON };
   // These literal shells discard their input or receive none. Other stages are still checked.
@@ -7597,14 +7599,14 @@ function procSubReadings(text) {
   }
   return out;
 }
-function fedPayloads(command, strict = true) {
+function fedPayloads(command, strict = true, shellPayloads) {
   // #6474: the command as written, and beside it each reading of its process substitutions as pipes
   const given = String(command ?? '');
   const out = [];
   const subs = procSubReadings(given);
   if (subs === null) return null; // more substitutions than the guard reads, or one whose end cannot be told: refused
   for (const text of [given, ...subs]) {
-    const got = fedPayloadsOf(text, strict);
+    const got = fedPayloadsOf(text, strict, shellPayloads);
     if (got === null) return null;
     for (const p of got) if (!out.includes(p)) out.push(p);
   }
@@ -7623,7 +7625,7 @@ function decoderReachesShell(segments, fed) {
   }
   return false;
 }
-function fedPayloadsOf(typed, strict = true) { // strict: a seat (a role); #5253's reads of text the guard cannot work out bind a seat only
+function fedPayloadsOf(typed, strict = true, shellPayloads) { // strict: a seat (a role); #5253's reads of text the guard cannot work out bind a seat only
   // (stripping only removes text, so a command with none of these marks has none after it: the strip is the costly step)
   if (!typed.includes('|') && !typed.includes('<<<')) return [];
   const raw = blankComments(stripMessages(typed));
@@ -7646,6 +7648,7 @@ function fedPayloadsOf(typed, strict = true) { // strict: a seat (a role); #5253
       const text = fedLines(m[0], decode);
       if (text === null || (here && text && SUBSTITUTES_TEXT.test(text))) return null; // #5253: a substitution's output is code the guard cannot read
       const payload = text && sameLinesOnce(text);
+      if (payload && here) shellPayloads?.add(payload);
       if (payload && payload !== m[0] && !out.includes(payload)) out.push(payload);
     }
   }
@@ -16908,11 +16911,11 @@ function evaluateOne(req) {
         const why = scriptTextWhy(body, role, Array.isArray(hosts) ? hosts : [], deployHost, Array.isArray(protectedBranches) ? protectedBranches : [], shell);
         if (why) return block(role ? 'role' : 'dangerous', `a heredoc body the command then runs is ${why}`);
       }
-      const fed = fedPayloads(command, Boolean(role)); // #5253: no role, the dangerous-command rules only
+      const fed = fedPayloads(command, Boolean(role), shellPayloads); // #5253: no role, the dangerous-command rules only
       if (fed === null) return block('input', FED_UNREADABLE);
       // #7422: text fed into a shell inside a shell -c program is read as it is on a typed line
       for (const text of innerStrings) {
-        const more = fedPayloads(text, Boolean(role));
+        const more = fedPayloads(text, Boolean(role), shellPayloads);
         if (more === null) return block('input', FED_UNREADABLE);
         for (const payload of more) fed.push(payload);
       }
@@ -16926,11 +16929,13 @@ function evaluateOne(req) {
       const filters = depth === 0 && psBoardNotes ? [] : filterPayloads(command);
       if (filters === null) return block('input', FILTER_UNREAD);
       if (role && unreadPerlEdit(command)) return block('role', 'the Perl edit evaluates its replacement as code the guard cannot read; use a literal replacement');
-      for (const payload of filters) fed.push(payload);
+      for (const payload of filters) {
+        shellPayloads.add(payload);
+        fed.push(payload);
+      }
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
       for (const payload of fed) {
         if (--budget.left < 0) return block('input', FED_TOO_DEEP);
-        shellPayloads.add(payload);
         const why = judge(payload, depth + 1);
         if (why) return why;
       }
