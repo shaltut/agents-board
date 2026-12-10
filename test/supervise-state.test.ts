@@ -7,9 +7,9 @@ const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
 
 const SQUAD = {
-  machines: { macbook: { herdr: 'macbook', repo: '/Users/me/Work/x', board: '/Users/me/Work/claude-board' } },
-  roles: { lead: { count: 1, model: 'opus', machine: 'macbook' }, architect: { count: 1, model: 'opus', machine: 'macbook' },
-           builder: { count: 3, model: 'sonnet', machine: 'macbook' }, owner: { model: 'opus', machine: 'macbook' } },
+  machines: { mac1: { herdr: 'macbook', repo: '/Users/me/Work/x', board: '/Users/me/Work/claude-board' } },
+  roles: { lead: { count: 1, model: 'opus', machine: 'mac1' }, architect: { count: 1, model: 'opus', machine: 'mac1' },
+           builder: { count: 3, model: 'sonnet', machine: 'mac1' }, owner: { model: 'opus', machine: 'mac1' } },
   areas: ['claims'],
 };
 const conn = (name: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: name } }); clients.push(c); return c; };
@@ -20,7 +20,7 @@ async function setup(squad: any = { ...SQUAD, supervise: true }) {
   await sql`select cb.ensure_project('sv')`;
   await sql`select cb.project_pipeline('sv', true, 'ahmed')`;
   await sql`select cb.squad_set('sv', ${sql.json(squad)}, 'ahmed')`;
-  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('macbook','p1','sv-B1@macbook','sv','builder'), ('macbook','p2','sv-B2@macbook','sv','builder')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac1','p1','sv-B1@mac1','sv','builder'), ('mac1','p2','sv-B2@mac1','sv','builder')`;
   return { sql, sup: conn('cb-supervisor/test') };
 }
 // a card in a stage, nobody holding it
@@ -35,7 +35,7 @@ test('waiting counts per role', async () => {
   const { sql, sup } = await setup();
   await card(sql, { stage: 'build' }); await card(sql, { stage: 'review' }); await card(sql, { stage: 'qa' });
   await card(sql, { stage: null, type: 'research' });
-  await card(sql, { stage: 'build', assignee: 'sv-B9@macbook' }); // held for a down session: not waiting
+  await card(sql, { stage: 'build', assignee: 'sv-B9@mac1' }); // held for a down session: not waiting
   await card(sql, { stage: null }); // unstaged
   const s = await state(sup);
   assert.equal(s.supervised, true);
@@ -58,58 +58,58 @@ test('owner first, architect after 15 minutes', async () => {
 
 test('sessions carry busy facts', async () => {
   const { sql, sup } = await setup();
-  await sql`update cb.sessions set last_seen = now() where actor = 'sv-B1@macbook'`;
-  await sql`update cb.sessions set last_seen = now() - interval '5 minutes' where actor = 'sv-B2@macbook'`;
-  const id = await card(sql, { stage: 'build', assignee: 'sv-B1@macbook' });
+  await sql`update cb.sessions set last_seen = now() where actor = 'sv-B1@mac1'`;
+  await sql`update cb.sessions set last_seen = now() - interval '5 minutes' where actor = 'sv-B2@mac1'`;
+  const id = await card(sql, { stage: 'build', assignee: 'sv-B1@mac1' });
   await sql`update cb.tasks set status = 'in_progress' where id = ${id}`;
-  await card(sql, { stage: 'build', assignee: 'sv-B9@macbook' }); // holder without a session row still listed
-  await sql`insert into cb.questions (project, task_id, asked_by, body) values ('sv', ${id}, 'sv-B1@macbook', 'q?')`;
+  await card(sql, { stage: 'build', assignee: 'sv-B9@mac1' }); // holder without a session row still listed
+  await sql`insert into cb.questions (project, task_id, asked_by, body) values ('sv', ${id}, 'sv-B1@mac1', 'q?')`;
   await sql`insert into cb.runners (name) values ('r')`;
-  await sql`insert into cb.jobs (project, recipe, sha, requester, state) values ('sv', 'test', 'abc1234', 'sv-B1@macbook', 'queued')`;
-  await sql`insert into cb.events (actor, project, kind, summary) values ('sv-B2@macbook', 'sv', 'note', 'x')`;
-  await sup`select cb.supervise_mark('sv-B2@macbook', true)`;
+  await sql`insert into cb.jobs (project, recipe, sha, requester, state) values ('sv', 'test', 'abc1234', 'sv-B1@mac1', 'queued')`;
+  await sql`insert into cb.events (actor, project, kind, summary) values ('sv-B2@mac1', 'sv', 'note', 'x')`;
+  await sup`select cb.supervise_mark('sv-B2@mac1', true)`;
   const s = await state(sup);
   const by = Object.fromEntries(s.sessions.map((x: any) => [x.actor, x]));
-  assert.deepEqual(Object.keys(by).sort(), ['sv-B1@macbook', 'sv-B2@macbook', 'sv-B9@macbook']);
-  const b1 = by['sv-B1@macbook'], b2 = by['sv-B2@macbook'];
-  assert.deepEqual([b1.role, b1.live, b1.holds, b1.questions, b1.jobs, b1.closing, b1.machine, b1.pane], ['builder', true, 1, 1, 1, false, 'macbook', 'p1']);
+  assert.deepEqual(Object.keys(by).sort(), ['sv-B1@mac1', 'sv-B2@mac1', 'sv-B9@mac1']);
+  const b1 = by['sv-B1@mac1'], b2 = by['sv-B2@mac1'];
+  assert.deepEqual([b1.role, b1.live, b1.holds, b1.questions, b1.jobs, b1.closing, b1.machine, b1.pane], ['builder', true, 1, 1, 1, false, 'mac1', 'p1']);
   assert.deepEqual([b1.repo, b2.repo], ['main', 'main']);
   assert.deepEqual([b2.live, b2.holds, b2.closing, b2.last_restore, b2.down_again_logged], [false, 0, true, null, false]);
   assert.ok(b2.last_event);
-  assert.equal(new Date(b1.last_event).getTime(), new Date((await sql`select started_at from cb.sessions where actor = 'sv-B1@macbook'`)[0].started_at).getTime()); // no events: the session's start
-  assert.equal(by['sv-B9@macbook'].holds, 1);
-  assert.equal(by['sv-B9@macbook'].live, false);
+  assert.equal(new Date(b1.last_event).getTime(), new Date((await sql`select started_at from cb.sessions where actor = 'sv-B1@mac1'`)[0].started_at).getTime()); // no events: the session's start
+  assert.equal(by['sv-B9@mac1'].holds, 1);
+  assert.equal(by['sv-B9@mac1'].live, false);
 });
 
 // #4002: the supervisor reads each session's agent; a session row says claude unless bound as another
 test('supervise_state sessions include agent (defaulting to claude)', async () => {
   const { sql, sup } = await setup();
-  await sql`select cb.iam('macbook', 'p2', 'sv-B2@macbook', agent => 'codex')`;
-  await card(sql, { stage: 'build', assignee: 'sv-B9@macbook' }); // a holder with no session row: no agent known
+  await sql`select cb.iam('mac1', 'p2', 'sv-B2@mac1', agent => 'codex')`;
+  await card(sql, { stage: 'build', assignee: 'sv-B9@mac1' }); // a holder with no session row: no agent known
   const by = Object.fromEntries((await state(sup)).sessions.map((x: any) => [x.actor, x.agent]));
-  assert.deepEqual(by, { 'sv-B1@macbook': 'claude', 'sv-B2@macbook': 'codex', 'sv-B9@macbook': null });
+  assert.deepEqual(by, { 'sv-B1@mac1': 'claude', 'sv-B2@mac1': 'codex', 'sv-B9@mac1': null });
 });
 
 // #4332: the supervisor compares each seat's model with the squad's, and logs a restart in plain words
 test('supervise_state sessions include the model each bound with; supervise_log takes a restart', async () => {
   const { sql, sup } = await setup();
-  await sql`select cb.iam('macbook', 'p2', 'sv-B2@macbook', model => 'opus')`;
+  await sql`select cb.iam('mac1', 'p2', 'sv-B2@mac1', model => 'opus')`;
   const by = Object.fromEntries((await state(sup)).sessions.map((x: any) => [x.actor, x.model]));
-  assert.deepEqual([by['sv-B1@macbook'], by['sv-B2@macbook']], [null, 'opus']);
-  await sup`select cb.supervise_log('sv', 'restart', 'sv-B2@macbook', 'opus to sonnet')`;
-  assert.equal((await sql`select summary from cb.events where data ->> 'what' = 'restart'`)[0].summary, 'restart sv-B2@macbook (opus to sonnet)');
+  assert.deepEqual([by['sv-B1@mac1'], by['sv-B2@mac1']], [null, 'opus']);
+  await sup`select cb.supervise_log('sv', 'restart', 'sv-B2@mac1', 'opus to sonnet')`;
+  assert.equal((await sql`select summary from cb.events where data ->> 'what' = 'restart'`)[0].summary, 'restart sv-B2@mac1 (opus to sonnet)');
 });
 
 test('a closing session cannot claim', async () => {
   const { sql, sup } = await setup();
   await card(sql, { stage: 'build' });
-  assert.equal((await sup`select cb.supervise_mark('sv-B1@macbook', true) as r`)[0].r, true);
-  const claim = async () => (await sql`select id from cb.task_claim('sv', 'sv-B1@macbook')`).length;
-  const next = async () => (await sql`select cb.inbox('macbook', 'p1', 0) as r`)[0].r.next_work.length;
-  assert.equal((await sql`select count(*)::int as n from cb.task_queue('sv', 'sv-B1@macbook')`)[0].n, 0);
+  assert.equal((await sup`select cb.supervise_mark('sv-B1@mac1', true) as r`)[0].r, true);
+  const claim = async () => (await sql`select id from cb.task_claim('sv', 'sv-B1@mac1')`).length;
+  const next = async () => (await sql`select cb.inbox('mac1', 'p1', 0) as r`)[0].r.next_work.length;
+  assert.equal((await sql`select count(*)::int as n from cb.task_queue('sv', 'sv-B1@mac1')`)[0].n, 0);
   assert.equal(await claim(), 0);
   assert.equal(await next(), 0);
-  await sql`update cb.sessions set closing_at = now() - interval '6 minutes' where actor = 'sv-B1@macbook'`;
+  await sql`update cb.sessions set closing_at = now() - interval '6 minutes' where actor = 'sv-B1@mac1'`;
   assert.equal(await next(), 1);
   assert.equal(await claim(), 1);
 });
@@ -117,27 +117,27 @@ test('a closing session cannot claim', async () => {
 test('a marked actor that binds again (a restart under the same name) can claim', async () => {
   const { sql, sup } = await setup();
   await card(sql, { stage: 'build' });
-  assert.equal((await sup`select cb.supervise_mark('sv-B1@macbook', true) as r`)[0].r, true);
-  await sql`select cb.iam('macbook', 'p9', 'sv-B1@macbook', 'sv', 'builder')`; // the restarted session's new pane
-  assert.equal((await sql`select count(*)::int as n from cb.sessions where actor = 'sv-B1@macbook' and closing_at is not null`)[0].n, 0);
-  assert.equal((await sql`select id from cb.task_claim('sv', 'sv-B1@macbook')`).length, 1);
+  assert.equal((await sup`select cb.supervise_mark('sv-B1@mac1', true) as r`)[0].r, true);
+  await sql`select cb.iam('mac1', 'p9', 'sv-B1@mac1', 'sv', 'builder')`; // the restarted session's new pane
+  assert.equal((await sql`select count(*)::int as n from cb.sessions where actor = 'sv-B1@mac1' and closing_at is not null`)[0].n, 0);
+  assert.equal((await sql`select id from cb.task_claim('sv', 'sv-B1@mac1')`).length, 1);
 });
 
 test('a mark loses to a held card', async () => {
   const { sql, sup } = await setup();
-  const id = await card(sql, { stage: 'build', assignee: 'sv-B1@macbook' });
+  const id = await card(sql, { stage: 'build', assignee: 'sv-B1@mac1' });
   await sql`update cb.tasks set status = 'in_progress' where id = ${id}`;
-  assert.equal((await sup`select cb.supervise_mark('sv-B1@macbook', true) as r`)[0].r, false);
-  assert.equal((await sql`select closing_at from cb.sessions where actor = 'sv-B1@macbook'`)[0].closing_at, null);
-  assert.equal((await sup`select cb.supervise_mark('sv-B2@macbook', true) as r`)[0].r, true);
-  assert.equal((await sup`select cb.supervise_mark('sv-B2@macbook', false) as r`)[0].r, false);
-  assert.equal((await sql`select closing_at from cb.sessions where actor = 'sv-B2@macbook'`)[0].closing_at, null);
+  assert.equal((await sup`select cb.supervise_mark('sv-B1@mac1', true) as r`)[0].r, false);
+  assert.equal((await sql`select closing_at from cb.sessions where actor = 'sv-B1@mac1'`)[0].closing_at, null);
+  assert.equal((await sup`select cb.supervise_mark('sv-B2@mac1', true) as r`)[0].r, true);
+  assert.equal((await sup`select cb.supervise_mark('sv-B2@mac1', false) as r`)[0].r, false);
+  assert.equal((await sql`select closing_at from cb.sessions where actor = 'sv-B2@mac1'`)[0].closing_at, null);
 });
 
 test('supervisor-only', async () => {
   const { sql } = await setup();
-  await assert.rejects(sql`select cb.supervise_mark('sv-B1@macbook', true)`, /only the supervisor can do this/);
-  await assert.rejects(sql`select cb.supervise_log('sv', 'start', 'sv-B3@macbook')`, /only the supervisor can do this/);
+  await assert.rejects(sql`select cb.supervise_mark('sv-B1@mac1', true)`, /only the supervisor can do this/);
+  await assert.rejects(sql`select cb.supervise_log('sv', 'start', 'sv-B3@mac1')`, /only the supervisor can do this/);
 });
 
 test('squad_set supervise', async () => {
@@ -151,22 +151,22 @@ test('squad_set supervise', async () => {
 
 test('digest line', async () => {
   const { sql, sup } = await setup();
-  await sup`select cb.supervise_log('sv', 'start', 'sv-B1@macbook')`;
-  await sup`select cb.supervise_log('sv', 'start', 'sv-B2@macbook')`;
-  await sup`select cb.supervise_log('sv', 'close', 'sv-B1@macbook')`;
+  await sup`select cb.supervise_log('sv', 'start', 'sv-B1@mac1')`;
+  await sup`select cb.supervise_log('sv', 'start', 'sv-B2@mac1')`;
+  await sup`select cb.supervise_log('sv', 'close', 'sv-B1@mac1')`;
   let d = (await sql`select cb.digest('sv', now() - interval '1 hour') as r`)[0].r;
   assert.ok(d.includes('supervisor: started 2, closed 1, restored 0 (cb sessions sv)'), JSON.stringify(d));
-  await sup`select cb.supervise_log('sv', 'down_again', 'sv-B2@macbook', 'twice in 30 min')`;
+  await sup`select cb.supervise_log('sv', 'down_again', 'sv-B2@mac1', 'twice in 30 min')`;
   d = (await sql`select cb.digest('sv', now() - interval '1 hour') as r`)[0].r;
-  assert.ok(d.includes('sv-B2@macbook down again: twice in 30 min'), JSON.stringify(d));
+  assert.ok(d.includes('sv-B2@mac1 down again: twice in 30 min'), JSON.stringify(d));
   const [e] = await sql`select actor, kind, summary, data from cb.events where kind = 'supervisor' order by id limit 1`;
-  assert.deepEqual({ ...e, data: { ...e.data } }, { actor: 'supervisor', kind: 'supervisor', summary: 'start sv-B1@macbook', data: { what: 'start', session: 'sv-B1@macbook' } });
+  assert.deepEqual({ ...e, data: { ...e.data } }, { actor: 'supervisor', kind: 'supervisor', summary: 'start sv-B1@mac1', data: { what: 'start', session: 'sv-B1@mac1' } });
 });
 
 test('a runner event needs no project, and sessions_overview hides the supervisor', async () => {
   const { sql, sup } = await setup();
   await sup`select cb.supervise_log(null, 'runner', 'runner')`;
-  await sup`select cb.supervise_log('sv', 'start', 'sv-B3@macbook')`;
+  await sup`select cb.supervise_log('sv', 'start', 'sv-B3@mac1')`;
   const rows = (await sql`select cb.sessions_overview('sv') as r`)[0].r;
   assert.ok(!rows.some((x: any) => x.actor === 'supervisor' || x.actor === 'runner'));
   const all = (await sql`select cb.sessions_overview() as r`)[0].r;
@@ -175,15 +175,15 @@ test('a runner event needs no project, and sessions_overview hides the superviso
 
 test('supervise_mark is false for an actor with no session', async () => {
   const { sup } = await setup();
-  assert.equal((await sup`select cb.supervise_mark('sv-B7@macbook', true) as r`)[0].r, false);
+  assert.equal((await sup`select cb.supervise_mark('sv-B7@mac1', true) as r`)[0].r, false);
 });
 
 test('supervise_log refuses an empty session and a sensitive note, cuts long notes, keeps the note in data', async () => {
   const { sql, sup } = await setup();
   await assert.rejects(sup`select cb.supervise_log('sv', 'start', '')`, /session is required/);
   await assert.rejects(sup`select cb.supervise_log('sv', 'start', null)`, /session is required/);
-  await assert.rejects(sup`select cb.supervise_log('sv', 'blocked', 'sv-B1@macbook', 'password: hunter2hunter2')`, /looks like|keeps no such text/);
-  await sup`select cb.supervise_log('sv', 'blocked', 'sv-B1@macbook', ${'x'.repeat(300)})`;
+  await assert.rejects(sup`select cb.supervise_log('sv', 'blocked', 'sv-B1@mac1', 'password: hunter2hunter2')`, /looks like|keeps no such text/);
+  await sup`select cb.supervise_log('sv', 'blocked', 'sv-B1@mac1', ${'x'.repeat(300)})`;
   const [e] = await sql`select data from cb.events where kind = 'supervisor' order by id desc limit 1`;
   assert.equal(e.data.note.length, 200);
   assert.deepEqual(Object.keys(e.data).sort(), ['note', 'session', 'what']);
@@ -191,10 +191,10 @@ test('supervise_log refuses an empty session and a sensitive note, cuts long not
 
 test('digest: blocked line, and the totals line survives six down_again events', async () => {
   const { sql, sup } = await setup();
-  await sup`select cb.supervise_log('sv', 'blocked', 'sv-B1@macbook', 'startup dialog')`;
+  await sup`select cb.supervise_log('sv', 'blocked', 'sv-B1@mac1', 'startup dialog')`;
   let d = (await sql`select cb.digest('sv', now() - interval '1 hour') as r`)[0].r;
-  assert.ok(d.includes('sv-B1@macbook blocked: startup dialog'), JSON.stringify(d));
-  for (let i = 1; i <= 6; i++) await sup`select cb.supervise_log('sv', 'down_again', ${'sv-B' + i + '@macbook'}, 'twice')`;
+  assert.ok(d.includes('sv-B1@mac1 blocked: startup dialog'), JSON.stringify(d));
+  for (let i = 1; i <= 6; i++) await sup`select cb.supervise_log('sv', 'down_again', ${'sv-B' + i + '@mac1'}, 'twice')`;
   d = (await sql`select cb.digest('sv', now() - interval '1 hour') as r`)[0].r;
   const at = d.findIndex((l: string) => l.startsWith('supervisor: started 0, closed 0, restored 0'));
   assert.ok(at > 0, JSON.stringify(d));
@@ -203,41 +203,41 @@ test('digest: blocked line, and the totals line survives six down_again events',
 
 test('digest: a failed start gets its own line', async () => {
   const { sql, sup } = await setup();
-  await sup`select cb.supervise_log('sv', 'failed', 'sv-B1@macbook', 'model missing')`;
+  await sup`select cb.supervise_log('sv', 'failed', 'sv-B1@mac1', 'model missing')`;
   const d = (await sql`select cb.digest('sv', now() - interval '1 hour') as r`)[0].r;
-  assert.ok(d.includes('sv-B1@macbook failed to start: model missing'), JSON.stringify(d));
+  assert.ok(d.includes('sv-B1@mac1 failed to start: model missing'), JSON.stringify(d));
 });
 
 test('down_again_logged after a restore then a down_again', async () => {
   const { sup } = await setup();
-  await sup`select cb.supervise_log('sv', 'restore', 'sv-B1@macbook')`;
-  let b1 = (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@macbook');
+  await sup`select cb.supervise_log('sv', 'restore', 'sv-B1@mac1')`;
+  let b1 = (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@mac1');
   assert.deepEqual([!!b1.last_restore, b1.down_again_logged], [true, false]);
-  await sup`select cb.supervise_log('sv', 'down_again', 'sv-B1@macbook')`;
-  b1 = (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@macbook');
+  await sup`select cb.supervise_log('sv', 'down_again', 'sv-B1@mac1')`;
+  b1 = (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@mac1');
   assert.equal(b1.down_again_logged, true);
 });
 
 test('last_event: a name reused by a fresh bind starts its idle clock at the bind, not at an old event', async () => {
   const { sql, sup } = await setup();
-  await sql`insert into cb.events (actor, project, kind, summary, at) values ('sv-B1@macbook', 'sv', 'note', 'old', now() - interval '2 hours')`;
-  await sql`update cb.sessions set started_at = now(), last_seen = now() where actor = 'sv-B1@macbook'`;
-  const b1 = (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@macbook');
-  const [{ started_at }] = await sql`select started_at from cb.sessions where actor = 'sv-B1@macbook'`;
+  await sql`insert into cb.events (actor, project, kind, summary, at) values ('sv-B1@mac1', 'sv', 'note', 'old', now() - interval '2 hours')`;
+  await sql`update cb.sessions set started_at = now(), last_seen = now() where actor = 'sv-B1@mac1'`;
+  const b1 = (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@mac1');
+  const [{ started_at }] = await sql`select started_at from cb.sessions where actor = 'sv-B1@mac1'`;
   assert.equal(new Date(b1.last_event).getTime(), new Date(started_at).getTime());
 });
 
 test('asks: open dashboard asks to the session are counted, done ones are not', async () => {
   const { sql, sup } = await setup();
-  await sql`insert into cb.asks (project, to_actor, body) values ('sv', 'sv-B1@macbook', 'x'), ('sv', 'sv-B1@macbook', 'y')`;
-  await sql`insert into cb.asks (project, to_actor, body, status) values ('sv', 'sv-B1@macbook', 'z', 'done')`;
+  await sql`insert into cb.asks (project, to_actor, body) values ('sv', 'sv-B1@mac1', 'x'), ('sv', 'sv-B1@mac1', 'y')`;
+  await sql`insert into cb.asks (project, to_actor, body, status) values ('sv', 'sv-B1@mac1', 'z', 'done')`;
   const by = Object.fromEntries((await state(sup)).sessions.map((x: any) => [x.actor, x]));
-  assert.deepEqual([by['sv-B1@macbook'].asks, by['sv-B2@macbook'].asks], [2, 0]);
+  assert.deepEqual([by['sv-B1@mac1'].asks, by['sv-B2@mac1'].asks], [2, 0]);
 });
 
 test('supervise_log refuses a session that is not a session name', async () => {
   const { sup } = await setup();
-  for (const bad of ['sv B1', 'x'.repeat(65), "sv-B1@macbook'; --", 'sv/B1']) {
+  for (const bad of ['sv B1', 'x'.repeat(65), "sv-B1@mac1'; --", 'sv/B1']) {
     await assert.rejects(sup`select cb.supervise_log('sv', 'start', ${bad})`, /session must be/);
   }
   await sup`select cb.supervise_log('sv', 'start', ${'sv-B1@mac.book_x'})`;
@@ -245,44 +245,44 @@ test('supervise_log refuses a session that is not a session name', async () => {
 
 test('down_again_since_bind: set by a down_again, cleared when the name binds again', async () => {
   const { sql, sup } = await setup();
-  const b1 = async () => (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@macbook').down_again_since_bind;
+  const b1 = async () => (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@mac1').down_again_since_bind;
   assert.equal(await b1(), false);
-  await sup`select cb.supervise_log('sv', 'restore', 'sv-B1@macbook')`;
-  await sup`select cb.supervise_log('sv', 'down_again', 'sv-B1@macbook')`;
+  await sup`select cb.supervise_log('sv', 'restore', 'sv-B1@mac1')`;
+  await sup`select cb.supervise_log('sv', 'down_again', 'sv-B1@mac1')`;
   assert.equal(await b1(), true);
-  await sql`select cb.iam('macbook', 'p1', 'sv-B1@macbook', 'sv', 'builder')`; // bound again by hand
+  await sql`select cb.iam('mac1', 'p1', 'sv-B1@mac1', 'sv', 'builder')`; // bound again by hand
   assert.equal(await b1(), false);
 });
 
 test('last_restore_failed: the latest restore did not start; a later restore that started clears it', async () => {
   const { sup } = await setup();
-  const b1 = async () => (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@macbook').last_restore_failed;
+  const b1 = async () => (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@mac1').last_restore_failed;
   assert.equal(await b1(), false);
-  await sup`select cb.supervise_log('sv', 'restore', 'sv-B1@macbook', 'start failed')`;
+  await sup`select cb.supervise_log('sv', 'restore', 'sv-B1@mac1', 'start failed')`;
   assert.equal(await b1(), true);
-  await sup`select cb.supervise_log('sv', 'restore', 'sv-B1@macbook', 'builder')`; // a restore that started notes its role
+  await sup`select cb.supervise_log('sv', 'restore', 'sv-B1@mac1', 'builder')`; // a restore that started notes its role
   assert.equal(await b1(), false);
 });
 
 test('waiting and sessions per repo', async () => {
   const ZED = {
-    machines: { macbook: { herdr: 'macbook', board: '/Users/me/Work/claude-board' } },
-    repos: { api: { home: true, paths: { macbook: '/Users/me/Work/ZED/api' } }, dashboard: { paths: { macbook: '/Users/me/Work/ZED/dashboard' } } },
+    machines: { mac1: { herdr: 'macbook', board: '/Users/me/Work/claude-board' } },
+    repos: { api: { home: true, paths: { mac1: '/Users/me/Work/ZED/api' } }, dashboard: { paths: { mac1: '/Users/me/Work/ZED/dashboard' } } },
     areas: [{ name: 'api', repo: 'api' }, { name: 'dashboard', repo: 'dashboard' }],
-    roles: { lead: { count: 1, machine: 'macbook' }, owner: { machine: 'macbook' },
-             builder: { count: { api: 1, dashboard: 1 }, machine: 'macbook' }, reviewer: { count: { api: 1, dashboard: 1 }, machine: 'macbook' } },
+    roles: { lead: { count: 1, machine: 'mac1' }, owner: { machine: 'mac1' },
+             builder: { count: { api: 1, dashboard: 1 }, machine: 'mac1' }, reviewer: { count: { api: 1, dashboard: 1 }, machine: 'mac1' } },
     supervise: true,
   };
   const { sql, sup } = await setup(ZED);
-  await sql`update cb.sessions set repo = 'api' where actor = 'sv-B1@macbook'`; // sv-B2 bound before repos: the home repo
-  await sql`insert into cb.sessions (machine, pane, actor, project, role, repo) values ('macbook','p3','sv-dashboard-B1@macbook','sv','builder','dashboard')`;
+  await sql`update cb.sessions set repo = 'api' where actor = 'sv-B1@mac1'`; // sv-B2 bound before repos: the home repo
+  await sql`insert into cb.sessions (machine, pane, actor, project, role, repo) values ('mac1','p3','sv-dashboard-B1@mac1','sv','builder','dashboard')`;
   const repos = async (id: number, r: string[] | null) => sql`update cb.tasks set repos = ${r} where id = ${id}`;
   const part = (id: number, repo: string, stage: string, assignee: string | null = null) =>
     sql`insert into cb.task_parts (task_id, repo, stage, status, assignee) values (${id}, ${repo}, ${stage}, ${assignee ? 'in_progress' : 'next'}, ${assignee})`;
   // two parts at build, the api part held: only the dashboard part waits
   const two = await card(sql, { stage: 'build' });
   await repos(two, ['api', 'dashboard']);
-  await part(two, 'api', 'build', 'sv-B1@macbook'); await part(two, 'dashboard', 'build');
+  await part(two, 'api', 'build', 'sv-B1@mac1'); await part(two, 'dashboard', 'build');
   let s = await state(sup);
   assert.deepEqual(s.waiting.builder, { api: 0, dashboard: 1 });
   // a one-repo dashboard card adds one to dashboard
@@ -292,7 +292,7 @@ test('waiting and sessions per repo', async () => {
   // a part already at review while its card is at build: neither a builder's nor a reviewer's yet
   const ahead = await card(sql, { stage: 'build' });
   await repos(ahead, ['api', 'dashboard']);
-  await part(ahead, 'api', 'review'); await part(ahead, 'dashboard', 'build', 'sv-dashboard-B1@macbook');
+  await part(ahead, 'api', 'review'); await part(ahead, 'dashboard', 'build', 'sv-dashboard-B1@mac1');
   // a one-repo api card in review
   await repos(await card(sql, { stage: 'review' }), ['api']);
   // a design card tagged dashboard: its owner's
@@ -303,14 +303,14 @@ test('waiting and sessions per repo', async () => {
   assert.deepEqual(s.waiting.owner, { api: 0, dashboard: 1 });
   assert.equal(s.waiting.architect, 0);
   const by = Object.fromEntries(s.sessions.map((x: any) => [x.actor, x.repo]));
-  assert.deepEqual(by, { 'sv-B1@macbook': 'api', 'sv-B2@macbook': 'api', 'sv-dashboard-B1@macbook': 'dashboard' });
+  assert.deepEqual(by, { 'sv-B1@mac1': 'api', 'sv-B2@mac1': 'api', 'sv-dashboard-B1@mac1': 'dashboard' });
 });
 
 test('a squad with one repo: a card with no repos named counts under it', async () => {
   const ONE = {
-    machines: { macbook: { herdr: 'macbook', board: '/Users/me/Work/claude-board' } },
-    repos: { api: { paths: { macbook: '/Users/me/Work/ZED/api' } } },
-    roles: { builder: { count: { api: 2 }, machine: 'macbook' }, reviewer: { count: { api: 1 }, machine: 'macbook' } },
+    machines: { mac1: { herdr: 'macbook', board: '/Users/me/Work/claude-board' } },
+    repos: { api: { paths: { mac1: '/Users/me/Work/ZED/api' } } },
+    roles: { builder: { count: { api: 2 }, machine: 'mac1' }, reviewer: { count: { api: 1 }, machine: 'mac1' } },
     supervise: true,
   };
   const { sql, sup } = await setup(ONE);
@@ -322,25 +322,25 @@ test('a squad with one repo: a card with no repos named counts under it', async 
 
 test("#4787: quota_told stands from a quota log until the seat's next board event or a new bind", async () => {
   const { sql, sup } = await setup();
-  const b1 = async () => (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@macbook').quota_told;
+  const b1 = async () => (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@mac1').quota_told;
   assert.equal(await b1(), false);
-  await sup`select cb.supervise_log('sv', 'quota', 'sv-B1@macbook', 'herdr pane w1:p9')`;
+  await sup`select cb.supervise_log('sv', 'quota', 'sv-B1@mac1', 'herdr pane w1:p9')`;
   assert.equal(await b1(), true);
-  await sql`insert into cb.events (actor, project, kind, summary) values ('sv-B2@macbook', 'sv', 'note', 'another seat')`;
+  await sql`insert into cb.events (actor, project, kind, summary) values ('sv-B2@mac1', 'sv', 'note', 'another seat')`;
   assert.equal(await b1(), true);
-  await sql`insert into cb.events (actor, project, kind, summary) values ('sv-B1@macbook', 'sv', 'note', 'working again')`;
+  await sql`insert into cb.events (actor, project, kind, summary) values ('sv-B1@mac1', 'sv', 'note', 'working again')`;
   assert.equal(await b1(), false);
-  await sup`select cb.supervise_log('sv', 'quota', 'sv-B1@macbook')`;
+  await sup`select cb.supervise_log('sv', 'quota', 'sv-B1@mac1')`;
   assert.equal(await b1(), true);
-  await sql`update cb.sessions set started_at = clock_timestamp() where actor = 'sv-B1@macbook'`; // a restart: a new session
+  await sql`update cb.sessions set started_at = clock_timestamp() where actor = 'sv-B1@mac1'`; // a restart: a new session
   assert.equal(await b1(), false);
 });
 
 test('#4787: a quota stop has its own digest line', async () => {
   const { sql, sup } = await setup();
-  await sup`select cb.supervise_log('sv', 'quota', 'sv-B1@macbook', 'herdr pane w1:p9')`;
+  await sup`select cb.supervise_log('sv', 'quota', 'sv-B1@mac1', 'herdr pane w1:p9')`;
   const d = (await sql`select cb.digest('sv', now() - interval '1 hour') as r`)[0].r;
-  assert.ok(d.includes('sv-B1@macbook stopped by its quota: herdr pane w1:p9'), JSON.stringify(d));
+  assert.ok(d.includes('sv-B1@mac1 stopped by its quota: herdr pane w1:p9'), JSON.stringify(d));
 });
 
 test('#4559 slice 3: a supervised project that is not live winds down; running jobs are counted apart', async () => {
@@ -360,7 +360,7 @@ test('#4559 slice 3: a supervised project that is not live winds down; running j
 test('#4806, #6857 (Q4113): a project with no stages is supervised when its squad says so; every free Next card waits for a builder', async () => {
   const { sql, sup } = await setup();
   await card(sql, { stage: 'build' }); await card(sql, { stage: null }); await card(sql, { stage: null, type: 'research' });
-  await card(sql, { stage: null, assignee: 'sv-B9@macbook' }); // held: not waiting
+  await card(sql, { stage: null, assignee: 'sv-B9@mac1' }); // held: not waiting
   await card(sql, { stage: null, labels: ['gated'] }); // never handed out: not waiting
   await sql`select cb.project_pipeline('sv', false, 'ahmed')`;
   let s = await state(sup);
@@ -392,11 +392,11 @@ test('#4806: the board names the projects the supervisor will act on', async () 
 
 test('#5008: refused log marks a seat stuck in supervise_state, sessions_overview, cb sessions and digest, never switches, and clears on restart', async () => {
   const { sql, sup } = await setup();
-  const c1 = await card(sql, { stage: 'review', assignee: 'sv-B1@macbook' });
+  const c1 = await card(sql, { stage: 'review', assignee: 'sv-B1@mac1' });
   await sql`update cb.tasks set status = 'in_progress' where id = ${c1}`;
   await sql`select cb.project_auto_backup('sv', true, 'ahmed')`;
-  const b1State = async () => (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@macbook');
-  const b1Overview = async () => (await sql`select cb.sessions_overview('sv') as r`)[0].r.find((x: any) => x.actor === 'sv-B1@macbook');
+  const b1State = async () => (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@mac1');
+  const b1Overview = async () => (await sql`select cb.sessions_overview('sv') as r`)[0].r.find((x: any) => x.actor === 'sv-B1@mac1');
   const cbSessions = () => {
     const r = spawnSync(process.execPath, ['cli/cb.ts', 'sessions', 'sv'], {
       encoding: 'utf8', timeout: 30_000, env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '' },
@@ -410,18 +410,18 @@ test('#5008: refused log marks a seat stuck in supervise_state, sessions_overvie
   assert.equal((await b1Overview()).stuck, null);
   assert.doesNotMatch(cbSessions(), /stuck \(provider refusal\)/);
 
-  await sup`select cb.supervise_log('sv', 'refused', 'sv-B1@macbook', 'herdr pane w1:p9')`;
+  await sup`select cb.supervise_log('sv', 'refused', 'sv-B1@mac1', 'herdr pane w1:p9')`;
   assert.equal((await b1State()).refused_told, true);
   assert.equal((await b1Overview()).stuck, 'provider refusal');
-  assert.match(cbSessions(), /sv-B1@macbook[^\n]*⚠ stuck \(provider refusal\)/);
+  assert.match(cbSessions(), /sv-B1@mac1[^\n]*⚠ stuck \(provider refusal\)/);
   // a refused seat is never auto-switched (unlike a quota stop)
-  assert.equal((await sql`select cb._may_switch('sv-B1@macbook') as ok`)[0].ok, false);
+  assert.equal((await sql`select cb._may_switch('sv-B1@mac1') as ok`)[0].ok, false);
   // digest carries it
   const d = (await sql`select cb.digest('sv', now() - interval '1 hour') as r`)[0].r;
-  assert.ok(d.includes('sv-B1@macbook stuck on a provider refusal: herdr pane w1:p9'), JSON.stringify(d));
+  assert.ok(d.includes('sv-B1@mac1 stuck on a provider refusal: herdr pane w1:p9'), JSON.stringify(d));
 
   // fresh restart clears stuck and refused_told
-  await sql`update cb.sessions set started_at = clock_timestamp() where actor = 'sv-B1@macbook'`;
+  await sql`update cb.sessions set started_at = clock_timestamp() where actor = 'sv-B1@mac1'`;
   assert.equal((await b1State()).refused_told, false);
   assert.equal((await b1Overview()).stuck, null);
   assert.doesNotMatch(cbSessions(), /stuck \(provider refusal\)/);
@@ -429,30 +429,30 @@ test('#5008: refused log marks a seat stuck in supervise_state, sessions_overvie
 
 test('#6721: a live seat whose delivery fails and that is also quota-stopped or refused shows every cause, the quota reset too', async () => {
   const { sql, sup } = await setup();
-  const b1 = async () => (await sql`select cb.sessions_overview('sv') as r`)[0].r.find((x: any) => x.actor === 'sv-B1@macbook');
+  const b1 = async () => (await sql`select cb.sessions_overview('sv') as r`)[0].r.find((x: any) => x.actor === 'sv-B1@mac1');
   const cbSessions = () => {
     const r = spawnSync(process.execPath, ['cli/cb.ts', 'sessions', 'sv'], {
       encoding: 'utf8', timeout: 30_000, env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '' },
     });
     assert.equal(r.status, 0, r.stderr);
-    return r.stdout.split('\n').find((l) => l.startsWith('sv-B1@macbook')) ?? '';
+    return r.stdout.split('\n').find((l) => l.startsWith('sv-B1@mac1')) ?? '';
   };
-  await sql`update cb.sessions set last_seen = now(), delivery_fault = 'spawn E2BIG', delivery_fault_at = now() where actor = 'sv-B1@macbook'`;
+  await sql`update cb.sessions set last_seen = now(), delivery_fault = 'spawn E2BIG', delivery_fault_at = now() where actor = 'sv-B1@mac1'`;
   assert.deepEqual([(await b1()).stuck, (await b1()).stuck_all], ['delivery fails: spawn E2BIG', ['delivery fails: spawn E2BIG']]);
 
-  await sup`select cb.supervise_log('sv', 'quota', 'sv-B1@macbook', 'herdr pane w1:p9', ${3 * 3600})`;
+  await sup`select cb.supervise_log('sv', 'quota', 'sv-B1@mac1', 'herdr pane w1:p9', ${3 * 3600})`;
   const row = await b1();
   assert.equal(row.stuck, 'delivery fails: spawn E2BIG', 'stuck keeps its first cause');
   assert.deepEqual(row.stuck_all, ['delivery fails: spawn E2BIG', 'quota']);
   assert.ok(row.quota_until);
   assert.match(cbSessions(), /⚠ stuck \(delivery fails: spawn E2BIG; quota[^)]*\b\d\d:\d\dZ\)/);
 
-  await sup`select cb.supervise_log('sv', 'refused', 'sv-B1@macbook', 'herdr pane w1:p9')`;
+  await sup`select cb.supervise_log('sv', 'refused', 'sv-B1@mac1', 'herdr pane w1:p9')`;
   assert.deepEqual((await b1()).stuck_all, ['delivery fails: spawn E2BIG', 'provider refusal', 'quota']);
   assert.match(cbSessions(), /⚠ stuck \(delivery fails: spawn E2BIG; provider refusal; quota[^)]*\)/);
 
   // no cause: null, as stuck is
-  await sql`update cb.sessions set started_at = clock_timestamp(), delivery_fault = null where actor = 'sv-B1@macbook'`;
+  await sql`update cb.sessions set started_at = clock_timestamp(), delivery_fault = null where actor = 'sv-B1@mac1'`;
   assert.deepEqual([(await b1()).stuck, (await b1()).stuck_all], [null, null]);
   assert.doesNotMatch(cbSessions(), /stuck/);
 });

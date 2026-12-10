@@ -54,28 +54,28 @@ const rmSeat = (pane: string) => { for (const f of Object.values(seatFiles(pane)
 
 test('iam binds a pane to an actor; the CLI acts as it', async () => {
   const sql = await db();
-  const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: '', HERDR_PANE_ID: 'w1:p3', CB_MACHINE: 'MacBook' };
+  const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: '', HERDR_PANE_ID: 'w1:p3', CB_MACHINE: 'Mac1' };
   const run = (args: string[]) => spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8', env });
-  assert.equal(run(['iam', 'W1@macbook']).status, 0);
+  assert.equal(run(['iam', 'W1@mac1']).status, 0);
   run(['add', 'demo', 'mine now', '-s', 'in_progress']);
   const [t] = await sql`select assignee, created_by from cb.tasks`;
-  assert.deepEqual({ ...t }, { assignee: 'W1@macbook', created_by: 'W1@macbook' });
+  assert.deepEqual({ ...t }, { assignee: 'W1@mac1', created_by: 'W1@mac1' });
   const [s] = await sql`select machine, pane, actor from cb.sessions`;
-  assert.deepEqual({ ...s }, { machine: 'macbook', pane: 'w1:p3', actor: 'W1@macbook' });
+  assert.deepEqual({ ...s }, { machine: 'mac1', pane: 'w1:p3', actor: 'W1@mac1' });
 });
 
 test('inbox: my answered questions and others\' changes to my tasks', async () => {
   const sql = await db();
-  await sql`select cb.iam('macbook', 'w1:p3', 'W1')`;
+  await sql`select cb.iam('mac1', 'w1:p3', 'W1')`;
   await sql`select cb.task_add(project => 'demo', title => 'T', status => 'in_progress', actor => 'W1')`;
-  await sql`select cb.ask(project => 'demo', body => 'which?', task_id => '1', reply_to => ${sql.json({ machine: 'MacBook', pane: 'w1:p3' })}, actor => 'W1')`;
-  await sql`select cb.ask(project => 'demo', body => 'not mine', reply_to => ${sql.json({ machine: 'macbook', pane: 'w2:p1' })}, actor => 'ahmed')`;
+  await sql`select cb.ask(project => 'demo', body => 'which?', task_id => '1', reply_to => ${sql.json({ machine: 'Mac1', pane: 'w1:p3' })}, actor => 'W1')`;
+  await sql`select cb.ask(project => 'demo', body => 'not mine', reply_to => ${sql.json({ machine: 'mac1', pane: 'w2:p1' })}, actor => 'ahmed')`;
   const [{ start }] = await sql`select coalesce(max(id), 0) as start from cb.events`;
   await sql`select cb.answer('1', 'A')`;
   await sql`select cb.answer('2', 'B')`;
   await sql`select cb.task_move('1', 'review', 'Ahmed wants eyes', 'ahmed')`;
   await sql`select cb.log('demo', 'self note', '1', '{}', 'W1')`;
-  const [{ i }] = await sql`select cb.inbox('macbook', 'w1:p3', ${start}) as i`;
+  const [{ i }] = await sql`select cb.inbox('mac1', 'w1:p3', ${start}) as i`;
   assert.equal(i.actor, 'W1');
   assert.deepEqual(i.answers.map((a: any) => [Number(a.id), a.answer]), [[1, 'A']]);
   assert.deepEqual(i.events.map((e: any) => [e.kind, e.summary]), [['moved', 'Ahmed wants eyes']]);
@@ -183,9 +183,9 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
     assert.match(inbox.got.at(-1).message.content, /Message from runner: job #4/);
     assert.doesNotMatch(inbox.got.at(-1).message.content, /cb tell runner/);
     // nor do the supervisor's (#3601)
-    await fromSupervisor`select cb.tell(${me}, 'sv-B1@macbook waits on a startup dialog', 'supervisor')`;
+    await fromSupervisor`select cb.tell(${me}, 'sv-B1@mac1 waits on a startup dialog', 'supervisor')`;
     await waitFor(() => /startup dialog/.test(inbox.got.at(-1)?.message.content ?? ''));
-    assert.match(inbox.got.at(-1).message.content, /Message from supervisor: sv-B1@macbook waits/);
+    assert.match(inbox.got.at(-1).message.content, /Message from supervisor: sv-B1@mac1 waits/);
     assert.doesNotMatch(inbox.got.at(-1).message.content, /cb tell supervisor/);
     // a huddle line from another member is pushed too
     await sql`select cb.iam('testbox', ${pane}, ${me}, 'demo')`;
@@ -207,10 +207,10 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
     assert.match(inbox.got.at(-1).message.content, /Huddle #1 "rollout": guestlead \(guest from guestproj\): hello from outside/);
     // a bug filed in its project while no orchestrator is live reaches this session
     await sql`update cb.sessions set last_seen = now() - interval '25 hours' where actor = 'orch'`;
-    await sql`select cb.task_add(project => 'demo', title => 'save crashes', body => ${'Click save twice.\nExpected one save.'}, status => 'next', type => 'bug', actor => 'W7@macbook')`;
+    await sql`select cb.task_add(project => 'demo', title => 'save crashes', body => ${'Click save twice.\nExpected one save.'}, status => 'next', type => 'bug', actor => 'W7@mac1')`;
     await waitFor(() => /filed bug/.test(inbox.got.at(-1)?.message.content ?? ''));
     assert.match(inbox.got.at(-1).message.content,
-      /W7@macbook filed bug #2 'save crashes' in demo: Click save twice\. Assign it: cb edit 2 --assignee <worker> \(or take it\)\./);
+      /W7@mac1 filed bug #2 'save crashes' in demo: Click save twice\. Assign it: cb edit 2 --assignee <worker> \(or take it\)\./);
     // Ahmed opens a huddle from the dashboard: the session hears it's him, and is waiting for a reply
     const seen = inbox.got.length;
     await sql`select cb.huddle_open('Rollout plan', ${sql.json([me])}, null, 'ahmed', 'demo')`;
@@ -743,7 +743,7 @@ test('a changed answer is pushed again as CHANGED, with the old one; the orchest
   const pane = `p-relay-chg-${process.pid}`;
   rmSeat(pane);
   await sql`select cb.ask(project => 'demo', body => 'Rotate keys?', task_id => null, reply_to => ${sql.json({ machine: 'testbox', pane })}, actor => 'W9')`;
-  await sql`select cb.iam('pc', 'w2:p2', 'orch@shaltoot', 'demo')`; await sql`select cb.inbox('pc', 'w2:p2', 0)`;
+  await sql`select cb.iam('pc', 'w2:p2', 'orch@pc1', 'demo')`; await sql`select cb.inbox('pc', 'w2:p2', 0)`;
   await sql`select cb.answer('1', 'Rotate now')`;
   await sql`select cb.answer_delivered('1', 'W9')`;
   const relay = spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore',
@@ -949,16 +949,16 @@ test('a session stays in its project: no pulling or messaging across, filing a t
   await sql`select cb.task_add(project => 'iris', title => 'iris work', status => 'next')`;
   await sql`select cb.task_add(project => 'board', title => 'seed')`;
   await sql`select cb.project_alias('tamarind', 'iris', '[]')`;
-  await sql`select cb.iam('mac', 'w1:p3', 'W2@macbook', 'iris')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'W2@mac1', 'iris')`;
   run(['iam', 'board-dev', 'board']);
   for (const p of ['iris', 'tamarind']) {
     const r = run(['next', p]);
     assert.equal(r.status, 1, p);
     assert.match(r.stderr, /this session works in board; iris's work is for iris's sessions/);
   }
-  const t = run(['tell', 'W2@macbook', 'hi']);
+  const t = run(['tell', 'W2@mac1', 'hi']);
   assert.equal(t.status, 1);
-  assert.match(t.stderr, /W2@macbook works in iris; this session works in board/);
+  assert.match(t.stderr, /W2@mac1 works in iris; this session works in board/);
   assert.equal(run(['add', 'iris', 'bug report for iris']).status, 0);
   const [{ n }] = await sql`select count(*)::int as n from cb.events where kind = 'message'`;
   assert.equal(n, 0);
@@ -967,26 +967,26 @@ test('a session stays in its project: no pulling or messaging across, filing a t
 });
 
 test('sessions overview: who exists, what each is doing, live relay, questions', async () => {
-  const sql = await db('W6@macbook');
+  const sql = await db('W6@mac1');
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
   await sql`select cb.task_add(project => 'board', title => 'seed2')`;
   await sql`select cb.iam('pc', 'w2:p2', 'orch', 'iris')`;
   await sql`select cb.iam('pc', 'w3:pA', 'dev', 'board')`;
   await sql`select cb.inbox('pc', 'w2:p2', 0)`; // its relay just checked in
   await sql`update cb.sessions set last_seen = now() - interval '10 minutes' where pane = 'w3:pA'`;
-  await sql`select cb.task_add(project => 'iris', title => 'B64 run', status => 'in_progress', actor => 'W6@macbook')`; // no cb iam yet
-  await sql`select cb.task_add(project => 'iris', title => 'queued for W6', status => 'next', assignee => 'W6@macbook')`;
-  await sql`select cb.ask(project => 'iris', body => 'fire?', actor => 'W6@macbook')`;
+  await sql`select cb.task_add(project => 'iris', title => 'B64 run', status => 'in_progress', actor => 'W6@mac1')`; // no cb iam yet
+  await sql`select cb.task_add(project => 'iris', title => 'queued for W6', status => 'next', assignee => 'W6@mac1')`;
+  await sql`select cb.ask(project => 'iris', body => 'fire?', actor => 'W6@mac1')`;
   const [{ o }] = await sql`select cb.sessions_overview('iris') as o`;
   const by = Object.fromEntries(o.map((s: any) => [s.actor, s]));
-  assert.deepEqual(Object.keys(by).sort(), ['W6@macbook', 'orch']);
+  assert.deepEqual(Object.keys(by).sort(), ['W6@mac1', 'orch']);
   assert.equal(by.orch.live, true);
   assert.equal(by.orch.pane, 'w2:p2');
-  assert.deepEqual(by['W6@macbook'].doing.map((t: any) => t.title), ['B64 run']);
-  assert.equal(by['W6@macbook'].queued, 1);
-  assert.equal(by['W6@macbook'].open_questions, 1);
-  assert.equal(by['W6@macbook'].live, false);
-  assert.equal(by['W6@macbook'].last.summary, 'fire?');
+  assert.deepEqual(by['W6@mac1'].doing.map((t: any) => t.title), ['B64 run']);
+  assert.equal(by['W6@mac1'].queued, 1);
+  assert.equal(by['W6@mac1'].open_questions, 1);
+  assert.equal(by['W6@mac1'].live, false);
+  assert.equal(by['W6@mac1'].last.summary, 'fire?');
   const [{ all }] = await sql`select cb.sessions_overview() as all`;
   assert.equal(all.find((s: any) => s.actor === 'dev').live, false);
 });
@@ -995,10 +995,10 @@ test('tell: a direct message reaches only its recipient, once; unknown names are
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
   await sql`select cb.iam('pc', 'w2:p2', 'orch', 'iris')`;
-  await sql`select cb.iam('mac', 'w1:p3', 'W2@macbook', 'iris')`;
-  await sql`select cb.iam('mac', 'w1:p4', 'W3@macbook', 'iris')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'W2@mac1', 'iris')`;
+  await sql`select cb.iam('mac', 'w1:p4', 'W3@mac1', 'iris')`;
   for (const [m, p] of [['mac', 'w1:p3'], ['mac', 'w1:p4']]) await sql`select cb.inbox(${m}, ${p}, 0)`;
-  const [{ id }] = await sql`select cb.tell('W2@macbook', 'take #19 next', 'orch') as id`;
+  const [{ id }] = await sql`select cb.tell('W2@mac1', 'take #19 next', 'orch') as id`;
   const [{ i }] = await sql`select cb.inbox('mac', 'w1:p3', 0) as i`;
   assert.deepEqual(i.messages.map((x: any) => [x.actor, x.summary]), [['orch', 'take #19 next']]);
   const [{ other }] = await sql`select cb.inbox('mac', 'w1:p4', 0) as other`;
@@ -1008,7 +1008,7 @@ test('tell: a direct message reaches only its recipient, once; unknown names are
   assert.equal(again.messages.length, 0);
   const [e] = await sql`select project, data from cb.events where id = ${id}`;
   assert.equal(e.project, 'iris');
-  assert.equal(e.data.to, 'W2@macbook');
+  assert.equal(e.data.to, 'W2@mac1');
   await assert.rejects(sql`select cb.tell('nobody@x', 'hi', 'orch')`, /unknown session nobody@x/);
 });
 
@@ -1016,40 +1016,40 @@ test('huddles: open, add, say reach members only, once; close; admin and project
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'B64 kit')`;
   await sql`select cb.task_add(project => 'board', title => 'seed')`;
-  const bind = [['pc', 'w2:p2', 'orch@shaltoot', 'iris'], ['mac', 'w1:p3', 'W2@macbook', 'iris'], ['mac', 'w1:p4', 'W3@macbook', 'iris'],
-                ['mac', 'w1:p5', 'W4@macbook', 'iris'], ['pc', 'w3:pA', 'board-dev', 'board']];
+  const bind = [['pc', 'w2:p2', 'orch@pc1', 'iris'], ['mac', 'w1:p3', 'W2@mac1', 'iris'], ['mac', 'w1:p4', 'W3@mac1', 'iris'],
+                ['mac', 'w1:p5', 'W4@mac1', 'iris'], ['pc', 'w3:pA', 'board-dev', 'board']];
   for (const [m, p, a, pr] of bind) { await sql`select cb.iam(${m}, ${p}, ${a}, ${pr})`; await sql`select cb.inbox(${m}, ${p}, 0)`; }
   const box = async (m: string, p: string) => (await sql`select cb.inbox(${m}, ${p}, 0) as i`)[0].i.huddles;
 
-  const [{ h }] = await sql`select cb.huddle_open('Date parsing', ${sql.json(['W3@macbook'])}, '1', 'W2@macbook') as h`;
+  const [{ h }] = await sql`select cb.huddle_open('Date parsing', ${sql.json(['W3@mac1'])}, '1', 'W2@mac1') as h`;
   assert.equal(Number(h), 1);
-  assert.deepEqual((await box('mac', 'w1:p4')).map((x: any) => [x.action, x.actor, x.topic]), [['open', 'W2@macbook', 'Date parsing']]);
+  assert.deepEqual((await box('mac', 'w1:p4')).map((x: any) => [x.action, x.actor, x.topic]), [['open', 'W2@mac1', 'Date parsing']]);
   assert.equal((await box('mac', 'w1:p3')).length, 0, 'the sender does not get its own line');
   assert.equal((await box('mac', 'w1:p5')).length, 0, 'not a member yet');
 
-  await sql`select cb.huddle_say('1', 'partial dates: indeterminate?', 'W3@macbook')`;
-  await sql`select cb.huddle_add('1', ${sql.json(['W4@macbook'])}, 'W3@macbook')`;
+  await sql`select cb.huddle_say('1', 'partial dates: indeterminate?', 'W3@mac1')`;
+  await sql`select cb.huddle_add('1', ${sql.json(['W4@mac1'])}, 'W3@mac1')`;
   const w4 = await box('mac', 'w1:p5');
   assert.deepEqual(w4.map((x: any) => x.action), ['add'], 'a new member hears they were added, not the backlog');
-  assert.match(w4[0].summary, /W4@macbook/);
+  assert.match(w4[0].summary, /W4@mac1/);
   const w2 = await box('mac', 'w1:p3');
-  assert.deepEqual(w2.map((x: any) => [x.action, x.summary]), [['say', 'partial dates: indeterminate?'], ['add', 'added W4@macbook']]);
+  assert.deepEqual(w2.map((x: any) => [x.action, x.summary]), [['say', 'partial dates: indeterminate?'], ['add', 'added W4@mac1']]);
   await sql`select cb.broadcast_seen('mac', 'w1:p3', ${w2.at(-1).id})`;
   assert.equal((await box('mac', 'w1:p3')).length, 0);
 
   // transcript lands on the task; members outside the project or unknown are refused; non-members can't talk
   const [{ n }] = await sql`select count(*)::int as n from cb.events where kind = 'huddle' and task_id = 1 and project = 'iris'`;
   assert.equal(n, 3);
-  await assert.rejects(sql`select cb.huddle_add('1', ${sql.json(['board-dev'])}, 'W2@macbook')`, /board-dev works in board, not iris/);
-  await assert.rejects(sql`select cb.huddle_add('1', ${sql.json(['ghost'])}, 'W2@macbook')`, /unknown session ghost/);
+  await assert.rejects(sql`select cb.huddle_add('1', ${sql.json(['board-dev'])}, 'W2@mac1')`, /board-dev works in board, not iris/);
+  await assert.rejects(sql`select cb.huddle_add('1', ${sql.json(['ghost'])}, 'W2@mac1')`, /unknown session ghost/);
   await assert.rejects(sql`select cb.huddle_say('1', 'hi', 'board-dev')`, /board-dev is not in huddle #1/);
 
   // the orchestrator is admin: it can speak in and close any huddle in its project
-  await sql`select cb.huddle_close('1', 'indeterminate; W2 ships it', 'orch@shaltoot')`;
+  await sql`select cb.huddle_close('1', 'indeterminate; W2 ships it', 'orch@pc1')`;
   const [x] = await sql`select status, summary from cb.huddles where id = 1`;
   assert.deepEqual({ ...x }, { status: 'closed', summary: 'indeterminate; W2 ships it' });
   assert.equal((await box('mac', 'w1:p4')).at(-1).action, 'close');
-  await assert.rejects(sql`select cb.huddle_say('1', 'late', 'W2@macbook')`, /huddle #1 is closed/);
+  await assert.rejects(sql`select cb.huddle_say('1', 'late', 'W2@mac1')`, /huddle #1 is closed/);
   const [{ l }] = await sql`select cb.huddles_list('iris') as l`;
   assert.deepEqual(l.map((r: any) => [r.id, r.status, r.members.length, r.messages]), [[1, 'closed', 3, 4]]);
 });
@@ -1057,23 +1057,23 @@ test('huddles: open, add, say reach members only, once; close; admin and project
 test('Ahmed opens a huddle from the dashboard: he is listed, his lines reach the members', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
-  for (const [m, p, a] of [['pc', 'w2:p2', 'orch@shaltoot'], ['mac', 'w1:p3', 'W2@macbook']]) {
+  for (const [m, p, a] of [['pc', 'w2:p2', 'orch@pc1'], ['mac', 'w1:p3', 'W2@mac1']]) {
     await sql`select cb.iam(${m}, ${p}, ${a}, 'iris')`; await sql`select cb.inbox(${m}, ${p}, 0)`;
   }
   const box = async (m: string, p: string) => (await sql`select cb.inbox(${m}, ${p}, 0) as i`)[0].i.huddles;
   // Ahmed has no session: the dashboard must name the project (or a task)
-  await assert.rejects(sql`select cb.huddle_open('Rollout plan', ${sql.json(['orch@shaltoot'])}, null, 'ahmed', null)`, /which project/);
-  const [{ h }] = await sql`select cb.huddle_open('Rollout plan', ${sql.json(['orch@shaltoot'])}, null, 'ahmed', 'iris') as h`;
+  await assert.rejects(sql`select cb.huddle_open('Rollout plan', ${sql.json(['orch@pc1'])}, null, 'ahmed', null)`, /which project/);
+  const [{ h }] = await sql`select cb.huddle_open('Rollout plan', ${sql.json(['orch@pc1'])}, null, 'ahmed', 'iris') as h`;
   await sql`select cb.huddle_say(${String(h)}, 'ship Monday or wait for B64?', 'ahmed')`;
   assert.deepEqual((await box('pc', 'w2:p2')).map((x: any) => [x.action, x.actor, x.topic]),
     [['open', 'ahmed', 'Rollout plan'], ['say', 'ahmed', 'Rollout plan']]);
   assert.equal((await box('mac', 'w1:p3')).length, 0, 'not a member');
   const [{ l }] = await sql`select cb.huddles_list('iris') as l`;
-  assert.deepEqual(l[0].members, ['ahmed', 'orch@shaltoot'], 'Ahmed shows as a member of the huddle he opened');
+  assert.deepEqual(l[0].members, ['ahmed', 'orch@pc1'], 'Ahmed shows as a member of the huddle he opened');
   // he can talk in a huddle he did not open, and close any with an outcome
-  await sql`select cb.huddle_open('B64 kit', ${sql.json(['W2@macbook'])}, null, 'orch@shaltoot')`;
+  await sql`select cb.huddle_open('B64 kit', ${sql.json(['W2@mac1'])}, null, 'orch@pc1')`;
   await sql`select cb.huddle_say('2', 'what blocks it?', 'ahmed')`;
-  assert.deepEqual((await box('mac', 'w1:p3')).map((x: any) => [x.action, x.actor]), [['open', 'orch@shaltoot'], ['say', 'ahmed']]);
+  assert.deepEqual((await box('mac', 'w1:p3')).map((x: any) => [x.action, x.actor]), [['open', 'orch@pc1'], ['say', 'ahmed']]);
   await sql`select cb.huddle_close(${String(h)}, 'ship Monday', 'ahmed')`;
   const [x] = await sql`select status, summary from cb.huddles where id = ${h}`;
   assert.deepEqual({ ...x }, { status: 'closed', summary: 'ship Monday' });
@@ -1083,11 +1083,11 @@ test('an answer reaches only the asker: the project lead gets no copy, but its o
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
   await sql`select cb.task_add(project => 'board', title => 'seed2')`;
-  for (const [m, p, a, pr] of [['pc', 'w2:p2', 'orch@shaltoot', 'iris'], ['mac', 'w1:p3', 'W2@macbook', 'iris'], ['pc', 'w3:pA', 'orch@pc2', 'board']]) {
+  for (const [m, p, a, pr] of [['pc', 'w2:p2', 'orch@pc1', 'iris'], ['mac', 'w1:p3', 'W2@mac1', 'iris'], ['pc', 'w3:pA', 'orch@pc2', 'board']]) {
     await sql`select cb.iam(${m}, ${p}, ${a}, ${pr})`; await sql`select cb.inbox(${m}, ${p}, 0)`;
   }
-  await sql`select cb.ask(project => 'iris', body => 'Merge #2786 now?', reply_to => ${sql.json({ machine: 'mac', pane: 'w1:p3' })}, task_id => '1', actor => 'W2@macbook')`;
-  await sql`select cb.ask(project => 'iris', body => 'my own q', reply_to => ${sql.json({ machine: 'pc', pane: 'w2:p2' })}, actor => 'orch@shaltoot')`;
+  await sql`select cb.ask(project => 'iris', body => 'Merge #2786 now?', reply_to => ${sql.json({ machine: 'mac', pane: 'w1:p3' })}, task_id => '1', actor => 'W2@mac1')`;
+  await sql`select cb.ask(project => 'iris', body => 'my own q', reply_to => ${sql.json({ machine: 'pc', pane: 'w2:p2' })}, actor => 'orch@pc1')`;
   await sql`select cb.answer('1', 'Merge now, owe the rest')`;
   await sql`select cb.answer('2', 'yes')`;
   const box = async (m: string, p: string) => (await sql`select cb.inbox(${m}, ${p}, 0) as i`)[0].i;
@@ -1101,10 +1101,10 @@ test('an answer reaches only the asker: the project lead gets no copy, but its o
 test('an answer from a guest user is attributed to them, not to Ahmed', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
-  await sql`select cb.iam('mac', 'w1:p3', 'W2@macbook', 'iris')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'W2@mac1', 'iris')`;
   await sql`select cb.user_add('cai', 'Cai')`;
   await onProject(sql, 'cai', 'iris');
-  await sql`select cb.ask(project => 'iris', body => 'E1?', reply_to => ${sql.json({ machine: 'mac', pane: 'w1:p3' })}, to_user => 'cai', actor => 'W2@macbook')`;
+  await sql`select cb.ask(project => 'iris', body => 'E1?', reply_to => ${sql.json({ machine: 'mac', pane: 'w1:p3' })}, to_user => 'cai', actor => 'W2@mac1')`;
   await sql`select cb.answer('1', 'B', 'cai')`;
   const [{ i }] = await sql`select cb.inbox('mac', 'w1:p3', 0) as i`;
   assert.deepEqual(i.answers.map((a: any) => [a.answer, a.answered_by]), [['B', 'cai']]);
@@ -1113,9 +1113,9 @@ test('an answer from a guest user is attributed to them, not to Ahmed', async ()
 test('an answer with no reply address reaches the session that asked it', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
-  await sql`select cb.iam('pc', 'w2:p2', 'orch@shaltoot', 'iris')`;
-  await sql`select cb.iam('mac', 'w1:p3', 'W2@macbook', 'iris')`;
-  await sql`select cb.ask(project => 'iris', body => 'Merge #2796?', actor => 'orch@shaltoot')`; // asked with --as: no reply_to
+  await sql`select cb.iam('pc', 'w2:p2', 'orch@pc1', 'iris')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'W2@mac1', 'iris')`;
+  await sql`select cb.ask(project => 'iris', body => 'Merge #2796?', actor => 'orch@pc1')`; // asked with --as: no reply_to
   await sql`select cb.answer('1', 'Merge it')`;
   const box = async (m: string, p: string) => (await sql`select cb.inbox(${m}, ${p}, 0) as i`)[0].i;
   assert.deepEqual((await box('pc', 'w2:p2')).answers.map((a: any) => a.answer), ['Merge it']);
@@ -1126,19 +1126,19 @@ test('a new bug goes to its project\'s orchestrator (seen today), else to the pr
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
   await sql`select cb.task_add(project => 'claude-board', title => 'seed2')`;
-  for (const [m, p, a, pr] of [['pc', 'w2:p2', 'orch@shaltoot', 'iris'], ['mac', 'w1:p3', 'W2@macbook', 'iris'],
-                               ['mac', 'w1:p7', 'W7@macbook', 'iris'], ['pc', 'w3:pA', 'board-dev@shaltoot', 'claude-board']]) {
+  for (const [m, p, a, pr] of [['pc', 'w2:p2', 'orch@pc1', 'iris'], ['mac', 'w1:p3', 'W2@mac1', 'iris'],
+                               ['mac', 'w1:p7', 'W7@mac1', 'iris'], ['pc', 'w3:pA', 'board-dev@pc1', 'claude-board']]) {
     await sql`select cb.iam(${m}, ${p}, ${a}, ${pr})`; await sql`select cb.inbox(${m}, ${p}, 0)`;
   }
   const [{ start }] = await sql`select max(id) as start from cb.events`;
   const box = async (m: string, p: string) => (await sql`select cb.inbox(${m}, ${p}, ${start}) as i`)[0].i;
-  await sql`select cb.task_add(project => 'iris', title => 'claims page blank', body => ${'Open /claims.\nExpected list.'}, status => 'next', type => 'bug', actor => 'W7@macbook')`;
-  await sql`select cb.task_add(project => 'claude-board', title => 'brief hangs', body => 'slow', status => 'next', type => 'bug', actor => 'W7@macbook')`;
-  await sql`select cb.task_add(project => 'iris', title => 'already handed out', status => 'next', type => 'bug', assignee => 'W2@macbook', actor => 'W7@macbook')`;
+  await sql`select cb.task_add(project => 'iris', title => 'claims page blank', body => ${'Open /claims.\nExpected list.'}, status => 'next', type => 'bug', actor => 'W7@mac1')`;
+  await sql`select cb.task_add(project => 'claude-board', title => 'brief hangs', body => 'slow', status => 'next', type => 'bug', actor => 'W7@mac1')`;
+  await sql`select cb.task_add(project => 'iris', title => 'already handed out', status => 'next', type => 'bug', assignee => 'W2@mac1', actor => 'W7@mac1')`;
 
   const orch = await box('pc', 'w2:p2');
   assert.deepEqual(orch.bugs.map((b: any) => [b.id, b.actor, b.title, b.body, b.project]),
-    [[3, 'W7@macbook', 'claims page blank', 'Open /claims.\nExpected list.', 'iris']], 'unassigned iris bugs only');
+    [[3, 'W7@mac1', 'claims page blank', 'Open /claims.\nExpected list.', 'iris']], 'unassigned iris bugs only');
   const w2 = await box('mac', 'w1:p3');
   assert.equal(w2.bugs.length, 0, 'workers leave triage to the orchestrator');
   assert.deepEqual(w2.next_work.map((t: any) => t.title), ['already handed out'], 'the unassigned bug is not next_work noise');
@@ -1147,17 +1147,17 @@ test('a new bug goes to its project\'s orchestrator (seen today), else to the pr
   assert.deepEqual((await box('pc', 'w3:pA')).bugs.map((b: any) => b.title), ['brief hangs'], 'no orchestrator in claude-board: board-dev hears it');
 
   // a relay restart or a sleeping Mac (quiet for minutes) keeps the orchestrator as the triager: no worker race
-  await sql`update cb.sessions set last_seen = now() - interval '2 hours' where actor = 'orch@shaltoot'`;
+  await sql`update cb.sessions set last_seen = now() - interval '2 hours' where actor = 'orch@pc1'`;
   assert.equal((await box('mac', 'w1:p3')).bugs.length, 0);
   // orchestrator gone for a day: the project's recently seen sessions hear the bug instead
-  await sql`update cb.sessions set last_seen = now() - interval '25 hours' where actor = 'orch@shaltoot'`;
+  await sql`update cb.sessions set last_seen = now() - interval '25 hours' where actor = 'orch@pc1'`;
   assert.deepEqual((await box('mac', 'w1:p3')).bugs.map((b: any) => b.id), [3]);
 
   // read once: the relay acknowledges through the broadcast_seen watermark
   await sql`select cb.broadcast_seen('pc', 'w2:p2', ${orch.bugs[0].event_id})`;
   assert.equal((await box('pc', 'w2:p2')).bugs.length, 0);
   // assigned before the orchestrator read it: nothing left to triage
-  await sql`select cb.task_update('4', '{"assignee": "board-dev@shaltoot"}', 'ahmed')`;
+  await sql`select cb.task_update('4', '{"assignee": "board-dev@pc1"}', 'ahmed')`;
   assert.equal((await box('pc', 'w3:pA')).bugs.length, 0);
 });
 

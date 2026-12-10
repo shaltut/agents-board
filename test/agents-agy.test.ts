@@ -63,8 +63,8 @@ test('buildLaunch: an empty model passes no --model; a Claude alias or a bad id 
 
 test('deliver: herdr agent prompt on the seat\'s machine, text verbatim', async () => {
   const f = fake();
-  await f.adapter.deliver(seat({ herdr: 'macbook' }), 'line one\nline two');
-  assert.deepEqual(f.calls, [{ m: 'macbook', args: ['agent', 'prompt', 'demo-B1@m', 'line one\nline two'], timeout: 30_000 }]);
+  await f.adapter.deliver(seat({ herdr: 'mac1' }), 'line one\nline two');
+  assert.deepEqual(f.calls, [{ m: 'mac1', args: ['agent', 'prompt', 'demo-B1@m', 'line one\nline two'], timeout: 30_000 }]);
 });
 
 test('deliver: the text goes verbatim, a leading - or / included; opts.raw changes nothing', async () => {
@@ -103,9 +103,9 @@ test('isAlive: agent get exit 0 is alive, agent_not_found is gone, anything else
   assert.equal(await fake({ status: 1, stderr: 'something else' }).adapter.isAlive(seat()), true);
   assert.equal(await fake({ status: null, error: new Error('timeout') }).adapter.isAlive(seat()), true);
   assert.equal(await fake().adapter.isAlive(seat({ herdrName: undefined })), true);
-  const f = fake(); await f.adapter.isAlive(seat({ herdr: 'macbook' }));
+  const f = fake(); await f.adapter.isAlive(seat({ herdr: 'mac1' }));
   assert.deepEqual(f.calls[0].args, ['agent', 'get', 'demo-B1@m']);
-  assert.equal(f.calls[0].m, 'macbook');
+  assert.equal(f.calls[0].m, 'mac1');
 });
 
 test('readStatus: herdr states map through; only idle and done are safe to close; anything else is unknown', async () => {

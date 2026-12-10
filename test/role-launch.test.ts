@@ -17,7 +17,7 @@ const LIB = [...BUILTIN_LIBRARY,
   { name: 'tester', caps: ['qa'], scope: 'project', letter: 'T', model: 'sonnet', builtin: false },
   { name: 'watcher', caps: [], scope: 'project', letter: 'W', model: null, builtin: false },
 ] as const;
-const mach = { herdr: 'macbook', repo: '/w/demo', board: '/w/board' };
+const mach = { herdr: 'mac1', repo: '/w/demo', board: '/w/board' };
 
 test('wantList names seats by the library: single leads are orch@, area roles per area, repo roles per repo, the rest numbered', () => {
   setLibrary(LIB as any);

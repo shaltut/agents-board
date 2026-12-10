@@ -3,7 +3,7 @@
 
 export type SeatsCode = { board: string; live: number; off: { machine: string; seats: number }[] }
 
-/** "3 seats run other code than the board (abc1234): macbook 2, pc 1", or null when every live seat runs the board's
+/** "3 seats run other code than the board (abc1234): mac1 2, pc 1", or null when every live seat runs the board's
  *  code (or the board serves no release). "Other", not "older": a commit alone does not say which came first, and a
  *  checkout can be ahead of the board. A seat whose relay does not say its code counts as other. */
 export function seatsCodeLine(c: SeatsCode | null | undefined): string | null {

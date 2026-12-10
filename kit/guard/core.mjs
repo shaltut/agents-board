@@ -1207,11 +1207,11 @@ const TEMP_TARGET = new RegExp(String.raw`["'\\]*${TEMP_ROOT}(?=["'\s;&|)]|$)`, 
 // #7206: a recursive delete whose target the guard cannot read as text. The rules above read the target as written; a target built by a change of
 // folder (cd /tmp && rm -rf *), fed through xargs or a pipe, made by a substitution or backtick, held in a variable the command never sets, or spelled
 // /./tmp or /tmp/{*,.*} passed. Refused for every role (the guard does not try to resolve a substitution), unless the target is fully literal: a folder
-// change and a glob that are both literal and not a root or the temp root (cd /tmp/ihop_x && rm -rf *), an anchored name (build/$x, $TMPDIR/ihop_*), or a
+// change and a glob that are both literal and not a root or the temp root (cd /tmp/demo-app_x && rm -rf *), an anchored name (build/$x, $TMPDIR/demo-app_*), or a
 // variable the same command sets to a literal (fillVars reads those first). One pass over the segments; linear.
 const DELETE_VERB = /^(?:rm|remove-item|ri|rd|rmdir|del|erase)$/i;
 const CD_VERB = /^(?:cd|chdir|pushd|set-location|sl|push-location)$/i;
-const RELATIVE_GLOB = /^(?:\.\/)?\.?[*?[{]/; // a glob that starts with a glob character (or a dot and one): every entry of a folder, hidden ones too; ihop_* names an entry
+const RELATIVE_GLOB = /^(?:\.\/)?\.?[*?[{]/; // a glob that starts with a glob character (or a dot and one): every entry of a folder, hidden ones too; demo-app_* names an entry
 const DOTNET_DELETE_HINT = /IO\.Directory\]::Delete/i;
 const DOTNET_DELETE =/\[(?:System\.)?IO\.Directory\]::Delete\(\s*([^,)]*)/gi;
 function normalPath(p) {
@@ -6592,7 +6592,7 @@ function freshLaunch(name, a, hosts, role, vars) {
   }
   if (name === 'screen') return only(/^(?:-ls|-list|-v|--version|-h|--help)$/) ? null : name;
   if (name === 'herdr') {
-    // PR 116 review I2: global options and their values first (herdr -m macbook pane run passed as "macbook pane")
+    // PR 116 review I2: global options and their values first (herdr -m mac1 pane run passed as "mac1 pane")
     let i = 0;
     while (i < a.length && a[i].startsWith('-')) i += HERDR_OPT_ARG.has(a[i]) ? 2 : 1;
     const sub = a.slice(i).filter((x) => !x.startsWith('-')).slice(0, 2).map(unquote);

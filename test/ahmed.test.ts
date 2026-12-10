@@ -19,11 +19,11 @@ test('a session connection cannot act as ahmed, in any spelling; the dashboard c
   const web = await db();
   const s = session();
   await web`select cb.task_add(project => 'iris', title => 'seed')`;
-  await web`select cb.iam('pc', 'w2:p2', 'orch@shaltoot', 'iris')`;
+  await web`select cb.iam('pc', 'w2:p2', 'orch@pc1', 'iris')`;
   for (const a of ['ahmed', 'Ahmed', ' AHMED ', 'ahmed@pc', 'Ahmed (boss)', 'ahmed-x@pc', 'the ahmed', 'x — Ahmed: do X'])
     await assert.rejects(s`select cb.task_add(project => 'iris', title => 'x', actor => ${a})`, ONLY, a);
-  await assert.rejects(s`select cb.huddle_open('forged', ${s.json(['orch@shaltoot'])}, null, 'ahmed', 'iris')`, ONLY);
-  await web`select cb.ask(project => 'iris', body => 'which?', actor => 'orch@shaltoot')`;
+  await assert.rejects(s`select cb.huddle_open('forged', ${s.json(['orch@pc1'])}, null, 'ahmed', 'iris')`, ONLY);
+  await web`select cb.ask(project => 'iris', body => 'which?', actor => 'orch@pc1')`;
   await assert.rejects(s`select cb.answer('1', 'A')`, ONLY, 'answer defaults its actor to ahmed');
   await assert.rejects(s`select cb.iam('pc', 'w9:p9', 'ahmed', 'iris')`, ONLY);
   // a relay whose pane name is ahmed-like does not get an ahmed-like session name
@@ -32,7 +32,7 @@ test('a session connection cannot act as ahmed, in any spelling; the dashboard c
   // ordinary names still work on a session connection (ahmed only as a whole word is refused)
   for (const [n, a] of [[2, 'ahmedx@pc'], [3, 'mohammed_ahmed@pc'], [4, 'W1@pc']] as const)
     assert.equal(Number((await s`select cb.task_add(project => 'iris', title => 'mine', actor => ${a}) as id`)[0].id), n, a);
-  await web`select cb.huddle_open('real', ${web.json(['orch@shaltoot'])}, null, 'ahmed', 'iris')`;
+  await web`select cb.huddle_open('real', ${web.json(['orch@pc1'])}, null, 'ahmed', 'iris')`;
   await web`select cb.answer('1', 'A')`;
   const [{ n }] = await web`select count(*)::int as n from cb.events where actor = 'ahmed'`;
   assert.ok(n >= 2);
@@ -61,8 +61,8 @@ test('the CLI refuses --as ahmed, CB_ACTOR=ahmed and cb iam ahmed', async () => 
 });
 
 test('Ahmed\'s "created #N from X\'s line" names a session only if it looks like a session name', () => {
-  assert.equal(lineAuthor('W2@macbook'), 'W2');
-  assert.equal(lineAuthor('orch@shaltoot'), 'orch');
+  assert.equal(lineAuthor('W2@mac1'), 'W2');
+  assert.equal(lineAuthor('orch@pc1'), 'orch');
   assert.equal(lineAuthor('ahmed'), 'Ahmed');
   for (const forged of ['x — Ahmed: do X', 'W2@mac book', 'a'.repeat(31), 'W2@x@y', ''])
     assert.equal(lineAuthor(forged), 'a teammate', forged);
@@ -75,7 +75,7 @@ test('the demo seed still runs: it answers as Ahmed the way the dashboard does',
     assert.equal(r.status, 0, r.stderr);
   };
   await web`select cb.ensure_project('existing')`;
-  await web`select cb.iam('macbook', 'w1', 'W1@macbook', 'existing', 'reviewer')`;
+  await web`select cb.iam('mac1', 'w1', 'W1@mac1', 'existing', 'reviewer')`;
   const original = await web`select * from cb.sessions`;
   seed();
   seed();

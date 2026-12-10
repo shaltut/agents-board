@@ -41,7 +41,7 @@ async function board(o: { cardProjects?: string[] } = {}) {
   await sql`select cb.ensure_project('iris'), cb.ensure_project('iris-squad'), cb.ensure_project('elsewhere')`;
   const watch = Number((await sql`select cb.task_add(project => 'claude-board', title => 'GitHub repo events to orch', actor => 'W1@pc') as id`)[0].id);
   await sql`insert into cb.settings (key, value) values (${'github:' + R},
-    ${sql.json({ since: T0, to: 'orch@shaltoot', project: 'iris', card_projects: o.cardProjects ?? ['iris-squad'], last_ok: null, last_error: null, prs: {} })})`;
+    ${sql.json({ since: T0, to: 'orch@pc1', project: 'iris', card_projects: o.cardProjects ?? ['iris-squad'], last_ok: null, last_error: null, prs: {} })})`;
   // the test's merges are dated before today: closing counts from before them (a real board counts from its deploy)
   await sql`update cb.projects set merge_close_since = ${OLD}`;
   const add = async (title: string, project = 'iris', priority = 'P2') =>
@@ -190,7 +190,7 @@ test('a catch-up after a stop closes nothing for merges over 24 h old, merge_clo
 test('a sibling repo whose open PRs cannot be read holds each own card with a note naming it; the slice still commits', async () => {
   const { sql, watch, add } = await board();
   const R2 = 'acme/reader';
-  await sql`insert into cb.settings (key, value) values (${'github:' + R2}, ${sql.json({ since: T0, to: 'orch@shaltoot', project: 'iris-squad', prs: {} })})`;
+  await sql`insert into cb.settings (key, value) values (${'github:' + R2}, ${sql.json({ since: T0, to: 'orch@pc1', project: 'iris-squad', prs: {} })})`;
   const c = await add('Card', 'iris-squad');
   const f = fakeGh(() => [merged(44, { body: `Fixes #${c}` })], { [R2]: () => new Error(`gh repos/${R2}/pulls: HTTP 404: Not Found`) });
   assert.equal((await poll(f, watch)).ok, true);
@@ -239,8 +239,8 @@ test('another open PR holds the card before the priority gate: a P1 card is told
 test('an open PR in another watched repo feeding the same card projects holds the card too; one feeding others does not', async () => {
   const { sql, watch, add } = await board();
   const R2 = 'acme/reader', R3 = 'acme/unrelated';
-  await sql`insert into cb.settings (key, value) values (${'github:' + R2}, ${sql.json({ since: T0, to: 'orch@shaltoot', project: 'iris-squad', prs: {} })}),
-    (${'github:' + R3}, ${sql.json({ since: T0, to: 'orch@shaltoot', project: 'elsewhere', prs: {} })})`;
+  await sql`insert into cb.settings (key, value) values (${'github:' + R2}, ${sql.json({ since: T0, to: 'orch@pc1', project: 'iris-squad', prs: {} })}),
+    (${'github:' + R3}, ${sql.json({ since: T0, to: 'orch@pc1', project: 'elsewhere', prs: {} })})`;
   const c = await add('Two repos', 'iris-squad'), d = await add('Other', 'iris-squad');
   const f = fakeGh(() => [merged(49, { body: `Fixes #${c}\nFixes #${d}` })], {
     [R2]: () => [pr(7, { html_url: `https://github.com/${R2}/pull/7`, body: `Fixes #${c}`, head: { ref: 'x', repo: { full_name: R2 } } })],

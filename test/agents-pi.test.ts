@@ -116,8 +116,8 @@ test('mcpOff: --no-mcp turns built-in MCP off per run, so mcpGate is null (globa
 test('deliver, isAlive, readStatus, close, quota: herdr-backed like codex/agy; close sends /quit; quota stays off', async () => {
   const { calls, run } = recorder();
   const a = createPiAdapter(run);
-  await a.deliver(seat({ herdr: 'macbook' }), 'hello pi');
-  assert.deepEqual(calls, [['macbook', ['agent', 'prompt', 'demo-b1-m', 'hello pi', '--wait', '--until', 'working', '--until', 'blocked', '--timeout', '10000'], 15_000]]);
+  await a.deliver(seat({ herdr: 'mac1' }), 'hello pi');
+  assert.deepEqual(calls, [['mac1', ['agent', 'prompt', 'demo-b1-m', 'hello pi', '--wait', '--until', 'working', '--until', 'blocked', '--timeout', '10000'], 15_000]]);
 
   const fail = recorder({ status: 1, stderr: 'agent_blocked' });
   await assert.rejects(createPiAdapter(fail.run).deliver(seat(), 'SECRET-BODY'), (e: Error) =>
@@ -135,8 +135,8 @@ test('deliver, isAlive, readStatus, close, quota: herdr-backed like codex/agy; c
   assert.deepEqual(await a.readStatus(seat(), null), { state: 'unknown', safeToClose: false });
 
   const closeRec = recorder();
-  assert.equal(await createPiAdapter(closeRec.run).close(seat({ herdr: 'macbook' }), closeRec.run), 'sent');
-  assert.deepEqual(closeRec.calls[0]?.slice(0, 2), ['macbook', ['agent', 'prompt', 'demo-b1-m', '/quit']]);
+  assert.equal(await createPiAdapter(closeRec.run).close(seat({ herdr: 'mac1' }), closeRec.run), 'sent');
+  assert.deepEqual(closeRec.calls[0]?.slice(0, 2), ['mac1', ['agent', 'prompt', 'demo-b1-m', '/quit']]);
   assert.equal(await a.close(seat({ herdrName: undefined }), closeRec.run), 'failed');
   assert.equal(await a.close(seat(), () => ({ status: 1 })), 'failed');
 
@@ -147,7 +147,7 @@ test('deliver, isAlive, readStatus, close, quota: herdr-backed like codex/agy; c
 test('#5158: Pi waits for activity; stalled or timed-out pastes are unconfirmed, never pasted twice', async () => {
   // under one part's cap (#6667: a longer text goes in parts, test/herdr-prompt.test.ts)
   const text = '[Agents Board]\nMessage from builder: ' + 'synthetic body '.repeat(700) + '\nAct on this when needed.';
-  for (const routing of [null, 'macbook']) for (const reason of ['stalled', 'timeout'] as const) {
+  for (const routing of [null, 'mac1']) for (const reason of ['stalled', 'timeout'] as const) {
     const calls: Call[] = [];
     const run: Runner = (m, args, ms) => {
       calls.push([m, args, ms]);

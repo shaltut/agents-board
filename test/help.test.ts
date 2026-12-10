@@ -334,10 +334,10 @@ test('#6212: cb relay with the env holding a seat name says the env is the cause
   const sql = await db();
   await sql`select cb.ensure_project('iris')`;
   await sql`select cb.iam('test', ${P}, 'W1@test', 'iris')`;
-  const e = cb(['relay'], { HERDR_PANE_ID: P, CB_AGENT: 'BLEAD@dev-vps' }).err;
-  assert.match(e, /unknown agent "BLEAD@dev-vps": CB_AGENT holds a seat name \(it has an @\), not an agent kind \(claude, codex/);
+  const e = cb(['relay'], { HERDR_PANE_ID: P, CB_AGENT: 'BLEAD@vps1' }).err;
+  assert.match(e, /unknown agent "BLEAD@vps1": CB_AGENT holds a seat name \(it has an @\), not an agent kind \(claude, codex/);
   assert.match(e, /unset CB_AGENT in that seat's shell, or run cb relay --agent <kind>/);
-  assert.match(cb(['relay', '--agent', 'BLEAD@dev-vps'], { HERDR_PANE_ID: P }).err, /unknown agent "BLEAD@dev-vps": --agent holds a seat name/);
+  assert.match(cb(['relay', '--agent', 'BLEAD@vps1'], { HERDR_PANE_ID: P }).err, /unknown agent "BLEAD@vps1": --agent holds a seat name/);
   assert.match(cb(['relay', '--agent', 'nope'], { HERDR_PANE_ID: P }).err, /unknown agent "nope": --agent names no agent kind the board knows/);
 });
 

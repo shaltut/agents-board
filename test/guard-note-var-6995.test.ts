@@ -9,7 +9,7 @@ import { evaluate } from '../kit/guard/core.mjs';
 const ask = (command: string, role: string, shell?: string) => evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main', 'master'] }) as { allow: boolean; reason?: string };
 const ROLES = ['builder', 'reviewer', 'qa', 'investigator', 'architect'];
 
-const uses = (v: string) => `cb log 6704 "${v}"\ngh pr comment 465 --body-file - <<< "${v}"\ncb tell claude-board-orch@shaltoot "${v}"`;
+const uses = (v: string) => `cb log 6704 "${v}"\ngh pr comment 465 --body-file - <<< "${v}"\ncb tell claude-board-orch@pc1 "${v}"`;
 const note = (text: string, v = '$msg') => `msg="${text}"\n${uses(v)}`;
 
 test('#6995: prose naming a seat variable, held in a variable and passed to message commands, is allowed', () => {

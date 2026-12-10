@@ -21,7 +21,7 @@ const BYTES_MB = 16; // a question with pictures
 const BAD_PER_MINUTE = 20; // failed sign-ins from one address
 const UNPROVEN_AT_ONCE = 4; // keys not seen to work, being checked: the rest of the pool stays for those that have
 const pingMs = () => Number(process.env.CB_API_PING_MS) || 25_000;
-// #6669: requests a minute per key. A machine's seats share its key: about 40 on dev-vps, whose relays read up to about 60
+// #6669: requests a minute per key. A machine's seats share its key: about 40 on one worker, whose relays read up to about 60
 // times a minute each under steady change and whose commands made 180-290 calls a minute, filled the 1200 sized for 8 seats
 // (#4931). The in-flight caps below still bound the database; this one only stops a runaway loop.
 export const RATE_DEFAULT = 3600;

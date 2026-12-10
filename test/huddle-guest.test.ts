@@ -14,7 +14,7 @@ async function seats(sql: any) {
   await sql`select cb.iam('m', 'w1:p2', 'IW@m', 'ih', 'builder')`;
   await sql`select cb.iam('m', 'w2:p1', 'BL@m', 'bd', 'lead')`;
   await sql`select cb.iam('m', 'w2:p2', 'BW@m', 'bd', 'builder')`;
-  const [{ id }] = await sql`select cb.huddle_open('iHop night', ${sql.json(['IW@m'])}, null, 'IL@m') as id`;
+  const [{ id }] = await sql`select cb.huddle_open('demo-app night', ${sql.json(['IW@m'])}, null, 'IL@m') as id`;
   return String(id);
 }
 const refuses = async (p: Promise<unknown>, re: RegExp) => assert.rejects(p, (e: any) => re.test(String(e?.message)));

@@ -4166,7 +4166,7 @@ begin
   if jsonb_typeof(lk) <> 'object' or length(lk::text) > 500 then raise exception 'links must be a few name=value pairs (under 500 characters)'; end if;
   perform cb._mem_check(lk::text);
   mach := nullif(lower(trim(mach)), '');
-  if mach !~ '^[a-z0-9][a-z0-9_.-]{0,31}$' then raise exception 'machine "%" is not a machine name like macbook', mach; end if;
+  if mach !~ '^[a-z0-9][a-z0-9_.-]{0,31}$' then raise exception 'machine "%" is not a machine name like mac1', mach; end if;
   -- reads like an order to the agent, claims Ahmed's say-so, or points somewhere to fetch: Ahmed sees it before any session does
   flagged := cb._mem_flagged(tb[1] || ' ' || tb[2] || ' ' || lk::text);
   live := dash or (k in ('fact', 'gotcha') and p is not null and not flagged and not hold);
@@ -11340,8 +11340,8 @@ end $$;
 -- to cb.github_pr_merged; the rules are here. Own means the PR's branch or a line of its body names the card; a PR
 -- that only mentions a card (its title, a "card N" line, a #N in a sentence) never closes it (the #6566 slip).
 -- merge_close is the project's level: off (nothing closes), p2 (P2 and P3 cards close; a P0 or P1 behaviour change needs
--- a dev proof first, iHop's rule from Ahmed's huddle: the default) or all. merge_close_tags: card tags that let a P0/P1
--- card through at p2 (iHop: test-only and main-red fixes need no dev proof). merge_close_since: merges before it never
+-- a dev proof first; this is the default) or all. merge_close_tags: card tags that let a P0/P1
+-- card through at p2 (for example, test-only fixes). merge_close_since: merges before it never
 -- close anything, so the watch catching up from an old checkpoint (6 h a poll) does not replay days of merges; it is
 -- the column's own creation for every project, and moves to now() when the level goes from off to on.
 alter table cb.projects add column if not exists merge_close text not null default 'p2';

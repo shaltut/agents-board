@@ -133,24 +133,24 @@ test('rpc booleans survive (blocking ask blocks task)', async () => {
 
 test('GET /api/sessions lists sessions for a project', async () => {
   const sql = await db();
-  await sql`select cb.task_add(project => 'iris', title => 'run', status => 'in_progress', actor => 'W6@macbook')`;
+  await sql`select cb.task_add(project => 'iris', title => 'run', status => 'in_progress', actor => 'W6@mac1')`;
   const res = await app.request('/api/sessions?project=iris');
   assert.equal(res.status, 200);
   const rows = await res.json();
-  assert.deepEqual(rows.map((r: any) => [r.actor, r.doing.length]), [['W6@macbook', 1]]);
+  assert.deepEqual(rows.map((r: any) => [r.actor, r.doing.length]), [['W6@mac1', 1]]);
 });
 
 test('GET /api/huddles lists huddles; /api/huddles/:id has the thread; Today leaves huddle chatter out', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
   await sql`select cb.iam('pc', 'w2:p2', 'orch', 'iris')`;
-  await sql`select cb.iam('mac', 'w1:p3', 'W2@macbook', 'iris')`;
-  await sql`select cb.huddle_open('Date parsing', ${sql.json(['W2@macbook'])}, '1', 'orch')`;
-  await sql`select cb.huddle_say('1', 'indeterminate?', 'W2@macbook')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'W2@mac1', 'iris')`;
+  await sql`select cb.huddle_open('Date parsing', ${sql.json(['W2@mac1'])}, '1', 'orch')`;
+  await sql`select cb.huddle_say('1', 'indeterminate?', 'W2@mac1')`;
   const list = await (await app.request('/api/huddles?project=iris')).json();
-  assert.deepEqual(list.map((h: any) => [h.id, h.topic, h.members]), [[1, 'Date parsing', ['orch', 'W2@macbook']]]);
+  assert.deepEqual(list.map((h: any) => [h.id, h.topic, h.members]), [[1, 'Date parsing', ['orch', 'W2@mac1']]]);
   const one = await (await app.request('/api/huddles/1')).json();
-  assert.deepEqual(one.lines.map((l: any) => [l.actor, l.summary]), [['orch', 'opened: Date parsing'], ['W2@macbook', 'indeterminate?']]);
+  assert.deepEqual(one.lines.map((l: any) => [l.actor, l.summary]), [['orch', 'opened: Date parsing'], ['W2@mac1', 'indeterminate?']]);
   assert.equal((await app.request('/api/huddles/99')).status, 404);
   const today = await (await app.request('/api/today?project=iris')).json();
   assert.equal(today.events.filter((e: any) => e.kind === 'huddle').length, 0);
@@ -232,16 +232,16 @@ test('through a tunnel, nothing is readable or writable without a user link', as
 });
 
 test('a guest link sets a cookie; the guest sees and answers only what is assigned to them', async () => {
-  const sql = await db('orch@shaltoot');
+  const sql = await db('orch@pc1');
   const [{ token }] = await sql`select cb.user_add('cai', 'Cai') as token`;
   await sql`select cb.user_add('ana', 'Ana')`;
   await onProject(sql, 'cai', 'iris');
   await onProject(sql, 'ana', 'iris');
   await sql`select cb.task_add(project => 'iris', title => 'PO sign-off on E1-E12', assignee => 'cai')`;
   await sql`select cb.task_add(project => 'iris', title => 'internal')`;
-  await sql`select cb.ask(project => 'iris', body => 'E1 scope?', options => ${sql.json([{ label: 'A' }, { label: 'B' }])}, to_user => 'cai', actor => 'orch@shaltoot')`;
-  await sql`select cb.ask(project => 'iris', body => 'for Ahmed', actor => 'orch@shaltoot')`;
-  await sql`select cb.ask(project => 'iris', body => 'for Ana', to_user => 'ana', actor => 'orch@shaltoot')`;
+  await sql`select cb.ask(project => 'iris', body => 'E1 scope?', options => ${sql.json([{ label: 'A' }, { label: 'B' }])}, to_user => 'cai', actor => 'orch@pc1')`;
+  await sql`select cb.ask(project => 'iris', body => 'for Ahmed', actor => 'orch@pc1')`;
+  await sql`select cb.ask(project => 'iris', body => 'for Ana', to_user => 'ana', actor => 'orch@pc1')`;
 
   const land = await remote(`/?u=${token}`);
   assert.equal(land.status, 302);
@@ -270,7 +270,7 @@ test('a guest link sets a cookie; the guest sees and answers only what is assign
   assert.equal(e.actor, 'cai');
 
   // his note shows back on his task (so it doesn't vanish), but session notes on it stay private
-  await sql`select cb.log(project => 'iris', summary => 'internal session chatter', task_id => '1', actor => 'W2@macbook')`;
+  await sql`select cb.log(project => 'iris', summary => 'internal session chatter', task_id => '1', actor => 'W2@mac1')`;
   const after = await (await remote('/api/me', { cookie: token })).json();
   assert.deepEqual(after.tasks[0].my_notes.map((n: any) => n.summary), ['signed']);
   // an answered question is a one-line row (question, answer, Change): not its options or context, re-sent on every change
@@ -283,19 +283,19 @@ test('a guest link sets a cookie; the guest sees and answers only what is assign
   assert.deepEqual([full.body, full.answer, full.options.map((o: any) => o.label)], ['E1 scope?', 'A', ['A', 'B']]);
   assert.equal(full.answer_history, undefined, 'earlier answers are the board\'s');
   assert.equal(full.delivered_to, undefined);
-  await sql`select cb.ask(project => 'iris', body => 'not his', actor => 'orch@shaltoot')`;
+  await sql`select cb.ask(project => 'iris', body => 'not his', actor => 'orch@pc1')`;
   const [{ id: other }] = await sql`select max(id)::int as id from cb.questions`;
   assert.equal((await remote(`/api/me/questions/${other}`, { cookie: token })).status, 404);
   assert.equal((await remote('/api/me/questions/x', { cookie: token })).status, 404);
 });
 
 test('a guest answers a follow-up once it opens, and sees what comes next on the parent', async () => {
-  const sql = await db('orch@shaltoot');
+  const sql = await db('orch@pc1');
   const [{ token }] = await sql`select cb.user_add('cai', 'Cai') as token`;
   await onProject(sql, 'cai', 'iris');
-  await sql`select cb.ask(project => 'iris', body => 'Ship today?', options => ${sql.json(['Yes', 'No'])}, to_user => 'cai', actor => 'orch@shaltoot')`;
-  await sql`select cb.ask(project => 'iris', body => 'Which env first?', options => ${sql.json(['STG', 'VAL'])}, parent => '1', if_answer => 'Yes', actor => 'orch@shaltoot')`;
-  await sql`select cb.ask(project => 'iris', body => 'for Ahmed only', parent => '1', if_answer => 'No', to_user => null, actor => 'orch@shaltoot')`;
+  await sql`select cb.ask(project => 'iris', body => 'Ship today?', options => ${sql.json(['Yes', 'No'])}, to_user => 'cai', actor => 'orch@pc1')`;
+  await sql`select cb.ask(project => 'iris', body => 'Which env first?', options => ${sql.json(['STG', 'VAL'])}, parent => '1', if_answer => 'Yes', actor => 'orch@pc1')`;
+  await sql`select cb.ask(project => 'iris', body => 'for Ahmed only', parent => '1', if_answer => 'No', to_user => null, actor => 'orch@pc1')`;
   await sql`update cb.questions set assigned_to = null where id = 3`; // a branch for someone else stays out of the guest's view
   const rpc = (fn: string, args: object) => remote(`/api/rpc/${fn}`, { cookie: token, method: 'POST', body: JSON.stringify(args), headers: { 'content-type': 'application/json' } });
 
@@ -312,8 +312,8 @@ test('a guest answers a follow-up once it opens, and sees what comes next on the
   assert.deepEqual(local.map((q: any) => [q.id, q.parent_answer ?? null]), [[1, null], [2, 'Yes']]);
 
   // a follow-up handed to him on a parent he never had: he does not see Ahmed's answer (or its note)
-  await sql`select cb.ask(project => 'iris', body => 'Budget OK?', options => ${sql.json(['Yes', 'No'])}, actor => 'orch@shaltoot')`;
-  await sql`select cb.ask(project => 'iris', body => 'Sign the PO?', options => ${sql.json(['Sign', 'Hold'])}, parent => '4', to_user => 'cai', actor => 'orch@shaltoot')`;
+  await sql`select cb.ask(project => 'iris', body => 'Budget OK?', options => ${sql.json(['Yes', 'No'])}, actor => 'orch@pc1')`;
+  await sql`select cb.ask(project => 'iris', body => 'Sign the PO?', options => ${sql.json(['Sign', 'Hold'])}, parent => '4', to_user => 'cai', actor => 'orch@pc1')`;
   await sql`select cb.answer('4', 'Yes — but only 40k, the rest is for Tamarind')`;
   me = await (await remote('/api/me', { cookie: token })).json();
   const g = me.questions.find((q: any) => q.id === 5);
@@ -425,17 +425,17 @@ test('"Already ruled": the dashboard answers with a live memory entry; the sessi
 });
 
 test('a guest changes a delivered answer only on their own question (#1346)', async () => {
-  const sql = await db('orch@shaltoot');
+  const sql = await db('orch@pc1');
   const [{ token }] = await sql`select cb.user_add('cai', 'Cai') as token`;
   await sql`select cb.user_add('ana', 'Ana')`;
   await onProject(sql, 'cai', 'iris');
   await onProject(sql, 'ana', 'iris');
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
   for (const to of ['cai', 'ana']) {
-    await sql`select cb.ask(project => 'iris', body => ${'E1 scope? ' + to}, to_user => ${to}, actor => 'orch@shaltoot')`;
+    await sql`select cb.ask(project => 'iris', body => ${'E1 scope? ' + to}, to_user => ${to}, actor => 'orch@pc1')`;
   }
   await sql`select cb.answer('1', 'A', 'cai'), cb.answer('2', 'A', 'ana')`;
-  await sql`select cb.answer_delivered('1', 'orch@shaltoot'), cb.answer_delivered('2', 'orch@shaltoot')`;
+  await sql`select cb.answer_delivered('1', 'orch@pc1'), cb.answer_delivered('2', 'orch@pc1')`;
   const rpc = (args: object) => remote('/api/rpc/answer', { cookie: token, method: 'POST', body: JSON.stringify(args), headers: { 'content-type': 'application/json' } });
   assert.equal((await rpc({ id: '2', answer: 'B' })).status, 403, "ana's question");
   const r = await rpc({ id: '1', answer: 'B' });

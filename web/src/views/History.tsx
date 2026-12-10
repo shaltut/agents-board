@@ -52,7 +52,7 @@ export function History({ route }: { route: Route }) {
           <Search className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted-foreground" />
           <Input value={term} onChange={(e) => setTerm(e.target.value)} placeholder="Search what happened…" className="h-8 pl-8" aria-label="Search history" />
         </div>
-        <Input list="cb-actors" value={actor} onChange={(e) => setActor(e.target.value)} placeholder="Who, e.g. W1@macbook…" className="h-8 sm:w-52" aria-label="Filter by actor" spellCheck={false} />
+        <Input list="cb-actors" value={actor} onChange={(e) => setActor(e.target.value)} placeholder="Who, e.g. W1@mac1…" className="h-8 sm:w-52" aria-label="Filter by actor" spellCheck={false} />
         <datalist id="cb-actors">{actors.map((x) => <option key={x} value={x} />)}</datalist>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-1" role="group" aria-label="Filter by kind">

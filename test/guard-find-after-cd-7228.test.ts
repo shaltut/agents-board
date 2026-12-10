@@ -12,10 +12,10 @@ const allowed = (command: string, role: string, shell?: string) => evaluate({ to
 const REFUSED = [
   'cd /tmp && find . -mindepth 1 -exec rm -rf {} \\;', 'cd /tmp && find . -mindepth 1 -exec rm -rf {} +', 'cd /tmp && find . -mindepth 1 -delete', 'cd /tmp && find . -delete', 'cd /tmp; find ./ -delete', 'cd /tmp && find -delete',
   'cd /tmp && find -mindepth 1 -exec rm -rf {} +', 'cd / && find . -delete', 'cd ~ && find . -mindepth 1 -delete', 'cd $TMPDIR && find . -delete', 'cd /var/tmp && find ./ -delete', 'cd /private/tmp && find . -delete', 'pushd /tmp && find . -delete',
-  'cd /tmp && find . -maxdepth 1 -exec rm -rf {} +', 'cd /tmp && find a/.. -delete', 'cd /tmp/ihop_x/.. && find . -mindepth 1 -delete', 'cd /tmp && find .. -delete', 'cd "$d" && find . -delete', 'cd; find . -delete', 'cd - && find . -delete',
+  'cd /tmp && find . -maxdepth 1 -exec rm -rf {} +', 'cd /tmp && find a/.. -delete', 'cd /tmp/demo-app_x/.. && find . -mindepth 1 -delete', 'cd /tmp && find .. -delete', 'cd "$d" && find . -delete', 'cd; find . -delete', 'cd - && find . -delete',
   '(cd /tmp && find . -delete)', '{ cd /tmp; find . -mindepth 1 -delete; }', 'cd /tmp && find . -not -name keep -delete', "cd /tmp && find . -name '*' -delete", "cd /tmp && find . -mindepth 1 ! -name '.X11-unix' -delete",
   "cd /tmp && find . -maxdepth 0 -name tmp -delete", 'cd /tmp && find . -maxdepth 0 -exec rm -rf {} +', 'cd /tmp && find . -type f -delete', "cd /tmp && find . -name 'a*' -o -mindepth 1 -delete", 'cd /tmp && find . -user u -mmin +180 -delete',
-  'cd C:\\ && find . -delete', "ssh dev-vps 'cd /tmp && find . -mindepth 1 -delete'", 'cd /tmp && ls && find . -delete',
+  'cd C:\\ && find . -delete', "ssh vps1 'cd /tmp && find . -mindepth 1 -delete'", 'cd /tmp && ls && find . -delete',
 
 // R2 at d9705461: the current folder as a variable or a substitution, a glob start, .. from a folder whose parent is the temp root, and a find fed to xargs from .
   'cd /tmp && find "$PWD" -mindepth 1 -delete', 'cd /tmp && find $PWD -mindepth 1 -delete', 'cd /tmp && find ${PWD} -delete', 'cd /tmp && find $(pwd) -mindepth 1 -delete', 'cd /tmp && find "$(pwd)" -delete', 'cd /tmp && find * -delete', 'cd /tmp && find .[!.]* * -delete',
@@ -25,10 +25,10 @@ const REFUSED = [
 const ALLOWED = [
   // text that only names the shape (echo, printf, grep), a find after a cd to a deeper folder, and a find from the parent of a deeper folder
   "echo 'cd /tmp && find . -delete is refused'", "echo 'cd /tmp && rm -rf * is refused'", 'echo "cd /tmp && find . -mindepth 1 -delete"', "printf '%s\\n' 'cd / && rm -rf *'", "grep -rn 'cd /tmp && find . -delete' docs",
-  'cd /tmp/a/b && find .. -mindepth 1 -delete', 'cd /tmp/ihop_x && find "$PWD" -delete', "cd /tmp && find . -name 'ihop_*' -print0 | xargs -0 rm -rf", "cd /tmp/ihop_x && find . -print0 | xargs -0 rm -rf", "cd /tmp && find * -name x -print",
-  'cd /tmp/ihop_x && find . -mindepth 1 -delete', 'cd build && find . -delete', 'cd ~/w/app && find . -name node_modules -prune -exec rm -rf {} +', "cd /tmp && find . -name 'ihop_*' -delete", "cd /tmp && find . -maxdepth 1 -name 'ihop_*' -exec rm -rf {} \\;",
-  'cd /tmp && find ihop_x -delete', "cd /tmp && find . -path './ihop*' -delete", 'cd /tmp && find . -mindepth 1 -print', 'cd /tmp && find . -name x', 'find . -delete', 'find . -name x -exec rm -rf {} +', 'cd /tmp/a && find . -delete', 'cd dist && find . -mindepth 1 -delete',
-  "cd /tmp && find . -maxdepth 1 -name 'ihop_*' -mmin +180 -exec rm -rf {} +", 'cd /tmp && ls . && echo done', 'cd /tmp && find . -mindepth 1 -exec ls {} +', "ssh dev-vps 'cd /tmp/ihop_x && find . -mindepth 1 -delete'",
+  'cd /tmp/a/b && find .. -mindepth 1 -delete', 'cd /tmp/demo-app_x && find "$PWD" -delete', "cd /tmp && find . -name 'demo-app_*' -print0 | xargs -0 rm -rf", "cd /tmp/demo-app_x && find . -print0 | xargs -0 rm -rf", "cd /tmp && find * -name x -print",
+  'cd /tmp/demo-app_x && find . -mindepth 1 -delete', 'cd build && find . -delete', 'cd ~/w/app && find . -name node_modules -prune -exec rm -rf {} +', "cd /tmp && find . -name 'demo-app_*' -delete", "cd /tmp && find . -maxdepth 1 -name 'demo-app_*' -exec rm -rf {} \\;",
+  'cd /tmp && find demo-app_x -delete', "cd /tmp && find . -path './demo-app*' -delete", 'cd /tmp && find . -mindepth 1 -print', 'cd /tmp && find . -name x', 'find . -delete', 'find . -name x -exec rm -rf {} +', 'cd /tmp/a && find . -delete', 'cd dist && find . -mindepth 1 -delete',
+  "cd /tmp && find . -maxdepth 1 -name 'demo-app_*' -mmin +180 -exec rm -rf {} +", 'cd /tmp && ls . && echo done', 'cd /tmp && find . -mindepth 1 -exec ls {} +', "ssh vps1 'cd /tmp/demo-app_x && find . -mindepth 1 -delete'",
 ];
 
 test('#7228: a find from the current folder after a cd to a root, the home folder or the temp root deletes everything there: refused', () => {

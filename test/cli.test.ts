@@ -192,10 +192,10 @@ test('unknown command exits 1', async () => {
 
 test('--reply-to sets where the answer goes; --as alone does not use my pane', async () => {
   const sql = await db('W2@mac');
-  cb(['ask', 'demo', 'for a worker?', '--free', '--as', 'W2@mac', '--reply-to', 'macbook:w1:p3'], { HERDR_PANE_ID: 'orchpane' });
+  cb(['ask', 'demo', 'for a worker?', '--free', '--as', 'W2@mac', '--reply-to', 'mac1:w1:p3'], { HERDR_PANE_ID: 'orchpane' });
   cb(['ask', 'demo', 'no target', '--free', '--as', 'W2@mac'], { HERDR_PANE_ID: 'orchpane' });
   const rows = await sql`select reply_to from cb.questions order by id`;
-  assert.deepEqual(rows[0].reply_to, { machine: 'macbook', pane: 'w1:p3' });
+  assert.deepEqual(rows[0].reply_to, { machine: 'mac1', pane: 'w1:p3' });
   assert.equal(rows[1].reply_to, null);
 });
 
@@ -212,23 +212,23 @@ test('cb tag adds and removes; brief --tag filters and shows tags', async () => 
 });
 
 test('cb sessions lists who is working on what; cb session shows one', async () => {
-  const sql = await db('W6@macbook');
-  await sql`select cb.task_add(project => 'iris', title => 'B64 run', status => 'in_progress', actor => 'W6@macbook')`;
-  await sql`select cb.task_add(project => 'iris', title => 'stale port', status => 'in_progress', actor => 'worker-7@macbook')`;
-  await sql`update cb.events set at = now() - interval '2 hours' where actor = 'worker-7@macbook'`;
-  await sql`select cb.ask(project => 'iris', body => 'fire?', actor => 'W6@macbook')`;
-  await sql`delete from cb.sessions where actor = 'W6@macbook'`; // the question outlives its seat
-  await sql`select cb.task_add(project => 'iris', title => 'next one', status => 'next', assignee => 'W6@macbook', actor => 'W6@macbook')`;
+  const sql = await db('W6@mac1');
+  await sql`select cb.task_add(project => 'iris', title => 'B64 run', status => 'in_progress', actor => 'W6@mac1')`;
+  await sql`select cb.task_add(project => 'iris', title => 'stale port', status => 'in_progress', actor => 'worker-7@mac1')`;
+  await sql`update cb.events set at = now() - interval '2 hours' where actor = 'worker-7@mac1'`;
+  await sql`select cb.ask(project => 'iris', body => 'fire?', actor => 'W6@mac1')`;
+  await sql`delete from cb.sessions where actor = 'W6@mac1'`; // the question outlives its seat
+  await sql`select cb.task_add(project => 'iris', title => 'next one', status => 'next', assignee => 'W6@mac1', actor => 'W6@mac1')`;
   const r = cb(['sessions', 'iris']);
   assert.equal(r.code, 0, r.err);
-  assert.match(r.out, /W6@macbook .*no relay/);
+  assert.match(r.out, /W6@mac1 .*no relay/);
   // #6742: the count is cards assigned in next, not undelivered messages: it says so
-  assert.match(r.out, /W6@macbook .* · 1 in next · /);
+  assert.match(r.out, /W6@mac1 .* · 1 in next · /);
   assert.doesNotMatch(r.out, /queued/);
   assert.match(r.out, /#1 B64 run/);
   assert.match(r.out, /1 asking Ahmed/);
-  assert.match(r.out, /worker-7@macbook .*idle 2h/); // holds work but went quiet: the orchestrator should look
-  const d = cb(['session', 'W6@macbook']);
+  assert.match(r.out, /worker-7@mac1 .*idle 2h/); // holds work but went quiet: the orchestrator should look
+  const d = cb(['session', 'W6@mac1']);
   assert.equal(d.code, 0, d.err);
   assert.match(d.out, /#1 \[in_progress\] P2 B64 run/);
   assert.match(d.out, /Q1 open: fire\?/);
@@ -294,29 +294,29 @@ test('#6689: cb sessions shows a standing quota stop with its reset time, or as 
 test('cb tell sends to one session and says whether it is live', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
-  await sql`select cb.iam('mac', 'w1:p3', 'W2@macbook', 'demo')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'W2@mac1', 'demo')`;
   await sql`update cb.sessions set last_seen = now() - interval '5 minutes'`;
-  const r = cb(['tell', 'W2@macbook', 'take', '#19', 'next']);
+  const r = cb(['tell', 'W2@mac1', 'take', '#19', 'next']);
   assert.equal(r.code, 0, r.err);
-  assert.match(r.out, /message #\d+ to W2@macbook \(relay not live and nothing from the session on the board in 30 minutes: it may be gone; the message waits up to 24h for its relay to start\)/);
+  assert.match(r.out, /message #\d+ to W2@mac1 \(relay not live and nothing from the session on the board in 30 minutes: it may be gone; the message waits up to 24h for its relay to start\)/);
   const [e] = await sql`select actor, summary from cb.events where kind = 'message'`;
   assert.deepEqual([e.actor, e.summary], ['W1@test', 'take #19 next']);
   // --json carries the same state as fixed words, next to the id (#4453)
   const json = (to: string) => { const j = cb(['tell', to, 'json', '--json']); assert.equal(j.code, 0, j.err); return JSON.parse(j.out); };
-  const nj = json('W2@macbook');
+  const nj = json('W2@mac1');
   assert.equal(typeof nj.id, 'number');
-  assert.deepEqual({ ...nj, id: 0 }, { id: 0, to: 'W2@macbook', delivery: 'not_seen', last_wrote_mins: null, waits_hours: 24 });
+  assert.deepEqual({ ...nj, id: 0 }, { id: 0, to: 'W2@mac1', delivery: 'not_seen', last_wrote_mins: null, waits_hours: 24 });
   // still writing to the board: only its relay is down, and the sender is told so (#4341)
-  await sql`insert into cb.events (actor, project, kind, summary, at) values ('W2@macbook', 'demo', 'note', 'working', now() - interval '4 minutes')`;
-  const w = cb(['tell', 'W2@macbook', 'still', 'there?']);
+  await sql`insert into cb.events (actor, project, kind, summary, at) values ('W2@mac1', 'demo', 'note', 'working', now() - interval '4 minutes')`;
+  const w = cb(['tell', 'W2@mac1', 'still', 'there?']);
   assert.equal(w.code, 0, w.err);
   assert.match(w.out, /\(its relay is down, but the session last wrote to the board 4m ago: the message waits until its relay restarts, up to 24h; reach it in its pane to run cb relay --restart\)/);
-  assert.deepEqual({ ...json('W2@macbook'), id: 0 }, { id: 0, to: 'W2@macbook', delivery: 'relay_down', last_wrote_mins: 4, waits_hours: 24 });
+  assert.deepEqual({ ...json('W2@mac1'), id: 0 }, { id: 0, to: 'W2@mac1', delivery: 'relay_down', last_wrote_mins: 4, waits_hours: 24 });
   // #4379: a new Claude took its pane (another session id): the name has no session row now, a re-bound pane, never
   // "its relay is down" (#4421 wording for a name with no row that wrote lately)
-  await sql`update cb.sessions set session_id = 'S1' where actor = 'W2@macbook'`;
+  await sql`update cb.sessions set session_id = 'S1' where actor = 'W2@mac1'`;
   await sql`select cb.inbox('mac', 'w1:p3', 0, 'S2')`;
-  const g = cb(['tell', 'W2@macbook', 'anyone?']);
+  const g = cb(['tell', 'W2@mac1', 'anyone?']);
   assert.equal(g.code, 0, g.err);
   assert.match(g.out, /\(no relay session on the board under this name, but it last wrote to the board 4m ago/);
   assert.doesNotMatch(g.out, /its relay is down/);
@@ -344,16 +344,16 @@ test('cb tell sends to one session and says whether it is live', async () => {
 test('cb huddle: open, say, add, show, close; cb huddles lists it', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'Dates')`;
-  for (const [p, a] of [['w1:p3', 'W2@macbook'], ['w1:p4', 'W3@macbook'], ['w1:p5', 'W4@macbook']]) await sql`select cb.iam('mac', ${p}, ${a}, 'demo')`;
-  const as = { CB_ACTOR: 'W2@macbook' };
-  const o = cb(['huddle', 'open', 'Date parsing', 'W3@macbook', '-t', '1'], as);
+  for (const [p, a] of [['w1:p3', 'W2@mac1'], ['w1:p4', 'W3@mac1'], ['w1:p5', 'W4@mac1']]) await sql`select cb.iam('mac', ${p}, ${a}, 'demo')`;
+  const as = { CB_ACTOR: 'W2@mac1' };
+  const o = cb(['huddle', 'open', 'Date parsing', 'W3@mac1', '-t', '1'], as);
   assert.equal(o.code, 0, o.err);
-  assert.equal(o.out, 'huddle #1 open with W3@macbook; talk with: cb huddle say 1 "..."');
+  assert.equal(o.out, 'huddle #1 open with W3@mac1; talk with: cb huddle say 1 "..."');
   assert.equal(cb(['huddle', 'say', '1', 'partial', 'dates?'], as).code, 0);
-  assert.equal(cb(['huddle', 'add', '1', 'W4@macbook'], as).out, 'huddle #1: added W4@macbook');
+  assert.equal(cb(['huddle', 'add', '1', 'W4@mac1'], as).out, 'huddle #1: added W4@mac1');
   const s = cb(['huddle', 'show', '1']);
-  assert.match(s.out, /huddle #1 \[open\] Date parsing \(task #1\) · demo · W2@macbook, W3@macbook, W4@macbook/);
-  assert.match(s.out, /W2@macbook: partial dates\?/);
+  assert.match(s.out, /huddle #1 \[open\] Date parsing \(task #1\) · demo · W2@mac1, W3@mac1, W4@mac1/);
+  assert.match(s.out, /W2@mac1: partial dates\?/);
   assert.equal(cb(['huddle', 'close', '1', 'indeterminate'], as).out, 'huddle #1 closed');
   assert.match(cb(['huddles', 'demo']).out, /huddle #1 \[closed\] Date parsing \(task #1\) .* 4 lines\n  outcome: indeterminate/);
   assert.match(cb(['huddle', 'say', '1', 'late'], as).err, /huddle #1 is closed/);

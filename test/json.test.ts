@@ -57,8 +57,8 @@ test('--json: task writes give an object with the id and what changed; text is u
 test('--json: broadcast, huddle open, asks add and page set give objects, not a bare id (#4513)', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'Dates')`;
-  for (const [p, a] of [['w1:p3', 'W2@macbook'], ['w1:p4', 'W3@macbook']]) await sql`select cb.iam('mac', ${p}, ${a}, 'demo')`;
-  const as = { CB_ACTOR: 'W2@macbook' };
+  for (const [p, a] of [['w1:p3', 'W2@mac1'], ['w1:p4', 'W3@mac1']]) await sql`select cb.iam('mac', ${p}, ${a}, 'demo')`;
+  const as = { CB_ACTOR: 'W2@mac1' };
   // broadcast, the twin of tell
   const bc = j(['broadcast', 'deploy at noon', '--project', 'demo'], as);
   const [cast] = await sql`select id from cb.events where kind = 'broadcast'`;
@@ -66,13 +66,13 @@ test('--json: broadcast, huddle open, asks add and page set give objects, not a 
   assert.deepEqual({ ...j(['broadcast', 'hello', '--all'], as), id: 0 }, { id: 0, project: null });
   assert.match(cb(['broadcast', 'text', '--all'], as).out, /^broadcast #\d+ sent to every session$/);
   // huddle open / say / close
-  assert.deepEqual(j(['huddle', 'open', 'Date parsing', 'W3@macbook', '-t', '1'], as), { id: 1, members: ['W3@macbook'], task: 1 });
+  assert.deepEqual(j(['huddle', 'open', 'Date parsing', 'W3@mac1', '-t', '1'], as), { id: 1, members: ['W3@mac1'], task: 1 });
   const say = j(['huddle', 'say', '1', 'partial dates?'], as);
   const [line] = await sql`select id from cb.events where kind = 'huddle' and summary = 'partial dates?'`;
   assert.deepEqual(say, { id: Number(line.id), huddle: 1 });
   assert.equal(cb(['huddle', 'say', '1', 'text'], as).out, 'said in huddle #1');
   assert.deepEqual(j(['huddle', 'close', '1', 'agreed'], as), { id: 1, status: 'closed' });
-  assert.match(cb(['huddle', 'open', 'Second', 'W3@macbook'], as).out, /^huddle #2 open with W3@macbook; talk with: cb huddle say 2 "\.\.\."$/);
+  assert.match(cb(['huddle', 'open', 'Second', 'W3@mac1'], as).out, /^huddle #2 open with W3@mac1; talk with: cb huddle say 2 "\.\.\."$/);
   // asks add / reply
   assert.deepEqual(j(['asks', 'add', 'Why 27/32?', '-t', '1'], as), { id: 1, task: 1 });
   assert.deepEqual(j(['reply', 'A1', 'a bad date row', '--done'], as), { id: 1, closed: true });
@@ -134,8 +134,8 @@ test('cb help says exactly what --json gives: OUTPUT, the flag, cb help json, cb
 test('cb broadcast needs one scope, --project <p> or --all, in the CLI and in SQL (#4740)', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'Dates')`;
-  await sql`select cb.iam('mac', 'w1:p3', 'W2@macbook', 'demo')`;
-  const as = { CB_ACTOR: 'W2@macbook' };
+  await sql`select cb.iam('mac', 'w1:p3', 'W2@mac1', 'demo')`;
+  const as = { CB_ACTOR: 'W2@mac1' };
   const count = async () => Number((await sql`select count(*) as n from cb.events where kind = 'broadcast'`)[0].n);
   for (const scope of [[], ['--project', 'demo', '--all'], ['--project', '']]) {
     const r = cb(['broadcast', 'freeze', ...scope], as);
@@ -149,8 +149,8 @@ test('cb broadcast needs one scope, --project <p> or --all, in the CLI and in SQ
   assert.match(cb(['broadcast', 'to demo', '--project', 'demo'], as).out, /^broadcast #\d+ sent to every demo session$/);
   // the line a session reads names the scope
   const brief = cb(['brief', 'demo'], as).out;
-  assert.match(brief, /W2@macbook to everyone: to all/);
-  assert.match(brief, /W2@macbook to demo: to demo/);
+  assert.match(brief, /W2@mac1 to everyone: to all/);
+  assert.match(brief, /W2@mac1 to demo: to demo/);
 });
 
 // the goal notices are broadcasts made in SQL: a goal over every project still reaches every session

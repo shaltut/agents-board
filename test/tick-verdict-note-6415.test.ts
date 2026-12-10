@@ -1,5 +1,5 @@
 // #6415: cb tick's "in review, no reviewer task" (unreviewed) counts a card as covered when a reviewer seat has recorded a GO or
-// NO-GO verdict row (cb verdict) on it since it last moved into review. The ihop squad routes reviews by its review lead, so there is
+// NO-GO verdict row (cb verdict) on it since it last moved into review. A squad can route reviews by its review lead, so there is
 // no reviewer task to find, and the suggested "add a review task" would let idle seats grab reviews. A note never counts (R3 on PR 675:
 // "Waiting for GO at <sha>; tests still running" is not a verdict).
 import { test, after } from 'node:test';
@@ -31,7 +31,7 @@ const verdict = (sql: any, kind: string, actor = 'R1@m', task: number | null = 1
 test('#6415: a card with no verdict is still unreviewed, and a note that only mentions one never covers it', async () => {
   const sql = await board();
   assert.deepEqual(await unreviewed(sql), [1]);
-  // R3's shape, and the notes ihop reviewers write: text is never a verdict (cb verdict records it)
+  // R3's shape, and reviewers' notes: text is never a verdict (cb verdict records it)
   for (const note of ['Waiting for GO at deadbee; tests still running', `GO at ${SHA}`, `NO-GO #1153 at ${SHA}`, `R1: GO 603 at ${SHA.slice(0, 7)} (verdict #1023)`]) {
     await sql`select cb.log('p', ${note}, '1', '{}', 'R1@m')`;
     assert.deepEqual(await unreviewed(sql), [1], note);

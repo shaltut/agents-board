@@ -171,9 +171,9 @@ test('a guest sends back only a question assigned to them; the session hears it 
   const sql = await db();
   const [{ token }] = await sql`select cb.user_add('cai', 'Cai') as token`;
   await onProject(sql, 'cai', 'iris');
-  await sql`select cb.iam('mac', 'p3', 'orch@shaltoot', 'iris')`;
-  const mine = await ask(sql, { project: 'iris', to: 'cai', actor: 'orch@shaltoot', reply_to: { machine: 'mac', pane: 'p3' } });
-  const ahmeds = await ask(sql, { project: 'iris', actor: 'orch@shaltoot' });
+  await sql`select cb.iam('mac', 'p3', 'orch@pc1', 'iris')`;
+  const mine = await ask(sql, { project: 'iris', to: 'cai', actor: 'orch@pc1', reply_to: { machine: 'mac', pane: 'p3' } });
+  const ahmeds = await ask(sql, { project: 'iris', actor: 'orch@pc1' });
   const post = (args: object) => remote('/api/rpc/send_back', { cookie: token, method: 'POST', body: JSON.stringify(args), headers: { 'content-type': 'application/json' } });
   assert.equal((await post({ id: String(ahmeds), reason: 'details' })).status, 403, 'not assigned to cai');
   assert.equal((await post({ id: 'Q' + mine, reason: 'clarify' })).status, 400, 'clarify needs his question');
@@ -186,7 +186,7 @@ test('a guest sends back only a question assigned to them; the session hears it 
   assert.deepEqual(i.sent_back.map((s: any) => [s.id, s.by]), [[mine, 'cai']]);
   assert.equal((await remote('/api/rpc/reask', { cookie: token, method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } })).status, 403);
   // #917: the rewrite goes back to Cai, never to Ahmed
-  const r = cb(['reask', 'Q' + mine, 'Which E1: the PO one or the invoice one?'], { CB_ACTOR: 'orch@shaltoot' });
+  const r = cb(['reask', 'Q' + mine, 'Which E1: the PO one or the invoice one?'], { CB_ACTOR: 'orch@pc1' });
   assert.equal(r.code, 0, r.err);
   const again = await row(sql, mine);
   assert.deepEqual([again.status, again.assigned_to], ['open', 'cai']);

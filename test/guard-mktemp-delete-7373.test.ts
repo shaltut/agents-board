@@ -23,7 +23,7 @@ const ALLOWED = [
   'T=$(mktemp -d); cd /; rm -rf $T/x', 'T=$(mktemp -d); cd /; rm -rf "$T"/a/b', 'T=$(mktemp -d); cd /; rm -rf ${T}/out.d/', 'T=$(mktemp -d); cd /; rm -rf $T/x $T/y',
   'T=$(mktemp -d) && cd / && rm -rf $T', 'T=$(mktemp -d) || exit 1; cd /; rm -rf $T', 'T=$(mktemp -d)\ncd /\nrm -rf $T',
   // as before
-  'T=$(mktemp -d); rm -rf $T', 'rm -rf build', 'cd /tmp/ihop_x && rm -rf *',
+  'T=$(mktemp -d); rm -rf $T', 'rm -rf build', 'cd /tmp/demo-app_x && rm -rf *',
 ];
 const REFUSED = [
   // a name the text does not set from a plain mktemp, or sets another way too

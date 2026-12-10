@@ -93,7 +93,7 @@ function PanelBody({ data }: { data: NonNullable<ReturnType<typeof useTask>['dat
             </Field>
             <Field label="Assignee">
               <datalist id="cb-users">{onProject(users, t.project, t.assignee).map((u) => <option key={u.name} value={u.name}>{u.display}</option>)}</datalist>
-              <Input value={assignee} onChange={(e) => setAssignee(e.target.value)} placeholder="nobody, e.g. W1@macbook…" aria-label="Assignee" className="h-8" spellCheck={false} list="cb-users"
+              <Input value={assignee} onChange={(e) => setAssignee(e.target.value)} placeholder="nobody, e.g. W1@mac1…" aria-label="Assignee" className="h-8" spellCheck={false} list="cb-users"
                 onBlur={() => assignee !== (t.assignee ?? '') && update({ assignee: assignee.trim() || null })}
                 onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }} />
             </Field>

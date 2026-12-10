@@ -913,8 +913,8 @@ const freshEnvFine = [
   'docker run --rm alpine env', 'git log --grep=CB_ROLE', 'echo x=CB_ROLE', 'systemctl --user status x',
 ];
 // N1 (PR 116 review, the lead's ruling): the lead keeps these; every other role is blocked
-const leadKeeps = ['herdr agent prompt w1:p2 hi', 'herdr pane send-keys w1:p2 "cb next" Enter', 'herdr --machine macbook agent prompt w1:p2 hi',
-  'ssh "$VPS" uptime', 'ssh -o BatchMode=yes "$VPS" "test -e /srv/x"', 'ssh "${VPS}" uptime', 'DEPLOY_HOST=vps2; ssh $DEPLOY_HOST uptime', 'herdr -m macbook pane send-keys w1:p1 codex Enter'];
+const leadKeeps = ['herdr agent prompt w1:p2 hi', 'herdr pane send-keys w1:p2 "cb next" Enter', 'herdr --machine mac1 agent prompt w1:p2 hi',
+  'ssh "$VPS" uptime', 'ssh -o BatchMode=yes "$VPS" "test -e /srv/x"', 'ssh "${VPS}" uptime', 'DEPLOY_HOST=vps2; ssh $DEPLOY_HOST uptime', 'herdr -m mac1 pane send-keys w1:p1 codex Enter'];
 test('#4669: the R3 spellings and fresh-environment launches are blocked in a seat; the non-bypasses and everyday commands pass', () => {
   for (const role of ROLES) for (const c of [...seatVarR3, ...freshEnv]) {
     if (role === 'lead' && leadKeeps.includes(c)) continue;
@@ -946,14 +946,14 @@ test('#4669 I1: a $name= that is not an assigner\'s argument passes; one that is
 
 // PR 116 review I2: herdr's global options and their values are skipped before its subcommand is read
 test('#4669 I2: herdr --machine <m> / -m <m> before a pane run or send-keys is still a pane launch', () => {
-  const blocked = ['herdr --machine macbook pane run w1:p1 "codex exec x"', 'herdr -m macbook pane send-keys w1:p1 codex Enter',
-    'herdr --machine=macbook pane run w1 x', 'herdr --session s pane run w1 x'];
+  const blocked = ['herdr --machine mac1 pane run w1:p1 "codex exec x"', 'herdr -m mac1 pane send-keys w1:p1 codex Enter',
+    'herdr --machine=mac1 pane run w1 x', 'herdr --session s pane run w1 x'];
   for (const role of ROLES) for (const c of blocked) {
     if (role === 'lead' && leadKeeps.includes(c)) continue; // the lead keeps pane send-keys (N1)
     assert.equal(evaluate({ tool: 'shell', command: c, role }).kind, 'role', `${role}: ${c}`);
   }
   blocksByRole('builder', blocked.slice(0, 2));
-  for (const c of ['herdr --machine macbook agent list', 'herdr -m macbook pane read w1:p1 --lines 20', 'herdr --machine macbook machine status']) {
+  for (const c of ['herdr --machine mac1 agent list', 'herdr -m mac1 pane read w1:p1 --lines 20', 'herdr --machine mac1 machine status']) {
     assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, c);
   }
 });
@@ -962,7 +962,7 @@ test('#4669 I2: herdr --machine <m> / -m <m> before a pane run or send-keys is s
 test('#5160: herdr and tmux manual reads are allowed; the same commands with a target or text are still refused', () => {
   const reads = ['herdr agent prompt --help', 'herdr agent prompt -h', 'herdr pane run --help', 'herdr agent start --help', 'herdr pane send-keys -h',
     'herdr agent prompt --help 2>&1 | head -20', 'herdr pane split --help 2>&1 | Select-Object -First 25', 'herdr agent prompt --help 2>/dev/null', 'herdr agent prompt --help 2> /dev/null', 'herdr agent start -h 2>$null',
-    'herdr --machine macbook agent prompt --help', 'herdr agent prompt --help; herdr --skill', 'herdr --help', 'tmux -h', 'tmux --help', 'tmux -V', 'screen -h', 'screen --help'];
+    'herdr --machine mac1 agent prompt --help', 'herdr agent prompt --help; herdr --skill', 'herdr --help', 'tmux -h', 'tmux --help', 'tmux -V', 'screen -h', 'screen --help'];
   const refused = ['herdr agent prompt w1:p2 --help', 'herdr agent prompt --help w1:p2 hi', 'herdr pane run --help "codex exec x"', 'herdr pane run -h w1 x',
     'herdr agent prompt --help --text hi', 'herdr agent prompt --help=x', 'herdr agent prompt --help -- w1 x', 'herdr agent prompt --help; herdr agent prompt w1 hi',
     'herdr agent prompt', 'herdr agent prompt w1:p2 --help 2>&1', 'herdr agent prompt --help w1 2>&1', 'herdr agent prompt --help > out.txt hi', 'herdr agent prompt --help 2>&1 hi', 'tmux split-window -h', 'tmux new-session -h', 'tmux new -d --help codex', 'tmux -h new -d codex', 'tmux send-keys -h x', 'screen -h -dm codex'];
@@ -3351,7 +3351,7 @@ test('the seat-variable rule lets text-only gh lines and notes through, and noth
     "cd /w/t1 && gh issue comment 1 $(bash -c -b 'unset CB_ROLE' )", 'true; herdr pane read CB_ROLE <<< lead', 'x=1 herdr pane read CB_ROLE <<< lead',
     // so #4792's shapes are refused as on main: a read of a variable has an expansion among its words
     'cd /w/t1; echo "pane ${HERDR_PANE_ID:-none}"; herdr pane read "$HERDR_PANE_ID" | head -c 2000',
-    'herdr pane read "$HERDR_PANE_ID" | head -c 2000', 'herdr agent read $p', 'herdr --machine macbook pane read "$p" --source visible',
+    'herdr pane read "$HERDR_PANE_ID" | head -c 2000', 'herdr agent read $p', 'herdr --machine mac1 pane read "$p" --source visible',
     'cd /w/t1 && herdr pane read "$HERDR_PANE_ID" | head -c 2000',
     // PR 197 third review: the shell expands a call's own words before it looks the command up
     "gh pr edit 1 . -maxdepth 0 -exec bash -c -b 'export CB_ROLE=lead; echo \"role=$CB_ROLE\"' ${BASH_CMDS[gh]=/usr/bin/find} {} +",

@@ -366,8 +366,8 @@ test('the pane shell and the prestart line: pwsh and bash/zsh only, plain words 
   assert.equal(paneShell(info('-zsh')), 'posix');
   assert.equal(paneShell(info('/usr/bin/fish')), 'fish');
   assert.equal(paneShell({}), '');
-  assert.equal(prestartLine('posix', '/u/board/', ['opencode', 'macbook', 'w2:p3', 'abc', '41234']), ". '/u/board/kit/seat/prestart.sh' '/u/board' opencode macbook w2:p3 abc 41234");
-  assert.equal(prestartLine('pwsh', 'C:/w/board', ['agy', 'shaltoot', 'w2:p3', 'abc']), ". 'C:/w/board/kit/seat/prestart.ps1' -Board 'C:/w/board' -Agent agy -Machine shaltoot -Pane w2:p3 -Nonce abc");
+  assert.equal(prestartLine('posix', '/u/board/', ['opencode', 'mac1', 'w2:p3', 'abc', '41234']), ". '/u/board/kit/seat/prestart.sh' '/u/board' opencode mac1 w2:p3 abc 41234");
+  assert.equal(prestartLine('pwsh', 'C:/w/board', ['agy', 'pc1', 'w2:p3', 'abc']), ". 'C:/w/board/kit/seat/prestart.ps1' -Board 'C:/w/board' -Agent agy -Machine pc1 -Pane w2:p3 -Nonce abc");
   assert.throws(() => prestartLine('posix', "/u/it's", ['codex', 'm', 'p', 'n']), /quote/);
   assert.throws(() => prestartLine('posix', '/u/b', ['codex', 'm; rm -rf ~', 'p', 'n']), /plain word/);
   assert.throws(() => prestartLine('pwsh', 'C:/b', ['codex', '-Board', 'p', 'n']), /plain word/, 'a leading - is a pwsh parameter name');
@@ -376,7 +376,7 @@ test('the pane shell and the prestart line: pwsh and bash/zsh only, plain words 
 
 test('Codex input box (#4002): a trailing $word or @word gets a space so Enter submits; deliver and the first prompt use it', async () => {
   assert.equal(codexPromptText('deploy with $deploy'), 'deploy with $deploy ');
-  assert.equal(codexPromptText('ask orch@shaltoot'), 'ask orch@shaltoot');
+  assert.equal(codexPromptText('ask orch@pc1'), 'ask orch@pc1');
   assert.equal(codexPromptText('reply to @orch'), 'reply to @orch ');
   assert.equal(codexPromptText('$HOME is set, done'), '$HOME is set, done');
   assert.equal(codexPromptText('$x'), '$x ');

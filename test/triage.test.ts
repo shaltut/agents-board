@@ -152,7 +152,7 @@ test('the judge\'s answer is checked: garbage, a hang and a spent budget file no
   assert.doesNotMatch(why.out, /example\.invalid/);
   assert.equal((await bugs(sql)).length, 0);
   assert.equal(redactionProblem('see C:\\Users\\x\\y'), 'a path outside the repo');
-  assert.equal(redactionProblem('W1@macbook said so'), 'a session name');
+  assert.equal(redactionProblem('W1@mac1 said so'), 'a session name');
   assert.equal(redactionProblem('token abcd01ef23gh45ij67kl89mn01'), 'a token-like string');
   // review r2: provider tokens by prefix, even with no digit or under 24 characters
   for (const tok of ['ghp_' + 'Ab'.repeat(10), 'gho_' + 'xY'.repeat(9), 'github_pat_' + 'Q_'.repeat(8), 'glpat-' + 'abcdEFGH'])
@@ -287,10 +287,10 @@ test('review I1: the whole card as filed passes the last check; a message that s
   const m = mask('cannot reach https://board.example.com/release.json for ahmed@example.com at /home/ubuntu/work/board/.env');
   assert.equal(m, 'cannot reach ‹v› for ‹v› at ‹v›');
   assert.equal(redactionProblem(m), null);
-  // "macbook" is cb vocabulary, so it survives the mask; on a machine named macbook the facts block would name it
-  seed(home, [{ cmd: 'brief', kind: 'db', code: '42883', msg: 'function missing on macbook', pane: 'p1' }]);
+  // Use a machine name from the fault vocabulary so the message survives masking.
+  seed(home, [{ cmd: 'brief', kind: 'db', code: '42883', msg: 'function missing on desktop', pane: 'p1' }]);
   plan(dir, { ...BUG, kind: 'db' });
-  const r = cb(['triage'], dir, home, { CB_MACHINE: 'macbook' });
+  const r = cb(['triage'], dir, home, { CB_MACHINE: 'desktop' });
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /held +ft-\S+ +db 42883 .*failed the redaction check \(a machine name\)/);
   assert.equal((await bugs(sql)).filter((b: any) => /42883/.test(b.body)).length, 0);

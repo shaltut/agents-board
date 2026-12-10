@@ -14,7 +14,7 @@ const GO = ['--', 'go'].join(''), MG = ['merge', 'green'].join('-'), STR = ['i',
 test('#7266: message text that names an alias maker is text, to a seat address too', () => {
   const shut: string[] = [];
   for (const c of [
-    `cb tell claude-board-R3@dev-vps "lead. A PowerShell ${AL}"`, `cb tell orch@pc "x (sal, nal) is refused"`,
+    `cb tell claude-board-R3@vps1 "lead. A PowerShell ${AL}"`, `cb tell orch@pc "x (sal, nal) is refused"`,
     `cb tell orch@pc "${SAL} is a cmdlet"`, `cb tell orch@pc "the ${NAL} form, with -Name cb"`,
     `cb log 7260 "${AL} cb=... is refused (see $HOME notes)"`, `cb bug claude-board "an ${AL} named cb" -b "found at orch@pc (PR 732)"`,
     `cb ask claude-board "is ${SAL} cb x allowed?" -o "Yes=it is text" -o "No=(refuse)"`,

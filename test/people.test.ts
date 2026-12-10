@@ -7,7 +7,7 @@ const { sql: serverSql } = await import('../server/db.ts');
 
 const clients: any[] = [];
 after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end()]));
-async function db() { const s = await freshDb('orch@shaltoot'); clients.push(s); return s; }
+async function db() { const s = await freshDb('orch@pc1'); clients.push(s); return s; }
 
 const DASHBOARD = { host: 'localhost:4747', origin: 'http://localhost:4747' };
 const SESSION = { host: 'localhost:4747' }; // curl or cb from a session: local, no Origin
@@ -23,7 +23,7 @@ test('People: only this PC reads the Users page, which holds no link; a guest or
   const sql = await db();
   const [{ token }] = await sql`select cb.user_add('cai', 'Cai') as token`;
   await onProject(sql, 'cai', 'iris');
-  await sql`select cb.ask(project => 'iris', body => 'E1 scope?', blocking => true, to_user => 'cai', actor => 'orch@shaltoot')`;
+  await sql`select cb.ask(project => 'iris', body => 'E1 scope?', blocking => true, to_user => 'cai', actor => 'orch@pc1')`;
 
   const local = await (await app.request('/api/people', { headers: PAGE })).json();
   assert.equal(local.people[0].has_link, true);
@@ -45,9 +45,9 @@ test('People: what waits on each person, and when they last answered or wrote', 
   const sql = await db();
   await sql`select cb.user_add('cai', 'Cai'), cb.user_add('ana', 'Ana')`;
   await onProject(sql, 'cai', 'iris');
-  await sql`select cb.ask(project => 'iris', body => 'E1 scope?', blocking => true, task_id => null, to_user => 'cai', actor => 'orch@shaltoot')`;
-  await sql`select cb.ask(project => 'iris', body => 'Launch date?', to_user => 'cai', actor => 'orch@shaltoot')`;
-  await sql`select cb.ask(project => 'iris', body => 'Answered one', to_user => 'cai', actor => 'orch@shaltoot')`;
+  await sql`select cb.ask(project => 'iris', body => 'E1 scope?', blocking => true, task_id => null, to_user => 'cai', actor => 'orch@pc1')`;
+  await sql`select cb.ask(project => 'iris', body => 'Launch date?', to_user => 'cai', actor => 'orch@pc1')`;
+  await sql`select cb.ask(project => 'iris', body => 'Answered one', to_user => 'cai', actor => 'orch@pc1')`;
   await sql`select cb.answer('3', 'yes', 'cai')`;
   await sql`select cb.task_add(project => 'iris', title => 'PO sign-off', assignee => 'cai')`;
   await sql`select cb.task_add(project => 'iris', title => 'old', assignee => 'cai', status => 'done')`;
@@ -86,8 +86,8 @@ test('People: removing a person hands their open questions back to Ahmed and una
   await sql`select cb.task_add(project => 'iris', title => 'PO sign-off', assignee => 'cai', status => 'review')`;
   await sql`select cb.task_add(project => 'iris', title => 'old', assignee => 'cai', status => 'done')`;
   await sql`select cb.task_add(project => 'iris', title => 'Draft copy', assignee => 'cai', status => 'in_progress')`;
-  await sql`select cb.ask(project => 'iris', body => 'open one', blocking => true, task_id => '1', to_user => 'cai', actor => 'orch@shaltoot')`;
-  await sql`select cb.ask(project => 'iris', body => 'answered one', to_user => 'cai', actor => 'orch@shaltoot')`;
+  await sql`select cb.ask(project => 'iris', body => 'open one', blocking => true, task_id => '1', to_user => 'cai', actor => 'orch@pc1')`;
+  await sql`select cb.ask(project => 'iris', body => 'answered one', to_user => 'cai', actor => 'orch@pc1')`;
   await sql`select cb.answer('2', 'yes', 'cai')`;
 
   const res = await rpc('user_remove', { name: 'cai', actor: 'ahmed' }); // as the dashboard's rpc() sends it
@@ -142,7 +142,7 @@ test('People: add, new link and remove each leave one audit line, never the toke
   const add = (await (await rpc('user_add', { name: 'cai', display: 'Cai', actor: 'ahmed' })).json()).result;
   await rpc('user_add', { name: 'cai', display: 'Cai', actor: 'ahmed' }); // the same again: nothing changed, nothing logged
   await onProject(sql, 'cai', 'iris');
-  await sql`select cb.ask(project => 'iris', body => 'q', to_user => 'cai', actor => 'orch@shaltoot')`;
+  await sql`select cb.ask(project => 'iris', body => 'q', to_user => 'cai', actor => 'orch@pc1')`;
   const fresh = (await (await rpc('user_rotate', { name: 'cai', actor: 'ahmed' })).json()).result;
   await rpc('user_remove', { name: 'cai', actor: 'ahmed' });
   const evs = await sql`select actor, summary, data from cb.events where kind = 'user' order by id`;

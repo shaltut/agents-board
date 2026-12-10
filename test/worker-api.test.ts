@@ -297,7 +297,7 @@ test('each key has its own rate limit', async () => {
   } finally { delete process.env.CB_API_RATE; }
 });
 
-// #6669: about 40 seats share dev-vps's key. Their relays read up to about 60 times a minute each under steady change, and the
+// #6669: about 40 seats share one worker's key. Their relays read up to about 60 times a minute each under steady change, and the
 // seats' own commands were 180-290 calls a minute: 1200 (sized for the 8 relays of #4931) was full, so the default fits 40 seats.
 // The in-flight caps (8 a key, 64 in all) still bound the database; the minute cap only stops a runaway loop.
 test('the default rate fits a squad of 40 seats on one machine key, and the docs say the same number', async () => {

@@ -22,7 +22,7 @@ const WAIT_MS = 120_000;
 export const dbOnly = (why: string) => ({ skip: API ? `database only: ${why}` : false });
 
 /** A key opens one machine, so API mode holds one for each machine the suites write as. */
-const MACHINES = ['test', 'mac', 'macbook', 'pc', 'vps', 'dev-vps', 'shaltoot', 'testbox', 'm', 'x', 'otherbox', 'boxa', 'boxb'];
+const MACHINES = ['test', 'mac', 'macbook', 'mac1', 'pc', 'vps', 'vps1', 'pc1', 'testbox', 'm', 'x', 'otherbox', 'boxa', 'boxb'];
 /** Nothing listens on port 1 of this machine. */
 const NOBODY = 'http://127.0.0.1:1';
 
