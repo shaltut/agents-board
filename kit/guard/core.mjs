@@ -12187,8 +12187,8 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   if (aliased) return aliased;
   // #6972: a copy or link of git, gh or az under another name runs them past every rule above and below, which name the program
   // (read on the text with its brace groups too: unbrace drops {,2} and the name it makes)
-  const programVars = programVariables(command);
-  const rename = (w, i) => renamedProgram(w, i, programVars);
+  let programVars;
+  const rename = (w, i) => renamedProgram(w, i, programVars ??= programVariables(command));
   let renamed = scanCommands(unbrace(String(command ?? '').includes('${') && RENAMER_WORD.test(command) ? markExpansions(command, freshShell && shell !== 'powershell') : command), RENAMERS, rename, runnerArg);
   // brace groups are written out only for a copy, link or move; any other command skips the pass
   if (!renamed && String(command ?? '').includes('{') && RENAMER_WORD.test(command)) {
@@ -12198,7 +12198,7 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   if (renamed) return renamed;
   // #7081: the same program copied by a reader and a write
   // (the line is tested for a write once, not by each reader: 20,000 cat commands read a 220 KB line 20,000 times)
-  const copied = COPY_WRITE.test(command) ? scanCommands(unbrace(command), COPY_READERS, (w, i) => copiedByReader(w, i, programVars), runnerArg) : null;
+  const copied = COPY_WRITE.test(command) ? scanCommands(unbrace(command), COPY_READERS, (w, i) => copiedByReader(w, i, programVars ??= programVariables(command)), runnerArg) : null;
   if (copied) return copied;
   if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
   return leadOnlyRules(command, role, shell, psForeachValue);
@@ -12208,9 +12208,9 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
 function leadOnlyRules(command, role, shell, psForeachValue = false) {
   if (can(role, 'merge')) return null;
   // #6980: apt reads hook commands from a config file named by -c, APT_CONFIG, or -o Dir:: (Dir::Etc and any Dir subkey)
-  const aptFromExport = aptConfigFromExport(command);
+  let aptFromExport;
   const apt = scanCommands(unbrace(command), APT_NAMES, (w, i) => {
-    const named = aptFromExport || w.slice(0, i).some((x) => /^APT_CONFIG=/i.test(x)) || aptOptionHidesConfig(w, i);
+    const named = (aptFromExport ??= aptConfigFromExport(command)) || w.slice(0, i).some((x) => /^APT_CONFIG=/i.test(x)) || aptOptionHidesConfig(w, i);
     return named ? `apt with a config file (-c, --config-file, APT_CONFIG, -o Dir::) can run any command from its hooks, which the guard cannot read: ${LEAD_MERGES}` : null;
   }, runnerArg);
   if (apt) return apt;
@@ -12450,9 +12450,9 @@ const SUB_DEPTH = 6;
 // can only refuse more: a header line that pipes on to anything but a reader (cat <<'EOF' | bash), or one holding $((
 const SUB_HEREDOC_READER = /^[ \t]*(?:[A-Za-z_]\w*=\S*[ \t]+)*(?:cat|tee|python[\d.]*|node|deno|bun|ruby|perl|psql|sqlite3|mysql|jq|gh|git|cb|printf|echo)(?![\w.-])/;
 const SUB_READER_AT = new RegExp(SUB_HEREDOC_READER.source.slice(1), 'y'); // the same, at a position
-const pipedToReaders = (line) => !line.includes('$((') && [...line.matchAll(/(?<!\|)\|(?!\|)&?/g)].every((m) => {
+const pipedToReaders = (line, message) => !line.includes('$((') && [...line.matchAll(/(?<!\|)\|(?!\|)&?/g)].every((m) => {
   SUB_READER_AT.lastIndex = m.index + m[0].length;
-  return SUB_READER_AT.test(line);
+  return SUB_READER_AT.test(line) || (message && /^[ \t]*tail[ \t]+-\d+[ \t]*$/.test(line.slice(m.index + m[0].length)));
 });
 // and the heredoc's own command, found with main's map of where commands start (isStart: quotes and separators read as bash
 // reads them), must be a reader: bash <<'EOF', bash -c '..; cat' <<'EOF' and python3 x && bash <<'EOF' keep their bodies
@@ -12465,7 +12465,7 @@ function readerHeredoc(line, at, isStart) {
   return SUB_READER_AT.test(line);
 }
 const heredocBodiesBlanked = (text, bashEscapes) => (text.includes('<<') ? replaceHeredocs(text, (all, line, id, isStart, _s, at) =>
-  (all.startsWith(line) && all.endsWith(id) && pipedToReaders(line) && readerHeredoc(line, at, isStart)
+  (all.startsWith(line) && all.endsWith(id) && readerHeredoc(line, at, isStart) && pipedToReaders(line, writesText(line, isStart))
     ? line + all.slice(line.length, all.length - id.length).replace(/[^\n]/g, ' ') + id : all), [], bashEscapes) : text);
 // a redirect may stand before the program (2>/dev/null $(x) -c ..., > out $(x)): it and its separate target are skipped too
 const SUB_REDIRECT = /^(?:\d*|&)[<>]/;
