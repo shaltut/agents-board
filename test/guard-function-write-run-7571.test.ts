@@ -85,3 +85,22 @@ test('#7571: many heredocs that write the file the command runs and expand $1 ar
     assert.ok(Date.now() - t < 5000, `${label}: took ${Date.now() - t} ms`);
   }
 });
+
+test('#7571: the whole-command function-definition scan runs a constant number of times however many heredoc bodies qualify', () => {
+  // R4 #2596: a time bound cannot tell a memoized scan from a repeated one (the scan is cheap), so the scans are counted
+  const scans = (k: number) => {
+    const text = `${Array.from({ length: k }, () => 'cat > x.sh <<EOF\n$1\nEOF').join('\n')}\nbash x.sh`;
+    const test = RegExp.prototype.test;
+    let n = 0;
+    RegExp.prototype.test = function (this: RegExp, s: string) { if (this.source.includes('hash\\s+-p')) n++; return test.call(this, s); };
+    try {
+      assert.equal(ask(text, 'builder').allow, true); // no function defined: allowed, as for one such heredoc
+    } finally {
+      RegExp.prototype.test = test;
+    }
+    return n;
+  };
+  const few = scans(5), many = scans(50);
+  assert.ok(few >= 1, 'the scan was never reached: the fixture no longer qualifies');
+  assert.equal(many, few, `scans grew with the bodies: ${few} for 5, ${many} for 50`);
+});
