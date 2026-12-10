@@ -915,8 +915,15 @@ function substitutionsOf(q) {
 // #6919: the typed line may be PowerShell ('powershell' or 'unknown'); only an explicit PowerShell hook can hide a here-string.
 // a payload fed to another shell and check() or stripMessages() called alone read as before
 let stripShell = null;
-// the shell the line being judged is for, when the hook names it and it is the line itself ('bash', 'powershell'); a payload or an unnamed shell is 'any'
+// the shell the typed line is for, when the hook names it ('bash', 'powershell'); a payload, a child program (bash -c ...) or an unnamed shell is 'any'. Set only
+// around the one fedPayloads call of the typed line and put back after it (withMarkerShell): a global set per judge call leaked between the typed line, the
+// child programs and the recursive judge calls (R4 on a97e5c55)
 let markerShell = 'any';
+function withMarkerShell(kind, run) {
+  const was = markerShell;
+  markerShell = kind;
+  try { return run(); } finally { markerShell = was; }
+}
 let psToolStrings = false;
 let psTypedRuns = true; // #7455: the typed PowerShell command is not made only of harmless commands (psSafeLine)
 let psFreshShell = false;
@@ -17225,7 +17232,6 @@ function evaluateOne(req) {
       // #7192: the typed line and what a shell is handed (not PowerShell's code strings: "$(x)" there is no program word)
       if (shell !== 'powershell' && (depth === 0 || shellPayloads.has(command)) && /\$\(|\x60/.test(command)) substitutionCommands.add(command);
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
-      markerShell = depth === 0 && (shell === 'bash' || shell === 'powershell') ? shell : 'any';
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
       const spellings = readings(command, shell, shell !== 'bash').flatMap((r) => unredirected(r)); // #4776, #4803
       const innerStrings = new Set(); // #7422: the -c strings of this line, for the fed-text reading below
@@ -17292,7 +17298,7 @@ function evaluateOne(req) {
         const why = scriptTextWhy(body, role, Array.isArray(hosts) ? hosts : [], deployHost, Array.isArray(protectedBranches) ? protectedBranches : [], shell);
         if (why) return block(role ? 'role' : 'dangerous', `a heredoc body the command then runs is ${why}`);
       }
-      const fed = fedPayloads(command, Boolean(role), shellPayloads, fromScript === true && (printed ??= printsOnly(String(req.command ?? ''), shell))); // #5253: no role, the dangerous-command rules only
+      const fed = withMarkerShell(depth === 0 && (shell === 'bash' || shell === 'powershell') ? shell : 'any', () => fedPayloads(command, Boolean(role), shellPayloads, fromScript === true && (printed ??= printsOnly(String(req.command ?? ''), shell)))); // #5253: no role, the dangerous-command rules only
       if (fed === null) return block('input', FED_UNREADABLE);
       // #7422: text fed into a shell inside a shell -c program is read as it is on a typed line
       for (const text of innerStrings) {
