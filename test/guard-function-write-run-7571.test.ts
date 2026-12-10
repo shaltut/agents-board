@@ -71,14 +71,17 @@ test('#7571: a long run of function definitions is judged in linear time', () =>
   assert.ok(Date.now() - t < 5000, `took ${Date.now() - t} ms`);
 });
 
-test('#7571: many heredocs that write a run file are judged in linear time, with or without a function and with long backslash runs', () => {
-  const body = (i: number, pad: string) => `cat > x${i}.sh <<EOF\n${pad}echo hi\nEOF`;
-  for (const [label, text] of [
-    ['no function', `${Array.from({ length: 1500 }, (_, i) => body(i, '')).join('\n')}\nbash x0.sh`],
-    ['backslash runs', `f() { :; }\n${Array.from({ length: 40 }, (_, i) => body(i, '\\\\'.repeat(2000))).join('\n')}\nbash x0.sh`],
+test('#7571: many heredocs that write the file the command runs and expand $1 are judged in linear time, to the decision the rule gives', () => {
+  // R4 #2594: every body qualifies (same file, run once, $1 in the body), so the command-wide function check is reached once per body
+  const many = (n: number, body: string) => Array.from({ length: n }, () => `cat > x.sh <<EOF\n${body}\nEOF`).join('\n');
+  for (const [label, text, allow] of [
+    ['no function', `${many(1500, '$1')}\nbash x.sh`, true], // no function: $1 is empty at the top level, as for one heredoc
+    ['function defined last', `${many(1500, '$1')}\nbash x.sh\nf() { :; }`, false],
+    ['backslash runs', `${many(40, `${'\\\\'.repeat(2000)}$1`)}\nbash x.sh`, true], // an even run leaves the dollar live, with no function it still passes
   ] as const) {
     const t = Date.now();
-    ask(text, 'builder');
+    const v = ask(text, 'builder');
+    assert.equal(v.allow, allow, `${label}: ${v.reason}`);
     assert.ok(Date.now() - t < 5000, `${label}: took ${Date.now() - t} ms`);
   }
 });
