@@ -7474,13 +7474,21 @@ function fillSedProgram(token, before, args, loopBody) {
     token = token.replace(SED_ARITH, '1');
     if (/^"\d+(?:,\d+)?[pd=]"$/.test(token)) return token;
   }
-  // These literal readers can supply stdin or decide whether sed runs. None changes sed's bindings.
+  // A pipeline producer supplies stdin in a separate process. A conditional predecessor can change shell bindings.
   if (/^(?:-[a-zA-Z]*e|--expression=)?"s[^\w\s\\]/.test(token) && /[|&][ \t]*$/.test(before)) {
     const start = Math.max(before.lastIndexOf(';'), before.lastIndexOf('\n')) + 1;
-    const stages = before.slice(start).split(/&&|\|\||\|/);
+    const prefix = before.slice(start);
+    const pipeline = !/[&]|\|\|/.test(prefix);
+    const stages = prefix.split(/&&|\|\||\|/);
     const inLoop = /^[ \t]*do[ \t]+/.test(stages[0]);
     if (inLoop) stages[0] = stages[0].trimStart().slice(2);
-    if (!stages.pop().trim() && stages.every(stage => /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true|git[ \t]+show)(?:[ \t]+(?:[\w./:-]+|"\^?\$[a-zA-Z_]\w*"))*[ \t]*$/.test(stage))) {
+    if (!stages.pop().trim() && stages.every(stage => {
+      if (pipeline) {
+        const command = /^[ \t]*[\w./-]+(?=[ \t]|$)/.exec(stage);
+        if (command && SED_OUTPUT_ARGS.test(stage.slice(command[0].length))) return true;
+      }
+      return /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true|git[ \t]+show)(?:[ \t]+(?:[\w./:-]+|"\^?\$[a-zA-Z_]\w*"))*[ \t]*$/.test(stage);
+    })) {
       before = before.slice(0, start);
       loopBody ||= inLoop;
     }
