@@ -19,6 +19,7 @@ import { SquadHistory } from '@/components/settings/SquadHistory'
 import { ProjectRoleText } from '@/components/settings/ProjectRoleText'
 import { GitHub } from '@/components/settings/GitHub'
 import { Supervisor as SupervisorRules } from '@/components/settings/Supervisor'
+import { Flow } from '@/components/settings/Flow'
 
 /** Project settings (#4332, redesigned #6853): one project's squad, switches, reminders, role text and GitHub watches.
  *  With no project chosen: the Projects list (#4559), where Ahmed enables, disables and archives them.
@@ -41,8 +42,8 @@ export function ReadOnlyPipeline({ project }: { project: string }) {
     line="Only the board owner can turn the pipeline on or off." />
 }
 
-type Tab = 'squad' | 'switches' | 'supervisor' | 'role-text' | 'github' | 'history'
-const TABS: readonly [Tab, string][] = [['squad', 'Squad'], ['switches', 'Switches'], ['supervisor', 'Supervisor'], ['role-text', 'Role text'], ['github', 'GitHub'], ['history', 'History']]
+type Tab = 'squad' | 'switches' | 'flow' | 'supervisor' | 'role-text' | 'github' | 'history'
+const TABS: readonly [Tab, string][] = [['squad', 'Squad'], ['switches', 'Switches'], ['flow', 'Flow'], ['supervisor', 'Supervisor'], ['role-text', 'Role text'], ['github', 'GitHub'], ['history', 'History']]
 
 /** #6853 (Q4100): the project's name and state, a strip that says how it runs, then tabs. The open tab is page state,
  *  never the route (the router owns the hash, and the component is keyed on the project only), so switching tabs keeps
@@ -172,6 +173,7 @@ function ProjectSettings({ project }: { project: string }) {
         )}
         {/* #6875: kept mounted and hidden, so a typed tags list or WIP limit survives a switch to another tab */}
         <div hidden={tab !== 'switches'}><Switches project={project} page={data} /></div>
+        {tab === 'flow' && <Flow project={project} />}
         {tab === 'supervisor' && <SupervisorRules project={project} on={!!data.supervise} />}
         {tab === 'role-text' && (
           <Section id="role-text" title="Role text" who="owner"

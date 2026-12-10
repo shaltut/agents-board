@@ -88,7 +88,7 @@ test('NO_ACTOR is exactly the functions the web calls that take no actor in db/s
   // as the server decides (server/main.ts takesActor): any definition with a parameter named actor
   const actorless = [...called].filter((fn) => !params.get(fn)!.some((names) => names.includes('actor'))).sort();
   assert.deepEqual([...NO_ACTOR].sort(), actorless, 'rpc() would add an actor where Postgres has none, or leave out one it needs');
-  for (const fn of ['squad_page', 'squad_options', 'role_text_page', 'github_watches', 'project_role_page', 'digest', 'seen']) assert.ok(called.has(fn) && NO_ACTOR.has(fn), fn);
+  for (const fn of ['flow_of', 'squad_page', 'squad_options', 'role_text_page', 'github_watches', 'project_role_page', 'digest', 'seen']) assert.ok(called.has(fn) && NO_ACTOR.has(fn), fn);
   for (const fn of ['squad_set', 'role_text_set', 'github_watch_add', 'project_pipeline', 'task_ping_bulk', 'project_role_set', 'role_text_import']) assert.ok(called.has(fn) && !NO_ACTOR.has(fn), fn);
 });
 

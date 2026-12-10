@@ -11,7 +11,7 @@ export const RPC_FUNCTIONS = [
   'ask_open', 'ask_record', 'ask_say', 'ask_reply', 'ask_close', 'ask_reroute', 'asks_list',
   'page_set', 'page_get', 'page_list', 'page_approve', 'stage_set', 'stage_pass', 'stage_fail', 'digest', 'resume', 'next_step', 'task_queue', 'project_pipeline', 'project_auto_backup', 'role_text', 'squad_set', 'squad_get',
   // the project settings page (#4332); the github_* writes are cb github's too
-  'squad_options', 'squad_page', 'role_text_set', 'role_text_page', 'github_watch_add', 'github_watch_remove', 'github_mute', 'github_watches',
+  'squad_options', 'squad_page', 'flow_of', 'role_text_set', 'role_text_page', 'github_watch_add', 'github_watch_remove', 'github_mute', 'github_watches',
   // the Runners page (#4527): Ahmed only from the web (server/main.ts QUEUE_OWNER); the read is GET /api/runners
   'job_cancel', 'job_retry', 'job_move', 'job_hold', 'runner_set', 'runner_limits_set',
   // #6676: a schedule (#6648) removed from the Runners page; the list comes with the queue (cb.runner_queue)
