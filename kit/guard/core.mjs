@@ -3342,7 +3342,12 @@ const GH_WRITES = 'gh api that writes (a method other than GET, or -f/-F/--input
 function ghApiWrites(w, j, watcherRead = false) {
   let method = null, methodSeen = false, body = false, unseen = false, endpoint = null, endpointAt = -1, extraEndpoint = false;
   const fields = [];
-  const unquotedGlob = (value, at) => /[*?\[\]]/.test(value) && !/^(?:--[A-Za-z-]+=|-[A-Za-z])?(['"]).*\1$/.test(w.raw?.[at] ?? value);
+  const unquotedGlob = (value, at) => {
+    const raw = w.raw?.[at] ?? value;
+    const literal = raw.startsWith('--') && raw.includes('=') ? raw.slice(raw.indexOf('=') + 1)
+      : /^-[A-Za-z]/.test(raw) ? raw.slice(2).replace(/^=/, '') : raw;
+    return /[*?\[\]]/.test(value) && !/^(?:"(?:\\.|[^"\\])*"|'[^']*')$/.test(literal);
+  };
   for (let k = j + 1; k < w.length; k++) {
     const x = w[k];
     if (/^\d*[<>]/.test(x)) continue; // a redirection
