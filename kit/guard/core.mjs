@@ -14284,11 +14284,23 @@ function statementOf(seg, pipedText) {
   if (lower === 'tee') words.slice(i + 1).filter((a) => !a.startsWith('-')).forEach(add);
   return out;
 }
+// #7571: what opens a function body, a brace group or a subshell, taken off the front of a statement before it is read: in f() { echo "$1" > x.sh the
+// first word was f(), so the write after it was never seen and a script a function wrote and ran was never refused. One anchored pass, bounded names.
+const GROUP_OPEN = /^[ \t]*(?:(?:(?:function[ \t]+[\w.:-]{1,128}[ \t]*(?:\([ \t]*\))?|[\w.:-]{1,128}[ \t]*\([ \t]*\))[ \t\r\n]*)?(?:[{(][ \t]*)+)+/;
+// one forward pass: a backslash takes the next character with it (so an even run leaves the dollar live, an odd run makes it text)
+function expandsPositional(body) {
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === '\\') i++;
+    else if (body[i] === '$' && /^(?:[0-9@*]|\{[0-9@*#!])/.test(body.slice(i + 1, i + 3))) return true;
+  }
+  return false;
+}
 function writtenAndRun(command) {
   const none = { bodies: [], refuse: null };
   const text = String(command ?? '');
   if (!/>|<<|\btee\b/.test(text)) return none;
   const lines = text.split('\n'), bodies = [], outside = [];
+  let definesFn; // the command-wide function check, made once and only where a heredoc body expands a parameter
   const scripts = new Set(scriptRuns(text.replace(SH_CHECK_ONLY, ' ')).map(BASE_OF)); // a cd is not followed: names only
   for (let i = 0; i < lines.length; i++) {
     const head = HEREDOC_HEAD.exec(lines[i]);
@@ -14303,6 +14315,10 @@ function writtenAndRun(command) {
     const targets = redirectsOf(`${before} ${after}`).targets.concat([...`${before} ${after}`.matchAll(/\btee(?:[ \t]+-\w+){0,8}[ \t]+([^\s;&|<>]+)/g)].map((m) => m[1]));
     const own = targets.filter((t) => !NOT_A_FILE.test(t) && !UNREADABLE.test(t));
     if (piped || own.some((t) => scripts.has(BASE_OF(t)))) {
+      // #7571 (R2): the shell expands an unquoted heredoc, so in a function its $1, $@ or $* is the call's argument: text the guard cannot see
+      if (head[1] === '' && expandsPositional(body) && (definesFn ??= DEFINES_FN.test(text))) {
+        return { bodies, refuse: `${[...own, ...scripts][0]?.slice(0, 120) ?? 'a script'} is written from a heredoc that expands $1, $@ or $* in a command that defines a function, and run by the same command: the function's argument is the script's text, which the guard cannot see. Quote the heredoc word ('EOF') to write the text as it stands, or write the file in one command and run it in the next` };
+      }
       bodies.push(body);
       // the header's own target is the judged body's: only the words around it stay
       outside.push(`${before} ${after}`.replace(/(?<![\d<>])(?:\d+|&)?>{1,2}\|?[ \t]*[^\s;&|<>]+/g, ' ').replace(/\btee(?:[ \t]+-\w+){0,8}[ \t]+[^\s;&|<>]+/g, ' '));
@@ -14316,7 +14332,7 @@ function writtenAndRun(command) {
   let pipedText = false, localMakefile;
   for (let i = 0; i < segments.length; i += 2) {
     if (pipedText && !segments[i].trim() && segments[i + 1] === '\n') continue;
-    const st = statementOf(segments[i], pipedText);
+    const st = statementOf(segments[i].replace(GROUP_OPEN, ''), pipedText);
     pipedText = st.producesText && (segments[i + 1] === '|' || segments[i + 1] === '|&');
     // Across a directory change keep the existing conservative basename match.
     if (st.changesDirectory && !localMakefile) localMakefile = ['makefile', 'gnumakefile'].find((name) => written.has(name));
