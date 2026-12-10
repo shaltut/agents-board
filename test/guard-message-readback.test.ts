@@ -72,8 +72,13 @@ test('a shell or interpreter anywhere outside the bodies keeps the bodies judged
   for (const role of ROLES) for (const r of runners) assert.equal(run(role, `git commit -m ${body}; ${r}`).allow, false, `${role}: ${r}`);
 });
 
-test('a heredoc fed to a runner is code wherever a body is dropped (no fixed-body exemption)', () => {
-  const rows = [`python3 - <<'PY'\nprint("it's")\nPY\ncb log 1 "git reset --hard"`, `cb log 1 "git reset --hard"; bash <<'EOF'\necho hi\nEOF`];
+test('a completed foreground heredoc that prints a literal cannot fetch the message', () => {
+  const c = `python3 - <<'PY'\nprint("it's")\nPY\ncb log 1 "git reset --hard"`;
+  assert.equal(run('builder', c).allow, true);
+});
+
+test('a background process or a subsequent runner remains visible to the readback check', () => {
+  const rows = [`node task.mjs & cb log 1 "git reset --hard"`, `cb log 1 "git reset --hard"; bash <<'EOF'\necho hi\nEOF`];
   for (const c of rows) assert.equal(run('builder', c).allow, false, c);
 });
 
