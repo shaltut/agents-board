@@ -7401,7 +7401,7 @@ const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(
 const SED_SETUP_NAME = String.raw`(?!IFS\b)[A-Za-z_]\w*`;
 const SED_LOOP_INIT = String.raw`(?:(?:export|declare|readonly)[ \t]+)?(${SED_SETUP_NAME})\+?=(?:""|\$[1-9]|[\w./:-]+)`;
 const SED_SETUP_END = String.raw`[ \t]*(?:[;\n]|&&|\|\|?|$)`;
-const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|([a-z][\w-]*)\(\)[ \t]*\{[ \t]*echo[ \t]+"\$@";[ \t]*\}|alias[ \t]+([a-z][\w-]*)='[^'\r\n]*')${SED_SETUP_END})`, 'y');
+const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|echo[ \t]+"\$@"|([a-z][\w-]*)\(\)[ \t]*\{([^{}]*)\}|alias[ \t]+([a-z][\w-]*)='[^'\r\n]*')${SED_SETUP_END})`, 'y');
 const SED_SETUP_PROGRAM = String.raw`(?:[a-zA-Z_][\w-]*|(?:/|\.{1,2}/)[\w./-]+|\[|\})`;
 const SED_SETUP_COMMAND = new RegExp(String.raw`[ \t\n]*(?:(?:if|then|else|elif|while|until|do|\{)[ \t]+)*(?:(${SED_SETUP_NAME})=[\w./:-]+[ \t]+)?(?:(builtin|command)[ \t]+)?(${SED_SETUP_PROGRAM})(${SED_REPORT_ARGS})(?:[ \t]+\])?(?:[ \t]+(?:>>?[ \t]*[\w./-]+|>&[12]))?${SED_SETUP_END}`, 'y');
 const SED_SETUP_CHILD = new RegExp(String.raw`[ \t\n]*(?:(${SED_SETUP_NAME})=\$)?\((?!\()`, 'y');
@@ -7452,14 +7452,21 @@ function sedBindingPrefix(text, start, writes, defined, external) {
     SED_LOOP_SETUP.lastIndex = start;
     const init = SED_LOOP_SETUP.exec(text);
     if (init) {
+      start = SED_LOOP_SETUP.lastIndex;
       if (init[1]) writes.add(init[1]);
-      const name = init[2] ?? init[3];
+      const name = init[2] ?? init[4];
       if (name) {
         if (PLAIN_PROGRAMS.has(name) || WRITES_NAMES.has(name) || DECLARES.has(name) ||
             /^(?:for|in|do|done|if|then|else|elif|fi|while|until|builtin|command|alias|set|shift|sed)$/.test(name)) return -1;
         defined.add(name);
       }
-      start = SED_LOOP_SETUP.lastIndex;
+      if (init[2]) {
+        // The helper may run downstream. Count its possible writes, and require a complete body.
+        const body = init[3];
+        if (!/[;\n][ \t]*$/.test(body)) return -1;
+        const end = sedBindingPrefix(body, 0, writes, defined, external);
+        if (end < 0 || body.slice(end).trim()) return -1;
+      }
       continue;
     }
     SED_SETUP_CHILD.lastIndex = start;
