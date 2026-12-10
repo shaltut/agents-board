@@ -42,7 +42,9 @@ for (const body of [
     'run() { echo "$@"; }\n' + helperReport,
     localReportHelper + '\n' + helperReport,
     ...['[ -n "$1" ] && echo a', '{ echo a; }', 'echo "$(echo a)"', 'echo "$(echo a | head -1)"',
-      '[ -n "$1" ] && { echo "$(echo a | head -1)"; }'
+      '[ -n "$1" ] && { echo "$(echo a | head -1)"; }',
+      'local o i; o=$(ls); i=$o; [ -n "$i" ] && echo "$i"',
+      'local o; o=$(ls); { echo "$(printf \'%s\' "$o")"; }'
     ].map(body => 'run() { ' + body + '; }\n' + helperReport),
     pathLoop + report + ' > o.txt\n' + report + ' >> o.txt\ndone',
     'x=""\n' + pathLoop + report + ' > o.txt\n  x="$x $(sort < o.txt)"\ndone',
@@ -100,7 +102,8 @@ test('#7311: unresolved script bindings stay unread', () => {
     assert.equal(scriptAllows(setup + '\n' + pathLoop + report + '\ndone'), false, setup);
   }
   for (const setup of [localReportHelper + '; run hello', 'run() { d=$(cat g); }', 'run() { local IFS; }',
-    'run() { [ -n "$1" ] && { echo "$(echo a)"; read d; }; }']) {
+    'run() { [ -n "$1" ] && { echo "$(echo a)"; read d; }; }',
+    'run() { local o; o=$(ls); d=$o; }']) {
     const body = setup + '\n' + helperReport;
     assert.equal(ask(body, 'builder'), false, setup);
     assert.equal(scriptAllows(body), false, setup);
