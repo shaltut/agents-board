@@ -24,7 +24,11 @@ test('#6284: a local drain stays visible through beats, exits offline and respec
   await runner`select cb.runner_drain('pc', ${started}, false)`;
   await runner`select cb.runner_beat('pc')`;
   assert.deepEqual(await status(), ['on', false, 'on', false]);
+  await runner`update cb.runners set started_at = date_trunc('milliseconds', clock_timestamp()) + interval '1 day 123 microseconds' where name = 'pc'`;
   const replacement = await hello();
+  const [{ stored: legacyStored, matches: legacyMatches }] = await runner`select started_at::text as stored,
+    started_at = ${replacement}::timestamptz as matches from cb.runners where name = 'pc'`;
+  assert.equal(legacyMatches, true, `replacement receipt does not match legacy timestamp ${legacyStored}`);
   assert.notEqual(started, replacement);
   await runner`select cb.runner_drain('pc', ${started}, false)`;
   await runner`select cb.runner_drain('pc', ${started}, true)`;
