@@ -7070,9 +7070,11 @@ function readsProgramFromStdin(seg) {
   const name = cmdName((w[i] ?? '').replace(/^[({!]+/, ''));
   if (!INTERP_STDIN.test(name)) return false;
   const code = INTERP_CODE_OPT[name.toLowerCase().replace(/(?:\.exe|[\d.]+)$/, '')];
+  const rest = w.slice(i + 1).map(unquote);
+  // its stdin is a file or a heredoc, not the pipe; a process substitution (< <(curl x)) is the fetched text itself
+  if (rest.some((x, k) => /^0?<(?!\()/.test(x) && !(x === '<' && /^<?\(/.test(rest[k + 1] ?? '')))) return false;
   for (let j = i + 1; j < w.length; j++) {
     const a = unquote(w[j]);
-    if (/^0?</.test(a)) return false; // its stdin is a file or a heredoc, not the pipe
     if (/^\d*>/.test(a)) continue;
     if (a === '-') return true;
     if (a === '--') return j + 1 >= w.length || unquote(w[j + 1]) === '-';
