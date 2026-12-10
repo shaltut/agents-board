@@ -87,6 +87,10 @@ node a.js`],
     test(`#7399: ${role}, PowerShell, ${label}`, () => {
       const result = evaluate({ tool: 'shell', role, shell: 'powershell', psTool: true, freshShell: true, command });
       assert.equal(result.allow, true, result.reason);
+      if (label.endsWith('through WriteAllText') && role === 'builder') {
+        const launch = command.replace('; node a.js', '; Invoke-Item a.js');
+        assert.equal(evaluate({ tool: 'shell', role, shell: 'powershell', psTool: true, freshShell: true, command: launch }).allow, false);
+      }
     });
   }
 }

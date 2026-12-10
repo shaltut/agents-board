@@ -146,7 +146,7 @@ const ALLOWED = [
   // (an assignment on its own line)
   'n=5\nsed -n "${n}p" f',
   // (a word sed earlier on the line, set again to a plain word after it)
-  "echo sed; n=5; sed -n \"${n}p\" f", "ls sed; n=5; sed -n \"${n}p\" f", "cd /tmp/sed; n=5; sed -n \"${n}p\" f", 
+  "echo sed; n=5; sed -n \"${n}p\" f", "ls sed; n=5; sed -n \"${n}p\" f", "cd /tmp/sed; n=5; sed -n \"${n}p\" f",
   'n=5; sed -n "${n}p" f', 'n=5; sed -n "$n,\\$p" f', 'n=5; sed -n "${n},\\$p" f', 'a=3; b=9; sed -n "${a},${b}p" f', 'a=3 b=9; sed -n "${a},${b}p" f', 'a=3; b=9; sed -n "${a},${b}p" f | head', 'a=3; b=9; sed -n -e "${a}p" -e "${b}p" f',
   'new=bar; sed "s/old/$new/" f', 'new=bar_1.2; sed "s/old/${new}/g" f', 'new=bar-x; sed -e "s/old/$new/" f', 'n=5 ; sed -n "${n}d" f', 'export n=5; sed -n "${n}p" f', 'cd d; n=5; sed -n "${n}p" f',
   'sed -n "5,\\$p" f', 'sed -n "/e/,/b/p" f', 'sed "s/old/new/" f', 'sed -n \'/e/,/$x/p\' f', "sed -n '/e/,/$(date)/p' f", "sed 's/a/$x/' f", "sed -n '5p;${x}p' f", 'sed -n 5p f', 'sed -n "5p" f', 'cd d; echo hi; n=5; sed -n "${n}p" f',

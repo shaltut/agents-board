@@ -235,6 +235,8 @@ test('ordinary man, apt-get, ln, cp, mv and the like stay allowed', () => {
     'f() { cp a b; }; f; mv a b',
     'if true; then { echo x; }; fi; install -m 644 x /tmp/x || { echo no; }',
     'mv build/{old,new}.js',
+    'mv -v build/{old,new}.js',
+    'cp -- src/{old,new}.js dist/',
     'cp src/{a,b}.ts dst/',
     // PR 586 review (R1, R2 at 1d2e8607): the last operand is the new name, never the program; a substitution names the
     // program only as a whole lookup (command -v, which), and git ls-files or rev-parse is no lookup
