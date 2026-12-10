@@ -84,3 +84,9 @@ test('#7009: program arguments, input and later shell consumers retain their che
     "F=$(node -e 'x)\ny'); eval \"$F\"",
   ]) assert.equal(verdict(line, 'bash', true), false, line);
 });
+
+for (const output of ['| tail -3', '| cut -c1-150', '2>&1 | tail -3', '> o.txt']) {
+  test(`#7009: redirecting report output leaves the following loop independent (${output})`, () => {
+    assert.equal(verdict('node a.mjs ' + output + '; for i in a b; do echo "$i"; done', 'bash', true), true);
+  });
+}
