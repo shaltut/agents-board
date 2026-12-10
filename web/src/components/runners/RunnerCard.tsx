@@ -52,7 +52,7 @@ export function RunnerCard({ r, q, owner, now }: { r: Runner; q: Queue; owner: b
             <ConfirmButton label="Drain before restart" ask="Finish running jobs, start no new ones?" yes="Drain" disabled={busy}
               onYes={() => act('runner_set', { runner: r.name, mode: 'draining' }, 'Draining: it takes jobs again once restarted')} />
           </> : (
-            <Button size="xs" variant="outline" disabled={busy} onClick={() => act('runner_set', { runner: r.name, mode: 'on' }, 'Taking jobs again')}>
+            <Button size="xs" variant="outline" disabled={busy || (r.mode === 'draining' && r.local_draining)} onClick={() => act('runner_set', { runner: r.name, mode: 'on' }, r.local_draining ? 'Resumed for the next start' : 'Taking jobs again')}>
               {r.mode === 'paused' ? 'Resume' : 'Stop draining'}
             </Button>
           )}
