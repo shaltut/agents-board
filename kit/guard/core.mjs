@@ -13831,14 +13831,8 @@ function printedCommandWords(text) {
 
 function readings(text, shell, smart = shell === 'powershell') {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
-  if (shell === 'powershell' && /\.(?:InvokeScript|NewScriptBlock)\b/i.test(text)) {
-    // Keep the receiver's original checks and judge the method's program through the expression consumer too.
-    const quotes = psSpans(text).entries();
-    let span = quotes.next().value;
-    const expression = text.replace(PS_ENGINE_METHOD, (method, at) => {
-      while (span && span[1] <= at) span = quotes.next().value;
-      return span && span[0] <= at ? method : '; iex ';
-    });
+  if (shell === 'powershell' && /\.(?:InvokeScript\b|NewScriptBlock\b|['"$(])/i.test(text)) {
+    const expression = psMethodReading(text);
     if (expression !== text) read.push(expression);
   }
   if (shell !== 'powershell') {
@@ -14254,7 +14248,34 @@ const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Cr
 const TRAP_WORD = /(?<![\w.$/\\-])trap(?![\w./\\-])/g;
 const PS_CARRIER = /(?<![\w.$/\\-])(?:iex|invoke-expression|eval)(?![\w./\\-])/gi;
 const PS_EXPRESSION_NAME = /\b(?:iex|invoke-expression)\b/i;
-const PS_ENGINE_METHOD = /\.(?:InvokeScript|NewScriptBlock)(?:\.Invoke)?(?=[ \t]*\()/gi;
+// Preserve the original receiver and selector checks. Only the extra reading treats the argument as program text.
+function psMethodReading(text) {
+  const spans = psSpans(text), groups = new Map(), opens = [];
+  if (text.includes('.(')) {
+    for (let i = 0; i < text.length; i++) {
+      if (spans.has(i)) i = spans.get(i) - 1;
+      else if (text[i] === '`') i++;
+      else if (text[i] === '(') opens.push(i);
+      else if (text[i] === ')' && opens.length) groups.set(opens.pop(), i + 1);
+    }
+  }
+  const named = /(?:InvokeScript|NewScriptBlock)\b|\$(?:\{[\w:]+\}|[\w:]+)/iy;
+  const call = /(?:\.Invoke)?[ \t]*\(/iy;
+  let out = '', from = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (spans.has(i)) { i = spans.get(i) - 1; continue; }
+    if (text[i] !== '.') continue;
+    named.lastIndex = i + 1;
+    const end = spans.get(i + 1) ?? groups.get(i + 1) ?? (named.test(text) ? named.lastIndex : 0);
+    if (!end) continue;
+    call.lastIndex = end;
+    if (!call.test(text)) continue;
+    out += text.slice(from, i) + '; iex ';
+    from = call.lastIndex - 1;
+    i = from - 1;
+  }
+  return from ? out + text.slice(from) : text;
+}
 const PS_LABEL_VALUES = new RegExp('^[ \\t]*' + PS_LITERAL_LIST + '[ \\t]*$');
 // the call operators: & anywhere outside quotes but in && and a redirect (>&, &>, <&: R2 round 6: return & $args[0], ($x in & ..)); a . only
 // where a command starts (also after ) return throw exit in), as jq -s . $HOME/x has a . that is an argument
