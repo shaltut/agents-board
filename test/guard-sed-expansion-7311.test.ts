@@ -136,6 +136,8 @@ for (const [command, allow] of [
   ['for t in a b; do sed -n "/$t/p" f.txt; done', true],
   ['cd /tmp/a-b && n=$(grep -n "^x y" c.ts | cut -d: -f1) && sed -n "$n,$((n+5))p" c.ts', true],
   ['n=$(grep -n "^x y" c.ts | cut -d: -f1); echo $n; sed -n "$n,$((n+5))p" c.ts', true],
+  ['cd /tmp/a-b && n=$(grep -n x c.ts | cut -d: -f1); sed -n "${n}p" c.ts', false],
+  ['for t in a "$other"; do sed -n "/$t/p" f.txt; done', false],
   ['n=$(grep -n x f g | cut -d: -f1); sed -n "${n}p" f', false],
   ['n=$(grep -Hn x f | cut -d: -f1); sed -n "$((n))p" f', false],
   ['read n; sed -n "${n}p" f', false],

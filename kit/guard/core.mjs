@@ -7460,7 +7460,7 @@ function plainNamesBefore(before, args) {
         else if (SED_LITERAL_VALUE.test(value)) vars.set(w.slice(0, eq), value);
         else vars.set(w.slice(0, eq), null); // a computed binding is distinct from an inherited name
       }
-    } else if (/^echo\b/.test(t) && SED_OUTPUT_ARGS.test(t.slice(4))) continue;
+    } else if (/^[ \t]*echo\b/.test(piece) && SED_OUTPUT_ARGS.test(t.slice(4))) continue;
     else if (!SAFE_BEFORE_SED.test(piece) || /^[ \t]*printf[ \t]+-v/.test(piece)) return null;
   }
   return vars;
