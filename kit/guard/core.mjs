@@ -5907,7 +5907,7 @@ function messageReadback(command, judge, shell) {
   // An independent file check or script that has finished before the first message cannot consume its output.
   const first = outside.search(READBACK_MESSAGE);
   const prefix = first > 0 ? outside.slice(0, first) : '';
-  const prior = /^(?:[ \t]*(?:cd[ \t]+[\w./][\w./-]*|node[ \t]+(?:--check[ \t]+)?[\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*)+$/.test(prefix)
+  const prior = /^[ \t]*(?:(?:cd[ \t]+[\w./][\w./-]*|node[ \t]+(?:--check[ \t]+)?[\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*)+$/.test(prefix)
     || (shell === 'powershell' && /^\s*\$env:CB_ACTOR='[\w.@-]+'[ \t]*(?:;|\r?\n)\s*$/i.test(prefix));
   const active = prior ? outside.slice(first) : outside;
   const stages = STAND_IN.test(active) ? active : active
