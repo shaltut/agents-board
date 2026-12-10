@@ -65,6 +65,8 @@ test('#7311: only statements that preserve the report bindings may precede the l
   for (const [statement, allowed] of [
     ['ls -la', true], ['echo ok | cat', true], ['./report-helper', true],
     ['(read d)', true], ['x=$(date)', true], ['read other', true],
+    ['( d=$(cat f) )', true], ['x=$(d=$(cat f); echo)', true],
+    ['d=$(x=$(cat f); echo)', false], ['( d=$(cat f) ); read d', false],
     ['d=other', false], ['d+=suffix', false], ['d=other ls', false], ['read d', false],
     ['mapfile d', false], ['getopts f d', false], ['printf -v d value', false],
     ['declare d', false], ['export d', false], ['unset d', false], ['unset IFS', false],
