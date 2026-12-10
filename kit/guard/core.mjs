@@ -16324,17 +16324,18 @@ function evaluateOne(req) {
       const budget = { left: 32 };
       // A recursive payload sees only the printed text. Keep the bindings from the entire original call.
       let inputNames;
-      let literalFileOnly;
+      let scriptInputNames;
       const boundInCall = (key, fromScript = false) => {
         inputNames ??= new Set(Array.from(boundVars(command), psKey));
         if (!inputNames.has(key)) return false;
         if (fromScript && shell === 'bash') {
-          // A filename-only invocation receives none of the quoted words in subsequent statements.
-          if (literalFileOnly === undefined) {
-            const scope = bashProgramScope(command, true).trim();
-            literalFileOnly = FILE_PROGRAM.exec(scope)?.[0] === scope;
+          // A quote from another statement is still judged, but its variable is not supplied to this interpreter.
+          if (scriptInputNames === undefined) {
+            const scope = bashProgramScope(command, true);
+            scriptInputNames = scope !== command && FILE_PROGRAM.test(scope.trimStart()) && !/["'\\`]/.test(scope)
+              ? new Set(Array.from(scope.matchAll(/[A-Za-z_]\w*/g), match => psKey(match[0]))) : null;
           }
-          if (literalFileOnly) return false;
+          if (scriptInputNames && !scriptInputNames.has(key)) return false;
         }
         return true;
       };
