@@ -114,7 +114,10 @@ for (const command of [
   'cd /tmp/w && node --test t.test.ts; for k in a b; do echo "$k: $(grep -c x $k.txt)"; done',
 ]) {
   test(`#7009: report text is separate from the interpreter program in ${command}`, () => {
-    for (const role of ['builder', 'lead']) assert.equal(verdict(command, 'bash', true, role), true, role);
+    for (const role of ['builder', 'lead']) {
+      const result = evaluate({ tool: 'shell', shell: 'bash', role, command, freshShell: true });
+      assert.equal(result.allow, true, role + ' ' + result.reason);
+    }
   });
 }
 

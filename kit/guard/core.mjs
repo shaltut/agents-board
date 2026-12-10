@@ -8136,6 +8136,11 @@ function scriptPayloads(command, shell, fresh = false, outer = false, separate) 
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
   // Keep the interpreter's arguments and stdin together. Other Bash statements have their own checks.
   if (outer && shell === 'bash') {
+    // With only two redirects there is no interpreter. Require the parser to place the quoted body over the entire input.
+    if (/^[ \t]*>>?[ \t]*(?:\$[A-Za-z_]\w*\/)?[\w./-]+[ \t]+<<[ \t]*(['"])\w+\1[ \t]*\r?\n/.test(command)) {
+      const remainder = replaceHeredocs(command, (_all, _line, _id, _starts, offset) => offset === 0 ? '' : _all, [], false, true);
+      if (!remainder.trim()) return [];
+    }
     const scope = bashProgramScope(command);
     if (scope !== command && onlyScriptFiles(scope.replace(/^timeout[ \t]+\d+[ \t]+/, ''))) return [];
     command = scope;
@@ -8163,11 +8168,11 @@ function scriptPayloads(command, shell, fresh = false, outer = false, separate) 
     for (let i = 0; i < stages.length; i++) {
       const { part, start, program } = stages[i];
       if (!program) continue;
-      // A literal loop value at the start of Node's entry filename cannot select an inline-code option.
-      const entry = /^[ \t]*do[ \t]+node[ \t]+"\$([A-Za-z_]\w*)(?:[ \t]+(?:[\w.-]+|\$\?))*"(?=[ \t]|$)/.exec(part);
-      const header = entry && i && /^[ \t]*for[ \t]+([A-Za-z_]\w*)[ \t]+in(?:[ \t]+[\w.][\w.-]*)+[ \t]*$/.exec(stages[i - 1].part);
-      const offset = header && header[1] === entry[1] ? entry[0].length : 0;
-      if (!scriptStringsOf(part.slice(offset), 3, out, room, true, null, echoQuotes, start + offset)) return null;
+      // The first command of a single-value loop receives the known word in its filename or argv.
+      const entry = /^[ \t]*do[ \t]+node[ \t]+(?:[\w./-]+\.[cm]?js[ \t]+)?"\$([A-Za-z_]\w*)(?:[ \t]+(?:[\w.:/-]+|\$\?))*"(?=[ \t]|$)/.exec(part);
+      const header = entry && i && /^[ \t]*for[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+([\w.][\w.-]*)[ \t]*$/.exec(stages[i - 1].part);
+      const input = header && header[1] === entry[1] ? part.replace('$' + entry[1], header[2]) : part;
+      if (!scriptStringsOf(input, 3, out, room, true, null, echoQuotes, start)) return null;
     }
     for (const value of out) separate.delete(value);
     if (out.size + separate.size > SCRIPT_STRINGS_MAX) return null;
