@@ -43,3 +43,7 @@ test('#7234: a variable the line never binds is the seat\'s own in a fresh shell
 test('#7234: text that only reads, prints or pipes to a harmless consumer stays allowed', () => {
   for (const shell of SHELLS) for (const fresh of [true, false]) for (const c of HARMLESS) assert.equal(verdict(c, shell, fresh), true, `${shell}/fresh=${fresh}: ${c}`);
 });
+
+test('#7009: counting the printed result of a Node expression is allowed', () => {
+  assert.equal(verdict(`F=$(node -e 'x' < f); echo "$F" | wc -w`, 'bash', true), true);
+});
