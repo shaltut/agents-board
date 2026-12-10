@@ -12937,8 +12937,18 @@ const dataBodyBlanked = (text) => dataHeredocs(text, undefined, (all, line, id) 
 // out of each heredoc the guard reads as bash does (replaceHeredocs: a quoted delimiter); what follows the end line is still read
 const withoutHeredocEnds = (text, shell) => (shell === 'powershell' || !text.includes('<<') ? text
   : replaceHeredocs(text, (all, line, id) => (all.startsWith(line) && all.endsWith(id) ? all.slice(0, all.length - id.length) : all)));
+// #7175: a terminal $ in a literal JSON file pattern is an anchor. Leave the rest of the Node program in the session scan.
+const FILE_PATTERN_END = /("pattern"[ \t]*:[ \t]*"\^(?:[\w./+*\[\]-]|\\\\\.)+)\$(?="\s*[,}])/g;
 export function stdinSession(command, shell) {
-  const raw = String(command ?? ''), vars = new Map();
+  let raw = String(command ?? '');
+  const vars = new Map();
+  if (shell === 'bash' && /^[ \t]*node(?:\.exe)?(?=[ \t<])/.test(raw) && raw.includes('"pattern"')) {
+    const script = scriptBody(raw);
+    if (script) {
+      const start = script.header.length + 1;
+      raw = raw.slice(0, start) + script.body.replace(FILE_PATTERN_END, '$1') + raw.slice(start + script.body.length);
+    }
+  }
   const cmd = withoutHeredocEnds(dataHeredocs(raw, shell, (_all, line, id) => `${line}\n${id}`), shell);
   vars.powershell = shell === 'powershell'; // read at depth 0 only: an inner string may be another shell's
   for (const m of cmd.matchAll(VAR_SET)) vars.set(m[1], m[2].replace(/^(['"])([^]*)\1$/, '$2'));
