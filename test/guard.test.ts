@@ -43,13 +43,21 @@ test('#7450: posting a GitHub verdict requires a seat with capabilities', () => 
   }
 });
 
-test('#6871: a no-capability seat may read a complete gh api endpoint but not an incomplete or writing call', () => {
-  for (const role of ['watcher', 'reviewer']) {
-    const run = (command: string) => evaluate({ tool: 'shell', command, role, caps: 'none' }).allow;
-    assert.equal(run('gh api --method GET repos/o/r/pulls/5'), true);
-    assert.equal(run('gh api'), false);
-    assert.equal(run('gh api --method POST repos/o/r/issues'), false);
+test('#6871: only the watcher may use a complete GET API read with safe read options', () => {
+  const run = (role: string, command: string) => evaluate({ tool: 'shell', command, role, caps: 'none' }).allow;
+  for (const command of ['gh api repos/o/r/pulls/5', 'gh api --method GET repos/o/r/pulls/5', 'gh api -X GET repos/o/r/pulls/5',
+    'gh api repos/o/r/pulls/5 --paginate --jq .[].number', 'gh api --hostname github.com repos/o/r/pulls/5']) {
+    assert.equal(run('watcher', command), true, command);
   }
+  for (const command of ['gh api', 'gh api --method HEAD repos/o/r/pulls/5', 'gh api -X POST repos/o/r/issues',
+    'gh api repos/o/r/pulls/5 -f state=open', 'gh api repos/o/r/pulls/5 -F state=open',
+    'gh api repos/o/r/pulls/5 --field state=open', 'gh api repos/o/r/pulls/5 --raw-field state=open',
+    'gh api repos/o/r/pulls/5 --input body.json', 'gh api repos/o/r/pulls/5 -H "X-HTTP-Method-Override: POST"',
+    "gh api graphql -f query='query { viewer { login } }'", 'gh api repos/$OWNER/repo/pulls/5',
+    'gh api repos/o/r/pulls/5/$(printf x)', 'gh api repos/o/r/pulls/5 another-endpoint', 'gh api --unknown value repos/o/r/pulls/5']) {
+    assert.equal(run('watcher', command), false, command);
+  }
+  assert.equal(run('reviewer', 'gh api repos/o/r/pulls/5'), false);
 });
 
 test('#7207: piping a board notification to Out-Null preserves its literal message boundary', () => {
