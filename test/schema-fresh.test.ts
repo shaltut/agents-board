@@ -14,16 +14,20 @@ test('schema.sql applies to a brand-new database, twice', { timeout: 120_000 }, 
   try {
     await admin.unsafe(`drop database if exists "${db}" with (force)`);
     const env = { ...process.env, CB_TEST_DB: db };
+    assert.throws(() => execFileSync('node', ['db/setup.ts', '--test'], {
+      env: { ...env, CB_TEST_DB: 'postgres' }, encoding: 'utf8',
+    }), (e: any) => e.status === 1 && /--test only accepts database names beginning with claude_board_test/.test(e.stderr));
     assert.match(execFileSync('node', ['db/setup.ts', '--test'], { env, encoding: 'utf8' }), new RegExp(`${db} ready`));
     const testUrl = new URL(TEST_URL); testUrl.pathname = `/${db}`;
     const sql = postgres(testUrl.toString());
-    await sql.unsafe("create function cb.runner_hello(text) returns integer language sql immutable as 'select 1'");
-    await sql.end();
+    try { await sql.unsafe("create function cb.runner_hello(text) returns integer language sql immutable as 'select 1'"); }
+    finally { await sql.end(); }
     assert.match(execFileSync('node', ['db/setup.ts', '--test'], { env, encoding: 'utf8' }), new RegExp(`${db} ready`));
     const check = postgres(testUrl.toString());
-    const [{ count }] = await check`select count(*)::int as count from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'cb' and p.proname = 'runner_hello'`;
-    assert.equal(count, 1);
-    await check.end();
+    try {
+      const [{ count }] = await check`select count(*)::int as count from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'cb' and p.proname = 'runner_hello'`;
+      assert.equal(count, 1);
+    } finally { await check.end(); }
   } finally {
     await admin.unsafe(`drop database if exists "${db}" with (force)`);
     await admin.end();
