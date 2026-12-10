@@ -250,7 +250,7 @@ async function signInRule(admin: Who, fn: string, args: Record<string, unknown>)
 // call them. The pipeline switch and the reminders keep their guard (any admin, as on Board and Backlog).
 // #4559: a project's state (enabled, disabled, archived) is Ahmed's alone too
 const OWNER_ONLY = new Set(['squad_set', 'role_text_set', 'role_text_import', 'project_role_set', 'github_watch_add', 'github_watch_remove', 'github_mute',
-  'project_state', 'project_auto_backup', 'project_wip_set', 'project_close_on_merge', 'merge_green_set', 'host_health_set', 'supervisor_rule_set',
+  'project_state', 'project_auto_backup', 'project_wip_set', 'project_finish_notices', 'project_close_on_merge', 'merge_green_set', 'host_health_set', 'supervisor_rule_set',
   'role_set', 'role_drop']); // #6854: the role library
 // The Runners page (#4527) is for every admin to read (Q2978); managing the queue is Ahmed's and each project's lead's
 // (Q2982), and an architect moves that project's waiting jobs (#6674). A lead or architect is a session (cb job ...),

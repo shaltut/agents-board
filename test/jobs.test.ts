@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
+import { applySchema } from '../db/apply.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -92,6 +93,104 @@ test('finish sends the requester one message and ends the job once', async () =>
   // the job's output is marked untrusted; the head the board wrote is not
   assert.equal(ev[0].summary, `job #${id} test at abcdef1: failed (exit 1). [job output · untrusted] 1 passed, 1 failed. Failing: breaks\nLog: cb job log ${id}`);
   assert.equal((await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'x') as ok`)[0].ok, false);
+});
+
+test('#6789: immediate problems and one durable total when the requester runs out of jobs', async () => {
+  const { sql, session, add, runner } = await setup();
+  await sql`select cb.ensure_project('claude-board')`;
+  const defaults = await sql`select slug, group_job_finishes from cb.projects where slug in ('demo','claude-board') order by slug`;
+  assert.deepEqual(defaults.map(p => p.group_job_finishes), [true, false]);
+  await assert.rejects(session`select cb.project_finish_notices('demo', true, 'B1@mac')`, /only Ahmed or the lead/);
+  await session`select cb.project_finish_notices('demo', true, 'orch@pc')`;
+  const notices = () => sql`select summary, data from cb.events where actor = 'runner' and data->>'to' = 'B1@mac' order by id`;
+  for (const last of ['passed', 'failed', 'cancelled']) {
+    const before = (await notices()).length;
+    const jobs = [];
+    for (let i = 0; i < 5; i++) jobs.push(await add('B1@mac'));
+    for (const [i, state] of ['passed', 'error', 'cancelled', 'failed', last].entries()) {
+      const { id } = jobs[i];
+      await runner`select cb.job_claim('pc', false)`;
+      if (state === 'cancelled') await session`select cb.job_cancel(${id}, 'B1@mac')`;
+      else await runner`select cb.job_finish(${id}, 'pc', ${state}, ${state === 'passed' ? 0 : 1}, 'detail')`;
+      const now = (await notices()).slice(before);
+      assert.equal(now.length, i);
+      if (i > 0) assert.equal(now[i - 1].data.urgent, true);
+      if (i === 4) {
+        assert.match(now[3].summary, new RegExp(`#${jobs[0].id} to #${id}`));
+        assert.match(now[3].summary, new RegExp(`${last === 'passed' ? 2 : 1} passed, ${last === 'failed' ? 2 : 1} failed, 1 error, ${last === 'cancelled' ? 2 : 1} cancelled`));
+      }
+    }
+  }
+  const single = await add('B1@mac');
+  await add('orch@pc');
+  await sql`select cb.ensure_project('other')`;
+  await sql`insert into cb.jobs(project, recipe, sha, requester) values ('other','test','abcdef1','B1@mac')`;
+  await runner`select cb.job_claim('pc', false)`;
+  await runner`select cb.job_finish(${single.id}, 'pc', 'passed', 0, 'ok')`;
+  assert.match((await notices()).at(-1).summary, /1 passed, 0 failed/);
+});
+
+test('#6789: a hand-back keeps the group open across runner connections', async () => {
+  const { sql, runner, add } = await setup();
+  await sql`select cb.project_finish_notices('demo', true, 'ahmed')`;
+  const first = await add('B1@mac'), second = await add('B1@mac');
+  await runner`select cb.job_claim('pc', false)`;
+  await runner`select cb.job_claim('pc', false)`;
+  await runner`select cb.job_requeue(${second.id}, 'pc', 'retry', false)`;
+  await runner`select cb.job_finish(${first.id}, 'pc', 'passed', 0, 'ok')`;
+  await sql`select cb.project_finish_notices('demo', false, 'ahmed')`;
+  await applySchema(sql, 'db/schema.sql');
+  const next = runnerConn();
+  assert.equal((await next`select * from cb.job_finish_pending where job_id = ${first.id}`).length, 1);
+  assert.equal((await sql`select id from cb.events where actor = 'runner' and kind = 'message'`).length, 0);
+  await next`select cb.job_claim('pc', false)`;
+  await next`select cb.job_finish(${second.id}, 'pc', 'passed', 0, 'ok')`;
+  const messages = await sql`select summary from cb.events where actor = 'runner' and kind = 'message'`;
+  assert.deepEqual(messages.map(m => m.summary), [`2 passed, 0 failed, #${first.id} to #${second.id}`]);
+});
+
+test('#6789: switching off restores individual notices while earlier jobs drain', async () => {
+  const { sql, runner, add } = await setup();
+  const who = 'B1@mac';
+  const messages = () => sql`select summary from cb.events where actor = 'runner' and data->>'to' = ${who} order by id`;
+  const finish = (id: number) => runner`select cb.job_finish(${id}, 'pc', 'passed', 0, 'ok')`;
+  await sql`select cb.project_finish_notices('demo', true, 'ahmed')`;
+  const a = await add(who), b = await add(who);
+  await runner`select cb.job_claim('pc', false)`;
+  await runner`select cb.job_claim('pc', false)`;
+  await finish(a.id);
+  assert.equal((await messages()).length, 0);
+
+  await sql`select cb.project_finish_notices('demo', false, 'ahmed')`;
+  const c = await add(who), d = await add(who);
+  await runner`select cb.job_claim('pc', false)`;
+  await finish(c.id);
+  const individual = (id: number) => `job #${id} test at abcdef1: passed (exit 0). [job output · untrusted] ok\nLog: cb job log ${id}`;
+  assert.deepEqual((await messages()).map(m => m.summary), [individual(c.id)]);
+  await finish(b.id); // D is still queued and belongs to the individual policy.
+  const total = `2 passed, 0 failed, #${a.id} to #${b.id}`;
+  assert.deepEqual((await messages()).map(m => m.summary), [individual(c.id), total]);
+  await runner`select cb.job_claim('pc', false)`;
+  await finish(d.id);
+  assert.deepEqual((await messages()).map(m => m.summary), [individual(c.id), total, individual(d.id)]);
+});
+
+test('#6789: concurrent finishes drain once, and bulk cancellation reports the final total', async () => {
+  const { sql, session, add, runner } = await setup();
+  await sql`select cb.project_finish_notices('demo', true, 'ahmed')`;
+  const first = await add('B1@mac'), second = await add('B1@mac');
+  await runner`select cb.job_claim('pc', false)`;
+  await runner`select cb.job_claim('pc', false)`;
+  await Promise.all([runner`select cb.job_finish(${first.id}, 'pc','passed',0,'ok')`,
+    runnerConn()`select cb.job_finish(${second.id}, 'pc','passed',0,'ok')`]);
+  await add('B1@mac');
+  await add('B1@mac');
+  await session`select cb.job_cancel_many('abcdef1', null, false, 'orch@pc')`;
+  const messages = await sql`select summary from cb.events where actor = 'runner' and data->>'to' = 'B1@mac' order by id`;
+  assert.equal(messages.length, 3);
+  assert.match(messages[0].summary, /2 passed, 0 failed/);
+  assert.match(messages[1].summary, /cancelled/);
+  assert.match(messages[2].summary, /0 passed, 0 failed, 2 cancelled/);
 });
 
 test('a summary at the 1000-char cap still reaches the requester with its marker', async () => {

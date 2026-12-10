@@ -25,7 +25,7 @@ export const RPC_FUNCTIONS = [
   // #6854: the role library: the Roles page reads it and Ahmed edits it (OWNER_ONLY)
   'role_library', 'role_set', 'role_drop', 'role_history',
   // a project's WIP limit (#6650): Ahmed from the web (OWNER_ONLY), the project's lead with cb wip
-  'project_wip_set',
+  'project_wip_set', 'project_finish_notices',
   // closing a card on its own PR's merge (#6644): Ahmed's switch (OWNER_ONLY); the closing itself is the GitHub watch's, never the web's
   'project_close_on_merge',
   // merge on green (#6646): Ahmed's switch (OWNER_ONLY in server/main.ts; the SQL checks it is him)

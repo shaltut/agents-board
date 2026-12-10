@@ -312,6 +312,10 @@ function Switches({ project, page }: { project: string; page: SquadPage }) {
           control={<input type="checkbox" className="size-4" aria-label="Squad pipeline" checked={page.pipeline} disabled={busy}
             onChange={(e) => run('project_pipeline', { enabled: e.target.checked }, () => (e.target.checked ? 'Squad pipeline on' : 'Squad pipeline off'), 'The pipeline switch did not change. Try again.')} />}
           line="Cards go design, your approval, build, review, merge and check." />
+        <SwitchRow title="Group job finishes" owner
+          control={<input type="checkbox" className="size-4" aria-label="Group job finishes" checked={page.group_job_finishes ?? false} disabled={busy}
+            onChange={(e) => run('project_finish_notices', { enabled: e.target.checked }, () => 'Job finish notices updated', 'Job finish notices could not be updated.')} />}
+          line="Send problems immediately and a total when the requester's last job in this project ends." />
         <SwitchRow title="Automatic backup" owner
           control={<input type="checkbox" className="size-4" aria-label="Automatic backup" checked={page.auto_backup} disabled={busy}
             onChange={(e) => run('project_auto_backup', { enabled: e.target.checked }, () => (e.target.checked ? 'Automatic backup on' : 'Automatic backup off'), 'The automatic backup switch did not change. Try again.')} />}

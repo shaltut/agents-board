@@ -45,6 +45,10 @@ select cb._ensure_check('cb.projects', 'projects_state_check', $c$state in ('ena
 -- the supervisor has moved to one of their squad's backups: the n-th (from 1) of the seat's fallback list. A seat with a
 -- row here runs that, until the squad changes, cb.seat_backup_clear or the switch is turned off.
 alter table cb.projects add column if not exists auto_backup boolean not null default false;
+-- Backfill the pilot once; a saved off survives schema reapplication.
+alter table cb.projects add column if not exists group_job_finishes boolean;
+update cb.projects set group_job_finishes = (slug = 'claude-board') where group_job_finishes is null;
+alter table cb.projects alter column group_job_finishes set default false, alter column group_job_finishes set not null;
 create table if not exists cb.seat_backups (
   project     text not null references cb.projects(slug) on delete cascade,
   actor       text not null,
@@ -833,8 +837,8 @@ begin
   if slug ~ '^#?[0-9]+$' then
     raise exception '"%" looks like a task number, not a project: use cb log <project> "..." -t %', project, ltrim(project, '#');
   end if;
-  insert into cb.projects (slug, name)
-  values (slug, case when slug = 'claude-board' then 'Agents Board' else initcap(replace(slug, '-', ' ')) end) -- #4531
+  insert into cb.projects (slug, name, group_job_finishes)
+  values (slug, case when slug = 'claude-board' then 'Agents Board' else initcap(replace(slug, '-', ' ')) end, slug = 'claude-board') -- #4531
   on conflict do nothing;
   return slug;
 end $$;
@@ -7768,6 +7772,7 @@ begin
     'pipeline', cb._pipeline(p),
     'supervise', coalesce(sq->>'supervise' = 'true', false),
     'auto_backup', coalesce((select pr.auto_backup from cb.projects pr where pr.slug = p), false), -- #4787
+    'group_job_finishes', (select pr.group_job_finishes from cb.projects pr where pr.slug = p),
     'wip_limit', cb._wip(p) -> 'limit', 'review_count', cb._wip(p) -> 'review', -- #6650
     'close_on_merge', coalesce((select pr.merge_close from cb.projects pr where pr.slug = p), 'p2'), -- #6644: off | p2 | all
     'close_on_merge_tags', coalesce((select to_jsonb(pr.merge_close_tags) from cb.projects pr where pr.slug = p), '[]'), -- #6644
@@ -8057,6 +8062,20 @@ create table if not exists cb.jobs (
   created_at timestamptz not null default now(), started_at timestamptz, finished_at timestamptz
 );
 create index if not exists jobs_open_idx on cb.jobs (state, id) where state in ('queued','running');
+-- Jobs already submitted before the rollout keep individual notices.
+alter table cb.jobs add column if not exists grouped_finish boolean not null default false;
+drop function if exists cb._job_notice_at_enqueue cascade;
+create function cb._job_notice_at_enqueue() returns trigger language plpgsql as $$
+begin
+  perform pg_advisory_xact_lock_shared(hashtextextended('cb.finish-setting:' || new.project, 0));
+  select p.group_job_finishes into new.grouped_finish from cb.projects p where p.slug = new.project;
+  return new;
+end $$;
+create trigger job_notice_at_enqueue before insert on cb.jobs for each row execute function cb._job_notice_at_enqueue();
+create table if not exists cb.job_finish_pending (
+  job_id bigint primary key references cb.jobs(id) on delete cascade,
+  processed boolean not null default false
+);
 -- several repos in one project (#3703): recipes and jobs belong to a repo; a one-repo project's is main
 alter table cb.runner_recipes add column if not exists repo text not null default 'main';
 alter table cb.jobs add column if not exists repo text not null default 'main';
@@ -8230,29 +8249,57 @@ end $$;
 -- data.task (#3221 review M3): the job's card, so the relay never holds a P0 card's result (data, not task_id: a job
 -- result is no activity on the card for the stall and ping clocks).
 -- #6802: the requester and each follower get the same message; quiet (who ended it, e.g. a cancel) is not told.
+drop function if exists cb.project_finish_notices cascade;
+create function cb.project_finish_notices(project text, enabled boolean, actor text default null) returns boolean language plpgsql as $$
+declare a text := cb.set_actor(actor); p text := cb.read_project(project);
+begin
+  if p is null or enabled is null then raise exception 'give a project and on or off'; end if;
+  if not cb._queue_manager(a, p) then raise exception 'only Ahmed or the lead of % sets job finish notices', p; end if;
+  perform pg_advisory_xact_lock(hashtextextended('cb.finish-setting:' || p, 0));
+  update cb.projects set group_job_finishes = enabled where slug = p;
+  insert into cb.events(actor, project, kind, summary) values (a, p, 'note', format('Grouped job finish notices: %s', enabled));
+  return enabled;
+end $$;
+
+drop function if exists cb._group_job_finish cascade;
+create function cb._group_job_finish(j cb.jobs) returns boolean language plpgsql as $$
+begin
+  if not j.grouped_finish then return false; end if;
+  insert into cb.job_finish_pending(job_id) values (j.id);
+  return true;
+end $$;
+
 create function cb._job_tell(j cb.jobs, untrusted boolean default false, quiet text default null) returns void language plpgsql as $$
-declare who text;
+declare who text; grouped boolean := cb._group_job_finish(j);
 begin
   for who in select w from unnest(array[j.requester] || j.followers) with ordinality u(w, i) where w is distinct from quiet group by w order by min(i) loop
-    perform cb._job_tell_one(j, who, untrusted);
+    if not grouped or who <> j.requester then perform cb._job_tell_one(j, who, untrusted); end if;
   end loop;
 end $$;
 
-create function cb._job_tell_one(j cb.jobs, who text, untrusted boolean) returns void language plpgsql as $$
-declare new_id bigint; saved text := current_setting('cb.actor', true);
+create function cb._job_tell_one(j cb.jobs, who text, untrusted boolean, urgent boolean default false, totals text default null) returns void language plpgsql as $$
+declare new_id bigint; saved text := current_setting('cb.actor', true); body text;
 begin
   -- #7314: the result notice is the runner's, whoever's connection reaches it (a seat's cancel): the name is borrowed here, for this one write, not
   -- passed as an argument (set_actor refuses a named runner from any but the runner's connection)
   perform set_config('cb.actor', 'runner', true);
-  new_id := cb.tell(who,
-    format('job #%s %s%s at %s: %s%s. %s%s', j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
+  body := case when j.state = 'passed' and totals is not null then totals else
+    coalesce(totals || E'\n', '') || format('job #%s %s%s at %s: %s%s. %s%s', j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
            case when j.train is not null then 'train ' || array_to_string(j.train, ',')
                 when j.pr is not null then format('PR #%s', j.pr)
                 when j.ref is not null and j.sha !~ '^0+$' then format('%s (%s)', j.ref, left(j.sha, 7)) -- #6676: the commit it ran
                 when j.ref is not null then j.ref else left(j.sha, 7) end, j.state,
            case when j.exit_code is not null then format(' (exit %s)', j.exit_code) else '' end,
            case when untrusted and coalesce(j.summary, '') <> '' then '[job output · untrusted] ' else '' end, coalesce(j.summary, ''))
-    || case when j.started_at is not null then E'\nLog: cb job log ' || j.id else '' end);
+    || case when j.started_at is not null then E'\nLog: cb job log ' || j.id else '' end end;
+  if urgent then
+    -- The job records its recipient, even when that seat is disconnected at completion.
+    insert into cb.events(actor, project, kind, summary, data) values ('runner', j.project, 'message', body,
+      jsonb_strip_nulls(jsonb_build_object('to', who, 'urgent', true, 'task', j.task_id)));
+    perform set_config('cb.actor', coalesce(saved, ''), true);
+    return;
+  end if;
+  new_id := cb.tell(who, body);
   perform set_config('cb.actor', coalesce(saved, ''), true);
   begin  -- its own block: a failure here must not take the result back
     if j.task_id is not null then
@@ -8260,8 +8307,41 @@ begin
     end if;
   exception when others then null;
   end;
-exception when others then null;
+exception when others then
+  if urgent then raise; end if; -- a grouped total and its durable rows commit together
 end $$;
+
+-- A restart or bulk cancellation can finish several jobs in one statement. Decide which
+-- completion drains the queue after all of those rows and their notices have been recorded.
+drop function if exists cb._flush_job_finish cascade;
+create function cb._flush_job_finish() returns trigger language plpgsql as $$
+declare j cb.jobs; counts record; totals text;
+begin
+  select * into strict j from cb.jobs where id = new.job_id;
+  -- Multi-recipient cancellations can commit in different orders, so take one short drain lock.
+  perform pg_advisory_xact_lock(hashtext('cb-job-finish-notices'));
+  update cb.job_finish_pending set processed = true where job_id = j.id;
+  if not exists (select from cb.jobs x where (x.project, x.requester) = (j.project, j.requester)
+                 and x.grouped_finish and x.state in ('queued','running'))
+     and not exists (select from cb.job_finish_pending n join cb.jobs x on x.id = n.job_id
+                     where (x.project, x.requester) = (j.project, j.requester) and not n.processed) then
+    with drained as (
+      delete from cb.job_finish_pending n using cb.jobs x where n.job_id = x.id and
+        (x.project, x.requester) = (j.project, j.requester) returning x.id, x.state
+    )
+    select min(id) as first, max(id) as last, count(*) filter (where state = 'passed') as passed,
+           count(*) filter (where state = 'failed') as failed, count(*) filter (where state = 'error') as errors,
+           count(*) filter (where state = 'cancelled') as cancelled into counts from drained;
+    totals := format('%s passed, %s failed', counts.passed, counts.failed)
+      || case when counts.errors > 0 then format(', %s error', counts.errors) else '' end
+      || case when counts.cancelled > 0 then format(', %s cancelled', counts.cancelled) else '' end
+      || format(', #%s', counts.first) || case when counts.last <> counts.first then format(' to #%s', counts.last) else '' end;
+  end if;
+  if j.state <> 'passed' or totals is not null then perform cb._job_tell_one(j, j.requester, true, true, totals); end if;
+  return null;
+end $$;
+create constraint trigger job_finish_notice after insert on cb.job_finish_pending
+  deferrable initially deferred for each row execute function cb._flush_job_finish();
 
 -- #6179: can a runner's recipe run a job with these parameters? rp is the recipe's {name: {min, max, pattern, paths}} as the
 -- runner said it in cb.runner_hello. The key and count rules of cb._job_check: no parameter the recipe lacks, and each of
@@ -8719,7 +8799,7 @@ create function cb.job_cancel_many(sha text default null, task_id bigint default
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); j cb.jobs; gone jsonb := '[]'::jsonb; kept jsonb := '[]'::jsonb; who text; ids text; one jsonb; fol jsonb := '[]'::jsonb;
-        asked boolean := coalesce(stale, false);
+        asked boolean := coalesce(stale, false); ordinary jsonb := '[]'::jsonb;
 begin
   if (sha is not null)::int + (task_id is not null)::int + asked::int <> 1 then raise exception 'give one of --sha, --card or --mine-stale'; end if;
   if task_id is not null and task_id < 1 then raise exception 'card must be a card number (1 or more)'; end if;
@@ -8735,7 +8815,8 @@ begin
             order by x.id for update of x loop
     one := jsonb_build_object('id', j.id, 'project', j.project, 'repo', j.repo, 'recipe', j.recipe, 'sha', j.sha, 'requester', j.requester, 'task_id', j.task_id);
     if (cb._is_dashboard() and a = 'ahmed') or j.requester = a or cb._is_lead(a, j.project) then
-      update cb.jobs x set state = 'cancelled', summary = 'cancelled by ' || a, finished_at = now() where x.id = j.id;
+      update cb.jobs x set state = 'cancelled', summary = 'cancelled by ' || a, finished_at = now() where x.id = j.id returning x.* into j;
+      if not cb._group_job_finish(j) then ordinary := ordinary || one; end if;
       perform pg_notify('cb_jobs', j.id::text);
       gone := gone || one;
       fol := fol || (select coalesce(jsonb_agg(jsonb_build_object('who', w, 'id', j.id)), '[]'::jsonb) from unnest(j.followers) w); -- #6802
@@ -8745,7 +8826,7 @@ begin
   end loop;
   -- last: cb.tell sets the actor to runner. One message to each requester that did not cancel its own
   for who, ids in select g ->> 'requester', string_agg('#' || (g ->> 'id'), ', ' order by (g ->> 'id')::bigint)
-                    from jsonb_array_elements(gone) g where g ->> 'requester' is distinct from a group by 1 loop
+                    from jsonb_array_elements(ordinary) g where g ->> 'requester' is distinct from a group by 1 loop
     begin
       perform set_config('cb.actor', 'runner', true); -- #7314: borrowed for this notice, not passed (see cb._job_tell_one)
       perform cb.tell(who, format('%s cancelled your queued job(s) %s', a, ids));

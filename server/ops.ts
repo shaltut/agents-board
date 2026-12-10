@@ -32,7 +32,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
     broadcast_seen iam_check inbox_ping job_add job_cancel job_cancel_many job_get job_hold job_log_url job_move job_pin job_retry jobs_ended
     actor_repo refusal_targets relay_exit relay_fault relay_hold resume_for_pane schema_check seat_code seat_cwd seat_model seat_move stage_words_for usage_report
     usage_summary verdict_add verdict_list verdict_withdraw work_still_open
-    wip project_wip_set host_report role_library supervisor_down
+    wip project_wip_set project_finish_notices host_report role_library supervisor_down
     schedule_add schedule_list schedule_rm
   `),
   // a seat's, which the supervisor calls too
