@@ -8192,7 +8192,7 @@ function scriptPayloads(command, shell, fresh = false, outer = false, separate) 
   if (BOUND_FILE_CALL.test(command) || onlyScriptFiles(command)) return [];
   // Keep the interpreter's arguments and stdin together. Other Bash statements have their own checks.
   let redirectOnly = false;
-  if (outer && shell === 'bash') {
+  if (outer && fresh && shell === 'bash') {
     // Bash gives a quoted heredoc to its reader through EOF if the closing line is missing.
     const header = /^[ \t]*(?:cat[ \t]+)?>>?[ \t]*(?:\$[A-Za-z_]\w*\/)?[\w./-]+[ \t]+<<[ \t]*(['"])(\w+)\1[ \t]*\r?\n/.exec(command);
     if (header) {
