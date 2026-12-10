@@ -26,6 +26,10 @@ test('#7334: a pipeline in an earlier condition cannot consume a quoted PR comme
   assert.equal(result.allow, true, result.reason);
   const pipe = command.replace("<<'EOF' &&", "<<'EOF' | bash &&");
   assert.equal(evaluate({ ...request, command: pipe }).allow, false);
+  for (const shell of ['sh', 'bash -s']) {
+    const code = "cat <<'EOF' | " + shell + '\n$(x -y)\nEOF';
+    assert.equal(evaluate({ ...request, command: code }).allow, false);
+  }
 });
 
 test('#7334: nice preserves the check on a Node script selected by caller arguments', () => {

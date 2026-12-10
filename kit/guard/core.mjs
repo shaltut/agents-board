@@ -12379,9 +12379,9 @@ const SUB_DEPTH = 6;
 // can only refuse more: a header line that pipes on to anything but a reader (cat <<'EOF' | bash), or one holding $((
 const SUB_HEREDOC_READER = /^[ \t]*(?:[A-Za-z_]\w*=\S*[ \t]+)*(?:cat|tee|python[\d.]*|node|deno|bun|ruby|perl|psql|sqlite3|mysql|jq|gh|git|cb|printf|echo)(?![\w.-])/;
 const SUB_READER_AT = new RegExp(SUB_HEREDOC_READER.source.slice(1), 'y'); // the same, at a position
-const pipedToReaders = (line, message) => !line.includes('$((') && [...line.matchAll(/(?<!\|)\|(?!\|)&?/g)].every((m) => {
+const pipedToReaders = (line) => !line.includes('$((') && [...line.matchAll(/(?<!\|)\|(?!\|)&?/g)].every((m) => {
   SUB_READER_AT.lastIndex = m.index + m[0].length;
-  return SUB_READER_AT.test(line) || (message && /^[ \t]*tail[ \t]+-\d+[ \t]*$/.test(line.slice(m.index + m[0].length)));
+  return SUB_READER_AT.test(line);
 });
 // and the heredoc's own command, found with main's map of where commands start (isStart: quotes and separators read as bash
 // reads them), must be a reader: bash <<'EOF', bash -c '..; cat' <<'EOF' and python3 x && bash <<'EOF' keep their bodies
@@ -12393,9 +12393,19 @@ function readerHeredoc(line, at, isStart) {
   SUB_READER_AT.lastIndex = k;
   return SUB_READER_AT.test(line);
 }
-const heredocBodiesBlanked = (text, bashEscapes) => (text.includes('<<') ? replaceHeredocs(text, (all, line, id, isStart, _s, at) =>
-  (all.startsWith(line) && all.endsWith(id) && readerHeredoc(line, at, isStart) && pipedToReaders(line, writesText(line, isStart))
-    ? line + all.slice(line.length, all.length - id.length).replace(/[^\n]/g, ' ') + id : all), [], bashEscapes) : text);
+function heredocBodiesBlanked(text, bashEscapes) {
+  if (!text.includes('<<')) return text;
+  let messageFeedsCode;
+  return replaceHeredocs(text, (all, line, id, isStart, _s, at) => {
+    if (!all.startsWith(line) || !all.endsWith(id) || !readerHeredoc(line, at, isStart)) return all;
+    if (!pipedToReaders(line)) {
+      // The message reader follows the owning command's output, including any enclosing group.
+      if (!MESSAGE_READER.test(heredocSegment(line, at).text) || !writesText(line, isStart) ||
+          (messageFeedsCode ??= fedOf(text))) return all;
+    }
+    return line + all.slice(line.length, all.length - id.length).replace(/[^\n]/g, ' ') + id;
+  }, [], bashEscapes);
+}
 // a redirect may stand before the program (2>/dev/null $(x) -c ..., > out $(x)): it and its separate target are skipped too
 const SUB_REDIRECT = /^(?:\d*|&)[<>]/;
 const beforeBuilt = (x, k, w) => beforeProgram(x, k, w) || SUB_REDIRECT.test(x) || (k > 0 && /^(?:\d*|&)[<>]+[&|]?$/.test(w[k - 1]));
