@@ -7085,15 +7085,15 @@ const INTERP_CODE_OPT = {
 // its stdin is a file, a heredoc or a here-string, not the pipe. A redirect from the stdin device (/dev/stdin, /dev/fd/0, /proc/self/fd/0), a duplicated descriptor (<&0) or a process
 // substitution (< <(curl x): the fetched text itself) is the pipe again
 const STDIN_DEVICE = /^(?:\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0|\/dev\/fd\/\.\.?\/.*|\/proc\/self\/fd\/\.\.?\/.*)$/;
-function stdinIsAFile(rest) {
+function stdinIsAFile(raw) {
   // redirects are applied in order, so the last one that sets the interpreter's stdin decides (R4 #2621): node - < f.js < /dev/stdin reads the pipe, node - < /dev/stdin < f.js reads f.js.
   // <&0 leaves stdin as it is; any other <&N is a descriptor the guard cannot follow, so it counts as the pipe
   let file = false;
-  for (let k = 0; k < rest.length; k++) {
-    const m = /^0?<(<<?|&|\()?(.*)$/s.exec(rest[k]);
+  for (let k = 0; k < raw.length; k++) {
+    const m = /^0?<(<<?|&|\()?(.*)$/s.exec(raw[k]); // the operator is read from the word as written, the target from its value
     if (!m) continue;
     if (m[1] === '<<' || m[1] === '<') { file = true; continue; } // << heredoc, <<< here-string
-    const target = (m[2] || (m[1] === '(' ? '' : rest[k + 1] ?? '')).replace(/\/+/g, '/').replace(/\/\.(?=\/)/g, '');
+    const target = unquote(m[2] || (m[1] === '(' ? '' : raw[k + 1] ?? '')).replace(/\/+/g, '/').replace(/\/\.(?=\/)/g, '');
     if (m[1] === '&') { if (target !== '0') file = false; continue; }
     if (m[1] === '(') { file = false; continue; } // < ( is a process substitution
     // (a < the segment ends on: the & of <&0 or <&3 cut the statement and the descriptor is not known, so it is not a file)
@@ -7107,11 +7107,10 @@ function readsProgramFromStdin(seg) {
   const name = cmdName((w[i] ?? '').replace(/^[({!]+/, ''));
   if (!INTERP_STDIN.test(name)) return false;
   const code = INTERP_CODE_OPT[name.toLowerCase().replace(/(?:\.exe|[\d.]+)$/, '')];
-  const rest = w.slice(i + 1).map(unquote);
-  if (stdinIsAFile(rest)) return false;
+  if (stdinIsAFile(w.slice(i + 1))) return false; // the words as written: a quoted < is an argument, not a redirect (R4 #2623)
   for (let j = i + 1; j < w.length; j++) {
     const a = unquote(w[j]);
-    if (/^\d*[<>]/.test(a)) { if (/^\d*[<>]{1,3}&?$/.test(a)) j++; continue; } // a redirect: a bare operator takes the next word as its target, which is no operand
+    if (/^\d*[<>]/.test(w[j])) { if (/^\d*[<>]{1,3}&?$/.test(w[j])) j++; continue; } // a redirect: a bare operator takes the next word as its target, which is no operand
     if (a === '-') return true;
     if (a === '--') return j + 1 >= w.length || unquote(w[j + 1]) === '-';
     if (code?.test(a)) return false;
