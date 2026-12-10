@@ -19,6 +19,21 @@ const BODY = [
   '};',
 ].join('\n');
 
+test('#7334: escaped Markdown in a Bash message precedes a quoted Python heredoc', () => {
+  const command = [
+    'gh pr comment 1 --body "Document \\`names\\`" | tail -1',
+    'cd "demo"; python - <<\'EOF\'',
+    "text = '''It\\'s an example",
+    '`label` (example)',
+    "Résumé'''",
+    'print(text)',
+    'EOF',
+    'echo done',
+  ].join('\n');
+  const result = ask(command, 'bash');
+  assert.equal(result.allow, true, result.reason);
+});
+
 test('#7006: a quoted heredoc body that cat or tee writes to a file, or a message reads, is data to the built-name rule', () => {
   const shut: string[] = [];
   for (const c of [

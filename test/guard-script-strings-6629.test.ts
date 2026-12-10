@@ -225,7 +225,8 @@ test('#6629: a long script is read whole in bounded time; one with more quoted s
   // each string holds a quote, so each would be judged alone: past the limit the script is refused, not passed
   const quoted = Array.from({ length: 600 }, (_, i) => `x${i} = "it${Q}s ${i}"`).join('\n');
   t = cpuNow();
-  const r = ask(`python3 - <<${Q}E${Q}\nimport os\n${quoted}\nE`);
+  // (#7516: import os alone starts nothing now, so the script that may start a process imports subprocess)
+  const r = ask(`python3 - <<${Q}E${Q}\nimport subprocess\n${quoted}\nE`);
   assert.equal(r.allow, false);
   assert.match(r.reason ?? '', /holds more strings than the guard reads/);
   assert.ok(cpuNow() - t < 10000, 'in bounded time');

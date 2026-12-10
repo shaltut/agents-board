@@ -68,3 +68,19 @@ export function nameForUnnamed(list: unknown, kept: string | undefined, derived:
   const held = new Set(Array.isArray(agents) ? agents.map((x: any) => x?.name).filter((n: unknown) => typeof n === 'string') : []);
   return [kept, derived].find((n) => n && HERDR_NAME.test(n) && !held.has(n)) ?? null;
 }
+
+/** #7507: the kind of an agent herdr lists in this pane when none of the seat's own kind is there (a seat moved from codex to agy in the same
+ *  pane): the relay says so instead of reading "agent not alive". Null when its own kind is there, or the pane holds nothing. */
+export function otherAgentInPane(list: unknown, pane: string, agent: string): string | null {
+  const agents = (list as any)?.result?.agents ?? (list as any)?.agents;
+  if (!Array.isArray(agents)) return null;
+  const here = agents.filter((x: any) => x && x.pane_id === pane && typeof x.agent === 'string' && x.agent);
+  return here.some((x: any) => x.agent === herdrKind(agent)) ? null : (here[0]?.agent ?? null);
+}
+
+/** #7507: the words for a seat bound as one agent whose pane runs another (cb relay refuses with them; the relay logs them): what is
+ *  wrong and what to run. Null when the pane's agent is the bound kind, or herdr lists none there. */
+export function kindMismatchWords(list: unknown, pane: string, bound: string, name: string | undefined): string | null {
+  const other = otherAgentInPane(list, pane, bound);
+  return other && `pane runs ${other}, seat bound as ${bound}: cb iam ${name ?? '<name>'} --agent ${other}, then cb relay --agent ${other} --restart`;
+}
