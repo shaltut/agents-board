@@ -13,9 +13,10 @@ for (const role of ['builder', 'lead']) {
         assert.equal(allows(consumer + ' ' + value), false, value);
       }
     }
-    for (const lookup of ['gcm iex', 'Get-Command Invoke-Expression']) {
+    for (const lookup of ['gcm iex', 'Get-Command Invoke-Expression', 'gal iex', '$lookup']) {
       assert.equal(allows('Get-Date | & (' + lookup + ')'), false, lookup);
     }
+    assert.equal(allows('Get-Date | & (Get-Command Out-String)'), true);
   });
 
   test(`#7495: selecting an element preserves the guard checks on board output for ${role}`, () => {
