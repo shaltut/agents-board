@@ -16886,7 +16886,7 @@ function evaluateOne(req) {
         if (role) {
           for (const text of [written, ...layers]) {
             const ps = psCodeStrings(text, freshShell === true, shell !== 'powershell', inScript > 0 && (scriptEnv ? 'env' : 'fields'));
-            if (ps === PS_UNREAD || ps === PS_CALLED) { unreadVar = ps; console.log('UNREAD', depth, command === text, text.slice(0, 100), new Error().stack.split('\n').slice(2,5)); }
+            if (ps === PS_UNREAD || ps === PS_CALLED) { unreadVar = 'TRACE ' + depth + ' input=' + text.slice(0,35) + ' call=' + new Error().stack.split('\n').slice(2,5).join(' ').replaceAll(/.*?at /g, ' '); }
             else if (ps !== null && !psJudged.has(ps)) {
               psJudged.add(ps);
               if (depth >= 3 || --budget.left < 0) return block('input', FED_TOO_DEEP);
@@ -16992,7 +16992,7 @@ function evaluateOne(req) {
       if (role && !can(role, 'merge')) for (const text of substitutionCommands) {
         const joined = text.replace(/\\\r?\n/g, '');
         const bashEscapes = shell === 'bash' && text === req.command;
-        if (substitutionBuildsCommand(text, 0, bashEscapes) || (joined !== text && substitutionBuildsCommand(joined, 0, bashEscapes))) return block('role', SUB_BUILT);
+        if (substitutionBuildsCommand(text, 0, bashEscapes) || (joined !== text && substitutionBuildsCommand(joined, 0, bashEscapes))) return block('role', 'TRACE ' + (text === req.command ? 'outer' : 'child') + ' ' + text.slice(0,45));
       }
       if (role && !can(role, 'merge')) for (const text of substitutionCommands) if (evalRunsUnread(text)) return block('role', EVAL_UNREAD); // #7201
       return { allow: true };
