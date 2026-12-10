@@ -20,6 +20,10 @@ test('project_pipeline: only the dashboard switches it, and roles read from sess
   await assert.rejects(() => sql`select cb.project_pipeline('demo', true, 'cai')`, /only the owner/i);
   const audit = () => sql`select id, actor, summary from cb.events where project = 'demo' and summary like 'pipeline %' order by id`;
   const before = await audit();
+  const unbound = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-web' } }); clients.push(unbound);
+  await assert.rejects(() => unbound`select cb.project_pipeline('demo', true)`, /only the owner/i);
+  assert.deepEqual(await audit(), before);
+  assert.equal((await sql`select cb._pipeline('demo') as r`)[0].r, false);
   await assert.rejects(sql.begin(async tx => {
     await tx`select cb.set_actor('cai')`;
     await tx`select cb.project_pipeline('demo', true)`;
