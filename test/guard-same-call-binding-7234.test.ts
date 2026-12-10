@@ -93,6 +93,9 @@ for (const output of ['| tail -3', '| cut -c1-150', '2>&1 | tail -3', '> o.txt']
 
 for (const command of [
   `node a.mjs | grep '^x'; for t in x y; do echo "$t ok" || echo "$t no"; done`,
+  `node a.mjs; node b.mjs | grep '^x'; for t in a b; do echo "$t"; done`,
+  `node a.mjs | sed 's/^/ /'; node b.mjs | grep '^x'; for t in a b; do echo "$t"; done`,
+  'for t in a b; do echo "$t"; done; node c.mjs "x y"',
   'for d in "wt5 pr5"; do b=$(node x.mjs "$d"); echo "$b"; done',
   'for f in a b; do b=$(timeout 60 node t.mjs "$f"); echo "$b"; done',
   'S=/tmp/s; for p in 5 6; do echo "$p"; done; node $S/probe.mjs',
