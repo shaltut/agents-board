@@ -211,13 +211,14 @@ function start(slot: number, j: any, lane: number | undefined) {
     try { await board('job_resolved', { id: Number(j.id), runner: NAME, sha, claim_no: Number(j.claim_no) }); }
     catch (e: any) { if (e?.code !== '42883') say(`job #${j.id}: could not record the commit it runs (${e?.message ?? e})`); }
   };
-  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, resolved, recordMerge, memHeld: MIN_FREE_MB > 0 ? memHeld : undefined });
+  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, resolved, recordMerge, memHeld: MIN_FREE_MB > 0 ? memHeld : undefined, name: NAME });
   work
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);
       if (r.superseded) return say(`job #${j.id} superseded: ${r.summary}; the board ended it, nothing was run`); // #6430: the board holds its end
       if (r.requeue) {
         if ('docker' in r.requeue) docker.lost(); // #6745: Docker is down: claim no DB job until it answers, and queue this one again
+        else if ('origin' in r.requeue) { /* #7420: origin did not answer: queue it again for another runner; no lane is at fault */ }
         // #6673: held from now on, so DB jobs start again only 1 GB over the minimum (rv455); too little free memory is the
         // machine's, not the lane's: the claim's memory check holds DB jobs instead
         else if (r.requeue.memory) memSaid = true;

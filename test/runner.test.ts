@@ -1067,7 +1067,7 @@ const DHOME = join(TMP, 'dhome');
 const direct = (name: string, gitUrl: string, id: number, sha = MAIN, lockfile = 'lock.txt') => {
   const cfg = loadConfig(JSON.stringify({ slots: 1, log: { host: '127.0.0.1', port: 1, peers: [] },
     projects: { [name]: { ...project(gitUrl, { ok: recipes.ok }), base: join(TMP, 'direct'), lockfile } } }));
-  return runJob({ id, project: name, recipe: 'ok', sha, params: {} }, { cfg, home: DHOME, slot: 1, stop: new AbortController().signal });
+  return runJob({ id, project: name, recipe: 'ok', sha, params: {} }, { cfg, home: DHOME, slot: 1, stop: new AbortController().signal, fetchWaitsMs: [20, 20] });
 };
 const dlog = (id: number) => readFileSync(join(DHOME, 'logs', `${id}.log`), 'utf8');
 
@@ -1099,7 +1099,9 @@ test('an origin that does not answer keeps the slot clone and what is in it', as
   writeFileSync(marker, '1');
   rmSync(ORIGIN3, { recursive: true, force: true });
   const b = await direct('kept', ORIGIN3, 900005);
-  assert.equal(b?.summary, 'error: could not fetch from origin');
+  // #7420: tried again, then handed back to the queue for another runner (no longer an error at once)
+  assert.equal(b?.summary, 'error: origin could not be reached from this runner');
+  assert.deepEqual(b?.requeue, { origin: true });
   assert.ok(existsSync(marker), 'the slot was wiped for an outside problem');
 });
 
