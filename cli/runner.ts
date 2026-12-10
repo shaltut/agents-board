@@ -9,7 +9,7 @@ import { homedir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { connect, machine } from '../server/db.ts';
 import { allAsideNote, excludedLanes, freeLane, LaneBench, loadConfig, type RunnerConfig } from './recipes.ts';
-import { boardHello, boardStartSettings, type Board } from './runner-board.ts';
+import { boardHello, boardStartSettings, startupCall, type Board } from './runner-board.ts';
 import { apiBoard, call } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { logTail } from './summary.ts';
