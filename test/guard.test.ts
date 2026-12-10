@@ -160,6 +160,23 @@ test('#7009: helpers with runtime input require a fixed program', () => {
   assert.equal(evaluate({ tool: 'shell', shell: 'powershell', role: 'builder',
     command: 'function Get-Note { param($note) pwsh -Command $note }' }).allow, false);
 });
+test('#7019: a completed helper does not extend its body to later commands', () => {
+  const allowed = (command: string, freshShell = true) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command, freshShell }).allow;
+  for (const fresh of [true, false]) {
+    assert.equal(allowed('bash -c "ls $HOME"', fresh), fresh);
+    assert.equal(allowed('note() { printf "%s" "$1"; }; note hello; bash -c "ls $HOME"', fresh), fresh);
+  }
+  assert.equal(allowed('note() { printf "%s" "$1"; bash -c "ls $HOME"; }; note hello'), false);
+  assert.equal(allowed('note() { printf "%s" "$1"; }; other() { bash -c "ls $HOME"; }'), false);
+  for (const [body, consumer] of [
+    ['printf -v label %s "$1"', 'sh -c "$label"'],
+    ['label="x$1"', 'sh -c "$label"'],
+    ['printf -v label %s "$1"', 'ssh example.invalid "$label"'],
+  ]) {
+    assert.equal(allowed(`note() { ${body}; }; note hello; ${consumer}`), false, body + ' / ' + consumer);
+  }
+});
+
 
 test('#7049: literal printer output is checked when consumed as program text', () => {
   const marker = 'bash marker.sh';
