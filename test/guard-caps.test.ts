@@ -129,13 +129,14 @@ test('a role with no capabilities reads and reports', () => {
 
 test('#7450: a seat with no capabilities has a closed list of GitHub reads', () => {
   for (const c of ['gh -R demo/app pr view 1', 'gh issue list', 'gh pr diff 1', 'gh pr checks 1',
-    'gh status', 'gh search prs example', 'gh auth status', 'which gh']) {
+    'gh status', 'gh search prs example', 'gh auth status', 'gh api user', 'which gh']) {
     assert.equal(sh(c, 'watcher', 'none').allow, true, c);
   }
-  for (const c of ['gh api user', 'gh co 1', 'gh run download 1', 'gh issue edit 1 --title list',
+  for (const c of ['gh co 1', 'gh run download 1', 'gh issue edit 1 --title list',
     'gh pr view 1 && gh pr comment 1 --body hello', 'gh -R demo/app pr review 1 --approve']) {
     assert.equal(sh(c, 'watcher', 'none').allow, false, c);
   }
+  assert.equal(sh('gh api user', 'auditor', 'none').allow, false);
   assert.equal(sh('gh pr review 1 --approve', 'auditor', 'research').allow, true);
 });
 
