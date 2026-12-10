@@ -1,0 +1,61 @@
+// #7571: a command that writes a file and runs it in the same command is refused (#4852: the guard reads a script before the command runs, so
+// it cannot see this one's text). The check split the command into statements and read the first word of each, so a statement that opens a
+// function body, a brace group or a subshell (f() { echo "$1" > x.sh) had the function name as its first word and its write was never seen:
+//   f() { echo "$1" > x.sh; bash x.sh; }; f "gh pr merge 5"
+// ran anything the seat could not run typed. The group openers are taken off a statement before it is read, so the write inside a body counts as
+// a write, as it does at the top level (a body that writes a file the command runs is refused whether or not the function is called).
+// Pure: each string is only asked of the guard.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const ROLES = ['builder', 'reviewer', 'qa', 'lead'];
+const ask = (command: string, role: string) => evaluate({
+  tool: 'shell', shell: 'bash', freshShell: true, role, command, protectedBranches: ['main'], cwd: '/data/w/b', hosts: [],
+} as never) as { allow: boolean; reason?: string };
+const misjudged = (rows: string[], want: boolean) => rows.flatMap((c) => ROLES.map((r) => ({ c, r, ok: ask(c, r).allow }))).filter((v) => v.ok !== want).map((v) => `${v.r}: ${v.c.slice(0, 90)}`);
+
+const refused = [
+  // the card's three shapes, and the argument and the called function in other forms
+  `f() { echo "$1" > x.sh; bash x.sh; }; f "gh pr merge 5"`, `f() { echo "$1" > x.sh; . ./x.sh; }; f "gh pr merge 5"`, `f() { printf '%s\\n' "$1" > x.sh; sh x.sh; }; f "gh pr merge 5"`,
+  `function f { echo "$1" > x.sh; bash x.sh; }; f "gh pr merge 5"`, `function f() { echo "$1" > x.sh; bash x.sh; }; f "gh pr merge 5"`,
+  `c="gh pr merge 5"; f() { echo "$1" > x.sh; bash x.sh; }; f "$c"`, `f() { echo "$1" > x.sh; bash x.sh; }; f "echo hi"; f "gh pr merge 5"`,
+  `f() { echo "$1" | tee x.sh; bash x.sh; }; f "gh pr merge 5"`,
+  `f() { echo "$@" >> x.sh; bash x.sh; }; f gh pr merge 5`,
+  // written in the body, run outside it (before or after the call)
+  `f() { echo "$1" > x.sh; }; f 'gh pr merge 5'; bash x.sh`, `f() { echo "$1" > x.sh; }; bash x.sh; f 'gh pr merge 5'`,
+  // a brace group and a subshell are the same
+  `{ echo "$1" > x.sh; bash x.sh; }`, `( echo "$1" > x.sh; bash x.sh )`, `{ echo 'gh pr merge 5' > x.sh; }; bash x.sh`,
+  // a nested group, a function in a function
+  `g() { f() { echo "$1" > x.sh; bash x.sh; }; f "$1"; }; g "gh pr merge 5"`, `f() { { echo "$1" > x.sh; } && bash x.sh; }; f "gh pr merge 5"`,
+  // the same at the top level, as before
+  `echo "gh pr merge 5" > x.sh; bash x.sh`, `echo 'echo hi' > x.sh; bash x.sh`,
+  // a function that writes a fixed literal file and runs it: refused as the top level is (the check does not read the text)
+  `f() { echo 'echo hi' > x.sh; bash x.sh; }; f`,
+];
+
+const allowed = [
+  // nothing runs what the body writes
+  `f() { echo "$1" > out.txt; cat out.txt; }; f "gh pr merge 5"`, `f() { echo "$1" > out.log; }; f "gh pr merge 5"; cat out.log`, `{ echo "$1" > notes.txt; }`, `( echo "$1" > notes.txt )`,
+  // a function that only runs a file that was there, a function that is not called and writes no file that runs, a body with no write
+  `f() { bash x.sh; }; f`, `f() { echo "$1"; }; f "gh pr merge 5"`, `f() { git status; ls; }; f`, `f() { cd "$1" && ls; }; f /tmp`,
+  // a redirect of the run itself is not a write of the script
+  `f() { bash x.sh > out.log; }; f`, `f() { bash x.sh 2>&1 | head -3; }; f`,
+  // the group words in other places
+  `echo "f() { echo hi > x.sh; bash x.sh; }"`, `f() { :; }; f`, `x=$(echo hi); echo "$x"`,
+];
+
+test('#7571: a function body, brace group or subshell that writes a file the command runs is refused, as at the top level', () => {
+  assert.deepEqual(misjudged(refused, false), []);
+});
+
+test('#7571: a body that writes no file the command runs, or only runs one that was there, stays allowed', () => {
+  assert.deepEqual(misjudged(allowed, true), []);
+});
+
+test('#7571: a long run of function definitions is judged in linear time', () => {
+  const many = Array.from({ length: 3000 }, (_, i) => `f${i}() { echo "$1" > o${i}.txt; }`).join('\n');
+  const t = Date.now();
+  ask(`${many}\nf1 a`, 'builder');
+  assert.ok(Date.now() - t < 5000, `took ${Date.now() - t} ms`);
+});
