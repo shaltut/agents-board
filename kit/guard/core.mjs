@@ -7394,11 +7394,19 @@ const SED_INPUT_PIPE = /^[ \t]*(?:do[ \t]+)?(?:[\w./-]+(?:[ \t]+(?:(?:[12]>)?[\w
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 // Match complete report commands, including quoted arguments, before treating a separator as the end of a statement.
-const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)(?:[ \t]+(?:[\w./:^*-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*`;
+const SED_REPORT_ARGS = String.raw`(?:[ \t]+(?:[\w./:^*-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*`;
+const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)${SED_REPORT_ARGS}`;
 const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*(?:[ \t]+>[ \t]*(?:/|\$[A-Za-z_]\w*/)[\w./-]+)?[ \t]*[;\n]`, 'y');
 // These initializers and output-only helper definitions cannot change the values assigned inside the loop.
 const SED_LOOP_SETUP = /^(?:[ \t]*(?:[a-z][a-z0-9_]*=(?:""|\$[1-9])|[a-z][\w-]*\(\)[ \t]*\{[ \t]*echo[ \t]+"\$@";[ \t]*\})[ \t]*[;\n])+[ \t\n]*(?=for[ \t])/;
-const SED_LOOP_REPORT = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}[ \t]*\|[ \t]*${SED_REPORT_STAGE}[ \t]*>>?[ \t]*[\w./-]+[ \t]*[;\n][ \t\n]*`, 'y');
+const SED_LOOP_REPORT = new RegExp(String.raw`[ \t]*grep${SED_REPORT_ARGS}[ \t]*\|[ \t]*sed${SED_REPORT_ARGS}[ \t]*>>?[ \t]*[\w./-]+[ \t]*[;\n][ \t\n]*`, 'y');
+function onlySedLoopReports(text, start) {
+  SED_LOOP_REPORT.lastIndex = start;
+  while (SED_LOOP_REPORT.lastIndex < text.length) {
+    if (!SED_LOOP_REPORT.test(text)) return false;
+  }
+  return true;
+}
 function plainNamesBefore(before, args) {
   // A standalone Python process cannot assign a shell variable in its parent.
   if (before.includes('<<')) before = replaceHeredocs(before, (all, line) =>
@@ -7592,11 +7600,7 @@ function fillSedProgram(token, before, args, loopBody, source, budget) {
   if (token.startsWith('"s#') || loopBody) {
     const body = before.trimStart().replace(SED_LOOP_SETUP, '');
     const loop = /^for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+[\w./-]+)+)[ \t]*[;\n][ \t\n]*(?:do[ \t\n]+([A-Za-z_]\w*)=([\w./-]*)\$([A-Za-z_]\w*)([\w./-]*)[ \t]*[;\n][ \t\n]*(?:\[[ \t]+\$([A-Za-z_]\w*)[ \t]+=[ \t]+[\w./-]+[ \t]*\][ \t]*&&[ \t]*([A-Za-z_]\w*)=([\w./-]+)[ \t]*[;\n][ \t\n]*)?)?/.exec(body);
-    if (loop && (loop[3] ? loop[5] === loop[1] : loopBody)) {
-      SED_LOOP_REPORT.lastIndex = loop[0].length;
-      while (SED_LOOP_REPORT.lastIndex < body.length) {
-        if (!SED_LOOP_REPORT.test(body)) return null;
-      }
+    if (loop && (loop[3] ? loop[5] === loop[1] : loopBody) && onlySedLoopReports(body, loop[0].length)) {
       if (loop[7] && (loop[7] !== loop[1] || loop[8] !== loop[3])) return null;
       let filled;
       for (const word of loop[2].trim().split(/[ \t]+/)) {
