@@ -69,3 +69,21 @@ test('#7355: a long script that names a fenced path is held to the fence in line
     protectedBranches: ['main'], readScript: () => text } as never), text);
   withinBudgetOrGrowth('#7355 long script held to the fence', run(script(200)), run(script(50)), machineBudget());
 });
+
+// R4 (#2550): an interpreter the command names (bash FILE) says the file is shell text whatever its name; only the shell reading of the file's text
+// may depend on the interpreter, never on the filename. The interpreter and the body are held fixed, the filename varies.
+test('#7355: a file bash is told to run is held to the fence whatever its name', () => {
+  const open: string[] = [];
+  for (const name of ['x.sh', 'x.txt', 'x.py', 'x.ps1', 'x.conf', 'x.tmpl', '.hidden', 'run.d/x.cfg', 'x.1', 'x'])
+    for (const body of [`echo '{}' > ${S}`, `cp /tmp/a ${S}`, 'echo x >> ~/.bashrc'])
+      for (const command of [`bash ${name}`, `bash ./${name}`, `cd sub && bash ${name}`, `cat a | bash ${name}`])
+        if (ask(command, body)) open.push(`${command}: ${body}`);
+  assert.deepEqual(open, []);
+});
+
+test('#7355: an explicit bash on a file with another name only checked (bash -n), read or written elsewhere is allowed as before', () => {
+  const shut: string[] = [];
+  for (const [command, body] of [['bash -n x.txt', `echo '{}' > ${S}`], ['bash x.txt', `cat ${S}`], ['bash x.py', 'echo x > out.log'], ['bash x.tmpl', `echo "see ${S}"`]])
+    if (!ask(command, body)) shut.push(`${command}: ${body}`);
+  assert.deepEqual(shut, []);
+});
