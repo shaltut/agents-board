@@ -16,6 +16,54 @@ import { PAIRS, cpuNow, machineBudget, loadReference, loadBudget, bestRun, withi
 import { longCommandRows } from './guard-long-command-rows.ts';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+test('#7224: a Windows host named by a PowerShell FilePath operand requires merge rights', () => {
+  const command = 'Start-Process -FilePath:msbuild.exe';
+  assert.equal(evaluate({ tool: 'shell', command, role: 'reviewer', shell: 'powershell' }).allow, false);
+});
+
+test('#7175: a quoted Node config check may read a static path pattern', () => {
+  const command = [
+    "node --input-type=module <<'JS'",
+    "import { checkParams } from './cli/recipes.ts';",
+    'const recipe = ' + JSON.stringify({ params: { files: { pattern: '^scripts/[A-Za-z0-9._/-]+\\.test\\.mjs$', min: 1, max: 20 } } }, null, 2) + ';',
+    "console.log(checkParams(recipe, { files: ['scripts/example.test.mjs'] }));",
+    'JS',
+  ].join('\n');
+  assert.equal(evaluate({ tool: 'shell', role: 'builder', shell: 'bash', stdin: true, command }).allow, true);
+});
+
+test('#7450: posting a GitHub verdict requires a seat with capabilities', () => {
+  for (const command of ['gh pr comment 1 --body hello', 'gh pr review 1 --approve']) {
+    for (const role of ['watcher', 'reviewer']) {
+      assert.equal(evaluate({ tool: 'shell', command, role, caps: 'none' }).allow, false, command);
+    }
+    for (const role of ['builder', 'reviewer']) {
+      assert.equal(evaluate({ tool: 'shell', command, role }).allow, true, command);
+    }
+  }
+});
+
+test('#6871: only the watcher may use a complete GET API read with safe read options', () => {
+  const run = (role: string, command: string) => evaluate({ tool: 'shell', command, role, caps: 'none' }).allow;
+  for (const command of ['gh api repos/o/r/pulls/5', 'gh api --method GET repos/o/r/pulls/5', 'gh api -X GET repos/o/r/pulls/5',
+    "gh api repos/o/r/pulls/5 --paginate --jq '.[].number'", 'gh api --hostname github.com repos/o/r/pulls/5',
+    "gh api 'repos/o/r/pulls/[1]'"]) {
+    assert.equal(run('watcher', command), true, command);
+  }
+  for (const command of ['gh api', 'gh api --method HEAD repos/o/r/pulls/5', 'gh api -X POST repos/o/r/issues',
+    'gh api --method GET repos/o/r/pulls/5 -f state=open', 'gh api --method GET repos/o/r/pulls/5 -F state=open',
+    'gh api --method GET repos/o/r/pulls/5 --field state=open', 'gh api --method GET repos/o/r/pulls/5 --raw-field state=open',
+    'gh api --method GET repos/o/r/pulls/5 --input body.json', 'gh api repos/o/r/pulls/5 -H "X-HTTP-Method-Override: POST"',
+    "gh api graphql -f query='query { viewer { login } }'", 'gh api repos/$OWNER/repo/pulls/5',
+    'gh api --unknown value repos/o/r/pulls/5', 'gh api repos/o/r/pulls/5 --method', 'gh api repos/o/r/pulls/5 --hostname',
+    'gh api repos/o/r/pulls/5 --jq', 'gh api repos/o/r/pulls/5 --template', 'gh api repos/o/r/pulls/5 -X',
+    'gh api repos/o/r/pulls/5 -q', 'gh api repos/o/r/pulls/5 -t', 'gh api repos/o/r/pulls/[1]',
+    'gh api "repos/o/r/pulls/"[1]""', 'gh api repos/o/r/pulls/5/$(printf x)', 'gh api repos/o/r/pulls/5 another-endpoint']) {
+    assert.equal(run('watcher', command), false, command);
+  }
+  assert.equal(run('reviewer', 'gh api repos/o/r/pulls/5'), false);
+});
+
 test('#7207: piping a board notification to Out-Null preserves its literal message boundary', () => {
   const message = "cb tell lead 'meeting notes'";
   assert.ok(!stripMessages(message).includes('meeting notes'));
@@ -31,6 +79,17 @@ test('#7207: piping a board notification to Out-Null preserves its literal messa
   for (const cmd of ['cb tell lead', 'cb log 7207', 'cb ask project']) {
     assert.equal(check(cmd + " 'Discussion of git reset --hard' | Out-Null"), null);
   }
+});
+
+test('#7175: a quoted Node config check may read a static path pattern', () => {
+  const command = [
+    "node --input-type=module <<'JS'",
+    "import { checkParams } from './cli/recipes.ts';",
+    'const recipe = ' + JSON.stringify({ params: { files: { pattern: '^scripts/[A-Za-z0-9._/-]+\\.test\\.mjs$', min: 1, max: 20 } } }, null, 2) + ';',
+    "console.log(checkParams(recipe, { files: ['scripts/example.test.mjs'] }));",
+    'JS',
+  ].join('\n');
+  assert.equal(evaluate({ tool: 'shell', role: 'builder', shell: 'bash', stdin: true, command }).allow, true);
 });
 
 test('#7182: a seat with no named shell checks PowerShell reflection too', () => {

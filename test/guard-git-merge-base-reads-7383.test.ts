@@ -24,12 +24,15 @@ test('#7383: git merge-base with a loop variable beside a jq path is not a write
   assert.deepEqual(shut, []);
 });
 
+// (#7388: a single-quoted jq filter is no glob, so these rows stand beside a real one)
+const globLoop = (body: string) => `for p in "$@"; do\n  ${body}\n  ls .c*\ndone\n`;
+
 test('#7383: what writes beside the same words is still refused by the fence', () => {
   const open: string[] = [];
   for (const body of ['cp x r/$p', 'git merge a r/$p', 'git merge-tree a r/$p', 'mb=$(git -c core.pager=x merge-base a r/$p)',
     'mb=$(GIT_EXTERNAL_DIFF=x git merge-base a r/$p)', 'mb=$(git merge-base a r/$p > r/$p.txt)'])
     for (const role of ROLES) {
-      const v = ask(role, loop(body));
+      const v = ask(role, globLoop(body));
       if (v.allow || !/fence/.test(String(v.reason))) open.push(`${role}: ${body}: ${v.allow ? 'allowed' : String(v.reason).slice(0, 80)}`);
     }
   assert.deepEqual(open, []);
