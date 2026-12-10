@@ -585,7 +585,7 @@ test('runner: a refused key while reporting a repeated start error propagates an
   await session(sql, 'orch@macbook', 'lead');
   let refuse = true;
   const gated = gate(sup, (text, send) => {
-    if (text.includes('cb.tell(') && refuse) {
+    if (text.includes('cb.tell(') && text.includes('failed twice') && refuse) {
       refuse = false;
       return Promise.reject(Object.assign(new Error('key refused'), { code: 'CB_KEY_REFUSED' }));
     }
