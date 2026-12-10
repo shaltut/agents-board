@@ -915,6 +915,8 @@ function substitutionsOf(q) {
 // #6919: the typed line may be PowerShell ('powershell' or 'unknown'); only an explicit PowerShell hook can hide a here-string.
 // a payload fed to another shell and check() or stripMessages() called alone read as before
 let stripShell = null;
+// the shell the line being judged is for, when the hook names it and it is the line itself ('bash', 'powershell'); a payload or an unnamed shell is 'any'
+let markerShell = 'any';
 let psToolStrings = false;
 let psTypedRuns = true; // #7455: the typed PowerShell command is not made only of harmless commands (psSafeLine)
 let psFreshShell = false;
@@ -7301,14 +7303,15 @@ function readsPane(words, i) {
 // a stage that opens a substitution (echo "$(curl x) is also the stage curl x: its output goes down the pipe the substitution holds (R2 on ee232460). The stage as
 // written is read first and each nested reading is added to it (from every marker on), so a marker inside an argument (curl -d '$(x)' url) cannot hide the producer
 // (R4 on 581c0261). Only a shell-active marker counts: one that all three readings of the quotes (bash, PowerShell's backtick, bash's $'..') mask is literal text
-// (echo '# $(curl x)' names a command, it runs none; R4 on 37921a0a) and neither opens a nested reading nor uses up the cap. More active markers than
+// (echo '# $(curl x)' names a command, it runs none; R4 on 37921a0a) and neither opens a nested reading nor uses up the cap. When the hook names the shell of
+// the line only that shell's quote and escape rules decide (a backslash escapes in bash, a backtick in PowerShell; R2 and R4 on 4304a64e). More active markers than
 // FED_NESTED_MAX is read as a producer: a stage that opens that many substitutions is not worth reading further
 const FED_NESTED_MAX = 16;
 function feedsUnread(seg) {
   if (feedsUnreadAt(seg)) return true;
   let at = seg.indexOf('$(');
   if (at < 0) return false;
-  const masks = [maskLiteral(seg), maskLiteral(seg, true), maskLiteral(seg, false, true)];
+  const masks = markerShell === 'bash' ? [maskLiteral(seg, false, true)] : markerShell === 'powershell' ? [maskLiteral(seg, true)] : [maskLiteral(seg), maskLiteral(seg, true), maskLiteral(seg, false, true)];
   for (let count = 0; at >= 0; at = seg.indexOf('$(', at + 2)) {
     if (masks.every((m) => m[at] === GLUE_MASK)) continue;
     if (++count > FED_NESTED_MAX) return true;
@@ -7684,9 +7687,18 @@ function printsOnly(command, shell) {
       if (close < 0 || (q === '"' && /[$`]/.test(command.slice(from, close)))) return false;
       stage.push({ lit: true }); i = close + 3; continue;
     }
+    if (c === '"' && !ps) { // bash: a backslash escapes only $ ` " \ here, so an escaped marker is text (echo "\$(curl x | node -)"); an active $ or a backtick is not data
+      let k = i + 1;
+      for (; k < n && command[k] !== '"'; k++) {
+        if (command[k] === '\\') { if (!'$`"\\'.includes(command[k + 1] ?? '')) return false; k++; }
+        else if (command[k] === '$' || command[k] === '`') return false;
+      }
+      if (k >= n) return false;
+      stage.push({ lit: true }); i = k + 1; continue;
+    }
     if (c === "'" || c === '"') {
       const close = command.indexOf(c, i + 1);
-      if (close < 0 || (c === '"' && /[$`\\]/.test(command.slice(i + 1, close)))) return false;
+      if (close < 0 || (c === '"' && /[$`]/.test(command.slice(i + 1, close)))) return false;
       stage.push({ lit: true }); i = close + 1; continue;
     }
     let j = i;
@@ -16743,7 +16755,7 @@ function evaluateBase(req) { // F5: the verdict lasts one evaluate
       return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r);
     } finally {
       lastSegments = nameCache = unquoteCache = stripLong = scriptWhyMemo = scriptGitSegments = scriptParts = null;
-      fedWhole = false; stripLast = null; stripShell = null; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; psTypedRuns = true; psFreshShell = false; createdIn.clear();
+      fedWhole = false; stripLast = null; stripShell = null; markerShell = 'any'; hsLast = null; seatCaps = null; bashOnly = false; psToolStrings = false; psTypedRuns = true; psFreshShell = false; createdIn.clear();
     }
   };
   const first = once(req);
@@ -17213,6 +17225,7 @@ function evaluateOne(req) {
       // #7192: the typed line and what a shell is handed (not PowerShell's code strings: "$(x)" there is no program word)
       if (shell !== 'powershell' && (depth === 0 || shellPayloads.has(command)) && /\$\(|\x60/.test(command)) substitutionCommands.add(command);
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
+      markerShell = depth === 0 && (shell === 'bash' || shell === 'powershell') ? shell : 'any';
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
       const spellings = readings(command, shell, shell !== 'bash').flatMap((r) => unredirected(r)); // #4776, #4803
       const innerStrings = new Set(); // #7422: the -c strings of this line, for the fed-text reading below
