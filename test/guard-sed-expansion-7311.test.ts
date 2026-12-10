@@ -65,7 +65,8 @@ for (const body of [
     ].map(setup => setup + '\n' + pathLoop + report + '\ndone'),
 ]) {
   test('#7311: typed sed edit: ' + body, () => {
-    assert.equal(evaluate({ tool: 'shell', command: body, role: 'builder', shell: 'bash', freshShell: true }).allow, true, body);
+    const result = evaluate({ tool: 'shell', command: body, role: 'builder', shell: 'bash', freshShell: true });
+    assert.equal(result.allow, true, result.reason);
   });
   test('#7311: script sed edit: ' + body, () => assert.equal(scriptAllows(body), true, body));
 }

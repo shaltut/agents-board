@@ -7400,7 +7400,7 @@ const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)${
 const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*(?:[ \t]+>[ \t]*(?:/|\$[A-Za-z_]\w*/)[\w./-]+)?[ \t]*[;\n]`, 'y');
 // Consume whole setup statements. Only a newline can end a shell comment.
 const SED_SETUP_NAME = String.raw`(?!IFS\b)[A-Za-z_]\w*`;
-const SED_LOOP_INIT = String.raw`(?:(?:export|declare|readonly)[ \t]+)?(${SED_SETUP_NAME})\+?=(?:""|\$[1-9]|[\w./:-]+)`;
+const SED_LOOP_INIT = String.raw`(?:(?:export|declare|readonly)[ \t]+)?(${SED_SETUP_NAME})\+?=(?:""|\$(?:[1-9]|[A-Za-z_]\w*)|[\w./:-]+)`;
 const SED_SETUP_END = String.raw`[ \t]*(?:[;\n]|&&|\|\|?|$)`;
 const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|alias[ \t]+([a-z][\w-]*)='[^'\r\n]*')${SED_SETUP_END})`, 'y');
 const SED_SETUP_GROUP = /[ \t\n]*(?:(?:if|then|else|elif|while|until|do)[ \t]+)*(?:([a-z][\w-]*)\(\)[ \t]*)?\{(?=[ \t\n])/y;
