@@ -23,6 +23,7 @@ import { refusalWords } from './relay-refusal.ts';
 import { readClaudeEndpoint, socketExists } from './agents/claude.ts';
 import { realRun, squadUp } from './squad-up.ts';
 import { currentPane, recordMove, rememberedPane, rememberPane, seatPane, type Self } from './pane-follow.ts';
+import { kindMismatchWords } from './relay-seat.ts';
 import { squadTrust } from './squad-trust.ts';
 import { modelDrift, quotaWords, squadShow } from './squad-show.ts';
 import { backupOn, mixWarnings } from './squad-mix.ts';
@@ -36,7 +37,7 @@ import { faultHook, commandIndex } from './fault-hook.ts';
 import { faultsCmd } from './faults.ts';
 import { triageCmd } from './triage.ts';
 import { stageWordsFor } from './stage-words.ts';
-import { splitRunArgs, runCmd, jobsCmd, endedCmd, jobCmd } from './jobs.ts';
+import { splitRunArgs, runCmd, jobsCmd, endedCmd, jobCmd, scheduleCmd } from './jobs.ts';
 import { usageCmd } from './usage.ts';
 import { cardBlock, formatPassReport, resumeText } from './resume-text.ts';
 import { help, unknownHelp, unknownCommand, COMMANDS, flagsOf, backWhy, reaskHint, flat, namesCommand } from './help.ts';
@@ -67,12 +68,13 @@ const OPTIONS = {
   kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, drain: { type: 'boolean' },
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
   repo: { type: 'string' }, runner: { type: 'string' }, ref: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notify: { type: 'string' }, watcher: { type: 'string' }, 'from-now': { type: 'boolean' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
-  ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' }, fresh: { type: 'boolean' },
+  ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' }, unpin: { type: 'boolean' }, fresh: { type: 'boolean' }, low: { type: 'boolean' },
   unused: { type: 'boolean' },
   train: { type: 'string' }, // #6647: cb run --train <pr,pr,...>
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
   report: { type: 'string' }, go: { type: 'boolean' },
   new: { type: 'boolean' }, // #6756: cb add / cb bug file it though an open card names the same test or job
+  at: { type: 'string' }, tz: { type: 'string' }, every: { type: 'string' }, // cb schedule add (#6648)
 } as const;
 
 // Text like "-5% latency" is text, not a flag: only --name, --name=x and -x look like options.
@@ -84,9 +86,10 @@ const unmark = (v: any): any => typeof v === 'string' ? v.replace(TEXT, '') : Ar
 const fault = faultHook(process.argv.slice(2), () => OPTIONS, () => sql);
 
 // cb run <recipe> --<param> <value>...: the free --<param> flags are split out before parseArgs, which would refuse them
+// (cb schedule add takes them too, #6648)
 const argv = process.argv.slice(2);
 const cmdPos = commandIndex(argv, OPTIONS);
-const split = argv[cmdPos] === 'run' ? splitRunArgs(argv.slice(cmdPos + 1), new Set(Object.keys(OPTIONS))) : null;
+const split = argv[cmdPos] === 'run' || (argv[cmdPos] === 'schedule' && argv[cmdPos + 1] === 'add') ? splitRunArgs(argv.slice(cmdPos + 1), new Set(Object.keys(OPTIONS))) : null;
 const runParams = split?.params ?? {};
 let parsed;
 try {
@@ -531,7 +534,18 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
       return { out: lines.join('\n') || 'no memory here yet: cb mem add <project> "<title>" -k fact', json: rows };
     }
     if (sub === 'show') {
-      if (!a.length) throw new Error('usage: cb mem show M<id>');
+      if (!a.length) throw new Error('usage: cb mem show M<id>  |  cb mem show Q<id>');
+      // #6795: a question, with its answer and the memory made from it (the seats of its project)
+      if (/^q\d+$/i.test(a[0])) {
+        const q: any = await call('question_show', { id: a[0], actor });
+        const mems = (q.memories as any[]).map((x) => `M${x.id} ${x.kind} ${x.status}: ${x.title}`);
+        return { out: [`Q${q.id} [${q.status}] ${q.project} · asked by ${q.asked_by} ${String(q.created_at).slice(0, 16).replace('T', ' ')}`,
+          q.body, q.context && `context: ${q.context}`,
+          q.answer == null ? 'no answer yet' : `answer: ${q.answer}`,
+          q.picked.length && `picked: ${q.picked.join('; ')}`,
+          q.answered_by && `answered by ${q.answered_by} ${String(q.answered_at).slice(0, 16).replace('T', ' ')}`,
+          mems.length && `made: ${mems.join(' | ')}`].filter(Boolean).join('\n'), json: q };
+      }
       const m: any = await call('mem_show', { id: a[0] });
       const src = Object.entries(m.source ?? {}).map(([k, v]) => `${k}=${v}`).join(' ');
       const lk = Object.entries(m.links ?? {}).map(([k, v]) => `${k}=${v}`).join(' ');
@@ -728,8 +742,9 @@ async function run(): Promise<unknown> {
       const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable || r.stuck);
       const out = open.map((r: any) => {
         const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${relayHead(r)}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
-          ` · ${r.queued} queued · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
-          (r.stuck ? `  ⚠ stuck (${r.stuck === 'quota' ? quotaWords(r.quota_until) : r.stuck})` : '') +
+          ` · ${r.queued} in next · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
+          // #6721: every cause (an older board sends only the first)
+          (r.stuck ? `  ⚠ stuck (${(r.stuck_all ?? [r.stuck]).map((c: string) => c === 'quota' ? quotaWords(r.quota_until) : c).join('; ')})` : '') +
           (!r.live && r.doing.length && idle(r) > 60 ? '  ⚠ holds work, gone quiet' : '');
         const drift = modelDrift(r); // #4786
         const u = r.unreachable; // #4860
@@ -771,8 +786,9 @@ async function run(): Promise<unknown> {
     case 'relay': {
       if (!pane) throw new Error('cb relay needs a herdr pane ($HERDR_PANE_ID). Without a relay, run cb mine and cb pending between steps');
       // --agent, then $CB_AGENT, then the agent this pane is bound with, else claude
-      const agent: string = o.agent || process.env.CB_AGENT ||
-        (await call('session_binding', { machine: machine(), pane }).catch(() => []))[0]?.agent || 'claude';
+      const given = o.agent || process.env.CB_AGENT;
+      const bound = given ? undefined : (await call('session_binding', { machine: machine(), pane }).catch(() => []))[0];
+      const agent: string = given || bound?.agent || 'claude';
       // an agent cb cannot serve yet fails here, by name; an unknown name also says which input gave it (#6212)
       try { getAdapter(agent); } catch (e: any) {
         if (isAgentKind(agent)) throw e;
@@ -780,6 +796,12 @@ async function run(): Promise<unknown> {
       }
       if (agent === 'claude' && !claudeInbox()) throw new Error('no session inbox here (needs a Claude Code session, 2.1.234+). Without a relay, run cb mine and cb pending between steps');
       const here = await herePane(agent);
+      // #7507: the kind came from the binding, and herdr lists another kind in this pane (a seat moved from codex to agy): not "relay on"
+      if (!given) try {
+        const l = realRun(null, ['agent', 'list'], 10_000);
+        const words = l.status === 0 ? kindMismatchWords(JSON.parse(String(l.stdout ?? '')), here.pane, agent, bound?.actor) : null;
+        if (words) throw new Error(words);
+      } catch (e: any) { if (/^pane runs /.test(e?.message ?? '')) throw e; } // herdr unreadable: no check
       // through the path cb was started with, not its real one: a release flip then restarts the relay (started-as.ts)
       const relayFile = join(dirname(startedAs(process.argv[1], import.meta.filename)), 'relay.ts');
       const r = spawnSync(process.execPath, [relayFile, '--pane', here.pane, '--agent', agent, ...(o.restart ? ['--restart'] : [])], { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
@@ -965,8 +987,17 @@ async function run(): Promise<unknown> {
     }
     case 'page': {
       const sub = args[0];
+      if (sub === 'ask') { // #6997: the board words an approval question for one stored version; only Ahmed's picked Approve approves it
+        // the version is a plain second argument, not an option: a new value option would need the guard's pinned list changed (guard-merge-green)
+        const v = args[2] ?? null;
+        if (o.area || args.length < 2 || args.length > 3 || (v !== null && !/^[1-9]\d{0,8}$/.test(v))) throw new Error('usage: cb page ask <task> [<N>]  e.g. cb page ask 42  or  cb page ask 42 2');
+        const task = args[1].replace('#', '');
+        await guard(task);
+        const qid = Number(await call('page_ask_approval', { task, version: v === null ? null : Number(v), actor }));
+        return { out: `Q${qid} asks Ahmed to approve${v ? ` v${v} of` : ''} #${task}'s page: his picked Approve (dashboard or Telegram) approves it; a typed answer does not`, json: { question: qid, task: Number(task), version: v === null ? null : Number(v) } };
+      }
       if ((sub !== 'show' && sub !== 'set') || (o.area ? args.length !== 1 : args.length !== 2))
-        throw new Error('usage: cb page show <task> [--approved]  |  cb page set <task> -f <file|->  (an area page: --area <name> [--project p] instead of <task>)');
+        throw new Error('usage: cb page show <task> [--approved]  |  cb page set <task> -f <file|->  |  cb page ask <task> [<N>]  (an area page: --area <name> [--project p] instead of <task>)');
       const target = o.area ? { area: o.area, project: o.project ?? sessionProject ?? null } : { task: args[1].replace('#', '') };
       if (o.area && !target.project) throw new Error('an area page needs a project: --project <name>');
       if (sub === 'set') {
@@ -1103,7 +1134,9 @@ ${body}`, json: pg };
     }
     case 'run':
       // #6654: --agent is a cb option elsewhere (cb iam, cb relay), so the review job's agent parameter is taken from it here
-      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, train: o.train, params: o.agent !== undefined ? { ...runParams, agent: [o.agent] } : runParams, wait: !!o.wait, json: !!o.json, actor });
+      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, low: !!o.low, train: o.train, params: o.agent !== undefined ? { ...runParams, agent: [o.agent] } : runParams, wait: !!o.wait, json: !!o.json, actor });
+    case 'schedule': // #6648: nightly recipe runs the board queues
+      return scheduleCmd(sql, args[0], args.slice(1), { at: o.at, tz: o.tz, ref: o.ref, every: o.every, repo: o.repo?.trim() || undefined, params: runParams, actor });
     case 'jobs': {
       const named = args[0] ?? o.project;
       // a card's jobs are found whatever project this session is bound to
@@ -1137,7 +1170,7 @@ ${body}`, json: pg };
       return triageCmd(sql, { since: o.since, agent: o.agent, model: o.model, max: o.max, budget: o.budget, dryRun: !!o['dry-run'], force: !!o.force, actor });
     case 'job': { // cb job <id> is cb job show <id>
       const bare = /^#?\d+$/.test(args[0] ?? '');
-      return jobCmd(sql, bare ? 'show' : args[0], bare ? args[0] : args[1], actor, o.tail, args[2], machine(), { sha: o.sha, card: o.card, stale: o['mine-stale'] });
+      return jobCmd(sql, bare ? 'show' : args[0], bare ? args[0] : args[1], actor, o.tail, args[2], machine(), { sha: o.sha, card: o.card, stale: o['mine-stale'] }, { unpin: o.unpin, runner: o.runner });
     }
     case 'runner': { // the daemon (node cli/runner.ts), run in a herdr pane on the PC
       if (o.drain) { // #6233: ask the running runner to finish its jobs and exit, so a restart cancels none
@@ -1265,9 +1298,12 @@ ${body}`, json: pg };
       const opts = o.option ? options() : null;
       // one call, one transaction (cb.ask_post): never a question without its pictures, and a resend of one still open
       // returns it (#3331)
-      const { id, again } = await call('ask_post', { project: args[0], body, options: opts,
+      const receipt = await call('ask_post', { project: args[0], body, options: opts,
         multi: !!o.multi, blocking: !!o.blocking, task_id: o.task ?? null, context: context ?? null, reply_to, actor, to_user: o.to ?? null,
         parent: o.after ?? null, if_answer: o.if ?? null, images: pictures(pics) });
+      if (receipt.message_id != null)
+        return { out: `Question sent to ${receipt.to}. Expect a reply via cb tell.`, json: receipt };
+      const { id, again } = receipt;
       // #3331: the question is stored. Nothing after this may turn that into an error (a retry would ask it twice): the
       // reads below only shape the message, so a board that drops now costs their detail, never the exit code.
       const [f] = o.after ? await call('ask_parent', { id: Number(id) })

@@ -400,6 +400,6 @@ test('squad up on real session rows: a quiet lead-role session is named, no othe
   const run = (_m: string | null, args: string[]) => (args[1] === 'get'
     ? { status: 1, stdout: '', stderr: '{"error":{"code":"agent_not_found"}}' } : { status: 0, stdout: '{"agents":[]}', stderr: '' });
   const out = await squadUp('zed', true, async (fn, a) => (fn === 'squad_get' ? ZED : callFn(fn, a, sql)), run);
-  assert.match(out, /^skip lead: QO@shaltoot leads zed but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write' --env 'CB_AGENT=claude', or cb iam <name> zed --role lead$/m);
+  assert.match(out, /^skip lead: QO@shaltoot leads zed but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write,move,ask' --env 'CB_AGENT=claude', or cb iam <name> zed --role lead$/m);
   assert.doesNotMatch(out, /start \S*orch/);
 });

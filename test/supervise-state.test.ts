@@ -427,6 +427,36 @@ test('#5008: refused log marks a seat stuck in supervise_state, sessions_overvie
   assert.doesNotMatch(cbSessions(), /stuck \(provider refusal\)/);
 });
 
+test('#6721: a live seat whose delivery fails and that is also quota-stopped or refused shows every cause, the quota reset too', async () => {
+  const { sql, sup } = await setup();
+  const b1 = async () => (await sql`select cb.sessions_overview('sv') as r`)[0].r.find((x: any) => x.actor === 'sv-B1@macbook');
+  const cbSessions = () => {
+    const r = spawnSync(process.execPath, ['cli/cb.ts', 'sessions', 'sv'], {
+      encoding: 'utf8', timeout: 30_000, env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '' },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.split('\n').find((l) => l.startsWith('sv-B1@macbook')) ?? '';
+  };
+  await sql`update cb.sessions set last_seen = now(), delivery_fault = 'spawn E2BIG', delivery_fault_at = now() where actor = 'sv-B1@macbook'`;
+  assert.deepEqual([(await b1()).stuck, (await b1()).stuck_all], ['delivery fails: spawn E2BIG', ['delivery fails: spawn E2BIG']]);
+
+  await sup`select cb.supervise_log('sv', 'quota', 'sv-B1@macbook', 'herdr pane w1:p9', ${3 * 3600})`;
+  const row = await b1();
+  assert.equal(row.stuck, 'delivery fails: spawn E2BIG', 'stuck keeps its first cause');
+  assert.deepEqual(row.stuck_all, ['delivery fails: spawn E2BIG', 'quota']);
+  assert.ok(row.quota_until);
+  assert.match(cbSessions(), /⚠ stuck \(delivery fails: spawn E2BIG; quota[^)]*\b\d\d:\d\dZ\)/);
+
+  await sup`select cb.supervise_log('sv', 'refused', 'sv-B1@macbook', 'herdr pane w1:p9')`;
+  assert.deepEqual((await b1()).stuck_all, ['delivery fails: spawn E2BIG', 'provider refusal', 'quota']);
+  assert.match(cbSessions(), /⚠ stuck \(delivery fails: spawn E2BIG; provider refusal; quota[^)]*\)/);
+
+  // no cause: null, as stuck is
+  await sql`update cb.sessions set started_at = clock_timestamp(), delivery_fault = null where actor = 'sv-B1@macbook'`;
+  assert.deepEqual([(await b1()).stuck, (await b1()).stuck_all], [null, null]);
+  assert.doesNotMatch(cbSessions(), /stuck/);
+});
+
 test('#6857: the architect waits as long as Ahmed sets (architect_after_min)', async () => {
   const { sql, sup } = await setup();
   const id = await card(sql, { stage: 'design', labels: ['claims'] });

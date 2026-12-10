@@ -6,7 +6,7 @@
 // unreadable input, an unknown tool or CB_ROLE, a missing or broken core.mjs, or any error blocks. The plugin must forward
 // only bash, powershell, the edit family, the read family (read, grep, glob, list) and question: every other tool name is
 // blocked here, never allowed by default. CB_AGENT without CB_ROLE blocks too (#4002): cb squad up always sets both.
-import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
 import { hostname, networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -88,7 +88,8 @@ export function runOpencodeShim(raw, env = process.env) {
     const dialect = typeof p.shell === 'string' ? p.shell : undefined;
     // #5012: OpenCode's grep reads the files under its path (the cwd without one); read, glob and list name one or show names
     const searched = p.name === 'grep' ? core.editPathForms(String((isObject(p.args) && p.args.path) || '.'), cwd, FS) : undefined;
-    const v = core.evaluate({ tool: p.tool, command, shell: dialect, freshShell: false, role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths: forms, cwd, searched,
+    // psTool (#6375): only OpenCode's tool named powershell is PowerShell itself
+    const v = core.evaluate({ tool: p.tool, command, shell: dialect, psTool: dialect === 'powershell', freshShell: false, role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths: forms, cwd, searched,
       readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';
@@ -111,6 +112,7 @@ function isMain() {
 // #5208: the hook run judges in a child process (core.runGuarded), so an abort or an overrun is a block, never a skipped hook.
 // The child is this file with --cb-guard-child: it answers on stdout. An older core.mjs has no runGuarded: judge here, as before.
 if (process.argv.includes('--cb-guard-child')) {
+  writeSync(1, ' '); // #6412: loaded (node and the guard's modules): the judging bound starts now; sync, so it is not held behind the judging
   process.stdout.write(JSON.stringify(runOpencodeShim(readFileSync(0, 'utf8'), process.env)));
 } else if (isMain()) {
   let out;

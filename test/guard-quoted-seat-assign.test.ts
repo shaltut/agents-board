@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { timeFreshGuard } from './guard-timing.ts';
 
 // #5161: a seat variable (CB_ROLE, CB_AGENT, CB_OPENCODE2_ACTIVE) given to a builtin that sets or removes variables, its
 // whole argument or its name in quotes. The shell takes the quotes off, so it is the same as the unquoted form. Only
@@ -58,9 +59,9 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'export "A=1" "B=2"', 'echo "$CB_ROLE"', 'env "FOO=1" ls',
     // PR 329 third check: a command end resets, an escaped quote does not end a string, a mention after another command is a mention
     'export A=1; echo "CB_ROLE=x"', 'export A=1 && echo "CB_ROLE=x"', 'export A=1 || echo "CB_ROLE=x"', 'export A=1\necho "CB_ROLE=x"', 'env | grep "CB_ROLE="',
-    'unset TMPX; printenv "CB_ROLE"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export $(a); echo "CB_ROLE=x"', 'n=$(env | grep -c CB_ROLE)', 'x=$(grep -c export a.sh; echo CB_ROLE)', 'x=$(unset -v FOO; echo CB_ROLE)', 'x=$(declare -p CB_ROLE)', 'x=$(typeset -p CB_ROLE)', 'declare -p CB_ROLE', 'typeset -p CB_ROLE', 'x="$(date)"; export A=1', 'export A="$(date)"; echo CB_ROLE', 'x=$(env | grep CB_ROLE; echo b)', 'x=$(export A=1; echo CB_ROLE)', 'x=$(unset A; echo "CB_ROLE")', 'x=`cb log 1 "unset CB_AGENT in a child"`', 'x=$(cb log 1 "unset CB_AGENT in a child")', 'x=$(cb log 1 \'export CB_ROLE=x is refused\')',
-    'export A=${#x}; echo "CB_ROLE=x"', 'x=$(case a in a) echo 1;; esac); echo "CB_ROLE=x"', 'x=$(echo "a b"; echo c); echo "CB_ROLE=x"', 'export A=1 `\nB=2 `\nC=3; echo "CB_ROLE=x"', 'Write-Host a `\n  b `\n  c; export D=1; echo "CB_ROLE=x"', 'export A `', 'echo a `\r\necho "CB_ROLE=x"', 'export $(case x in x) echo a;; esac); echo "CB_ROLE=x"', 'export <(a); echo "CB_ROLE=x"', 'export $(echo }); echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"; echo b',
-    'export $(a # )\n); echo "CB_ROLE=x"', 'export "$(echo "a; b")"; echo "CB_ROLE=x"', 'export A=`echo a`; echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"', 'export A=$((1|2)); echo "CB_ROLE=x"', 'export `a`; echo "CB_ROLE=x"', 'export A=1 | tee x; echo "CB_ROLE"', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
+    'unset TMPX; printenv "CB_ROLE"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export A=$(a); echo "CB_ROLE=x"', 'n=$(env | grep -c CB_ROLE)', 'x=$(grep -c export a.sh; echo CB_ROLE)', 'x=$(unset -v FOO; echo CB_ROLE)', 'x=$(declare -p CB_ROLE)', 'x=$(typeset -p CB_ROLE)', 'declare -p CB_ROLE', 'typeset -p CB_ROLE', 'x="$(date)"; export A=1', 'export A="$(date)"; echo CB_ROLE', 'x=$(env | grep CB_ROLE; echo b)', 'x=$(export A=1; echo CB_ROLE)', 'x=$(unset A; echo "CB_ROLE")', 'x=`cb log 1 "unset CB_AGENT in a child"`', 'x=$(cb log 1 "unset CB_AGENT in a child")', 'x=$(cb log 1 \'export CB_ROLE=x is refused\')',
+    'export A=${#x}; echo "CB_ROLE=x"', 'x=$(case a in a) echo 1;; esac); echo "CB_ROLE=x"', 'x=$(echo "a b"; echo c); echo "CB_ROLE=x"', 'export A=1 `\nB=2 `\nC=3; echo "CB_ROLE=x"', 'Write-Host a `\n  b `\n  c; export D=1; echo "CB_ROLE=x"', 'export A `', 'echo a `\r\necho "CB_ROLE=x"', 'export A=$(case x in x) echo a;; esac); echo "CB_ROLE=x"', 'export <(a); echo "CB_ROLE=x"', 'export A=$(echo }); echo "CB_ROLE=x"', 'export A=${A:-a}; echo "CB_ROLE=x"; echo b',
+    'export A=$(a # )\n); echo "CB_ROLE=x"', 'export A="$(echo "a; b")"; echo "CB_ROLE=x"', 'export A=`echo a`; echo "CB_ROLE=x"', 'export A=${A:-a}; echo "CB_ROLE=x"', 'export A=$((1|2)); echo "CB_ROLE=x"', 'export A=`a`; echo "CB_ROLE=x"', 'export A=1 | tee x; echo "CB_ROLE"', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
     'export "PATH=$PATH:/x"', 'f() { echo "CB_ROLE=lead"; }', 'grep "export CB_ROLE" notes.md',
   ];
   for (const role of ['builder', 'lead']) {
@@ -73,19 +74,18 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
 });
 
 test('#5161: long runs of quoted words after a builtin are judged in linear time', () => {
-  // each command on its own, against one budget: the sum of fifteen 200 KB commands is over any one budget and hides which is slow
-  const slow: string[] = [];
-  for (const command of ['export ' + '"A=1" '.repeat(40000), 'export ' + '"a'.repeat(100000), 'export ' + "'a ".repeat(100000), 'env ' + '"x=1" '.repeat(40000) + 'ls',
-    'export ' + '$('.repeat(60000) + ' "CB_ROLE=x"', 'export ' + '`a `'.repeat(40000), 'export ' + '${'.repeat(60000), 'export ' + '$((1|2)) '.repeat(30000),
-    'export ' + '$(case x in x) '.repeat(15000), 'export $(' + 'echo }; '.repeat(25000), 'export ' + '<('.repeat(30000), 'export "$(' + 'echo "a; b" '.repeat(15000) + ')"', 'export $(' + 'a # )\n'.repeat(15000) + ')',
-    'export ' + '{ '.repeat(40000), 'export ' + '`\n'.repeat(30000), 'export ' + '"$(echo "'.repeat(8000),
-    'unset ' + '"a" '.repeat(40000), 'A=1 '.repeat(40000) + 'export "CB_ROLE=x"', 'f() { '.repeat(20000) + 'export "CB_ROLE=x"', 'then '.repeat(50000) + 'x', '( '.repeat(100000) + 'x', 'setx ' + '/M '.repeat(50000) + 'x', 'export "' + 'CB_ROLE '.repeat(40000)]) {
-    const started = Date.now();
-    ask(command);
-    if (Date.now() - started > 1500) slow.push(`${Date.now() - started} ms: ${command.slice(0, 30)}`);
-  }
-  assert.deepEqual(slow, []);
+  // each command on its own, against one budget: the sum of fifteen 200 KB commands is over any one budget and hides which is slow.
+  // #5227: 1500 ms is each one's budget as before, now on the CPU clock with the load beside it; one over it under load is judged
+  // by its growth against the same command at a quarter of the size
+  const build = (k: number) => { const n = (count: number) => Math.round(count * k); return ['export ' + '"A=1" '.repeat(n(40000)), 'export ' + '"a'.repeat(n(100000)), 'export ' + "'a ".repeat(n(100000)), 'env ' + '"x=1" '.repeat(n(40000)) + 'ls',
+    'export ' + '$('.repeat(n(60000)) + ' "CB_ROLE=x"', 'export ' + '`a `'.repeat(n(40000)), 'export ' + '${'.repeat(n(60000)), 'export ' + '$((1|2)) '.repeat(n(30000)),
+    'export ' + '$(case x in x) '.repeat(n(15000)), 'export $(' + 'echo }; '.repeat(n(25000)), 'export ' + '<('.repeat(n(30000)), 'export "$(' + 'echo "a; b" '.repeat(n(15000)) + ')"', 'export $(' + 'a # )\n'.repeat(n(15000)) + ')',
+    'export ' + '{ '.repeat(n(40000)), 'export ' + '`\n'.repeat(n(30000)), 'export ' + '"$(echo "'.repeat(n(8000)),
+    'unset ' + '"a" '.repeat(n(40000)), 'A=1 '.repeat(n(40000)) + 'export "CB_ROLE=x"', 'f() { '.repeat(n(20000)) + 'export "CB_ROLE=x"', 'then '.repeat(n(50000)) + 'x', '( '.repeat(n(100000)) + 'x', 'setx ' + '/M '.repeat(n(50000)) + 'x', 'export "' + 'CB_ROLE '.repeat(n(40000))]; };
+  const smaller = build(0.25);
+  build(1).forEach((command, i) => timeFreshGuard(command.slice(0, 30), command, smaller[i], 'main', 1500));
 });
+
 
 // (PR 329 batch finding) a quoted note of open substitutions must cost what it cost before the quoted reading: a command that names no seat
 // variable is not walked. Judged against the same size of plain text, best of three, floor 300 ms

@@ -4,10 +4,14 @@ import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freshDb, runCb } from './cb-run.ts';
+import { postgres, TEST_URL } from './helpers.ts';
 
 // cb tick and cb start in a pipeline project (#3598): the lead is never steered around a stage
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
+// #7314: 'github' is the poller's own name: a fixture that writes as it uses a cb-github connection
+let gh: any;
+const github = () => (gh ??= (clients.push(postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-github/test' } })), clients.at(-1)));
 const dir = mkdtempSync(join(tmpdir(), 'cb-tick-squad-'));
 let n = 0;
 function fakeGh(prs: Record<string, any>) {
@@ -54,7 +58,7 @@ test('tick: a merged PR on a staged card passes the merge stage, and says nothin
 
 test('tick: an unstaged card with a merged PR still says cb done; pipeline off too', async () => {
   const sql = await setup();
-  await sql`select cb.task_add(project => 'demo', title => 'plain', status => 'in_progress', assignee => 'W7@m', links => ${sql.json({ pr: URL + '21' })}, actor => 'github')`;
+  await github()`select cb.task_add(project => 'demo', title => 'plain', status => 'in_progress', assignee => 'W7@m', links => ${sql.json({ pr: URL + '21' })}, actor => 'github')`;
   assert.match(cb(['tick', 'demo'], fakeGh({ 21: MERGED() })).out, /#1 in_progress but PR #21 merged → cb done 1 'PR #21 merged'/);
 });
 

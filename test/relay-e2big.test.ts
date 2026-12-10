@@ -86,6 +86,9 @@ test('#6667: a read of 300 messages (~190 KB) reaches a Codex seat in parts unde
       at = next;
     }
     assert.doesNotMatch(s.log(), /E2BIG|check failed/);
+    // #6687: read in batches of INBOX_MAX_LINES, one after another, none held back for the 120 s settle window
+    const pushed = [...s.log().matchAll(/pushed .*?(\d+) messages/g)].map((x) => Number(x[1]));
+    assert.deepEqual(pushed, [50, 50, 50, 50, 50, 50, 1], s.log());
   } finally {
     await s.stop();
     await sql.end();
@@ -121,6 +124,45 @@ test('#6667: an undeliverable push is said once, not tried again until the lines
     assert.ok(last.ok && last.text.includes('Synthetic first line') && last.text.includes('Synthetic second line'));
     assert.ok(await until(async () => (await stuck()) === null), String(await stuck()));
   } finally {
+    await s.stop();
+    await sql.end();
+  }
+});
+
+test('#6687: with the cursor mark rejected, a backlog of several batches still goes once each, in order, without re-reading the same batch', { timeout: 120_000 }, async () => {
+  const sql = await freshDb();
+  const s = seatRun('floor', false);
+  try {
+    writeFileSync(s.mode, 'ok');
+    await sql`create or replace function public.relay_reject_cursor() returns trigger language plpgsql as $$
+      begin raise exception 'Synthetic cursor failure'; end $$`;
+    await s.start(sql);
+    await sql`create trigger relay_reject_cursor before update on cb.sessions for each row
+      when (new.broadcast_seen > old.broadcast_seen) execute function public.relay_reject_cursor()`;
+    const ids: number[] = await sql.begin(async (tx: any) => {
+      const out: number[] = [];
+      for (let k = 0; k < 120; k++) out.push(Number((await tx`select cb.tell('W1@testbox', ${`synthetic line ${k}`}, 'W2@testbox') as id`)[0].id));
+      out.push(Number((await tx`select cb.tell('W1@testbox', 'Synthetic last line: can you act?', 'W2@testbox') as id`)[0].id));
+      return out;
+    });
+    const pushed = () => [...s.log().matchAll(/pushed .*?(\d+) messages/g)].map((x) => Number(x[1]));
+    assert.ok(await until(() => pushed().reduce((a, b) => a + b, 0) >= ids.length, 30_000), s.log());
+    await wait(3000); // the mark's retries read again: nothing already pasted goes a second time
+    assert.deepEqual(pushed(), [50, 50, 21], s.log());
+    const all = s.calls().map((c) => c.text).join('\n');
+    let at = -1;
+    for (let k = 0; k < 120; k++) {
+      const next = all.indexOf(`synthetic line ${k}\n`, at + 1) >= 0 ? all.indexOf(`synthetic line ${k}`, at + 1) : -1;
+      assert.ok(next > at, `line ${k} once, after line ${k - 1}`);
+      at = next;
+      assert.equal(all.split(`synthetic line ${k}\n`).length, 2, `line ${k} once`);
+    }
+    // the mark goes through once the board takes it
+    await sql`drop trigger relay_reject_cursor on cb.sessions`;
+    const seen = async () => Number((await sql`select broadcast_seen from cb.sessions where pane = ${s.pane}`)[0]?.broadcast_seen ?? 0);
+    assert.ok(await until(async () => await seen() >= ids.at(-1)!, 45_000), s.log());
+  } finally {
+    await sql`drop trigger if exists relay_reject_cursor on cb.sessions`;
     await s.stop();
     await sql.end();
   }

@@ -5,7 +5,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { freshDb } from './helpers.ts';
 import { runCb } from './cb-run.ts';
-import { relayWords } from '../web/src/lib/relay.ts';
+import { relayWords, waitingMessages, quietSession } from '../web/src/lib/relay.ts';
 import { relayHead } from '../cli/tick.ts';
 
 const clients: any[] = [];
@@ -126,4 +126,14 @@ test('a bind in a pane a relay was refused in long ago is the name\'s newest row
   await sql`select cb.tell('L2@mac', 'from the reviewer', 'W3@testbox')`;
   const sent = await sql`select actor, data ->> 'to' as to from cb.events where kind = 'message' order by id`;
   assert.deepEqual(sent.map((m: any) => [m.actor, m.to]), [['L2@mac', 'W3@testbox'], ['W3@testbox', 'L2@mac']]);
+});
+test('#6742: messages waiting for a seat are their own count on the web, and keep an offline seat in view', () => {
+  const idle = { live: false, doing: [], queued: 0, open_questions: 0 };
+  assert.equal(quietSession(idle), true, 'no relay, nothing open: quiet');
+  const waiting = { ...idle, unreachable: { waiting: 2 } };
+  assert.equal(waitingMessages(waiting), 2, '0 in next, 2 messages waiting');
+  assert.equal(quietSession(waiting), false, 'a seat with messages waiting is not hidden');
+  for (const u of [null, undefined, {}, { waiting: null }, { waiting: 0 }]) assert.equal(waitingMessages({ unreachable: u as any }), 0);
+  assert.equal(quietSession({ ...idle, queued: 1 }), false);
+  assert.equal(quietSession({ ...idle, live: true }), false);
 });

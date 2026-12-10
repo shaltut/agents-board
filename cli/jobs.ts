@@ -47,7 +47,9 @@ export function recipesNone(list: { runners: { name: string; last_seen?: string 
 const oneRepo = (m: Map<string, string>) => m.size === 1 && m.has('main');
 const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
-const sha7 = (j: any) => (Array.isArray(j.train) ? `train ${j.train.join(',')}` : j.pr ? `PR #${j.pr}` : String(j.sha).slice(0, 7));
+const sha7 = (j: any) => (Array.isArray(j.train) ? `train ${j.train.join(',')}` : j.pr ? `PR #${j.pr}`
+  : j.ref ? (/^0+$/.test(String(j.sha)) ? String(j.ref) : `${j.ref} (${String(j.sha).slice(0, 7)})`) // #6676: and the commit it ran
+  : String(j.sha).slice(0, 7));
 
 /** #6647: the files a pull request changes, as GitHub lists them. #6683: --repo when this train's GitHub repo is
  *  known, so a seat whose folder is another checkout does not list that folder's PR. Without it, gh uses the current
@@ -109,7 +111,7 @@ export function pinProblem(j: any, runners: any[]): string | null {
   return null;
 }
 
-export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; fresh?: boolean; train?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number;
+export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; fresh?: boolean; low?: boolean; train?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number;
   prFiles?: (pr: number, repo?: string) => Promise<string[]> }): Promise<Result> {
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
@@ -159,7 +161,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   }
   let added: any;
   try {
-    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: (train ? jobRepo : o.repo) ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}), ...trainArgs }, sql); // fresh and train only when asked: a board from before them takes no such names
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: (train ? jobRepo : o.repo) ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}), ...(o.low ? { low: true } : {}), ...trainArgs }, sql); // fresh, low and train only when asked: a board from before them takes no such names
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
@@ -181,7 +183,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
     // #6388: a pinned job waits for that runner alone: say so when it cannot come, or this sits silent for the 30 minutes
     if (j.state === 'queued' && j.pin) {
       const why = pinProblem(j, (await call('jobs_list', { project: o.project }, sql)).runners);
-      if (why) return { out: `job #${added.id} is pinned to ${shownRunner(j.pin)}, which ${why}: cb job cancel ${added.id} and queue again (without --runner or on a live runner)`, json: j, code: 1 };
+      if (why) return { out: `job #${added.id} is pinned to ${shownRunner(j.pin)}, which ${why}: cb job move ${added.id} --unpin (any runner that offers it takes it) or cb job move ${added.id} --runner <a live runner from cb jobs>`, json: j, code: 1 };
     }
     if (Date.now() > until) return { out: `still running: cb job ${added.id}`, json: j, code: 1 };
     await sleep(o.pollMs ?? 3000);
@@ -222,7 +224,7 @@ const heldWords = (h: { free_mb: number; min_mb: number } | null | undefined) =>
 
 export async function jobsCmd(sql: any, project: string | null): Promise<Result> {
   const l = await call('jobs_list', { project }, sql);
-  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}${j.pin && !j.runner ? `, pinned to ${shownRunner(j.pin)}${pinWhy(j, l.runners)}` : ''}`);
+  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}${j.pin && !j.runner ? `, pinned to ${shownRunner(j.pin)}${pinWhy(j, l.runners)}` : ''}${j.low ? ', low' : ''}`);
   const name: string | null = l.project ?? project; // as the board resolved it: Demo and an alias match demo's recipes
   const lines = [liveLine(l.runners, name), ...(queue.length ? queue : ['no job queued or running'])];
   const projects = name ? [name] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
@@ -257,8 +259,8 @@ async function cancelMany(sql: any, bulk: { sha?: string; card?: string; stale?:
 }
 
 export async function jobCmd(sql: any, sub: string | undefined, id: string | undefined, actor: string, tail?: string, place?: string, here = '',
-                             bulk: { sha?: string; card?: string; stale?: boolean } = {}): Promise<Result> {
-  const usage = 'usage: cb job show|cancel|log|retry <id> [--tail <lines>] · cb job move <id> next|up|down|back · cb job hold|release <project>';
+                             bulk: { sha?: string; card?: string; stale?: boolean } = {}, repin: { unpin?: boolean; runner?: string } = {}): Promise<Result> {
+  const usage = 'usage: cb job show|cancel|log|retry <id> [--tail <lines>] · cb job move <id> next|up|down|back | --unpin | --runner <machine> · cb job hold|release <project>';
   // #4527: a project's lead (or Ahmed) holds and releases its project's waiting jobs
   if (sub === 'hold' || sub === 'release') {
     if (!id) throw new Error(usage);
@@ -280,7 +282,18 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
     return { out: `job #${r.id} queued (${r.ahead} ahead), again for job #${id}`, json: r, code: 0 };
   }
   if (sub === 'move') {
-    if (!['next', 'up', 'down', 'back'].includes(place ?? '')) throw new Error('usage: cb job move <id> next|up|down|back');
+    // #6712: --unpin and --runner change where a waiting job may run, in place (it keeps its place in the queue)
+    const moveUsage = 'usage: cb job move <id> next|up|down|back | --unpin | --runner <machine> (one of them)';
+    if ([place !== undefined, !!repin.unpin, repin.runner !== undefined].filter(Boolean).length !== 1) throw new Error(moveUsage);
+    if (repin.unpin || repin.runner !== undefined) {
+      const to = repin.unpin ? null : repin.runner!;
+      const r = await call('job_pin', { id, runner: to, actor }, sql);
+      const was = r.was ? ` (was ${shownRunner(r.was)})` : '';
+      const out = !r.changed ? (to ? `job #${id} is already pinned to ${shownRunner(to)}` : `job #${id} is not pinned`)
+        : to ? `job #${id} pinned to ${shownRunner(to)}${was}` : `job #${id} is no longer pinned${was}: any runner that offers the recipe takes it`;
+      return { out, json: r, code: 0 };
+    }
+    if (!['next', 'up', 'down', 'back'].includes(place ?? '')) throw new Error(moveUsage);
     const r = await call('job_move', { id, place, actor }, sql);
     return { out: r.moved ? `job #${id} moved ${place}` : `job #${id} is already ${place === 'up' || place === 'next' ? 'first' : 'last'}`, json: r, code: 0 };
   }
@@ -288,6 +301,39 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
   if (!j) throw new Error(`no job #${id}: cb jobs lists queued and running jobs, cb jobs --ended the ended ones`);
   if (sub === 'show') return { out: `${endLine(j)}\n${j.project} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}, params ${JSON.stringify(j.params)}`, json: markedJson(j), code: 0 };
   return logCmd(sql, j, tail, here);
+}
+
+// #6648: "#4 demo test on main every day at 02:00 UTC" (+ the repo when not main, and the parameters)
+const schedLine = (s: any) => `#${s.id} ${s.project}${repoTag(s)} ${s.recipe} on ${s.ref} every ${s.every} at ${s.at} ${s.tz}`
+  + (Object.keys(s.params ?? {}).length ? ` (${Object.entries(s.params).map(([k, v]) => `${k}: ${(v as string[]).join(' ')}`).join('; ')})` : '');
+const utc = (t: string | null) => (t ? `${new Date(t).toISOString().slice(0, 16).replace('T', ' ')}Z` : 'unknown');
+
+/** cb schedule add|list|rm (#6648): a recipe the board queues once a day on a branch's current commit. */
+export async function scheduleCmd(sql: any, sub: string | undefined, args: string[],
+                                  o: { at?: string; tz?: string; ref?: string; every?: string; repo?: string; params: Record<string, string[]>; actor: string }): Promise<Result> {
+  const usage = 'usage: cb schedule add <project> <recipe> --at HH:MM [--tz <zone>] [--ref <branch>] [--every day] [--repo <repo>] [--<param> <value>...] · cb schedule list [<project>] · cb schedule rm <id>';
+  if (sub === 'add') {
+    const [project, recipe] = args;
+    if (!project || !recipe || args.length > 2 || o.at === undefined) throw new Error(usage);
+    const s = await call('schedule_add', { project, recipe, at_time: o.at, tz: o.tz ?? null, ref: o.ref ?? null, every: o.every ?? null,
+      repo: o.repo ?? null, params: o.params, actor: o.actor }, sql);
+    return { out: `schedule #${s.id}: ${schedLine(s).replace(/^#\d+ /, '')}, next ${utc(s.next_at)}, as ${s.created_by}. A failed run files one bug card to ${s.project}`, json: s, code: 0 };
+  }
+  if (sub === 'list') {
+    if (args.length > 1) throw new Error(usage);
+    const l = await call('schedule_list', { project: args[0] ?? null }, sql);
+    const lines = l.schedules.map((s: any) => `${schedLine(s)}, next ${utc(s.next_at)}, by ${s.created_by}`
+      + (s.last ? `; last ${s.last.period}: ${s.last.job_id ? `job #${s.last.job_id} ${s.last.state ?? 'gone'}` : s.last.note ?? 'no job'}` : '')
+      + (s.bug_id ? `; failing, card #${s.bug_id}` : ''));
+    return { out: lines.join('\n') || `no schedule${l.project ? ` for ${l.project}` : ''}`, json: l, code: 0 };
+  }
+  if (sub === 'rm') {
+    const id = args[0]?.replace(/^#/, '');
+    if (!id || !/^\d+$/.test(id) || args.length > 1) throw new Error('usage: cb schedule rm <id> (cb schedule list shows the ids)');
+    const r = await call('schedule_rm', { id, actor: o.actor }, sql);
+    return { out: `schedule #${r.id} removed (a job it queued carries on)`, json: r, code: 0 };
+  }
+  throw new Error(usage);
 }
 
 const LOG_CAP = 1024 * 1024;
@@ -339,17 +385,28 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   // #6799: with no --tail, ask the runner's tail path, which reads the log's last 1 MB: a whole log streamed over the tailnet
   // (8 MB at ~0.3 MB/s) ran into the timeout only for cb to keep its last 1 MB. That path does not say the log's size
   url.searchParams.set('tail', tail || String(LOG_CAP));
-  const dead = () => new Error(`${onRunner(String(j.runner))} is not answering`);
+  const unavailable = async (): Promise<Result> => {
+    const list = await call('jobs_list', { project: j.project }, sql);
+    const live = list.runners.some((runner: any) => runner.name === j.runner && runner.live);
+    const who = onRunner(String(j.runner));
+    const why = live ? `${who} is live but its log address is unreachable` : `${who} is not answering at its log address`;
+    if (!j.summary) throw new Error(`${why}; no summary is stored yet. See cb job ${j.id} for its state`);
+    const lines = String(j.summary).trimEnd().split(/\r?\n/);
+    const count = tail === undefined ? lines.length : Number(tail);
+    const text = shownText(count ? lines.slice(-count).join('\n') : '');
+    const note = `${why}; showing the stored summary`;
+    return { out: `${note}\n${JOB_OUTPUT}\n${text}`, json: { id: j.id, log: `${JOB_OUTPUT} ${text}`, source: 'summary', note }, code: 0 };
+  };
   let res: Response;
   const signal = AbortSignal.timeout(LOG_MS);
-  try { res = await fetch(url, { signal, redirect: 'error' }); } catch { throw dead(); }
+  try { res = await fetch(url, { signal, redirect: 'manual' }); } catch { return unavailable(); }
   // #6348: the runner's own peer list refused (runner.json log.peers); a seat on its own machine reads through 127.0.0.1
   if (res.status === 403) throw new Error(refusedWords(String(j.runner), url.hostname === '127.0.0.1'));
   if (!res.ok) throw new Error(`${onRunner(String(j.runner))} answered ${res.status}`);
   // #6349: streamed: a huge log is never held whole. #6354: the cap holds for --tail too (the runner sends at most 1 MB, but the
   // address on the board is not always the runner), and a body that does not end gives what was read, not "not answering"
   let read: { body: Buffer; total: number; stopped: boolean };
-  try { read = await readCapped(res, LOG_CAP); } catch { throw dead(); }
+  try { read = await readCapped(res, LOG_CAP); } catch { return unavailable(); }
   const big = read.total > LOG_CAP;
   const why = signal.aborted ? `did not end within ${LOG_MS / 1000} s` : 'broke off';
   const note = read.stopped ? `… (log cut: the runner's reply ${why}; showing ${big ? 'the last 1 MB read' : 'what was read'})\n`

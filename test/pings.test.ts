@@ -1,10 +1,33 @@
 import { test, after } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
+
+test('reapplying the schema repairs silent ticks from the current opt-in period', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  for (const title of ['Previously reminded', 'Never reminded', 'Opted back in']) {
+    await sql`select cb.task_add(project => 'demo', title => ${title}, actor => 'orch@pc')`;
+  }
+  await sql`select cb.task_ping_bulk(null, 'demo', true, 'ahmed')`;
+  await sql`update cb.task_pings set since = now() - interval '3 days', last_ping_at = now() - interval '1 hour' where task_id in (1, 2, 3)`;
+  await sql`insert into cb.events (at, actor, project, task_id, kind, data)
+            values (now() - interval '2 days', 'board', 'demo', 1, 'message', '{"nudge":true}'),
+                   (now() - interval '4 days', 'board', 'demo', 3, 'message', '{"nudge":true}')`;
+  // Stage reminders share the nudge flag, including one sent in the very same tick.
+  await sql`insert into cb.events (at, actor, project, task_id, kind, data)
+            select last_ping_at - case when task_id = 1 then interval '1 minute' else interval '0' end,
+                   'board', 'demo', task_id, 'message', '{"nudge":true,"stall":true}'
+            from cb.task_pings where task_id in (1, 2)`;
+  await sql.unsafe(readFileSync('db/schema.sql', 'utf8'));
+  const stamps = await sql`select p.task_id, p.last_ping_at is null as cleared, p.last_ping_at = e.at as restored
+    from cb.task_pings p left join cb.events e on e.task_id = p.task_id and e.data = '{"nudge":true}' order by p.task_id`;
+  assert.deepEqual(stamps.map(r => [r.cleared, r.restored]), [[false, true], [true, null], [true, null]]);
+});
 
 // "Why is this card not moving?": opt-in per card; an hour of silence, then every 30 minutes, to the worker and its orchestrator.
 test('pings_due: stale pinged cards ask their worker and orchestrator every 30 minutes until something happens', async () => {
@@ -82,7 +105,7 @@ test('task_ping_bulk: many cards at once, by ids or a whole project; unassigned 
   await assert.rejects(() => sql`select cb.task_ping_bulk(null, null, true, 'ahmed')`, /say which cards/);
   assert.equal((await sql`select cb.task_ping_bulk(${sql.json([1, 2])}, null, true, 'ahmed') as n`)[0].n, 2);
   assert.equal((await sql`select cb.task_ping_bulk(null, 'demo', true, 'ahmed') as n`)[0].n, 1, 'C only: A and B were on, D is done');
-  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 2, 'one line per card to the orchestrator; nobody is assigned; #4665: A, unassigned backlog, is parked');
+  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 1, 'only the unassigned Next card is nudged');
   const m = await sql`select summary from cb.events where data ? 'nudge' order by id`;
   assert.match(m.find((x) => x.summary.includes('"B"'))?.summary ?? '', /"B" \(unassigned, next\) has had no update for 3h 0m\./, 'no "assigned to ," and no session-gone note for a card nobody holds');
   assert.ok(!m.some((x) => x.summary.includes('"A"')), '#4665: an unassigned backlog card is parked, not asked about');
@@ -123,7 +146,7 @@ for (const assignee of [null, '', '   ']) {
   });
 }
 
-test('pings_due: assigned blocked cards and blocked cards without open task blockers still get nudged', async () => {
+test('pings_due: only held blocked cards get nudged, regardless of task dependencies', async () => {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo'), cb.iam('pc', 'p1', 'W1@pc', 'demo'), cb.iam('pc', 'p2', 'orch@pc', 'demo')`;
   const add = async (title: string, status: string, assignee: string | null = null) => String((await sql`
@@ -136,15 +159,13 @@ test('pings_due: assigned blocked cards and blocked cards without open task bloc
   for (const id of ids) await sql`select cb.task_ping_set(${id}, true, 'ahmed')`;
   await sql`update cb.tasks set updated_at = now() - interval '3 hours' where id in ${sql(ids)}`;
   await sql`update cb.events set at = now() - interval '3 hours' where task_id in ${sql(ids)} and not (data ? 'nudge')`;
-  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 4);
+  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 2);
   const nudges = await sql`select task_id::text as task, data ->> 'to' as recipient from cb.events where task_id in ${sql(ids)} and data ? 'nudge'`;
   assert.deepEqual(nudges.filter((m) => m.task === assigned).map((m) => m.recipient).sort(), ['W1@pc', 'orch@pc']);
-  for (const id of [manual, historical]) assert.deepEqual(nudges.filter((m) => m.task === id).map((m) => m.recipient), ['orch@pc']);
+  for (const id of [manual, historical]) assert.deepEqual(nudges.filter((m) => m.task === id), []);
 });
 
-// #7030: an unassigned blocked card is quiet only while its current block reason starts with "Waits on Ahmed:"
-// (#4961, #4963). Naming a question, even one that is still open, does not hold it. Restating that reason as
-// "No longer blocked on Q<n>; waiting for CI." brings the reminder back whether Q<n> is open or delivered.
+// #6986 extends #7030 to every parked card, independent of how its wait is described.
 test('#7030: an unassigned blocked card waiting on the owner is not nudged hourly', async () => {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo'), cb.iam('pc', 'p1', 'W1@pc', 'demo'), cb.iam('pc', 'p2', 'orch@pc', 'demo')`;
@@ -171,19 +192,17 @@ test('#7030: an unassigned blocked card waiting on the owner is not nudged hourl
   await sql`select cb.task_move(${near}, 'blocked', 'Waiting on Ahmed: a seat can take this', 'orch@pc')`;
   await sql`select cb.task_move(${design}, 'blocked', 'Needs a design page first', 'orch@pc')`;
   await sql`select cb.task_move(${held}, 'blocked', 'Waits on Ahmed: the owner tries it once', 'orch@pc')`;
-  const quiet = [owner, stillOpen, delivered];
-  const asked = [namedOpen, negated, near, design];
-  const ids = [...quiet, ...asked, held];
+  const quiet = [owner, stillOpen, delivered, namedOpen, negated, near, design];
+  const ids = [...quiet, held];
   for (const id of ids) await sql`select cb.task_ping_set(${id}, true, 'ahmed')`;
   const age = async (id: string) => {
     await sql`update cb.tasks set updated_at = now() - interval '3 hours' where id = ${id}`;
     await sql`update cb.events set at = now() - interval '3 hours' where task_id = ${id} and not (data ? 'nudge')`;
   };
   for (const id of ids) await age(id);
-  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 6, 'four ordinary blockers, plus the held card to its seat and the lead');
+  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 2, 'the held card to its seat and the lead');
   const nudges = await sql`select task_id::text as task, data ->> 'to' as recipient from cb.events where task_id in ${sql(ids)} and data ? 'nudge'`;
   for (const id of quiet) assert.deepEqual(nudges.filter((m) => m.task === id), [], `#${id}`);
-  for (const id of asked) assert.deepEqual(nudges.filter((m) => m.task === id).map((m) => m.recipient), ['orch@pc'], `#${id}`);
   assert.deepEqual(nudges.filter((m) => m.task === held).map((m) => m.recipient).sort(), ['W1@pc', 'orch@pc']);
   for (const id of quiet) assert.equal((await sql`select last_ping_at from cb.task_pings where task_id = ${id}`)[0].last_ping_at, null);
 
@@ -192,17 +211,15 @@ test('#7030: an unassigned blocked card waiting on the owner is not nudged hourl
   assert.equal((await sql`select cb.pings_due() as n`)[0].n, 0, 'the still-waits note does not start another hourly nudge');
   assert.equal((await sql`select count(*)::int n from cb.events where task_id = ${owner} and data ? 'nudge'`)[0].n, 0);
 
-  // the question is still open. Naming it in a CI restatement does not keep the card quiet.
+  // Restating the reason does not assign a holder.
   await sql`select cb.task_move(${stillOpen}, 'blocked', ${'No longer blocked on Q' + openId + '; waiting for CI.'}, 'orch@pc')`;
   await age(stillOpen);
   assert.equal((await sql`select status from cb.questions where id = ${openId}`)[0].status, 'open');
-  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 1, 'a CI restatement names an open question and is still asked');
-  assert.deepEqual((await sql`select data ->> 'to' as recipient from cb.events where task_id = ${stillOpen} and data ? 'nudge'`).map((m) => m.recipient), ['orch@pc']);
+  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 0);
 
   await sql`select cb.task_move(${delivered}, 'blocked', ${'No longer blocked on Q' + closedId + '; waiting for CI.'}, 'orch@pc')`;
   await age(delivered);
-  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 1, 'the same restatement of a delivered question is asked');
-  assert.deepEqual((await sql`select data ->> 'to' as recipient from cb.events where task_id = ${delivered} and data ? 'nudge'`).map((m) => m.recipient), ['orch@pc']);
+  assert.equal((await sql`select cb.pings_due() as n`)[0].n, 0);
 });
 
 test('pings_due: a worker whose session is gone is not pinged, its orchestrator is told so', async () => {
@@ -258,13 +275,17 @@ test('pings_due: an unowned in_progress card is asked about once, with the fix; 
   await sql`update cb.task_pings set last_ping_at = now() - interval '31 minutes'`;
   assert.equal((await sql`select cb.pings_due() as n`)[0].n, 2, 'the orphan once only; the assigned backlog card again');
   assert.equal(await orphans(), 1);
-  // asked (2.5 h ago), then an update (2 h ago), then quiet: a new stretch, asked once more
+  // #7229: even if the previous reminder is overdue, a later log starts a fresh 24-hour wait.
   await sql`select cb.log('demo', 'looked at it', '1', '{}', 'orch@pc')`;
   await sql`update cb.tasks set updated_at = now() - interval '2 hours' where id = 1`;
   await sql`update cb.events set at = now() - interval '2 hours' where task_id = 1 and not (data ? 'nudge')`;
-  await sql`update cb.task_pings set last_ping_at = now() - interval '150 minutes' where task_id = 1`;
+  await sql`update cb.task_pings set last_ping_at = now() - interval '26 hours' where task_id = 1`;
   await sql`select cb.pings_due()`;
-  assert.equal(await orphans(), 2);
+  assert.equal(await orphans(), 1, 'a two-hour-old log defers the next daily reminder');
+  await sql`update cb.tasks set updated_at = now() - interval '25 hours' where id = 1`;
+  await sql`update cb.events set at = now() - interval '25 hours' where task_id = 1 and not (data ? 'nudge')`;
+  await sql`select cb.pings_due()`;
+  assert.equal(await orphans(), 2, 'a day after the log the lead is reminded');
 });
 
 // #4679 (PR 112 N1, N3): an orphan asked once was forgotten for good, and a staged one used its ask without a message
@@ -282,6 +303,16 @@ for (const pipeline of [false, true]) {
     await sql`update cb.events set at = now() - interval '30 hours'`;
     await sql`select cb.task_ping_bulk(null, 'demo', true, 'ahmed')`;
     const asks = async () => (await sql`select data ->> 'to' as to_, summary from cb.events where data ? 'nudge'`) as any[];
+    if (pipeline) {
+      await sql`insert into cb.task_parts (task_id, repo, stage, status, assignee) values (1, 'api', 'build', 'in_progress', 'W1@pc')`;
+      assert.equal((await sql`select cb.pings_due() as n`)[0].n, 0, 'a held part suppresses the lead reminder');
+      await sql`update cb.task_parts set assignee = null, status = 'next' where task_id = 1 and repo = 'api'`;
+      await sql`select cb.log('demo', 'Released the last part', '1', '{}', 'orch@pc')`;
+      // Advance two hours, including any timestamp the silent tick may have written.
+      await sql`update cb.task_pings set last_ping_at = last_ping_at - interval '2 hours' where task_id = 1`;
+      await sql`update cb.tasks set updated_at = now() - interval '2 hours' where id = 1`;
+      await sql`update cb.events set at = now() - interval '2 hours' where task_id = 1 and kind = 'note'`;
+    }
     await sql`select cb.pings_due()`;
     let a = await asks();
     assert.deepEqual(a.map((x) => x.to_), ['orch@pc'], 'the lead is told, staged or not');
@@ -289,6 +320,8 @@ for (const pipeline of [false, true]) {
     await sql`update cb.task_pings set last_ping_at = now() - interval '23 hours'`;
     await sql`select cb.pings_due()`;
     assert.equal((await asks()).length, 1, 'not within a day');
+    await sql`update cb.tasks set updated_at = now() - interval '30 hours' where id = 1`;
+    await sql`update cb.events set at = now() - interval '30 hours' where task_id = 1 and kind = 'note'`;
     await sql`update cb.task_pings set last_ping_at = now() - interval '25 hours'`;
     await sql`select cb.pings_due()`;
     assert.equal((await asks()).length, 2, 'again after a day');

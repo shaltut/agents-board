@@ -81,7 +81,9 @@ test('managing the queue from the web is Ahmed\'s: another admin gets 403 before
   assert.equal(retry.status, 200, await retry.clone().text());
 });
 
-test('a job change reaches open pages as one queue event a second, under its own name (never a change event)', async () => {
+// one stream fixture for both events (R4): the server's LISTEN outlives a stream, so a second stream test saw the next test's
+// setup schedule fanQueue's 1 s timer before its own fanQueue(50), and the 300 ms count failed
+test('a job change reaches open pages as one queue event a second, and a supervisor view change as a view event (never change events)', async () => {
   await setup();
   const res = await app.request('/api/stream');
   const reader = res.body!.getReader();
@@ -91,16 +93,25 @@ test('a job change reaches open pages as one queue event a second, under its own
     for (;;) { const { value, done } = await reader.read(); if (done) break; seen.push(dec.decode(value)); }
   })();
   const text = () => seen.join('');
-  for (let i = 0; i < 100 && !text().includes('event: hello'); i++) await new Promise((r) => setTimeout(r, 20));
-  fanQueue(50); fanQueue(50); fanQueue(50);
-  await new Promise((r) => setTimeout(r, 300));
-  assert.equal(text().match(/event: queue\ndata: jobs/g)?.length, 1, text());
-  assert.ok(!/event: change\ndata: jobs/.test(text()));
-  // and from the database: a job queued notifies cb_queue, which the server turns into the same event
-  const sql = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-web' } }); clients.push(sql);
-  await sql`select cb.job_add('demo', 'test', 'abcdef2', '{"files":["b.ts"]}'::jsonb, null, 'ahmed')`;
-  for (let i = 0; i < 100 && (text().match(/event: queue/g)?.length ?? 0) < 2; i++) await new Promise((r) => setTimeout(r, 30));
-  assert.equal(text().match(/event: queue/g)?.length, 2);
-  await reader.cancel();
-  await pump.catch(() => {});
+  try {
+    for (let i = 0; i < 100 && !text().includes('event: hello'); i++) await new Promise((r) => setTimeout(r, 20));
+    fanQueue(50); fanQueue(50); fanQueue(50);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(text().match(/event: queue\ndata: jobs/g)?.length, 1, text());
+    assert.ok(!/event: change\ndata: jobs/.test(text()));
+    // and from the database: a job queued notifies cb_queue, which the server turns into the same event
+    const sql = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-web' } }); clients.push(sql);
+    await sql`select cb.job_add('demo', 'test', 'abcdef2', '{"files":["b.ts"]}'::jsonb, null, 'ahmed')`;
+    for (let i = 0; i < 100 && (text().match(/event: queue/g)?.length ?? 0) < 2; i++) await new Promise((r) => setTimeout(r, 30));
+    assert.equal(text().match(/event: queue/g)?.length, 2);
+    // #6903: cb_view (a project's supervisor view changed) is its own event, view: an older page ignores an unknown event name,
+    // where a change event for an unknown table re-fetches everything
+    await sql`select pg_notify('cb_view', 'demo')`;
+    for (let i = 0; i < 100 && !text().includes('event: view'); i++) await new Promise((r) => setTimeout(r, 30));
+    assert.match(text(), /event: view\ndata: supervisor_view/);
+    assert.ok(!/event: change\ndata: supervisor_view/.test(text()));
+  } finally {
+    await reader.cancel();
+    await pump.catch(() => {});
+  }
 });

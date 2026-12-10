@@ -12,6 +12,7 @@ test('a variable assigned a static .NET call is no filled command', () => {
   const ASSIGNS = [
     "$t = 'x'; $tok=$null; $err=$null; $ast=[System.Management.Automation.Language.Parser]::ParseInput($t,[ref]$tok,[ref]$err)",
     '$x=[Math]::Max($a,$b)',
+    '$x=[Math]::Max( $a, $b )',
     '$x=[IO.File]::ReadAllText($p)',
     '$env:X=[IO.Path]::Combine($a,$b)',
   ];
@@ -29,6 +30,7 @@ test('a filled command beside such a call is still refused', () => {
     '$G=[x]::y $p', // no ( glued: bash runs $G's words
     '$x=[a]::b(1); $G $p',
     '$x=[a]::b(1) | $G $p',
+    '$x=[Math]::Max($a,$b); $G $p',
     '$G=x $(git remote)',
     '$G push origin main',
   ];

@@ -43,6 +43,7 @@ test('#7021: a pipe into ssh with no remote command is judged as the remote shel
     const got = ask(fn, role);
     const oracle = ask('f() { echo "$1" | sh; }', role);
     if (got.allow !== oracle.allow) differ.push(`${role}: ${fn} → ${got.allow} ; sh → ${oracle.allow}`);
+    if (got.allow) differ.push(`${role}: ${fn} must refuse an unknown positional argument as remote shell input`);
   }
   assert.deepEqual(differ, []);
 });

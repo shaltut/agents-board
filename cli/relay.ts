@@ -19,11 +19,11 @@ import { machine } from '../server/db.ts';
 import { seatKey, seatLockHolder, serveBridge } from './bridge.ts';
 import { call } from './board.ts';
 import { reportHost } from './host.ts';
-import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, refusedWords, restartFor } from './relay-board.ts';
+import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, busyGate, refusedWords, restartFor } from './relay-board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
-import { HERDR_NAMED, herdrNameForPane, nameForUnnamed, namelessDead, readRunningModel, unnamedAgentInPane, watchdogStep, type Watch } from './relay-seat.ts';
+import { HERDR_NAMED, herdrNameForPane, nameForUnnamed, namelessDead, kindMismatchWords, readRunningModel, unnamedAgentInPane, watchdogStep, type Watch } from './relay-seat.ts';
 import { launcherPane, locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
 import { herdrName, realRun } from './squad-up.ts';
 import { asAgentSource, clearRefusal, refusalWords, tellRefusal, type AgentSource } from './relay-refusal.ts';
@@ -31,7 +31,7 @@ import { watchCrashes } from './relay-crash.ts';
 import { clearClaudeEndpoint, probeSocket, readClaudeEndpoint, relaunchEnv, socketExists, writeClaudeEndpoint } from './agents/claude.ts';
 import type { SeatHandle } from './agents/types.ts';
 import { offerSettled, type Work } from './settle.ts';
-import { HOLD_MS, SETTLE_WINDOW_MS, holdStep, keepLines, type HoldClock } from './notice-hold.ts';
+import { HOLD_MS, INBOX_MAX_LINES, SETTLE_WINDOW_MS, holdStep, keepLines, type HoldClock } from './notice-hold.ts';
 import { noticeForProject, noticeWake } from './notice-wake.ts';
 import { copyCount, readCopies, sortOrphans, sweepHeld, writeCopies, type HeldCopy } from './held-copy.ts';
 import { replyHint } from './reply-hint.ts';
@@ -42,7 +42,7 @@ import { readReceipt, writeReceipt, RECEIPT_RETRY_MS, type DeliveryReceipt, type
 import { isNetworkError } from './survive.ts';
 import { relayLoadGate } from './relay-reload.ts';
 import { startDetached } from './detach.ts';
-import { cooperativeRestart, restartRequested, clearRestart, declineRestart, RESTART_GRACE_MS } from './relay-restart.ts';
+import { cooperativeRestart, restartRequested, restartAgent, clearRestart, declineRestart, RESTART_GRACE_MS } from './relay-restart.ts';
 
 // the path this relay was started with: a release flip (cb update) changes what it points at (started-as.ts)
 const SELF = startedAs(process.argv[1], import.meta.filename);
@@ -141,7 +141,16 @@ const touch = () => { if (lockPid() !== process.pid) return; const now = new Dat
 /** The adapter's answer; an unknown one counts as alive (it never stops a relay, never takes a seat). */
 // #4610: codex and agy read liveness and deliver through herdr by the seat's agent name, which this relay learns from this
 // machine's herdr by its pane (the relay runs where the seat runs). Until herdr lists an agent in the pane, it stays unset.
-let unnamedFound = false, unnamedSaid = false, actorTried = false; // #6177: herdr lists the seat's agent with no name
+let unnamedFound = false, unnamedSaid = false, actorTried = false, kindSaid = false; // #6177: herdr lists the seat's agent with no name
+/** #7507: herdr lists another kind of agent in this pane than the seat is bound with: the relay's log and a relay fault say so, once. */
+const sayKindMismatch = (list: unknown, now?: string) => {
+  if (kindSaid) return;
+  const msg = kindMismatchWords(list, PANE, adapter.kind, seat.actor) ?? (now ? kindMismatchWords(list, now, adapter.kind, seat.actor) : null);
+  if (!msg) return;
+  kindSaid = true;
+  log(msg);
+  writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'AGENT_KIND_MISMATCH', msg, machine: M, pane: PANE, actor: seat.actor ?? null, agent: adapter.kind, release: codeNow()?.slice(0, 10), exit: 0 });
+};
 const learnHerdrName = () => {
   if (!HERDR_NAMED.has(adapter.kind) || seat.herdrName) return;
   try {
@@ -164,6 +173,8 @@ const learnHerdrName = () => {
           const r = realRun(null, ['agent', 'rename', at, want], 10_000);
           if (r.status === 0) { seat.herdrName = want; log(`named the unnamed ${adapter.kind} agent in this pane ${want}`); }
           else if (!unnamedSaid) { unnamedSaid = true; log(`unnamed ${adapter.kind} agent in this pane: herdr agent rename ${want} failed (exit ${r.status})`); }
+        } else if (!at && !kindSaid) { // #7507: no agent of this seat's kind, but another kind in the pane: the seat is bound as the wrong agent
+          sayKindMismatch(list, now);
         } else if (at && !unnamedSaid && (seat.actor || actorTried)) { unnamedSaid = true; log(`unnamed ${adapter.kind} agent in this pane: no free herdr name for it (the seat's name is not known or is taken): herdr agent rename <pane> <name>`); }
       }
     }
@@ -189,14 +200,15 @@ const aliveNow = async () => {
   if (namelessDead(adapter.kind, seat.herdrName)) return false; // review 98 I1: no name, no agent to reach
   try { return await adapter.isAlive(seat); } catch { return true; }
 };
-const relaunch = (pane = PANE) => spawn(process.execPath, [SELF, '--child', '--pane', pane, '--agent', adapter.kind],
+const relaunch = (pane = PANE, kind = adapter.kind) => spawn(process.execPath, [SELF, '--child', '--pane', pane, '--agent', kind],
   { detached: true, stdio: 'ignore', windowsHide: true, env: relaunchEnv(process.env) }).unref();
 /** The env inbox answers: its socket is there (statSync, never a connect to a Windows pipe) and, on POSIX, accepts a
  *  connection (a killed Claude can leave its socket file behind, so a file is not enough). Same probe as isAlive. */
 const envInboxAnswers = async () => socketExists(SOCKET) && (process.platform === 'win32' || await probeSocket(SOCKET));
 /** Claude's endpoint file names a socket that is there. Never existsSync: a busy Windows pipe reads as missing. */
 const liveEndpoint = () => { const ep = readClaudeEndpoint(M, PANE); return !!ep && socketExists(ep.socket); };
-const handOver = (pid?: number) => {
+const handOver = () => {
+  const pid = adapter.selfInPane?.(process.env)?.pid;
   // the error's code only: the token is in the file, never in the log
   try { writeClaudeEndpoint(M, PANE, { socket: SOCKET, token: TOKEN, pid, sessionId: process.env.CLAUDE_CODE_SESSION_ID }); return true; }
   catch (e: any) { log(`endpoint not written: ${e?.code ?? 'error'}`); return false; }
@@ -223,13 +235,13 @@ function launch() {
 // The hook must return at once: hand Claude's inbox over, re-launch detached and exit. --restart replaces a running relay.
 if (!process.argv.includes('--child')) {
   if (claude) {
-    if (SOCKET && TOKEN) { if (await mayTakeSeat()) handOver(process.ppid); }
+    if (SOCKET && TOKEN) { if (await mayTakeSeat()) handOver(); }
     else if (!liveEndpoint()) process.exit(0); // no inbox to push to
   }
   if (process.argv.includes('--restart')) {
     const old = seatLockHolder(LOCK); // only a fresh lock's pid is a relay: a stale one's may be any process by now
     if (old && old !== process.pid) {
-      const done = await cooperativeRestart({ lock: LOCK, file: RESTART, pid: old, relaunch: launch, log });
+      const done = await cooperativeRestart({ lock: LOCK, file: RESTART, pid: old, agent: flag('--agent') ? AGENT : undefined, relaunch: launch, log });
       // #5266: 6, declined: the running relay keeps its own code because the changed code failed its load check
       if (done === 'declined') { process.stderr.write('the running relay declined the restart: the changed relay code failed its load check'); process.exit(6); }
       process.exit(done ? 0 : 1);
@@ -434,8 +446,12 @@ function saveReceipt(r: DeliveryReceipt) {
 const cursorMark = (m: ReceiptMark) => m.fn === 'broadcast_seen' || m.fn === 'relay_hold';
 let markRetryAt = 0, markRetryDelay = 1000;
 const sqlPending = new WeakSet<ReceiptMark>();
+// #6713: the board's Retry-After for the marks, kept across flushes: no wakeup calls the board before it, and it is no fault
+const boardBusy = busyGate();
 async function flushReceipt(): Promise<boolean> {
   if (!receipt) return true;
+  // the receipt is kept; the caller's timer waits for the gate. The local save needs no board, so it still runs (owner-checked)
+  if (boardBusy.hold(() => { if (!receiptSaved) saveReceipt(receipt!); })) return false;
   const r = receipt, started = Date.now();
   // Each raw attempt is also bounded by RELAY_QUERY_TIMEOUT_MS. No attempt is started past this budget, so even a
   // lost final reply returns within budget + one query deadline. Never restart the paste to retry its marks.
@@ -487,6 +503,7 @@ async function flushReceipt(): Promise<boolean> {
     } catch (e: any) {
       if (e === STOPPED || leaving || lockPid() !== process.pid) throw STOPPED;
       if (!isNetworkError(e) && e?.code !== '57014') break;
+      if (boardBusy.close(e)) return false; // a 429 that said when: the board is busy, not marks gone unconfirmed
       await new Promise((resolve) => setTimeout(resolve, Math.min(500, Math.max(0, RECEIPT_RETRY_MS - (Date.now() - started)))));
     }
   }
@@ -677,7 +694,7 @@ async function check(repairReceipt = false) {
         if (saved.discarded === 'corrupt') receiptFault();
       }
     }
-    if (receipt && !await flushReceipt()) { retryTimer = setTimeout(check, 2000); return; }
+    if (receipt && !await flushReceipt()) { retryTimer = setTimeout(check, Math.max(2000, boardBusy.left())); return; }
     do {
       checkPushing = false;
       requireSeat();
@@ -685,13 +702,23 @@ async function check(repairReceipt = false) {
       // a dead agent gets no heartbeat and no delivery; the watchdog (below) decides when the relay leaves
       const alive = await agentAlive();
       requireSeat();
-      if (!alive) { if (!deadLogged) log('check: agent not alive; no heartbeat'); deadLogged = true; break; }
+      if (!alive) {
+        if (!deadLogged) {
+          log('check: agent not alive; no heartbeat');
+          // #7507: a Claude seat is never read through herdr's list (learnHerdrName), so a pane that now runs another agent is looked up here, once
+          if (!HERDR_NAMED.has(adapter.kind) && !kindSaid) try { const r = realRun(null, ['agent', 'list'], 10_000); if (r.status === 0) sayKindMismatch(JSON.parse(r.stdout ?? '')); } catch {}
+        }
+        deadLogged = true; break;
+      }
       deadLogged = false;
       // the ping cb.inbox_ping sends is built on the board from the same pane and number
       const gen = bindGen, n = ++pings, sid = sessionNow();
       vouch.sent(n);
       lastSession = sid;
-      const i = await mark('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n });
+      // #6687: lines pasted whose cursor mark is still pending: the board reads after them, so a bounded read moves on
+      const floorUpto = Math.max(0, ...(receipt?.marks ?? []).filter((m) => m.fn === 'broadcast_seen').map((m) => Number(m.args.upto)));
+      const floor = floorUpto > 0 ? { upto: floorUpto, actor: receipt!.scope.actor, project: receipt!.scope.project } : null;
+      const i = await mark('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n, max_lines: INBOX_MAX_LINES, pasted: floor });
       requireSeat();
       seat.actor = i.actor ?? undefined;
       heard = true;
@@ -835,7 +862,7 @@ async function check(repairReceipt = false) {
           }
           receiptSaved = false;
           saveReceipt(receipt);
-          if (!await flushReceipt()) { retryTimer = setTimeout(check, 2000); return; }
+          if (!await flushReceipt()) { retryTimer = setTimeout(check, Math.max(2000, boardBusy.left())); return; }
         }
         if (push) log(`pushed ${i.hold ? `(held ${step.held}) ` : ''}${i.asks?.length ?? 0} asks, ${i.bugs?.length ?? 0} bugs, ${i.huddles?.length ?? 0} huddle lines, ${i.messages.length} messages, ${i.answers.length} answers, ${i.sent_back?.length ?? 0} sent back, ${i.events.length} events, ${i.broadcasts.length} broadcasts, ${i.next_work.length} next, ${i.memory?.length ?? 0} memory`);
       }
@@ -849,6 +876,9 @@ async function check(repairReceipt = false) {
         await call('relay_fault', { machine: M, pane: PANE, why: null }, board).catch(() => {});
       }
       await sendCode();
+      // #6687: the board left lines for the next read: read them now, not at the next poll. Only after a push: a read
+      // that pushed nothing (all of it pasted before) waits for the mark retry or the poll, never spins
+      if (i.more === true && push) again = true;
     } while (again && !restarting && !stopping);
     // said once: without this line a log whose last words are a failure reads as a relay that died there (#4942)
     if (failed && heard) {
@@ -1017,10 +1047,11 @@ async function followPane(): Promise<boolean> {
   }
   keepCopies();
   if (next !== PANE) try { renameSync(HELD, join(tmpdir(), `cb-relay-${seatKey(M, next)}.held`)); } catch {} // none held: no file
+  const asked = restartAgent(RESTART, process.pid, adapter.kind); // a restart that asked for another kind hands over as it (#7507)
   clearRestart(RESTART, process.pid);
   release();
   await unbridge();
-  relaunch(next);
+  relaunch(next, asked);
   process.exit(0);
 }
 /** A relay that never found its agent, in a pane herdr no longer has (moved or closed): says so on its row (cb sessions
@@ -1110,9 +1141,10 @@ async function watchdog() {
         return;
       }
       keepCopies();
+      const asked = restartAgent(RESTART, process.pid, adapter.kind); // a restart that asked for another kind hands over as it (#7507)
       clearRestart(RESTART, process.pid);
       release(); leaving = true;
-      unbridge().finally(() => { relaunch(); process.exit(0); });
+      unbridge().finally(() => { relaunch(PANE, asked); process.exit(0); });
       return;
     }
   } finally { ticking = false; }

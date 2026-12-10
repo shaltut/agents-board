@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { slowGrowth, cpuNow } from './guard-timing.ts';
 
 // #4775, #4837, #4952: a command substitution (or a PowerShell subexpression) inside double quotes runs, so a seat-variable change
 // in it is the change. Only judged with evaluate(), never run.
@@ -70,15 +71,16 @@ test('#4837: apostrophes in double quotes, the depth limit, case arms and commen
   }
 });
 
-// PR 348 round four (lead ruling, as PR 325): a heredoc body inside a substitution is read as code, quoted delimiter or not. So a commit
-// or board message written through a quoted heredoc that names a seat change is refused (the accepted cost: write the message with
-// the editor tool, or word it without the change), and the four shapes the skip leaked are refused
-test('a quoted heredoc body inside a substitution that names a seat variable is read as code; the shapes of the old skip are refused (#5941: not one that names none)', () => {
+// PR 348 round four (lead ruling, as PR 325): a heredoc body inside a substitution is read as code, quoted delimiter or not, except a
+// message command's quoted one (#5941, and #7148 for one that names a seat variable); the four shapes the skip leaked are refused
+test('a heredoc body inside a substitution is read as code unless it is a message command\'s quoted one; the shapes of the old skip are refused (#5941, #7148)', () => {
   const allowed = ['git commit -m "fix: the rule for unset CB_ROLE"', 'git commit -m "$(cat <<\'EOF\'\nsay: the rule for status\nEOF\n)"', 'echo "$(date)"',
     // #5941 (reverses two rows of the accepted cost): a message heredoc that names no seat variable is text, whatever its backticks,
     // substitutions and words (read, unset) say; a PR body of that shape was refused. One that names a variable stays refused (above)
-    "git commit -m \"$(cat <<'EOF'\nfix: read `x` once\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nfix: unset $(date) once\nEOF\n)\""];
-  const refused = ["git commit -m \"$(cat <<'EOF'\nsay: unset CB_ROLE\nEOF\n)\"", "cb log 1 \"$(cat <<'EOF'\nexport CB_ROLE=x is refused\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nbody $(unset CB_ROLE) text\nEOF\n)\"",
+    "git commit -m \"$(cat <<'EOF'\nfix: read `x` once\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nfix: unset $(date) once\nEOF\n)\"",
+    // #7148 (reverses the rest of the accepted cost): one that names a variable is text too, as a quoted message that names it is
+    "git commit -m \"$(cat <<'EOF'\nsay: unset CB_ROLE\nEOF\n)\"", "cb log 1 \"$(cat <<'EOF'\nexport CB_ROLE=x is refused\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nbody $(unset CB_ROLE) text\nEOF\n)\""];
+  const refused = [
     // a header inside a double-quoted or a single-quoted string
     'echo "$(echo "<<\'E\'"\nunset CB_ROLE\nE\n)"', 'echo "$(echo \'<<"E"\'\nunset CB_ROLE\nE\n)"',
     // two heredocs on one line, the unquoted one first
@@ -104,18 +106,14 @@ test('long runs of substitutions are judged in linear time', () => {
     ['nested to the limit', (k) => 'echo "' + '$('.repeat(8) + 'date' + ')'.repeat(8) + ' x'.repeat(40000 * k) + '"'],
   ];
   const time = (command: string) => {
-    const from = performance.now();
+    const from = cpuNow();
     ask(command);
-    return performance.now() - from;
+    return cpuNow() - from;
   };
   const slow: string[] = [];
   for (const [name, make] of cases) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
-      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
-      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
-    }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    const failure = slowGrowth(make, time, 3);
+    if (failure) slow.push(`${name}: ${failure}`);
   }
   assert.deepEqual(slow, []);
 });

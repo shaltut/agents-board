@@ -6,7 +6,7 @@ import { get, qs, rpc, useDigest, useProjects, useQuestions, useTasks, type CbEv
 import { ago, splitActor, STATUS } from '@/lib/format'
 import { go, href, isOwner, type Route } from '@/lib/route'
 import { liveRows } from '@/lib/projects'
-import { relayWords } from '@/lib/relay'
+import { quietSession, relayWords, waitingMessages } from '@/lib/relay'
 import { cn } from '@/lib/utils'
 import { ActorChip, Priority, ProjectChip, StatusDot, TaskId } from '@/components/Chips'
 import { Timeline } from '@/components/Timeline'
@@ -21,6 +21,7 @@ export interface SessionRow {
   lead?: boolean // leads its project (by role, #3746, #3771)
   doing: { id: number; title: string; priority: Task['priority']; status: Task['status'] }[]
   queued: number; done_24h: number; open_questions: number
+  unreachable?: { waiting?: number | null } | null // #4860, #6742: messages waiting for a seat whose relay is not there
   last: { at: string; kind: string; summary: string; task_id: number | null } | null
 }
 
@@ -183,7 +184,8 @@ function SessionCard({ s, showProject }: { s: SessionRow; showProject: boolean }
       ) : <p className="border-t pt-3 text-sm text-muted-foreground">Nothing in progress.</p>}
 
       <div className="mt-auto flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-        <span><b className="callsign text-[14px] text-foreground">{s.queued}</b> queued</span>
+        <span><b className="callsign text-[14px] text-foreground">{s.queued}</b> in next</span>
+        {waitingMessages(s) > 0 && <span className="text-lamp-ink"><b className="callsign text-[14px]">{waitingMessages(s)}</b> {waitingMessages(s) === 1 ? 'message' : 'messages'} waiting</span>}
         <span><b className="callsign text-[14px] text-foreground">{s.done_24h}</b> done today</span>
         {s.last && <span className="ml-auto truncate tabular-nums" title={s.last.summary}>active {ago(s.last.at)}</span>}
       </div>
@@ -191,7 +193,7 @@ function SessionCard({ s, showProject }: { s: SessionRow; showProject: boolean }
   )
 }
 
-const quiet = (s: SessionRow) => !s.live && s.doing.length === 0 && s.queued === 0 && s.open_questions === 0
+const quiet = quietSession
 
 const OPEN: Task['status'][] = ['in_progress', 'blocked', 'review', 'next', 'backlog']
 

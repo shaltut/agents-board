@@ -18,7 +18,7 @@
 // ...), the daemon route (run_terminal_cmd, Write, StrReplace, Delete ...) and the Cursor preset (Shell, AskQuestion ...).
 // A live headless capture (grok 2.0.13, 5 Dec) pinned run_terminal_command {command, description}, read_file {target_file}
 // and search_replace {file_path, old_string, new_string}; the TUI route and the other names are still the guide's.
-import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -190,6 +190,7 @@ function isMain() {
 
 // #5208: the hook run judges in a child process (core.runGuarded), so an abort or an overrun is a block, never a skipped hook.
 if (process.argv.includes('--cb-guard-child')) {
+  writeSync(1, ' '); // #6412: loaded (node and the guard's modules): the judging bound starts now; sync, so it is not held behind the judging
   process.stdout.write(JSON.stringify(runCursorShim(readFileSync(0, 'utf8'), process.env)));
 } else if (isMain()) {
   let out;

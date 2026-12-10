@@ -22,6 +22,10 @@ test('the role texts (about 0.4 MB) re-read when one changes, not on every histo
   assert.deepEqual(keysFor(tables('role_texts')), ['role-texts']);
 });
 
+test('#6903: a supervisor view change re-reads the Supervisor section only', () => {
+  assert.deepEqual(keysFor(tables('supervisor_view')), ['supervisor-view']);
+});
+
 test('a history line alone (a note, a message) leaves the board, goals and accounts alone', () => {
   const keys = keysFor(tables('events'));
   assert.ok(Array.isArray(keys));

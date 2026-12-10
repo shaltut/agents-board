@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { cpuNow, slowGrowth, timeFreshGuard } from './guard-timing.ts';
 
 // #5132 (PR 308 final check): words after a bash -c string, a seat variable name split by empty quotes, and an empty
 // substitution inside a command word. Only judged with evaluate(), never run.
@@ -108,9 +109,9 @@ test('#5132: a glued substitution or parameter is unknown whatever its body; car
       ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
   }
   // a long run of unclosed or nested openers is read in linear time
-  const started = Date.now();
+  const started = cpuNow();
   for (const c of ['r' + '$('.repeat(60000) + 'm', 'r' + '`a'.repeat(60000), 'export C' + '$(x '.repeat(40000), 'a=$(' + 'x;'.repeat(50000) + ')', 'r' + '${'.repeat(60000), 'bash -c \'' + 'a=$(x "$1"); '.repeat(5000) + '\' x y']) ask(c);
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 4000, `took ${cpuNow() - started} ms`);
 });
 
 // the PR 325 fourth check: what the scanner does not model exactly is not hunted for: a name formed from the letters before the
@@ -131,9 +132,9 @@ test('#5132: a glued body the guard does not model exactly is refused when a com
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 120)}`),
       ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
   }
-  const started = Date.now();
+  const started = cpuNow();
   for (const c of ['r$(true \\' + ')'.repeat(1) + ' '.repeat(2) + '$(true \\'.repeat(40000) + 'm', 'r`\\'.repeat(40000), 'r${"'.repeat(40000) + 'm', ('r$(x # \n)').repeat(20000), 'export C' + '$(\\'.repeat(40000)]) ask(c);
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 4000, `took ${cpuNow() - started} ms`);
 });
 
 // the PR 325 fifth check: quoted and escaped text is not read; a backtick escaped or quoted earlier does not pair; the word before an
@@ -158,9 +159,9 @@ test('#5132: quoted text is not read; escaped openers; name prefixes; every open
     assert.deepEqual([...[...refused, ...moves].filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 120)}`),
       ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
   }
-  const started = Date.now();
+  const started = cpuNow();
   for (const c of ["'".repeat(100001), BS.repeat(100001), '"'.repeat(100001), (BT + BS).repeat(50000), "r$(x '".repeat(30000), 'a=$(' + 'x $(y '.repeat(30000), '$' + '{'.repeat(60000) + '$("' + BS + BS + '")']) ask(c);
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  assert.ok(cpuNow() - started < 4000, `took ${cpuNow() - started} ms`);
 });
 
 // the PR 325 sixth check: a PowerShell backtick is an escape, not a substitution; a quoted-delimiter heredoc body is text unless a shell
@@ -185,18 +186,14 @@ test('#5132: PowerShell backtick escapes and quoted heredoc bodies are not read 
     ['backticks', (k) => BT.repeat(50000 * k)], ['powershell escapes', (k) => `Write-Host "${(BT + 't').repeat(25000 * k)}"`],
   ];
   const timeIt = (c: string) => {
-    const from = performance.now();
+    const from = cpuNow();
     evaluate({ tool: 'shell', command: c, role: 'builder', protectedBranches: ['main'] });
-    return performance.now() - from;
+    return cpuNow() - from;
   };
   const slowRuns: string[] = [];
   for (const [name, make] of longRuns) {
-    let t1 = timeIt(make(1)), t2 = timeIt(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
-      t1 = Math.min(t1, timeIt(make(1) + ' '.repeat(again)));
-      t2 = Math.min(t2, timeIt(make(2) + ' '.repeat(again)));
-    }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slowRuns.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    const failure = slowGrowth(make, timeIt, 3);
+    if (failure) slowRuns.push(`${name}: ${failure}`);
   }
   assert.deepEqual(slowRuns, []);
   const refusedRead = [`bash <<'EOF'\nr${BT}true${BT}m -rf ${T}\nEOF`, `cat <<'EOF' | bash\nr${BT}true${BT}m -rf ${T}\nEOF`, `sh <<'EOF'\nr$(true "\\\\")m -rf ${T}\nEOF`];
@@ -304,12 +301,8 @@ true`,
   };
   const slow: string[] = [];
   for (const [name, make] of cases) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
-      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
-      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
-    }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    const failure = slowGrowth(make, time, 3);
+    if (failure) slow.push(`${name}: ${failure}`);
   }
   assert.deepEqual(slow, []);
 });
@@ -348,11 +341,13 @@ test('#5132: a .com suffix on rm, taskkill and git is the bare name', () => {
 });
 
 test('#5132: long runs of positional words, quotes and substitutions are judged in linear time', () => {
-  const started = Date.now();
-  for (const command of [
-    `bash -c '${'a=$1; '.repeat(20000)}eval "r\\"\\"m"' x y`, `bash -c '${'for a; do :; done; '.repeat(20000)}' x y`,
-    'export ' + 'C""'.repeat(50000) + 'B_ROLE=1', 'export CB_' + '""'.repeat(100000) + 'ROLE=1', 'r' + '`true`'.repeat(30000) + 'm -rf x',
-    'echo ' + 'C$(true)'.repeat(30000), 'a=$1; '.repeat(30000),
-  ]) ask(command);
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  // #5227: the seven together, against 4000 ms as before, now on the CPU clock with the load beside it; over it under load,
+  // judged by growth against the same seven at a quarter of the size
+  const build = (k: number) => { const n = (count: number) => Math.round(count * k); return [
+    `bash -c '${'a=$1; '.repeat(n(20000))}eval "r\\"\\"m"' x y`, `bash -c '${'for a; do :; done; '.repeat(n(20000))}' x y`,
+    'export ' + 'C""'.repeat(n(50000)) + 'B_ROLE=1', 'export CB_' + '""'.repeat(n(100000)) + 'ROLE=1', 'r' + '`true`'.repeat(n(30000)) + 'm -rf x',
+    'echo ' + 'C$(true)'.repeat(n(30000)), 'a=$1; '.repeat(n(30000)),
+  ]; };
+  timeFreshGuard('#5132 positional words', build(1), build(0.25), 'main', 4000);
 });
+

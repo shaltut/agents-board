@@ -7,10 +7,13 @@ import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:net';
 import { API, REFUSED, boardAt, freshDb, inRun } from './cb-run.ts';
+import { noTestDb } from './helpers.ts';
 import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, wordsText, parseWords, literals, buildWords, faultsOn, CAP_BYTES, sourceFiles, unterminated } from '../kit/fault-line.mjs';
 import { argvShape, kindOf } from '../cli/fault-hook.ts';
 
+const NO_DB = await noTestDb(); // #7277: false, or why the rows that open the test database skip here
 const clients: any[] = [];
 const temps: string[] = [];
 after(async () => { await Promise.all(clients.map((c) => c.end())); for (const t of temps) rmSync(t, { recursive: true, force: true }); });
@@ -29,7 +32,7 @@ function lines(dir: string): any[] {
 }
 const allText = (dir: string) => existsSync(dir) && statSync(dir).isDirectory() ? readdirSync(dir, { recursive: true } as any).map((n: any) => { try { return readFileSync(join(dir, String(n)), 'utf8'); } catch { return ''; } }).join('\n') : '';
 
-test('canaries: no argument value, flag value, URL part, path or environment value reaches the fault log', async () => {
+test('canaries: no argument value, flag value, URL part, path or environment value reaches the fault log', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const rnd = () => `zq${createHash('sha1').update(String(Math.random())).digest('hex').slice(0, 10)}`;
   const C = Array.from({ length: 8 }, rnd);
@@ -128,7 +131,7 @@ test('minor: console.error of an object with no toString still prints and exits 
   assert.match(r.stdout, /after/);
 });
 
-test('kinds: wrong use, a refusal, a database error, a crash, the board unreachable', async () => {
+test('kinds: wrong use, a refusal, a database error, a crash, the board unreachable', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const usage = cb(['show', '--bogus']);
   assert.equal(usage.code, 1);
@@ -151,7 +154,7 @@ test('kinds: wrong use, a refusal, a database error, a crash, the board unreacha
   assert.equal(kindOf(Object.assign(new Error('nope'), { code: 'P0001' }), null, 'nope'), 'refused');
 });
 
-test('not faults: a queued lock (exit 2) writes nothing; cb start unreachable exits 0 and writes not_run; slow writes slow', async () => {
+test('not faults: a queued lock (exit 2) writes nothing; cb start unreachable exits 0 and writes not_run; slow writes slow', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   assert.equal(cb(['lock', 'take', 'db'], { CB_ACTOR: 'A1@testbox' }).code, 0);
   const queued = cb(['lock', 'take', 'db'], { CB_ACTOR: 'B1@testbox' });
@@ -209,7 +212,7 @@ test('templates: the same fault with other values is one group; an outage is one
   assert.equal(argvShape(['show', '42'], {}).sub, null);
 });
 
-test('#5060: worktree remove keeps its subcommand, including after global flags, while its path stays masked', async () => {
+test('#5060: worktree remove keeps its subcommand, including after global flags, while its path stays masked', { skip: NO_DB }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const path = join(temp(), 'not-registered');
   const options = { json: { type: 'boolean' }, as: { type: 'string' }, force: { type: 'boolean' } };
@@ -264,14 +267,40 @@ test('literals: a regex literal is no string, whatever quotes it holds; a divisi
     for (const s of literals(readFileSync(f, 'utf8'))) assert.ok(!/\bconst [A-Za-z_]+ = /.test(s), `${f}: a literal holds code: ${s.slice(0, 120)}`);
 });
 
+// #6716: the four shapes the PR 457 review found literals() reading wrong, each with a quote or backtick in its regex
+test('literals: a regex after the ) of if/while/for, after a comment, after export default; a / after i++ divides', () => {
+  const read = (src: string) => { assert.deepEqual(unterminated(src), [], JSON.stringify(src)); return literals(src); };
+  assert.deepEqual(read("if (x) /`/.test(s) && f('one');\ng('two')\n"), ['one', 'two']);
+  assert.deepEqual(read("while (x) /'/.test(s);\nfor (;;) /\"/.test(s);\nf('three')\n"), ['three']);
+  assert.deepEqual(read("n = i++ / 2 + '/'; m = j-- / 3 / 1; f('four')\n"), ['/', 'four']);
+  assert.deepEqual(read("function g() { return /* c */ /'/ }\nf('five')\n"), ['five']);
+  assert.deepEqual(read("function g() { return // c\n /'/ }\nf('six')\n"), ['six']);
+  assert.deepEqual(read("export default /'/\nf('seven')\n"), ['seven']);
+  // still divisions: ) of a call or a plain group, a name called if, a property named default
+  assert.deepEqual(read("a = f(x) / 2; b = (y) / 3; c = o.if / 4; d = o.default / 5; e('eight')\n"), ['eight']);
+  // R4 on PR 649: a property named if or default stays a property across a comment, and for await ( ) is a header
+  assert.deepEqual(read("const n = obj. /* comment */ default / f('kept') / 2;\n"), ['kept']);
+  assert.deepEqual(read("obj. /* comment */ if(x) / f('kept') / 2;\n"), ['kept']);
+  assert.deepEqual(read("obj.\n// comment\n default / f('kept') / 2;\n"), ['kept']);
+  assert.deepEqual(read("a?.default / f('kept') / 2; b = o?.\n if(x) / f('kept2') / 2;\n"), ['kept', 'kept2']);
+  assert.deepEqual(read("async function g() { for await (const x of xs) /'/.test(x); f('nine') }\n"), ['nine']);
+  assert.deepEqual(read("async function g() { for /* c */ await (const x of xs) /`/.test(x); f('ten') }\n"), ['ten']);
+  // R4's second round: a private name is a name (this.#default, #if), and i+++ / re / is i++ then a binary +, so a regex follows
+  assert.deepEqual(read("class C { #default = 1; m() { return this.#default / f('kept') / 2; } }\n"), ['kept']);
+  assert.deepEqual(read("class C { #if(x) { return 1 } m() { return this.#if(1) / f('kept') / 2; } }\n"), ['kept']);
+  assert.deepEqual(read("n = i+++ /'/.test(s); f('kept');\n"), ['kept']);
+  assert.deepEqual(read("n = i--- /'/.test(s); f('kept');\n"), ['kept']);
+  assert.deepEqual(read("n = a + +/'/.test(s); m = j-- / 3 / 1; f('kept')\n"), ['kept']);
+});
+
 // rv457's net: a / the scanner reads the wrong way (regex for division, or the reverse) leaves a quote string or a
 // template unterminated where the code has none, so a source with none left is read right, and one with any fails here
 test('no .ts or .mjs words source leaves a quote string or template unterminated; the shapes still mis-read are caught', () => {
   const bad = sourceFiles().filter((f) => !f.endsWith('.sql')).flatMap((f) => unterminated(readFileSync(f, 'utf8')).map((at) => `${f}:${at.line}: ${at.kind}`));
   assert.deepEqual(bad, [], 'a words source the scanner mis-reads: teach literals() its shape, then node kit/fault-line.mjs --words');
   assert.deepEqual(unterminated("a('one'); b(`two ${c('three')} four`);\nd(\"five\")\n"), [], 'well-formed code');
-  // the four shapes literals() still reads the wrong way, each with a quote in its regex: every one is caught
-  for (const src of ["if (x) /'/.test(s)\nf('a')\n", "n = i++ / 2 + '/'\nf('a')\n", "function g() { return /* c */ /'/ }\nf('a')\n", "export default /'/\n"])
+  // a shape literals() still reads the wrong way (a division after the } of an object literal), with a quote after it: caught
+  for (const src of ["n = {} / 2 + '/';\nf('a')\n"])
     assert.ok(unterminated(src).length > 0, `not caught: ${JSON.stringify(src)}`);
   assert.deepEqual(unterminated('x = `open ${y'), [{ line: 1, kind: 'template' }]);
   assert.deepEqual(unterminated("x = 1\ny = 'open\n"), [{ line: 2, kind: 'string' }]);
@@ -505,4 +534,28 @@ test('#5260: an unclosed quote followed by 2 MB of escaped quotes is read in one
 // a growth bound only (the earlier reader was linear here too): the closing bracket is missing, so every line is read alone
 test('#5260: a damaged file of 2 MB of lines is read line by line in one pass', () => {
   readsInOnePass(`'[' + nl + ('"ab",' + nl + '"w' + B + '"i' + nl).repeat(200000)`, 200000);
+});
+
+// #7277: the rows above that open the test database (freshDb) fail with ECONNREFUSED on a machine whose runner recipe has none (the Mac's guard sets:
+// no Postgres at 127.0.0.1:5434, and only Windows starts a cluster of its own). They skip there, saying why; every other row is pure.
+test('#7277: noTestDb says why a row needing the test database skips where none answers, and nothing where one does', async () => {
+  const listener = createServer();
+  await new Promise<void>((ok) => listener.listen(0, '127.0.0.1', ok));
+  const port = (listener.address() as { port: number }).port;
+  const up = `postgres://u@127.0.0.1:${port}/claude_board_test`;
+  assert.equal(await noTestDb(up, 'linux', {}), false, 'a database that answers: no skip');
+  await new Promise<void>((ok) => listener.close(() => ok()));
+  const down = up; // the same port, now closed
+  assert.match(String(await noTestDb(down, 'linux', {})), new RegExp(`no test database answers at 127\\.0\\.0\\.1:${port} here`));
+  assert.match(String(await noTestDb(down, 'darwin', {})), /no test database answers/);
+  assert.equal(await noTestDb(down, 'win32', {}), false, 'Windows starts its own cluster: a refusal there is a real failure, never a skip');
+  assert.equal(await noTestDb(down, 'linux', { CB_TEST_REQUIRE_DB: '1' }), false, 'a runner that must have a database fails instead of skipping');
+});
+
+test('#7277: the four rows that open the test database carry the skip', () => {
+  const src = readFileSync(new URL(import.meta.url), 'utf8').replace(/^[\s\S]*?\r?\n(?=test\()/, '');
+  const rows = [...src.matchAll(/^test\((['"`])((?:(?!\1)[^\\\n]|\\.)*)\1(,[^\n]*)?/gm)];
+  const opening = rows.filter((m) => src.slice(m.index!, src.indexOf('\ntest(', m.index! + 1) < 0 ? undefined : src.indexOf('\ntest(', m.index! + 1)).includes(['await', 'freshDb()'].join(' '))); // (built, so this row does not count itself)
+  assert.equal(opening.length, 4, opening.map((m) => m[2]).join(' | '));
+  for (const m of opening) assert.match(m[0], /\{ skip: NO_DB \}/, `${m[2]} must carry { skip: NO_DB }`);
 });

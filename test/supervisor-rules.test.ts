@@ -93,6 +93,24 @@ test('#6857: only the supervisor writes the view; one row per project, replaced 
   assert.equal((await viewOf(sql)).stale, true, 'no tick for over 3 minutes: the page says it is old');
 });
 
+// #6903: the Supervisor section refreshes from the live stream. The supervisor writes every tick, so the view notifies
+// (on its own channel, which no relay listens to) only when what the page shows changes: not on a repeat, not on memory
+test('#6903: a view write notifies cb_view only when what the page shows changes', async () => {
+  const { sup } = await setup();
+  const seen: string[] = [];
+  const l = conn('cb-test/listen');
+  await l.listen('cb_view', (p: string) => seen.push(p));
+  const settle = () => new Promise((r) => setTimeout(r, 300));
+  await viewSet(sup, VIEW); await settle();
+  assert.deepEqual(seen, ['sv'], 'the first view');
+  await viewSet(sup, VIEW); await settle();
+  assert.deepEqual(seen, ['sv'], 'the same view again: no event');
+  await viewSet(sup, { ...VIEW, memory: { failedAt: { x: 1 } } }); await settle();
+  assert.deepEqual(seen, ['sv'], 'only the memory changed (the page never shows it): no event');
+  await viewSet(sup, { ...VIEW, did: [] }); await settle();
+  assert.deepEqual(seen, ['sv', 'sv'], 'what the page shows changed: one event');
+});
+
 test('#6857: the view is bounded: an object, at most 64 KB, of a known project', async () => {
   const { sup } = await setup();
   await assert.rejects(viewSet(sup, [1, 2]), /view is an object/);

@@ -211,7 +211,7 @@ export function installGuard(srcDir, targetDir, { checkOnly = false, agents = []
 // through that exact command string. Several entries may run the shim: wired when one of them passes everything (a
 // hook that errors is not a block, so only a good one protects). Only this file is read: settings.local.json, project
 // settings and managed policy are other layers. Returns { ok, problems, probes }.
-const MIN_TIMEOUT_S = 15;
+const MIN_TIMEOUT_S = 35; // #6412: above the shim's 30 s start-up bound (core.mjs START_BOUND_MS), so a slow start refuses, never overruns
 // A path from a hook command as one comparable form (review I2): ~, $HOME and ${HOME} expanded; on Windows Git Bash's
 // /c/... read as c:/..., backslashes as slashes, case folded.
 export function hookPath(p, win, home = homedir()) {

@@ -239,8 +239,10 @@ export function readFaults(sinceMs, env = process.env) {
 
 export const WORD_SOURCES = ['cli', 'hooks', 'kit', 'db/schema.sql'];
 
-// the words after which a / starts a regex literal, not a division (#6659)
-const REGEX_AFTER = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+// the words after which a / starts a regex literal, not a division (#6659, #6716)
+const REGEX_AFTER = new Set(['default', 'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+// the words whose ( ) header is followed by a statement, so a / after the ) starts a regex (#6716)
+const CONTROL = new Set(['if', 'while', 'for', 'with']);
 // a longer "word" is never vocabulary: a hash, a base64 run or code glued together (#6659)
 const MAX_WORD = 32;
 
@@ -250,37 +252,55 @@ const MAX_WORD = 32;
 export function literals(src, sql = false, bad = null) {
   const out = [];
   let i = 0, depth = [], opens = [];
-  const n = src.length;
+  // last: the last code char read (comments, spaces skipped; a string, template or regex counts as its end), so what
+  // comes before a / is known across a comment; ws, wb, pw: the word being read starts at ws, wb is the code char before it
+  // (a . makes it a property, comments between them skipped) and pw the word before it; parens: per open (, whether it
+  // ends an if/while/for/with header
+  let last = -1, ctlClose = -1, ws = 0, wb = -1, pw = '';
+  const parens = [], n = src.length;
   while (i < n) {
     const c = src[i], d = src[i + 1];
     if (sql ? c === '-' && d === '-' : c === '/' && d === '/') { while (i < n && src[i] !== '\n') i++; continue; }
     if (c === '/' && d === '*') { const e = src.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; continue; }
-    if (!sql && c === '}' && depth.length && depth[depth.length - 1] === 0) { depth.pop(); opens.pop(); i++; i = tpl(i); continue; }
-    if (!sql && depth.length && (c === '{' || c === '}')) { depth[depth.length - 1] += c === '{' ? 1 : -1; i++; continue; }
+    if (!sql && c === '}' && depth.length && depth[depth.length - 1] === 0) { depth.pop(); opens.pop(); i++; i = tpl(i); last = i - 1; continue; }
+    if (!sql && depth.length && (c === '{' || c === '}')) { depth[depth.length - 1] += c === '{' ? 1 : -1; last = i++; continue; }
     if (c === "'" || (!sql && c === '"')) {
       let j = i + 1, s = '';
       while (j < n && src[j] !== c && src[j] !== '\n') { if (src[j] === '\\') j++; s += src[j] ?? ''; j++; }
       if (bad && src[j] !== c) bad.push({ at: i, kind: 'string' });
-      out.push(s); i = j + 1; continue;
+      out.push(s); i = j + 1; last = j; continue;
     }
-    if (!sql && c === '`') { i = tpl(i + 1); continue; }
+    if (!sql && c === '`') { i = tpl(i + 1); last = i - 1; continue; }
     // #6659: a regex literal is skipped whole, so a quote or backtick inside it opens no string
-    if (!sql && c === '/' && regexStarts(i)) { const e = regexEnd(i + 1); if (e > 0) { i = e; continue; } }
+    if (!sql && c === '/' && regexStarts()) { const e = regexEnd(i + 1); if (e > 0) { i = e; last = e - 1; continue; } }
+    if (!sql && c === '(') { const x = word(); parens.push(CONTROL.has(x) || (x === 'await' && pw === 'for')); }
+    else if (!sql && c === ')' && parens.pop()) ctlClose = i;
+    if (/[\w$]/.test(c) && (last !== i - 1 || !/[\w$]/.test(src[last]))) { pw = word(); ws = i; wb = last; } // a new word starts
+    if (!/\s/.test(c)) last = i;
     i++;
   }
   if (bad) for (const at of opens) bad.push({ at, kind: 'template' }); // a ${ part the file ends inside
   return out;
   // a / opens a regex where an expression can start: after an operator or opening punctuation, a keyword such as
-  // return, or at the start; after a name, a number, a closing quote, ) or ] it divides
-  function regexStarts(k) {
-    let b = k - 1;
-    while (b >= 0 && /\s/.test(src[b])) b--;
-    if (b < 0) return true;
-    if (/[(,=:[!&|?{};+\-*%<>~^]/.test(src[b])) return true;
-    if (!/[A-Za-z_$]/.test(src[b])) return false;
-    let a = b;
-    while (a > 0 && /[A-Za-z0-9_$]/.test(src[a - 1])) a--;
-    return REGEX_AFTER.has(src.slice(a, b + 1)) && !/[.\w$]/.test(src[a - 1] ?? '');
+  // return, the ) of an if/while/for/with header, or at the start; after a name, a number, a closing quote, a ) or ]
+  // or a postfix ++/-- it divides
+  function regexStarts() {
+    if (last < 0) return true;
+    const p = src[last];
+    if (p === ')') return last === ctlClose;
+    if (p === '+' || p === '-') { // a run of ++ pairs ends in a postfix operator (divides); an odd run ends in a plain + or - (i+++ /re/)
+      let run = 1;
+      while (src[last - run] === p) run++;
+      return run % 2 === 1;
+    }
+    if (/[(,=:[!&|?{};+\-*%<>~^]/.test(p)) return true;
+    return REGEX_AFTER.has(word());
+  }
+  // the name ending at last, '' when it is a property (a . before it, across comments) or no name
+  function word() {
+    if (last < ws || !/[\w$]/.test(src[last])) return '';
+    const t = src.slice(ws, last + 1);
+    return /^[A-Za-z_$][\w$]*$/.test(t) && src[wb] !== '.' && src[wb] !== '#' ? t : ''; // a . or # (this.#if) makes it a name, not a keyword
   }
   // the index after the regex body and its flags, or -1 when the line ends first (then it was a division after all)
   function regexEnd(j) {

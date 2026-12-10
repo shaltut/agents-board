@@ -3,6 +3,7 @@
 // swallowed the rest, and so never saw the second command (the push, secret and reboot rules read it, the gh merge and az rules did not). A
 // double-quoted $( ) (or ${ cmd; }) whose body holds both quote marks is now also read with the outer word closed round it, so what it runs
 // stands in plain code. Pure: every string is only asked of the guard.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -33,6 +34,7 @@ test('#6938 (PR 545 review): the group is read after what the scan skips, and in
       `echo "\${y:-\${z:-$(echo "it's"; ${x})}}"`, `cat <<E\n$z\nE\n${g}`, `echo it's\n${g}`, `cat <<A <<B\nx\nA\ny\nB\n${g}`, `echo "$(echo "x" # it's\n; ${x})"`]) {
       if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 100)}`);
     }
+    if (ask(`echo it's; ${g}`, role, shell).allow) open.push(`preceding apostrophe and semicolon: ${role}/${shell}/${x}`);
   }
   assert.deepEqual(open, [], 'these are allowed');
 });
@@ -64,7 +66,7 @@ test('#6938: quotes with an apostrophe in "$( )" that run nothing stay allowed',
 });
 
 test('#6938: long runs of groups, quotes and apostrophes are judged in time', () => {
-  const t = Date.now();
+  const t = cpuNow();
   for (const c of ['echo "' + `$(echo "it's") `.repeat(8000) + '"', 'echo "' + '$(echo "a\'b" '.repeat(20000), 'echo ' + `"$(echo "it's"; echo hi)" `.repeat(6000), 'echo "' + '$('.repeat(40000) + `"'`]) for (const shell of ['bash', 'powershell']) ask(c, 'builder', shell);
-  assert.ok(Date.now() - t < 12000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 12000, `took ${cpuNow() - t} ms`);
 });

@@ -11,7 +11,7 @@
 // exec_command, its one shell tool on every platform, arrives as tool_name Bash with { command: <raw string> } (there is
 // no unified_exec or PowerShell tool); apply_patch as { command: <patch text> }; write_stdin fires no hook at all, since
 // it feeds a session whose command already passed here as Bash; every other function tool arrives under its own name.
-import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
 import { hostname, networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -139,6 +139,7 @@ function isMain() {
 // #5208: the hook run judges in a child process (core.runGuarded), so an abort or an overrun is a block, never a skipped hook.
 // The child is this file with --cb-guard-child: it answers on stdout. An older core.mjs has no runGuarded: judge here, as before.
 if (process.argv.includes('--cb-guard-child')) {
+  writeSync(1, ' '); // #6412: loaded (node and the guard's modules): the judging bound starts now; sync, so it is not held behind the judging
   process.stdout.write(JSON.stringify(runCodexShim(readFileSync(0, 'utf8'), process.env)));
 } else if (isMain()) {
   let out;

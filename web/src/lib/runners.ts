@@ -15,8 +15,9 @@ export type Why =
 export interface Job {
   id: number; project: string; repo: string; recipe: string; params: Record<string, string[]>; sha: string; requester: string
   task_id: number | null; state: JobState; summary: string | null; runner: string | null; retry_of: number | null
+  pr?: number | null; ref?: string | null // a pull request job (cb run --pr); a branch job (a schedule, #6648)
   created_at: string; started_at: string | null; finished_at: string | null
-  db?: boolean; place?: number; why?: Why
+  db?: boolean; place?: number; why?: Why; nothing_ran?: boolean
 }
 export interface Runner {
   name: string; last_seen: string | null; started_at: string | null; alive: boolean
@@ -34,6 +35,32 @@ export interface Queue {
   runners: Runner[]; holds: { project: string; held_by: string; held_at: string }[]
   counts: { waiting: number; running: number; waiting_here: number; running_here: number; passed_hour: number; failed_hour: number }
   running: Job[]; waiting: Job[]; finished: Job[]
+  schedules?: Schedule[] // #6676: a board from before schedules sends none
+}
+/** A schedule (#6648) as cb._schedule_json gives it: a recipe queued once a day on a branch. */
+export interface Schedule {
+  id: number; project: string; repo: string; recipe: string; params: Record<string, string[]>; ref: string
+  at: string; tz: string; every: 'day'; created_by: string; created_at: string; bug_id: number | null; next_at: string | null
+  last: { period: string; job_id: number | null; state: JobState | null; note: string | null } | null
+}
+
+const ZEROS = /^0+$/
+/** What a job runs, on its row: a commit, a pull request, or a branch and (once the runner read it) the commit it ran (#6676). */
+export function commitLabel(j: Pick<Job, 'sha'> & { pr?: number | null; ref?: string | null }): string {
+  if (j.pr) return `PR #${j.pr}`
+  if (j.ref) return ZEROS.test(j.sha) ? `${j.ref} (its commit is read when it starts)` : `${j.ref} at ${j.sha.slice(0, 12)}`
+  return j.sha.slice(0, 7)
+}
+
+/** "Every day at 02:00 Asia/Riyadh, on main" */
+export const scheduleWhen = (s: Pick<Schedule, 'at' | 'tz' | 'ref'>) => `Every day at ${s.at} ${s.tz}, on ${s.ref}`
+
+/** The schedule's last day: the job it queued and where that stands, or why none was queued. */
+export function scheduleLast(s: Pick<Schedule, 'last'>): string {
+  const l = s.last
+  if (!l) return 'Not run yet'
+  if (l.job_id == null) return `Last run ${l.period}: no job${l.note ? ` (${l.note})` : ''}`
+  return `Last run ${l.period}: job #${l.job_id}${l.state ? `, ${STATE_WORDS[l.state].toLowerCase()}` : ''}`
 }
 
 /** Recipe names are what sessions type (cb run <recipe>); the common ones get a plain label, any other shows as the
@@ -53,31 +80,42 @@ export const STATE_WORDS: Record<JobState, string> = {
 export const who = (actor: string | null | undefined) =>
   !actor ? 'someone' : actor === 'ahmed' ? 'Ahmed' : actor === 'runner' ? 'the runner' : actor
 
-// Summaries the board and the runner write themselves (cli/runner-job.ts, cli/recipes.ts, cb.job_cancel and friends),
-// in the reader's words. Anything else is the job's own output, shown apart and never as the board's words.
-const KNOWN: [RegExp, (m: RegExpExecArray) => string][] = [
-  [/^cancelled by (.+)$/, (m) => `Stopped by ${who(m[1])}.`],
-  [/^cancelled: the project was archived$/, () => 'Stopped because the project was archived.'],
-  [/^error: push it first$|^error: not on a branch of origin$/, () => 'The commit is not on GitHub yet. Push it, then run again.'],
-  [/^error: could not fetch from origin$/, () => 'Could not download the code.'],
-  [/^nothing ran: (.+?\.)(?= |$)/, (m) => `Nothing ran: ${m[1]}`], // #6697: every test skipped, no test file, or no test
-  [/^error: runner restarted$/, () => 'Stopped because the runner restarted. Run it again.'],
-  [/^error: timed out after (\d+) min$/, (m) => `Took longer than ${m[1]} minutes and was stopped.`],
-  [/^error: Docker is not running on the runner machine\./, () => 'Docker was not running on the runner machine. Start it there, then run the job again.'], // #6745
-  [/^error: Docker is not running$/, () => 'Docker was not running on the runner machine.'],
-  [/^error: not in the repo at \S+: (.+?)(?: \(paths are relative.*)?$/s, (m) => `A file it was asked to run is not in that commit: ${m[1]}`],
-  [/^error: bad parameter (\S+): /, (m) => `A value given for ${m[1]} is not allowed.`],
-  [/^error: could not start (\S+)$/, (m) => `Could not start ${m[1]} on the runner machine.`],
-  [/^error: the runner lost the board connection/, () => 'The runner lost its link to the board while starting it.'],
-  [/^error: a DB job got no DB lane$|^error: bad job row|^error: runner fault/, () => 'The runner could not start it. Its log on the PC says why.'],
+// Summaries the board and the runner write themselves (cli/runner-job.ts, cli/summary.ts, cli/recipes.ts, cb.job_cancel and
+// friends), in the reader's words, each only on the state it is written with (#6730): a passed job's summary is its own output,
+// whatever it says. Anything else is the job's own output, shown apart and never as the board's words. rest: the group, if any,
+// that holds job output after the board's phrase (shown apart as output).
+const KNOWN: [JobState, RegExp, (m: RegExpExecArray) => string, number?][] = [
+  ['cancelled', /^cancelled by (.+)$/, (m) => `Stopped by ${who(m[1])}.`],
+  ['cancelled', /^cancelled: the project was archived$/, () => 'Stopped because the project was archived.'],
+  ['error', /^error: push it first$|^error: not on a branch of origin$/, () => 'The commit is not on GitHub yet. Push it, then run again.'],
+  ['error', /^error: could not fetch from origin$/, () => 'Could not download the code.'],
+  // #6697: cli/summary.ts nothingRan, its three phrases exactly; the counts or last lines after them are the job's output
+  ['failed', /^nothing ran: (all \d+ skipped \(a test that needs a database or a setting skips without it: does this recipe provide it\?\)\.|no test file was found \(check the file names and the recipe's folder\)\.|no test ran\.)(?: (.*))?$/s,
+    (m) => `Nothing ran: ${m[1]}`, 2],
+  ['error', /^error: runner restarted$/, () => 'Stopped because the runner restarted. Run it again.'],
+  ['error', /^error: timed out after (\d+) min$/, (m) => `Took longer than ${m[1]} minutes and was stopped.`],
+  ['error', /^error: Docker is not running on the runner machine\./, () => 'Docker was not running on the runner machine. Start it there, then run the job again.'], // #6745
+  ['error', /^error: Docker is not running$/, () => 'Docker was not running on the runner machine.'],
+  ['error', /^error: not in the repo at \S+: (.+?)(?: \(paths are relative.*)?$/s, (m) => `A file it was asked to run is not in that commit: ${m[1]}`],
+  ['error', /^error: bad parameter (\S+): /, (m) => `A value given for ${m[1]} is not allowed.`],
+  ['error', /^error: could not start (\S+)$/, (m) => `Could not start ${m[1]} on the runner machine.`],
+  ['error', /^error: the runner lost the board connection/, () => 'The runner lost its link to the board while starting it.'],
+  ['error', /^error: a DB job got no DB lane$|^error: bad job row|^error: runner fault/, () => 'The runner could not start it. Its log on the PC says why.'],
+  ['error', /^error: no branch (\S+) on origin$/, (m) => `The branch ${m[1]} is not on GitHub, so there was nothing to run.`], // #6676: a scheduled job's branch
 ]
 
+// The two merge descriptions prepended by runJob and mergeOnMain.
+const PR_NOTE = /^PR #\d+ merge [a-f0-9]{40} = base [a-f0-9]{40} \+ head [a-f0-9]{40} \(the head merged on origin\/(?:main|master) by the runner\)(?: \(the PR head moved since it was queued at [a-f0-9]{7,40}\))?\. /
+const TRAIN_NOTE = /^train PR #\d+(?:, #\d+)+ on (?:main|master) [a-f0-9]{12}: merge [a-f0-9]{12} \(heads #\d+ [a-f0-9]{12}(?:, #\d+ [a-f0-9]{12})+\)\. /
+
 /** One ended or running job's result: the board's own words (said), and the job's output to show apart (output). */
-export function result(j: Pick<Job, 'state' | 'summary'>): { said: string; output: string | null } {
+export function result(j: Pick<Job, 'state' | 'summary' | 'nothing_ran'>): { said: string; output: string | null } {
   const s = (j.summary ?? '').trim()
-  for (const [re, words] of KNOWN) {
-    const m = re.exec(s)
-    if (m) return { said: words(m), output: null }
+  const note = j.state === 'failed' && j.nothing_ran ? (PR_NOTE.exec(s) ?? TRAIN_NOTE.exec(s))?.[0] ?? '' : ''
+  for (const [state, re, words, rest] of KNOWN) {
+    if (state !== j.state || (state === 'failed' && !j.nothing_ran)) continue
+    const m = re.exec(s.slice(note.length))
+    if (m) return { said: note + words(m), output: (rest !== undefined && m[rest]?.trim()) || null }
   }
   const said = j.state === 'error' ? 'Could not run.' : STATE_WORDS[j.state] + '.'
   return { said, output: s && j.state !== 'cancelled' ? s : null }
@@ -181,6 +219,7 @@ export function actionError(e: unknown): string {
   if (/^(only (Ahmed|the requester)|Only Ahmed)/.test(m)) return m.replace(/\s*\(.*$/, '')
   if (/already waiting or running as job #\d+$/.test(m)) return `The same check is already waiting or running (job #${/#(\d+)$/.exec(m)![1]}).`
   if (/not waiting any more|already ended|has not ended/.test(m)) return 'That job has moved on since the page loaded. The list is up to date now.'
+  if (/^no schedule #\d+/.test(m)) return 'That schedule is already gone. The list is up to date now.'
   if (/^no recipe /.test(m)) return 'No runner offers that check any more, so it cannot run again.'
   if (/^no runner is live /.test(m)) return 'No runner can take this check right now, so it was not queued. Resume or start the runner first.'
   if (/^no live runner offers /.test(m)) return 'No live runner offers this check, so it was not queued. Resume or start the runner that offers it.'

@@ -1,5 +1,5 @@
 // The agy guard shim (#4002 phase 5): hook input in, agy's allow/deny JSON out, failing closed. Pure: no DB, no agy.
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -396,8 +396,14 @@ function gitIn(cwd: string, ...args: string[]) {
   const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd, env, encoding: 'utf8' });
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
 }
-function repoWithWorktree() {
+// #7162: each call makes a repo and two worktrees in the temp folder. They go when the test that made them ends, registered before any git
+// step can fail; a folder that cannot be removed fails that test (it would pile up on a runner, one per call)
+function repoWithWorktree(t: TestContext) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'agy-wt-')));
+  t.after(() => {
+    rmSync(base, { recursive: true, force: true });
+    assert.equal(existsSync(base), false, `${base} was not removed`);
+  });
   const main = join(base, 'main'), wt = join(base, 'card'), wt2 = join(base, 'card2');
   mkdirSync(main);
   gitIn(main, 'init', '-q');
@@ -408,8 +414,8 @@ function repoWithWorktree() {
 }
 const from = (root: string) => ({ cwd: root, workspacePaths: [root] });
 
-test('#4730: reads and edits inside a registered worktree of the workspace are allowed, absolute or relative', () => {
-  const { main, wt } = repoWithWorktree();
+test('#4730: reads and edits inside a registered worktree of the workspace are allowed, absolute or relative', (t) => {
+  const { main, wt } = repoWithWorktree(t);
   for (const t of [join(wt, 'src', 'a.ts'), '../card/src/a.ts']) {
     assert.deepEqual(read({ TargetFile: t }, from(main)), { decision: 'allow' }, t);
     assert.deepEqual(edit({ TargetFile: t }, from(main)), { decision: 'allow' }, t);
@@ -417,14 +423,14 @@ test('#4730: reads and edits inside a registered worktree of the workspace are a
   assert.deepEqual(edit({ TargetFile: 'src/a.ts' }, { cwd: wt, workspacePaths: [main] }), { decision: 'allow' });
 });
 
-test('#4730: a workspace that is itself a linked worktree reaches its sibling worktrees, not the main checkout', () => {
-  const { main, wt, wt2 } = repoWithWorktree();
+test('#4730: a workspace that is itself a linked worktree reaches its sibling worktrees, not the main checkout', (t) => {
+  const { main, wt, wt2 } = repoWithWorktree(t);
   assert.deepEqual(edit({ TargetFile: join(wt2, 'a.ts') }, from(wt)), { decision: 'allow' });
   assert.match(edit({ TargetFile: join(main, 'a.ts') }, from(wt)).reason ?? '', /editing outside the workspace/);
 });
 
-test('#4730: the deny rules hold inside a worktree', () => {
-  const { main, wt } = repoWithWorktree();
+test('#4730: the deny rules hold inside a worktree', (t) => {
+  const { main, wt } = repoWithWorktree(t);
   for (const t of ['.git', '.agents/hooks.json', '.gemini/x', 'kit/guard/core.mjs', 'src/.git/x']) {
     assert.equal(edit({ TargetFile: join(wt, t) }, from(main)).decision, 'deny', t);
   }
@@ -435,19 +441,19 @@ test('#4730: the deny rules hold inside a worktree', () => {
   assert.match(edit({ TargetFile: wt }, from(main)).reason ?? '', /outside the workspace/);
 });
 
-test('#4730: a worktree nested in the workspace keeps its own kit/guard denied', () => {
-  const { main } = repoWithWorktree();
+test('#4730: a worktree nested in the workspace keeps its own kit/guard denied', (t) => {
+  const { main } = repoWithWorktree(t);
   const nested = join(main, '.worktrees', 'n');
   gitIn(main, 'worktree', 'add', '-q', '-b', 'nested', nested);
   assert.match(edit({ TargetFile: join(nested, 'kit', 'guard', 'core.mjs') }, from(main)).reason ?? '', /kit\/guard is not allowed/);
 });
 
-test('#4730: only a registration whose worktree points back counts; neighbours and unrelated repos stay outside', () => {
-  const { base, main, wt } = repoWithWorktree();
+test('#4730: only a registration whose worktree points back counts; neighbours and unrelated repos stay outside', (t) => {
+  const { base, main, wt } = repoWithWorktree(t);
   const denied = (t: string) => assert.match(read({ TargetFile: t }, from(main)).reason ?? '', /reading outside the workspace/, t);
   denied(join(base, 'card-sibling', 'a.ts'));
   denied(join(base, 'a.ts'));
-  denied(join(repoWithWorktree().wt, 'a.ts'));
+  denied(join(repoWithWorktree(t).wt, 'a.ts'));
   // a forged entry naming a folder that does not point back
   const target = join(base, 'private');
   mkdirSync(target);
@@ -463,8 +469,8 @@ test('#4730: only a registration whose worktree points back counts; neighbours a
 });
 
 // #4743 (PR 127 review): the deny segments are read below each root, so they never saw a root that itself sits inside one.
-test('#4743: a linked worktree whose root sits inside .git, .agents or .gemini opens nothing', () => {
-  const { base, main, wt } = repoWithWorktree();
+test('#4743: a linked worktree whose root sits inside .git, .agents or .gemini opens nothing', (t) => {
+  const { base, main, wt } = repoWithWorktree(t);
   const roots = [join(base, '.gemini', 'a'), join(base, '.agents', 'deep', 'b'), join(base, '.git', 'c'), join(base, '.GEMINI-x', '.Agents')];
   roots.forEach((r, i) => gitIn(main, 'worktree', 'add', '-q', '-b', `denied${i}`, r));
   for (const r of roots) {
@@ -474,8 +480,8 @@ test('#4743: a linked worktree whose root sits inside .git, .agents or .gemini o
   assert.deepEqual(edit({ TargetFile: join(wt, 'a.ts') }, from(main)), { decision: 'allow' }); // the others stay open
 });
 
-test('#4743: such a worktree nested in the workspace still keeps its own kit/guard denied', () => {
-  const { main } = repoWithWorktree();
+test('#4743: such a worktree nested in the workspace still keeps its own kit/guard denied', (t) => {
+  const { main } = repoWithWorktree(t);
   const nested = join(main, '.git', 'nested-wt');
   gitIn(main, 'worktree', 'add', '-q', '-b', 'in-git', nested);
   assert.match(read({ TargetFile: join(nested, 'kit', 'guard', 'core.mjs') }, from(main)).reason ?? '', /kit\/guard is not allowed/);
@@ -484,7 +490,7 @@ test('#4743: such a worktree nested in the workspace still keeps its own kit/gua
 
 // The three spellings the PR 127 review probed by hand
 test('#4743 pin: a junction or link inside a worktree that leads out is denied; one that leads in is allowed', (t) => {
-  const { base, main, wt } = repoWithWorktree();
+  const { base, main, wt } = repoWithWorktree(t);
   const away = join(base, 'away');
   mkdirSync(away);
   try {
@@ -497,7 +503,7 @@ test('#4743 pin: a junction or link inside a worktree that leads out is denied; 
 });
 
 test('#4743 pin: a worktree registered with relative paths is found, from the main checkout and from a sibling', (t) => {
-  const { base, main, wt } = repoWithWorktree();
+  const { base, main, wt } = repoWithWorktree(t);
   const rel = join(base, 'rel');
   gitIn(main, '-c', 'worktree.useRelativePaths=true', 'worktree', 'add', '-q', '-b', 'relative', rel);
   if (!/^gitdir: \.\./.test(readFileSync(join(rel, '.git'), 'utf8'))) { t.skip('this git writes no relative worktree links'); return; }
@@ -506,7 +512,7 @@ test('#4743 pin: a worktree registered with relative paths is found, from the ma
 });
 
 test('#4743 pin: an 8.3 short name reads as the long one inside a worktree and for a denied root', (t) => {
-  const { base, main, wt } = repoWithWorktree();
+  const { base, main, wt } = repoWithWorktree(t);
   const hidden = join(base, '.gemini', 'a');
   gitIn(main, 'worktree', 'add', '-q', '-b', 'short', hidden);
   mkdirSync(join(wt, '.gemini'));

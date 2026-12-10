@@ -4,7 +4,7 @@
 // fail-closed rules as shim-claude.mjs. The extension is loaded into board seats only, so a tool this shim does not know
 // is blocked with a role or without (powershell too: seats are not started with it). CB_AGENT without CB_ROLE blocks, and
 // so does a call with neither.
-import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -165,6 +165,7 @@ function isMain() {
 // #5208: the hook run judges in a child process (core.runGuarded), so an abort or an overrun is a block, never a skipped hook.
 // The child is this file with --cb-guard-child: it answers on stdout. An older core.mjs has no runGuarded: judge here, as before.
 if (process.argv.includes('--cb-guard-child')) {
+  writeSync(1, ' '); // #6412: loaded (node and the guard's modules): the judging bound starts now; sync, so it is not held behind the judging
   process.stdout.write(JSON.stringify(runPiShim(readFileSync(0, 'utf8'), process.env)));
 } else if (isMain()) {
   let out;

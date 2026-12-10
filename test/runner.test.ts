@@ -96,6 +96,9 @@ const recipes = {
   // through an intermediary that is not libuv (as the pnpm shim, git.exe, docker.exe are): its child outlives it
   wrapped: { steps: [WIN ? ['cmd.exe', '/c', 'node', 'slow.mjs'] : ['sh', '-c', 'node slow.mjs']], timeout: 60 },
   zero: { steps: [node('-e', "console.log('ℹ pass 0'); console.log('ℹ fail 0')")], timeout: 60 },
+  silentheader: { steps: [node('-e', '/*\n$ pass 0\n*/')], timeout: 60 },
+  quotedzero: { steps: [node('-e', "console.log('nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.'); process.exitCode = 1")], timeout: 60 },
+  longworkspace: { steps: [node('-e', "console.log('a:test: Tests 2 passed (2)'); console.log('ordinary output '.repeat(80000)); console.log('b:test: Tests 3 skipped (3)')")], timeout: 60 },
   // #6697: vitest that skipped every test (no DATABASE_URL), vitest with passWithNoTests that found no file, and a recipe that may
   allskip: { steps: [node('-e', "console.log(' Test Files  1 skipped (1)'); console.log('      Tests  3 skipped (3)')")], timeout: 60 },
   nofile: { steps: [node('-e', "console.log('No test files found, exiting with code 0')")], timeout: 60 },
@@ -107,6 +110,9 @@ const recipes = {
   skipwarn: { steps: [node('-e', "console.log('ℹ pass 4'); console.log('ℹ fail 0'); console.log('ℹ skipped 2')")], timeout: 60, skips: 'warn' },
   skippass: { steps: [node('-e', "console.log('ℹ pass 4'); console.log('ℹ fail 0'); console.log('ℹ skipped 2')")], timeout: 60 },
   noskipfail: { steps: [node('-e', "console.log('ℹ pass 4'); console.log('ℹ fail 0'); console.log('ℹ skipped 0')")], timeout: 60, skips: 'fail' },
+
+  // #6730: a first step that found no test file (exit 0), then a type check that fails: the failure is the type check's
+  nofilethen: { steps: [node('-e', "console.log('No test files found, exiting with code 0')"), node('-e', "console.error('src/a.ts(1,1): error TS2322: made up'); process.exit(2)")], timeout: 60 },
   // #4922: the teardown says the test database was lost; printing it is all a recipe has to do
   lost: { steps: [node('fail.mjs')], timeout: 60, finally: [node('-e', "console.log('database lost: the test Postgres crashed (made up)')")] },
   // #4417: counts with nothing failing, then a non-zero exit (lefthook's program-script-tests: 542 passed, 0 failed, exit 1)
@@ -335,6 +341,31 @@ test('a PR whose head is on no branch of origin (a fork) is refused, and one wit
   const n = await ended(await addPr(9));
   assert.equal(n.state, 'error');
   assert.match(n.summary, /^error: PR #9 has no head on origin/);
+});
+
+// #6648: a scheduled job holds a branch (ref) and a sha of zeros: the runner runs the branch's commit as the job starts
+const addRef = async (ref: string, recipe = 'ok', params: object = {}) => {
+  const [row] = await sql`insert into cb.jobs (project, recipe, params, sha, requester, ref) values ('demo', ${recipe}, ${sql.json(params as any)}, ${'0'.repeat(40)}, 'B1@mac', ${ref}) returning id`;
+  await poke();
+  return Number(row!.id);
+};
+test('a ref job runs the branch\'s current commit and its result names it; a branch origin lacks is an error (#6648)', async () => {
+  git('checkout', '-q', '-b', 'nightly', 'main');
+  const tip = commit('nightly tip', { 'nightly.txt': 'x\n' });
+  git('push', '-q', 'origin', 'nightly');
+  git('checkout', '-q', 'main');
+  const j = await ended(await addRef('nightly'));
+  assert.equal(j.state, 'passed', j.summary);
+  assert.ok(j.summary.startsWith(`nightly at ${tip.slice(0, 12)}. `), j.summary);
+  assert.equal(j.sha, tip, 'the job row holds the commit it ran (#6676)');
+  const n = await ended(await addRef('no-such-branch'));
+  assert.equal(n.state, 'error');
+  assert.equal(n.summary, 'error: no branch no-such-branch on origin');
+  const bad = await ended(await addRef('../main'));
+  assert.equal(bad.summary, 'error: bad job row');
+  // rv444: a path missing at the branch's commit names that commit, not the zeros
+  const gone = await ended(await addRef('nightly', 'named', { files: ['made-up.mjs'] }));
+  assert.match(gone.summary, new RegExp(`^nightly at ${tip.slice(0, 12)}\\. error: not in the repo at ${tip.slice(0, 12)}: made-up\\.mjs`), gone.summary);
 });
 // round 2 (PR 428 review): "on a branch of origin" is refs/remotes/origin/ alone; a ref an earlier job's code planted under another
 // remote's name in the slot clone (git fetch --prune cleans origin only) must not count, on the sha path or the PR path
@@ -582,10 +613,28 @@ test('a row written around job_add is refused', async () => {
   assert.equal((await ended(await add('ok'))).state, 'passed');
 });
 
+test('a silent successful step ignores reporter-shaped lines in multiline argv', async () => {
+  const j = await ended(await add('silentheader'));
+  assert.equal(j.state, 'passed', j.summary);
+  assert.equal(j.summary, '(no output)');
+  assert.equal(j.nothing_ran, false);
+});
+
 test('zero tests is not a pass', async () => {
   const j = await ended(await add('zero'));
   assert.equal(j.state, 'failed');
   assert.equal(j.summary, 'nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.');
+  const quoted = await ended(await add('quotedzero'));
+  assert.equal(quoted.state, 'failed');
+  assert.equal(quoted.summary, j.summary);
+  assert.equal(quoted.nothing_ran, false);
+  assert.equal(j.nothing_ran, true);
+});
+
+test('#6737: early package counts determine the final state beyond the diagnostic tail', async () => {
+  const j = await ended(await add('longworkspace'));
+  assert.equal(j.state, 'passed', j.summary);
+  assert.equal(j.summary, '2 passed, 0 failed, 3 skipped.');
 });
 
 test('every test skipped, or no test file found, is not a pass; a recipe may say it is (#6697)', async () => {
@@ -605,6 +654,9 @@ test('every test skipped, or no test file found, is not a pass; a recipe may say
   const mixed = await ended(await add('mixed'));
   assert.equal(mixed.state, 'passed', 'one package ran tests, another found no file: a pass');
   assert.equal(mixed.summary, '5 passed, 0 failed, 0 skipped.');
+  const then = await ended(await add('nofilethen'));
+  assert.equal(then.state, 'failed');
+  assert.match(then.summary, /^step 2 of 2 \(node\) exited 2, but no test failed\. Its last lines:\nsrc\/a\.ts\(1,1\): error TS2322: made up/, then.summary);
 });
 
 test('a recipe may fail or warn on skipped cases; by default they pass (#6588)', async () => {

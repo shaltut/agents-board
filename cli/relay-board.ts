@@ -51,6 +51,28 @@ export function nextRead(e: any, failed: number, random: () => number = Math.ran
   return e?.code === 'CB_NOT_RUN' && e.retryAfter > 0 ? afterRefusal(e.retryAfter, random) : 1000 * 2 ** failed;
 }
 
+/** #6713: the board's "come back at" for a delivery receipt's marks, kept across flushes. A 429 that said when (Retry-After)
+ *  closes the gate until then plus the spread of afterRefusal; every wakeup asks left() before its first call to the board, so
+ *  a timer that fires sooner (check's 2 s retry) makes no call. close() is false for any other error. */
+export function busyGate(now: () => number = Date.now, random: () => number = Math.random) {
+  let until = 0;
+  const left = () => Math.max(0, until - now());
+  return {
+    close(e: any): boolean {
+      if (e?.code !== 'CB_NOT_RUN' || !(e.retryAfter > 0)) return false;
+      until = Math.max(until, now() + afterRefusal(e.retryAfter, random));
+      return true;
+    },
+    left,
+    /** True while closed, after running save: the local write of a pending receipt needs no board, so it is never held back. */
+    hold(save: () => void): boolean {
+      if (left() <= 0) return false;
+      save();
+      return true;
+    },
+  };
+}
+
 /** #6669: the log line for a check the worker API refused for load (a 429): the board is busy, which is not a failure of the
  *  relay. null for any other error (logged as a failed check). */
 export function refusedWords(e: any, waitMs: number): string | null {

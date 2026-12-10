@@ -13,11 +13,13 @@ export type Session = { actor: string; role: string; area: string | null; repo: 
   quota_told?: boolean; // #4787: its quota stop is already on the board, and it has done nothing there since
   no_backup_told?: boolean; // #4787: that it has no backup left is on the board, the same way
   refused_told?: boolean; // #5008: its provider refusal is on the board, the same way
+  refusal_menu_told?: boolean; // #7186: its rewrite menu was seen and has not been dismissed
   held_ids?: number[]; // #5008: open card ids held by this session (whole cards and parts)
   backup?: Backup | null; // #4787: the squad backup it was moved to; null or absent: it runs its own setting
   model?: string | null; // the model it bound with (cb iam --model, #4332); null or absent: unknown, never judged
   effort?: string | null }; // the effort it said it was started with (#4766: a level or 'default'); null or absent: unknown, never judged
-export type Backup = { n: number; agent: AgentKind; model: string; effort?: string };
+export type Backup = { n: number; agent: AgentKind; model: string; effort?: string; reset_at?: string; due?: boolean;
+  return_pane?: string; phase?: 'claimed' | 'closing' | 'starting' | 'done' };
 export type State = { project: string; squad: Squad; supervised: boolean;
   auto_backup?: boolean; // #4787: Ahmed's per-project switch
   // #4806: false: no stages, so no waiting work is counted; absent (an older board): stages. supervised_unstaged: a
@@ -128,7 +130,7 @@ export function quotaChecks(state: State, herdrStatus: Record<string, string>, h
   return state.sessions.filter((s) => {
     const status = statusOf(s) ?? '';
     return (mine.has(s.actor) || leads(s.role) || s.live) && (!s.bound || s.bound === state.project) && !s.closing
-      && !herdrDown.has(seatMachine(s)) && (READY.has(status) || status === 'blocked');
+      && !herdrDown.has(seatMachine(s)) && (READY.has(status) || status === 'blocked' || (s.refusal_menu_told === true && status === 'working'));
   });
 }
 
@@ -192,7 +194,7 @@ export function planTick(i: TickInput): TickPlan {
   const isLive = (n: string) => !!by.get(n)?.live || herdrLive.has(herdrName(n));
   const failed = (n: string) => now - (i.failedAt.get(n) ?? -Infinity) < RETRY_AFTER;
   const ok = (n: string) => !herdrDown.has(machineOf(n)) && !failed(n);
-  const safe = (n: string) => !by.get(n)?.refused_told && (i.safeToClose ? i.safeToClose[n] === true : READY.has(i.herdrStatus[herdrName(n)] ?? ''));
+  const safe = (n: string) => !by.get(n)?.refused_told && !by.get(n)?.refusal_menu_told && (i.safeToClose ? i.safeToClose[n] === true : READY.has(i.herdrStatus[herdrName(n)] ?? ''));
   const notSafe = (n: string) => by.get(n)?.refused_told ? 'stuck on a provider refusal'
     : i.safeToClose ? 'its agent is not at a safe point' : `herdr shows it ${i.herdrStatus[herdrName(n)] || 'not running'}`;
   let startsLeft = i.startsLeft, macRoom = MAC_CAP - i.macLive;

@@ -13,7 +13,7 @@ import { checkParams, expand, jobCwd, jobEnv, missingPaths, recipeFolder, relPat
 import { agentPrompt, agentsJson, AGENT_MAX, dropSecretFiles, claudeCommand, claudeReviewArgs, DIFF_FILE, DIFF_MAX, FILE_MAX, readAnswer, reviewAsk, reviewNote } from './runner-review.ts';
 import { childEnv, SECRET } from './triage-agent.ts';
 import { dropLinks } from './slot-links.ts';
-import { afterCounts, cut, logTail, mask, nothingRan, summarize } from './summary.ts';
+import { afterCounts, cut, mask, nothingRan, summarize, TestCounts } from './summary.ts';
 import { retryEbusy } from './test-retry.ts';
 import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
 import { reapWindows, stopOwnedWindows, type ReapRoot } from './runner-reap.ts';
@@ -39,7 +39,9 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   try { return await mine; } finally { if (cacheLocks.get(key) === mine) cacheLocks.delete(key); }
 }
 
-export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; fresh?: unknown; train?: unknown };
+export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; fresh?: unknown; ref?: unknown; train?: unknown };
+// #6648: a branch name as the board checks it (cb.schedule_add): the runner reads it as refs/remotes/origin/<ref> only
+const REF = /^(?!.*\.\.)(?![-/])(?!.*(?:^|\/)\.)(?!.*\/\/)(?!.*\/$)(?!.*\.lock$)[A-Za-z0-9._/-]{1,200}$/;
 // requeue (#6368): the job's DB lane could not start its test stack because a host port is taken; the runner hands the job back
 // to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
 // requeue.docker (#6745): the Docker engine did not answer, before the recipe ran or after a step failed: the machine's fault, not the
@@ -49,7 +51,7 @@ export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unk
 // note (#6654): a review job's findings, for the card (cb.job_note) before the job is finished
 // memory (#6673): handed back because free memory was under runner.json's minFreeMb at its stack turn; its lane is not at fault
 export type Requeue = { lane: number; port: string | null; memory?: true } | { docker: true };
-export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: Requeue; superseded?: true; note?: string };
+export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; nothing_ran?: true; requeue?: Requeue; superseded?: true; note?: string };
 // #6745: what a Docker hand-back says. The summary is the end an older board, or the 4th hand-back, gives the job; the reason is what
 // the queued job shows meanwhile
 export const DOCKER_DOWN = 'error: Docker is not running on the runner machine. Start Docker there, then run the job again';
@@ -57,7 +59,7 @@ export const DOCKER_REQUEUED = 'Docker was not running on the runner machine: th
 type Ran = { code: number | null; out: string; timedOut: boolean; startFailed: boolean; stopped: boolean };
 // a job's log fd, its slot's pid record (<home>/state/slot-<n>.pids: the commands running now, pid → program) and the
 // `$ argv` lines written to its log; reset puts the slot clone's .git/config back
-type Io = { fd: number; pids: string; nostart: string; live: Map<number, string>; headers: Set<string>; reset?: () => void };
+type Io = { fd: number; pids: string; nostart: string; live: Map<number, string>; headers: { start: number; end: number }[]; reset?: () => void };
 
 // The record holds only live roots: rewritten on every spawn and exit, gone when none runs (one job per slot).
 function record(io: Io) {
@@ -182,21 +184,35 @@ async function leftPostmaster(pgdata: string): Promise<string | undefined> {
 
 // A `$ argv` line, always on a line of its own (the last command may have ended without a newline).
 function header(io: Io, text: string) {
-  const size = fstatSync(io.fd).size;
+  let start = fstatSync(io.fd).size;
   const last = Buffer.alloc(1);
-  if (size && readSync(io.fd, last, 0, 1, size - 1) === 1 && last[0] !== 10) writeSync(io.fd, '\n');
-  const line = `$ ${text}`;
-  io.headers.add(line);
-  writeSync(io.fd, `${line}\n`);
+  if (start && readSync(io.fd, last, 0, 1, start - 1) === 1 && last[0] !== 10) start += writeSync(io.fd, '\n');
+  const end = start + writeSync(io.fd, `$ ${text}\n`);
+  io.headers.push({ start, end });
+}
+
+// Skip exact header bytes, even when an argument spans lines or the tail starts inside a header.
+function* outputChunks(io: Io, from: number, end = fstatSync(io.fd).size) {
+  for (const header of [...io.headers, { start: end, end }]) {
+    const until = Math.min(header.start, end);
+    while (from < until) {
+      const buf = Buffer.allocUnsafe(Math.min(until - from, 65_536));
+      const n = readSync(io.fd, buf, 0, buf.length, from);
+      if (!n) return;
+      from += n;
+      yield buf.subarray(0, n);
+    }
+    from = Math.max(from, header.end);
+    if (from >= end) break;
+  }
 }
 
 // A load error may be far before the log's summary tail. Scan the whole step without keeping its output in memory.
-function* logLines(fd: number, from: number) {
-  const buf = Buffer.alloc(65_536), decoder = new StringDecoder('utf8');
-  let at = from, pending = '', n: number;
-  while ((n = readSync(fd, buf, 0, buf.length, at)) > 0) {
-    at += n;
-    pending += decoder.write(buf.subarray(0, n));
+function* logLines(io: Io, from: number) {
+  const decoder = new StringDecoder('utf8');
+  let pending = '';
+  for (const chunk of outputChunks(io, from)) {
+    pending += decoder.write(chunk);
     let end: number;
     while ((end = pending.indexOf('\n')) >= 0) {
       yield pending.slice(0, Math.min(end, 8192));
@@ -284,7 +300,7 @@ const linkedGit = (gitDir: string) => { try { return dropLinks(gitDir, new Set()
 const isLists = (v: unknown): v is Record<string, string[]> =>
   typeof v === 'object' && v !== null && !Array.isArray(v) && Object.values(v).every((a) => Array.isArray(a) && a.every((x) => typeof x === 'string'));
 
-type Draft = { state: Result['state']; exit_code: number | null; text: string; requeue?: Result['requeue']; superseded?: true; note?: string } | null; // null: cancelled
+type Draft = (Omit<Result, 'summary'> & { text: string }) | null; // null: cancelled
 const err = (text: string): Draft => ({ state: 'error', exit_code: null, text });
 
 /** #4710: a DB recipe's first step brings its test stack up (claims-integration.mjs up: compose up --wait, then
@@ -360,19 +376,22 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 // recordMerge (#6652): tells the board the default branch's tip and the PR head a PR job's merge was built from, before the recipe runs. It never
 // throws (the caller logs a failure): the job runs on, and a job with none recorded is no proof for merge-on-green
 type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[];
+  resolved?: (sha: string) => Promise<void>;
   memHeld?: () => string | null;
   supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'>; recordMerge?: (base: string, head: string) => Promise<void> };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
-  const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: new Set() };
+  const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: [] };
   try {
     mkdirSync(join(o.home, 'logs'), { recursive: true });
     mkdirSync(join(o.home, 'state'), { recursive: true });
     io.fd = openSync(log, 'a+');
     const note = { text: '' }; // #6388: a PR job's merge and parents, first in whatever the job says
-    const d = await steps(j, o, io, log, note);
+    const d = await steps(j, o, io, note);
     // mask can lengthen the text and the board refuses over 1000: cut last
-    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask((note.text + d.text).replaceAll('\0', ''))), ...(d.requeue ? { requeue: d.requeue } : {}), ...(d.superseded ? { superseded: true as const } : {}), ...(d.note ? { note: d.note } : {}) }; // Postgres text refuses NUL
+    if (!d) return null;
+    const { text, ...result } = d;
+    return { ...result, summary: cut(mask((note.text + text).replaceAll('\0', ''))) }; // Postgres text refuses NUL
   } catch (e: any) {
     if (io.fd >= 0) try { writeSync(io.fd, `runner: ${e?.message ?? e}\n`); } catch {}
     return { state: 'error', exit_code: null, summary: `error: runner fault: see cb job log ${j.id}` };
@@ -383,7 +402,7 @@ export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   }
 }
 
-async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: string }): Promise<Draft> {
+async function steps(j: JobRow, o: RunOpts, io: Io, note: { text: string }): Promise<Draft> {
   const { cfg, home, slot, stop } = o;
   // 1. trust nothing in the row: sha shape, project, repo and recipe from this PC's own config, params a map of string
   // lists. A row without a repo (a board before #3703) is main.
@@ -401,6 +420,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     : Array.isArray(j.train) && j.train.length >= 2 && j.train.length <= 10 && j.train.every((n) => Number.isSafeInteger(n) && n > 0)
       && new Set(j.train).size === j.train.length && pr === null ? (j.train as number[]) : undefined;
   if (train === undefined) return err('error: bad job row');
+  const ref = j.ref === undefined || j.ref === null ? null : typeof j.ref === 'string' && REF.test(j.ref) && pr === null && train === null ? j.ref : undefined;
+  if (ref === undefined) return err('error: bad job row');
   // #4338: a path given from the repo root counts as the same path from the recipe's folder
   const params = relPaths(recipe, j.params);
   const bad = checkParams(recipe, params);
@@ -412,8 +433,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   // lines: the commands never leave the PC
   const tail = (from: number) => {
     try {
-      const text = logTail(log, Math.min(TAIL, Math.max(0, statSync(log).size - from)));
-      return text.split('\n').filter((l) => !io.headers.has(l.replace(/\r$/, ''))).join('\n');
+      const end = fstatSync(io.fd).size;
+      return Buffer.concat([...outputChunks(io, Math.max(from, end - TAIL), end)]).toString('utf8');
     } catch { return ''; }
   };
   const summary = (from: number) => summarize(tail(from)).text;
@@ -550,6 +571,16 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if ('error' in t) return err(t.error);
     full = t.merge;
     note.text = t.note;
+  } else if (ref !== null) {
+    // #6648: a scheduled job runs the branch's commit as it is now (the fetch above brought every branch of origin, and only
+    // refs/remotes/origin/ counts, as below). It is on that branch by construction, and is the tip: nothing supersedes it
+    const rv = await git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${ref}^{commit}`], true);
+    if (stop.aborted) return null;
+    if (rv.code !== 0 || !/^[0-9a-f]{40}$/.test(rv.out.trim())) return err(`error: no branch ${ref} on origin`);
+    full = rv.out.trim();
+    note.text = `${ref} at ${full.slice(0, 12)}. `;
+    await o.resolved?.(full);
+    if (stop.aborted) return null;
   } else if (pr === null) {
     const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
     if (stop.aborted) return null;
@@ -660,7 +691,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     const prefix = folder === '.' ? '' : `${folder}/`;
     gone = missingPaths(ls.out.split('\0').filter((f) => f && f.startsWith(prefix)).map((f) => f.slice(prefix.length)), recipe, params);
   }
-  if (gone.length) return err(`error: not in the repo at ${j.sha.slice(0, 12)}: ${gone.join(', ')} (paths are relative to the recipe's folder, ${folder})`);
+  if (gone.length) return err(`error: not in the repo at ${full.slice(0, 12)}: ${gone.join(', ')} (paths are relative to the recipe's folder, ${folder})`);
 
   // 3. install when the lockfile's blob differs from this slot's last install, when the slot has no install record, and
   // always when the blob cannot be read (a lockfile missing at the sha, a wrong lockfile path)
@@ -724,6 +755,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     }
   };
   const from = fstatSync(io.fd).size;
+  const counts = new TestCounts();
   const deadline = Date.now() + recipe.timeout * 1000;
   let out: Draft | undefined, retried = false, view: string | undefined, testRetries = 0;
   // #6913: each step's time, to compare recipes step by step (its place and program only, as in the failure text); written
@@ -756,7 +788,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
         }
       } else r = await step();
       const ownOutput = tail(at);
-      const tests = await retryEbusy({ r, out: ownOutput }, a, params.files ?? [], cwd, logLines(io.fd, at), async (args, file) => {
+      const tests = await retryEbusy({ r, out: ownOutput }, a, params.files ?? [], cwd, logLines(io, at), async (args, file) => {
         writeSync(io.fd, `\nrunner: load-time EBUSY in ${file}; retrying that file once\n`);
         const start = fstatSync(io.fd).size;
         const next = await run(args, { cwd, env, io, ms: Math.max(0, deadline - Date.now()), stop });
@@ -769,17 +801,19 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       if (r.stopped) { out = null; break; }
       if (r.startFailed) { out = err(`error: could not start ${a[0]}`); break; }
       if (r.timedOut) { out = err(`error: timed out after ${Math.ceil(recipe.timeout / 60)} min`); break; }
+      const stepNoFiles = counts.readStep(tests.retried.length ? tests.out.split('\n') : logLines(io, at));
       if (r.code !== 0) {
         // counts that show nothing failing would hide why the step failed (#4417: 542 passed, 0 failed, exit 1): name the
         // step (its place and program's base name only: the command line stays on the PC) and its own last lines, ahead
-        // of the counts, so the board's 1000-char cut takes the counts first. No failing name anywhere either: counts
-        // are last-wins, so an earlier block that failed shows only in its names
-        const s = summarize(view ?? tail(from));
-        // #6697: vitest without passWithNoTests exits 1 when no file matched: say that, not "no test failed"
-        const text = s.none ? `${nothingRan(s)} ${s.text}` : s.failed === 0 && s.named === 0
+        // of the counts, so the board's 1000-char cut takes the counts first. Also check for named failures without counts.
+        const s = summarize(view ?? tail(from), counts);
+        // #6697: vitest without passWithNoTests exits 1 when no file matched: say that, not "no test failed". #6730: only when THIS
+        // step found no file and the job ran no test at all; an earlier step's "no test files found" never hides this step's failure
+        const none = !s.ran && stepNoFiles ? nothingRan({ ran: 0, skipped: 0, none: true }) : null;
+        const text = none ? `${none} ${s.text}` : s.failed === 0 && s.named === 0
           ? `step ${i + 1} of ${recipe.steps.length} (${basename(a[0]!)}) exited ${r.code}, but no test failed. Its last lines:\n${afterCounts(tail(at)) || '(no output)'}\n${s.text}`
           : s.text;
-        out = { state: 'failed', exit_code: r.code, text };
+        out = { state: 'failed', exit_code: r.code, text, ...(none && { nothing_ran: true as const }) };
         // #6745: a DB step that failed because Docker died under it is handed back, not failed. One probe, on a failed DB step only,
         // after the summary is read: its own lines must not become the step's "last lines"
         if (recipe.db && !(await dockerUp(true))) out = stop.aborted ? null : dockerDown();
@@ -787,13 +821,13 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       }
     }
     if (out === undefined) {
-      const s = summarize(view ?? tail(from));
+      const s = summarize(view ?? tail(from), counts);
       // #6697: every test skipped (a DB test without DATABASE_URL), no test file found, or no test at all is not a pass, unless the
       // recipe says such a run is fine (runner.json passIfNothingRan)
       const none = recipe.passIfNothingRan ? null : nothingRan(s);
       // #6588: skipped cases among the rest, as the recipe says (runner.json skips); first in the text, ahead of the board's 1000-char cut
       const skipped = !none && s.skipped > 0 ? recipe.skips : 'pass';
-      out = none ? { state: 'failed', exit_code: 0, text: `${none} ${s.text}` }
+      out = none ? { state: 'failed', exit_code: 0, text: `${none} ${s.text}`, nothing_ran: true }
         : skipped === 'fail' ? { state: 'failed', exit_code: 0, text: `${s.skipped} cases skipped: run them under a recipe that provides what they need (a database: itest). ${s.text}` }
         : { state: 'passed', exit_code: 0, text: skipped === 'warn' ? `PASSED WITH ${s.skipped} SKIPPED. ${s.text}` : s.text };
     }
@@ -991,7 +1025,8 @@ export async function finish(board: Board, runner: string, id: number, r: Result
   }
   for (;;) {
     try {
-      return await board('job_finish', { id, runner, state: r.state, exit_code, summary }) === true ? 'done' : 'gone';
+      const diagnostic = r.nothing_ran && summary === r.summary ? { nothing_ran: true } : {};
+      return await board('job_finish', { id, runner, state: r.state, exit_code, summary, ...diagnostic }) === true ? 'done' : 'gone';
     } catch (e: any) {
       if (e?.name === 'PostgresError' && e.code !== 'P0001' && !/^(08|40|53|57|25)/.test(e.code ?? '')) {
         say(`job #${id}: the board cannot take its end (${e.message}); giving up, it stays running until the next runner start`);

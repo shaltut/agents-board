@@ -9,15 +9,21 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { scriptReader } from '../kit/guard/core.mjs';
+import { scriptReader, startBound } from '../kit/guard/core.mjs';
+import { checkWiring, installGuard } from '../kit/guard/install.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
-const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK', 'CB_SYN', 'CB_GUARD_BOUND_MS'];
+const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK', 'CB_SYN', 'CB_GUARD_BOUND_MS', 'CB_SYN_START', 'CB_GUARD_START_MS'];
 
 // the synthetic core: the real runGuarded and helpers, an evaluate that misbehaves as CB_SYN says
 const SYNTHETIC = `import * as real from './real-core.mjs';
 import { getPriority } from 'node:os';
 export const { runGuarded, localHosts, editTargets, editPathForms, scriptReader } = real;
+// a judge that is slow to start (a loaded PC): CB_SYN_START ms of busy start-up in the judge process, or 'forever'
+if (process.argv.includes('--cb-guard-child') && process.env.CB_SYN_START) {
+  const end = process.env.CB_SYN_START === 'forever' ? Infinity : Date.now() + Number(process.env.CB_SYN_START);
+  while (Date.now() < end) { /* starting */ }
+}
 export function evaluate() {
   const mode = process.env.CB_SYN;
   if (mode === 'map') { const m = new Map(); for (let i = 0; ; i++) m.set('k' + i, { i }); }
@@ -177,3 +183,65 @@ for (const s of SHIMS) {
     assert.match(r.stdout, /judge priority -7(?!\d)/);
   });
 }
+
+// #6412 (Q4158, Ahmed: "start-up gets its own bound"): on a loaded PC starting the judge process (node and the guard's modules)
+// took 5-33 s while judging took 2-5 ms, and the 8 s bound counted both, so ordinary commands were refused. The judge says
+// when it has loaded; the 8 s bound counts from there. Start-up has its own bound, counted from the hook process's own start
+// and kept under the agent's hook timeout (a hook that overruns is skipped, which allows), and it still refuses
+for (const s of SHIMS) {
+  test(`${s.name}: a judge slow to start but quick to judge is not refused by the judging bound`, (t) => {
+    const r = run(folder(t, s.file), s, { CB_SYN: 'ok', CB_SYN_START: '1500', CB_GUARD_BOUND_MS: '700' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(s.allowed(answer(r)), r.stdout);
+  });
+  test(`${s.name}: a judge that never finishes starting is refused at the start-up bound, exit 0`, (t) => {
+    const r = run(folder(t, s.file), s, { CB_SYN: 'ok', CB_SYN_START: 'forever', CB_GUARD_START_MS: '2000' });
+    assert.equal(r.status, 0, `exit ${r.status} ${r.signal}: ${r.stderr}`);
+    assert.ok(s.blocked(answer(r)), r.stdout);
+    assert.match(JSON.stringify(answer(r)), /did not start its judge within 2000 ms/);
+    assert.ok(r.ms < 10_000, `took ${r.ms} ms`);
+  });
+}
+
+test('a judge that loaded and then loops is still refused at the judging bound, not the longer start-up one', (t) => {
+  const s = SHIMS[0]!;
+  const r = run(folder(t, s.file), s, { CB_SYN: 'loop', CB_SYN_START: '300', CB_GUARD_BOUND_MS: '700' });
+  assert.match(JSON.stringify(answer(r)), /did not answer within 700 ms/);
+  assert.ok(r.ms < 10_000, `took ${r.ms} ms`);
+});
+
+test('CB_GUARD_START_MS can only shorten the start-up bound', (t) => {
+  const s = SHIMS[0]!;
+  // a longer value is ignored: the shim's own bound (30 s for Claude) stays, so a 1.5 s start passes either way; a hang under
+  // a huge value is not waited on longer than the shim's bound (not run here: 30 s)
+  const r = run(folder(t, s.file), s, { CB_SYN: 'ok', CB_SYN_START: '1500', CB_GUARD_START_MS: '600000', CB_GUARD_BOUND_MS: '700' });
+  assert.ok(s.allowed(answer(r)), r.stdout);
+});
+
+test('each shim answers inside its agent\'s hook timeout: start-up bound plus margin stays under it', () => {
+  // the hook timeouts this checkout installs or plugins use (install.mjs, opencode-plugin*.js, pi-extension.js); Claude's is
+  // its default 60 s, and checkWiring refuses an explicit one under 35 s
+  const hook: Record<string, number> = { 'shim-claude.mjs': 35_000, 'shim-codex.mjs': 30_000, 'shim-cursor.mjs': 30_000, 'shim-agy.mjs': 15_000,
+    'shim-opencode.mjs': 15_000, 'shim-pi.mjs': 15_000 };
+  for (const [file, timeout] of Object.entries(hook)) {
+    const bound = startBound(file);
+    assert.ok(bound >= 12_000, `${file}: a start-up bound of ${bound} ms is no better than before`);
+    assert.ok(bound + 3_000 <= timeout, `${file}: ${bound} ms leaves under 3 s before the ${timeout} ms hook timeout`);
+  }
+  assert.equal(startBound('shim-unknown.mjs'), 12_000, 'a shim not named here gets the shortest bound');
+});
+
+test('checkWiring refuses a Claude hook timeout under 35 s: the start-up bound (30 s) must fit under it', (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cb-shim-timeout-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const target = join(tmp, 'guard');
+  assert.equal(installGuard(GUARD, target).ok, true);
+  const problems = (timeout: number) => {
+    const f = join(tmp, `settings-${timeout}.json`);
+    const command = `"${process.execPath}" "${join(target, 'shim-claude.mjs')}"`;
+    writeFileSync(f, JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash|PowerShell', hooks: [{ type: 'command', command, timeout }] }] } }));
+    return checkWiring(f, target, { platform: 'win32', probes: false }).problems.join('\n');
+  };
+  assert.match(problems(30), /timeout 30 s is too short/);
+  assert.doesNotMatch(problems(35), /too short/);
+});

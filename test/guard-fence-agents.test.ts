@@ -1,6 +1,7 @@
 // #4002 install gates for the non-Claude guard shims: the fence and the secret rule reach their native edit and read
 // tools (not only shell commands), the fence covers each adapter's own hook and config files, and a seat with CB_AGENT
 // but no CB_ROLE never skips the role rules. Pure: real shim processes, no DB, no agent.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -320,7 +321,8 @@ const CODE_FINE = [
   "python3 - <<'EOF'\ns = '$g (a'\nprint(s, '.claude/settings.json')\nEOF",
   "python3 - <<'EOF'\nx = f('$g',\n  'a; b', 'opencode.json')\nEOF",
   "python3 - <<'EOF'\nprint($a,\n  $(b\n  )) # opencode.json\nEOF",
-  "node -e \"log($bin,\n '$(x;', 'opencode.json')\"",
+  // #7230: single-quoted, so the shell expands nothing; double-quoted, $(x; ...) is a real substitution the guard cannot read
+  "node -e 'log($bin,\n \"$(x;\", \"opencode.json\")'",
   // a statement that only reads or prints, though it says replace or dumps, in or after a fenced folder
   `cd ~/.claude && python3 -c "import json; d = json.load(open('settings.json')); print(json.dumps(d))"`,
   "python3 - <<'EOF'\ns = open('.claude/settings.json').read()\nprint(s.replace('a', 'b'))\nEOF",
@@ -391,9 +393,9 @@ test('#5086: long inline scripts are judged in time', () => {
     'node -e "x' + ' '.repeat(100000) + kb('/ ') + ' .codex/x"', 'python -c "' + Array.from({ length: 4000 }, (_, i) => `import os as a${i}; `).join('') + kb('a1.replace(x) ') + ' .codex/x"',
     ...['a; ', 'opencode ','./opencode/x; ', '$(pwd) ', '"x" ', '\n'].map((s) => 'cd /c/ProgramData; python -c "' + kb(s) + '"'),
     ...["open('open(' ", "open(''","open('" + 'a'.repeat(78) + "' ", 'open(a(), ', '.open(', "open('open(" ].map((s) => 'python -c "p = 1\n' + kb(s) + ' .codex/x"')]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 
@@ -577,10 +579,10 @@ test('#5106: words that mean the folder the shell stands in, and relative ones, 
   assert.deepEqual(STANDING_FINE.filter(([cwd, c]) => !judged(cwd, c)).map(([cwd, c]) => `must allow in ${cwd}: ${c}`), []);
   const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
   for (const c of ['cp x ' + kb('$PWD/../'), 'cp x ' + kb('../'), kb('cd a; ') + 'cp x ProgramData', 'cp ProgramData ' + kb('a ')]) {
-    const start = Date.now();
+    const start = cpuNow();
     judged('C:\\ProgramData\\' + 'a\\'.repeat(100), c);
     judged('C:\\' + 'a'.repeat(100000), c);
-    assert.ok(Date.now() - start < 5000, `${c.slice(0, 40)}: ${Date.now() - start} ms`);
+    assert.ok(cpuNow() - start < 5000, `${c.slice(0, 40)}: ${cpuNow() - start} ms`);
   }
 });
 
@@ -608,9 +610,9 @@ test('#5106: no seat writes a home agent folder named from the home folder or wi
   assert.equal(evaluate({ tool: 'shell', command: 'echo x > .gemini/styleguide.md', role: 'builder', cwd: 'C:\\Users\\someone\\w' }).allow, true);
   const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
   for (const c of [kb('cd ~; ') + 'x .gemini', 'cd ~; ' + kb('.gemini '), 'cd' + ' '.repeat(100000) + 'x .gemini', 'cd ~ ' + kb('-a ') + 'x .gemini', 'cd ~ ' + kb('2>') + ' .gemini', kb('"') + '.gemini', kb('~/"') + '.gemini']) {
-    const start = Date.now();
+    const start = cpuNow();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
-    assert.ok(Date.now() - start < 5000, `${c.slice(0, 40)}: ${Date.now() - start} ms`);
+    assert.ok(cpuNow() - start < 5000, `${c.slice(0, 40)}: ${cpuNow() - start} ms`);
   }
 });
 
@@ -630,9 +632,9 @@ test('#5058: long runs of the machine folder\'s words are judged in time', () =>
     'cd /c/ProgramData; cd ' + kb('-L ') + 'x', 'cd /c/ProgramData; ' + kb('$a = ') + 'x', 'cd /c/ProgramData; ' + kb('env ') + 'x', 'cd /c/ProgramData; {' + kb('/c ') + 'x', 'cd /c/ProgramData; ' + kb('-c ') + 'x', 'cd /c/ProgramData; ' + kb('bash ') + 'x', 'cd /c/ProgramData; cp ' + kb('( '), 'cd /c/ProgramData; cp ' + kb('~1 '), 'cd /c/ProgramData; cp ' + kb('~1/'), 'cd /c/ProgramData/' + 'a/'.repeat(140) + '; cd /tmp; cp ' + kb('~1 '), 'cd /c/ProgramData; ' + kb('pushd; '), 'cd /c/ProgramData; pushd ' + kb('> ') + 'x', 'cd /c/ProgramData; pushd' + kb(' ') + 'x',
     'cd /c/ProgramData; cp ' + kb('$(dirs +1) '), 'cd /c/ProgramData; cp ' + kb('$(dirs  '), 'cd /c/ProgramData; cp ' + kb('${DIRSTACK[ '), 'cd /c/ProgramData; cp ' + kb('(a) '),
     ...['${PWD', '${PWD${', '${OLDPWD:-', '${DIRSTACK[1]%/} ', '${ProgramData${x}', '$(dirs -l ', '$(dirs -l -l -l -l ', '${PWD} ', '${PWD:-\'', '${PWD:-"', '${PWD:-\\', '${PWD:-${', '} ${PWD:-'].map((s) => 'cd /c/ProgramData; cp ' + kb(s))]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     shell(c, 'builder');
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 
@@ -1038,15 +1040,15 @@ test('no seat plants a link under the folder XDG_CONFIG_HOME names, or writes an
 test('a long command about OpenCode config files is judged in time', () => {
   const climbs = [`rm ${'$XDG_CONFIG_HOME/a/'.repeat(10000)}x`, `rm $XDG_CONFIG_HOME${'/a'.repeat(100000)}`, `rm ${'${XDG_CONFIG_HOME%'.repeat(12000)}`, `rm ${'%XDG_CONFIG_HOME:'.repeat(12000)}`, `rm \${XDG_CONFIG_HOME:-${'x'.repeat(200000)}`, `rm \${XDG_CONFIG_HOME:-${'${a}'.repeat(50000)}`];
   for (const c of climbs) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 60));
   }
   const xdg = [`rm ${'${XDG_CONFIG_HOME:-'.repeat(20000)}x`, `rm $XDG_CONFIG_HOME${'/'.repeat(100000)}x`, `rm $XDG_CONFIG_HOME${'/.'.repeat(60000)}x`, `cd \${XDG_CONFIG_HOME:-${'${'.repeat(60000)}`];
   for (const c of [...xdg, `cat ${'opencode/'.repeat(20000)}x`, `echo ${'tui.json '.repeat(20000)}`, `cd ${'$XDG_CONFIG_HOME/'.repeat(10000)}`, `echo x > ~/.config/opencode/${'./'.repeat(60000)}a`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 60));
   }
 });
 
@@ -1651,17 +1653,17 @@ test('long runs of redirects and quotes are judged in time', () => {
     `echo ${'x > "a b" '.repeat(n)}.codex`, `echo < ${'>"x>\\"'.repeat(n)} .codex`, `echo ${'>\x60'.repeat(n)} .codex`, `echo ${'>"$('.repeat(n)} .codex`, `echo ${'>$("'.repeat(n)} .codex`,
     `echo > "$(${'"'.repeat(n * 4)} .codex`, `pwsh -c "${'> ""'.repeat(n)} .codex`, `bash -c '${">'\\''".repeat(n)} .codex`, `${"\\'".repeat(n * 4)} > x .codex`, `bash -c '${'>\'"\'"\''.repeat(n)} .codex`,
     `echo > ${'\\'.repeat(n * 8)} .codex`, `${'\\'.repeat(n * 8)}" > x .codex`, `bash -c '${'>\\"'.repeat(n)} .codex`, `bash -c '${'>""'.repeat(n)} .codex`, `echo > ${'"'.repeat(n * 8)} .codex`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     shell(c, 'builder');
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 
 test('a long run of redirects is judged in time', () => {
   for (const c of [`echo x${'>'.repeat(100000)}.codex`, `echo ${'x>.codex '.repeat(20000)}`, `echo x${'->'.repeat(50000)}.claude`, `tee .claude${'<'.repeat(100000)}`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     shell(c, 'builder');
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 
@@ -2030,9 +2032,9 @@ test('long runs of takers and member names are judged in time', () => {
     `gi .codex ${'('.repeat(n)}${').replace'.repeat(n)}`, `gi .codex ${'(gi '.repeat(n)}${').replace'.repeat(n)}`, `gi .codex ${').replace '.repeat(n)}`, `gi .codex ${'$a = gi '.repeat(n)}`, `gi .codex ${'$a = $a\n'.repeat(n)}`, `gi .codex ${'$a in '.repeat(n)}`,
     `gi .codex ${'| gi '.repeat(n)}`, `gi .codex ${'$a.'.repeat(n * 2)}`, `gi .codex ${'.open(1'.repeat(n)}`, `gi .codex ${".open('read',".repeat(n / 2)}`, `gi .codex .open(${"'read',".repeat(n)}`, `gi .codex .open(${' '.repeat(n * 6)}x`,
     `gi .codex ).open${' '.repeat(n * 6)}x`, `gi .codex )${' '.repeat(n * 6)}.x`, `gi .codex ${'| % '.repeat(n)}`, `gi .codex .replace ${'$a = '.repeat(n)}`, `gi .codex $a = ${' '.repeat(n * 6)}x`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     shell(c, 'builder');
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 
@@ -2148,9 +2150,9 @@ test('long runs of dots, git words, quotes and separators are judged in time', (
     `cp .git -dest${':'.repeat(n * 5)}x`, `cp .git -dest${' '.repeat(n * 5)}x`, `cp .git ${'of='.repeat(n * 2)}x`, `cp .git ${'"of='.repeat(n)}x`, `cp .git -exclude${'='.repeat(n * 5)}`, `cp .git ${'-ea:'.repeat(n * 2)}`,
     `cp .git ${'<'.repeat(n * 5)}`, `cp .git ${'#'.repeat(n * 5)}`,
     `cp x git${' '.repeat(n * 5)}rev-parse config`, `${'git config core.hooksPath '.repeat(n / 4)}`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     shell(c, 'builder');
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 
@@ -2173,9 +2175,9 @@ test('a long run of linker words, paths and redirects into substitutions is judg
     `.codex ${'.open('.repeat(30000)}`, `.codex .open(${' '.repeat(200000)}x`, `.codex ${'.create('.repeat(25000)}`, `.codex .${' '.repeat(200000)}isreadonly${' '.repeat(100000)}x`, `.codex ).${' '.repeat(200000)}x`,
     // a run of line ends made the definition pattern read it from every one (115 s on 400 KB, past the hook's timeout)
     `.codex ${'\n'.repeat(200000)}x`, `.codex ${'\n '.repeat(100000)}x`, `.codex ${'\r\n'.repeat(100000)}x`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 60));
   }
 });
 
@@ -2184,9 +2186,9 @@ test('a long run of delete words and switches is judged in time', () => {
     // PR 294 re-review: a run of switches whose values hold the next command word
     `${'del/a:'.repeat(60000)}. .codex`, `${'rd/a:'.repeat(60000)}. .codex`, `${'$'.repeat(200000)} .codex`, `"${' '.repeat(100000)}${'"rd '.repeat(30000)} .codex`, `${'rd - '.repeat(40000)}.codex`, `${'$x = '.repeat(40000)}.codex`,
     `${'"'.repeat(200000)} .codex`, `${'" . '.repeat(50000)}.codex`, `${'= . '.repeat(50000)}.codex`, `(${' '.repeat(200000)}. .codex`, `"rd"${' '.repeat(200000)}" .codex`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     shell(c, 'builder');
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 
