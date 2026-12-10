@@ -13831,6 +13831,16 @@ function printedCommandWords(text) {
 
 function readings(text, shell, smart = shell === 'powershell') {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
+  if (shell === 'powershell' && /\.(?:InvokeScript|NewScriptBlock)\b/i.test(text)) {
+    // Keep the receiver's original checks and judge the method's program through the expression consumer too.
+    const quotes = psSpans(text).entries();
+    let span = quotes.next().value;
+    const expression = text.replace(PS_ENGINE_METHOD, (method, at) => {
+      while (span && span[1] <= at) span = quotes.next().value;
+      return span && span[0] <= at ? method : '; iex ';
+    });
+    if (expression !== text) read.push(expression);
+  }
   if (shell !== 'powershell') {
     const printed = printedCommandWords(text);
     if (printed !== text) read.push(printed);
@@ -14244,7 +14254,7 @@ const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Cr
 const TRAP_WORD = /(?<![\w.$/\\-])trap(?![\w./\\-])/g;
 const PS_CARRIER = /(?<![\w.$/\\-])(?:iex|invoke-expression|eval)(?![\w./\\-])/gi;
 const PS_EXPRESSION_NAME = /\b(?:iex|invoke-expression)\b/i;
-const PS_INVOKE_SCRIPT = /\$ExecutionContext\.InvokeCommand\.InvokeScript(?=[ \t]*\()/gi;
+const PS_ENGINE_METHOD = /\.(?:InvokeScript|NewScriptBlock)(?:\.Invoke)?(?=[ \t]*\()/gi;
 const PS_LABEL_VALUES = new RegExp('^[ \\t]*' + PS_LITERAL_LIST + '[ \\t]*$');
 // the call operators: & anywhere outside quotes but in && and a redirect (>&, &>, <&: R2 round 6: return & $args[0], ($x in & ..)); a . only
 // where a command starts (also after ) return throw exit in), as jq -s . $HOME/x has a . that is an argument
@@ -14526,7 +14536,7 @@ function computedExpressionInput(text, spans, vars, created) {
   return false;
 }
 export function psCodeStrings(text, freshShell = false, bash = true, scriptFields = false) {
-  if (!/iex|invoke-expression|invokescript|eval|trap|::create|newscriptblock|[&.][ \t]*[$("]|[ \t]-[A-Za-z]*c[ \t]+"?(?:\$\(|\x60)/i.test(text) && !SH_VAR_HINT.test(text)) return null; // (#5253: a shell -c word that begins with a substitution too)
+  if (!/iex|invoke-expression|eval|trap|::create|newscriptblock|[&.][ \t]*[$("]|[ \t]-[A-Za-z]*c[ \t]+"?(?:\$\(|\x60)/i.test(text) && !SH_VAR_HINT.test(text)) return null; // (#5253: a shell -c word that begins with a substitution too)
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
   const base = text.includes('<<') ? stripMessages(text) : text;
   // a call of iex by its quoted or module-qualified name is iex (& 'iex' $s, Microsoft.PowerShell.Utility\iex $s)
@@ -14540,11 +14550,6 @@ export function psCodeStrings(text, freshShell = false, bash = true, scriptField
   for (const [a, b] of spans) {
     quoted.fill(1, a, b);
     if (t[a] !== "'" && t[a + 1] !== "'" && t.slice(a, b).includes('$(')) subexpr = true; // a $( ) in a string can set anything
-  }
-  if (!bash && /\.InvokeScript/i.test(t)) {
-    // The engine method consumes program text. Judge it through the same expression-input rules.
-    const expression = t.replace(PS_INVOKE_SCRIPT, (name, at) => quoted[at] ? name : ' iex ');
-    if (expression !== t) return expression;
   }
   let unmasked = '';
   for (let i = 0; i < t.length; i++) unmasked += quoted[i] ? ' ' : t[i];
