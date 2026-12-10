@@ -37,12 +37,13 @@ if (process.argv.includes('--list') || process.argv.includes('--reap')) {
   for (const t of r.failed) console.error(`could not stop: ${t}`);
   process.exit(r.failed.length ? 1 : 0);
 }
-const url = new URL(isTest ? testDbUrl() : databaseUrl());
-const dbName = url.pathname.slice(1);
-if (isTest && !/^claude_board_test\w*$/.test(dbName)) {
+const testDbName = process.env.CB_TEST_DB ?? 'claude_board_test';
+if (isTest && !/^claude_board_test\w*$/.test(testDbName)) {
   console.error('--test only accepts database names beginning with claude_board_test');
   process.exit(1);
 }
+const url = new URL(isTest ? testDbUrl(testDbName) : databaseUrl());
+const dbName = url.pathname.slice(1);
 
 if (isTest) ensureTestPg(url.toString());
 else if (ownsPg(url.toString())) ensurePg();
