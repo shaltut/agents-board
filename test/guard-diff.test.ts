@@ -89,6 +89,105 @@ const stub = (name: string, body: string) => {
   return join(root, name);
 };
 
+test('#7397: transcript comparison keeps shell and cwd, filters by call time, and prints private rows only on request', () => {
+  const home = mkdtempSync(join(tmpdir(), 'guard-transcript-'));
+  const timestamp = new Date().toISOString();
+  const privateText = 'echo synthetic-private-query';
+  const record = (tool: string, cwd: string, time = timestamp) => ({
+    timestamp: time, cwd, message: { content: [{ type: 'tool_use', name: tool, input: { command: privateText } }] },
+  });
+  const save = (subdir: string, rows: unknown[]) => {
+    const dir = join(home, subdir, 'nested');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'sample.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
+  };
+  save('.claude/projects', [record('Bash', home), record('PowerShell', home), record('Bash', join(home, 'other')),
+    record('Bash', join(home, 'old'), '2000-01-01T00:00:00Z'), record('Read', home)]);
+  const call = (name: string, args: object) => ({ timestamp, type: 'response_item',
+    payload: { type: 'function_call', name, arguments: JSON.stringify(args) } });
+  save('.codex/sessions', [{ timestamp: '2000-01-01T00:00:00Z', type: 'session_meta', payload: { cwd: home } },
+    call('exec_command', { cmd: privateText, shell: 'overridden' }), call('unrelated', { command: 'ignore' }),
+    call('exec_command', { cmd: 'echo previously blocked' })]);
+  const guard = (name: string, expression: string) => stub(name,
+    `export const localHosts = () => ['fixture-host'];
+    export const scriptReader = () => () => null;
+    export function evaluate(r) {
+      if (!r.freshShell || !r.hosts.includes('fixture-host') || r.protectedBranches.join() !== 'fixture-branch' ||
+          r.caps !== 'fixture-caps' || r.deployHost !== 'fixture-host' || r.allowAsk !== true) throw Error();
+      if (r.stdin === true) {
+        if ('psTool' in r || r.agent !== 'fixture-agent' || r.shell !== (process.platform === 'win32' ? 'powershell' : 'bash')) throw Error();
+      } else if (r.psTool !== (r.shell === 'powershell') || 'stdin' in r || 'agent' in r) throw Error();
+      return {allow: ${expression}, kind: "role", reason: r.command + r.cwd};
+    }`);
+  const old = guard('typed-old', '!r.command.endsWith("blocked")');
+  const fresh = guard('typed-new', 'r.psTool !== true');
+  const go = (...flags: string[]) => spawnSync(process.execPath, [SCRIPT, '--transcripts', '8', '--base', old,
+    '--head', fresh, '--json', ...flags], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home,
+      CB_PROTECTED_BRANCHES: 'fixture-branch', CB_CAPS: 'fixture-caps', CB_AGENT: 'fixture-agent', VPS: 'fixture-host', CB_ALLOW_ASK: '1' } });
+  const quiet = go();
+  assert.equal(quiet.status, 1, quiet.stderr);
+  const out = JSON.parse(quiet.stdout);
+  assert.deepEqual([out.same, out.looser, out.stricter, out.errors, out.slow], [3, 1, 1, 0, 0]);
+  assert.deepEqual(out.byReason, { role: 1 });
+  assert.ok(!quiet.stdout.includes(home) && !quiet.stdout.includes(privateText));
+  assert.ok(go('--show-commands').stdout.includes(privateText));
+
+  save('.claude/projects', [{ ...record('Bash', home), cwd: undefined }, record('Bash', 'relative')]);
+  save('.codex/sessions', [
+    call('exec_command', { cmd: privateText, workdir: home }),
+    call('exec_command', { cmd: privateText }), call('exec_command', { cmd: privateText, workdir: 'relative' }),
+    { timestamp, type: 'turn_context', payload: { cwd: home } },
+    call('exec_command', { cmd: privateText, workdir: 'relative' }),
+    call('exec_command', { cmd: privateText, workdir: join(home, 'relative') }),
+  ]);
+  const mixed = go();
+  assert.equal(mixed.status, 0, mixed.stderr);
+  const partial = JSON.parse(mixed.stdout);
+  assert.deepEqual([partial.commands, partial.same, partial.missingCwd, partial.errors], [2, 2, 4, 0]);
+  assert.ok(!mixed.stdout.includes(home) && !mixed.stdout.includes(privateText));
+  save('.codex/sessions', []);
+  const skipped = go();
+  assert.equal(skipped.status, 0);
+  assert.equal(JSON.parse(skipped.stdout).missingCwd, 2);
+});
+
+test('#7374: compare whole scripts for five roles without printing their contents', () => {
+  const dir = join(root, 'sample scripts');
+  mkdirSync(dir);
+  for (const name of ['first', 'second']) writeFileSync(join(dir, name + '.sh'), 'echo private-fixture-' + name);
+  const side = (name: string, changed: boolean) => stub(name, `
+    export const scriptReader = (cwd, fs) => file => fs.readFileSync(fs.resolve(cwd, file), 'utf8');
+    export function evaluate(req) {
+      const file = req.command.slice(5).replace(/^'|'$/g, '');
+      const body = req.readScript(file);
+      if (${changed} && body.endsWith('first')) return {allow:false, kind:'role', reason:body};
+      if (${changed}) {
+        const start = process.cpuUsage();
+        while (process.cpuUsage(start).user < 25000) {}
+      }
+      return {allow:true};
+    }`);
+  const base = side('scripts-base', false), head = side('scripts-head', true);
+  const list = corpusFile('script-paths.txt', 'sample scripts/first.sh\nsample scripts/second.sh\n');
+  for (const [before, after] of [[BASE, base], [base, BASE]]) {
+    const missingReader = run('--scripts', list, '--base', before, '--head', after, '--json');
+    assert.equal(missingReader.status, 3);
+    const incomplete = JSON.parse(missingReader.stdout);
+    assert.equal(incomplete.incomplete, true);
+    assert.equal(incomplete.errors, 10);
+  }
+  for (const source of [dir, list]) {
+    const r = run('--scripts', source, '--base', base, '--head', head, '--json');
+    assert.equal(r.status, 1, r.stderr);
+    assert.doesNotMatch(r.stdout + r.stderr, /private-fixture/);
+    const report = JSON.parse(r.stdout);
+    assert.equal(report.asks, 10);
+    assert.deepEqual(report.findings.filter((f: any) => f.head.answer === 'refuse').map((f: any) => f.role).sort(),
+      ['architect', 'builder', 'lead', 'qa', 'reviewer']);
+    assert.equal(report.findings.filter((f: any) => f.file.endsWith('second.sh') && f.slow).length, 5);
+  }
+});
+
 test('#7270: a run that judged nothing, or in which a side threw, is incomplete (exit 3, INCOMPLETE) with or without --fail-looser', () => {
   const throws = stub('throws', 'export const evaluate = () => { throw new Error("x"); };\n');
   const rows = corpusFile('t.json', ['ls', 'echo hi']);

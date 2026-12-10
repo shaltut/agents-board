@@ -21,6 +21,17 @@ test('#7224: a Windows host named by a PowerShell FilePath operand requires merg
   assert.equal(evaluate({ tool: 'shell', command, role: 'reviewer', shell: 'powershell' }).allow, false);
 });
 
+test('#7450: posting a GitHub verdict requires a seat with capabilities', () => {
+  for (const command of ['gh pr comment 1 --body hello', 'gh pr review 1 --approve']) {
+    for (const role of ['watcher', 'reviewer']) {
+      assert.equal(evaluate({ tool: 'shell', command, role, caps: 'none' }).allow, false, command);
+    }
+    for (const role of ['builder', 'reviewer']) {
+      assert.equal(evaluate({ tool: 'shell', command, role }).allow, true, command);
+    }
+  }
+});
+
 test('#7207: piping a board notification to Out-Null preserves its literal message boundary', () => {
   const message = "cb tell lead 'meeting notes'";
   assert.ok(!stripMessages(message).includes('meeting notes'));
@@ -437,12 +448,12 @@ test('#4834: a heredoc body a shell runs is judged; a body written to a file or 
     text("cat > notes.md <<'EOF' || echo no"),
     text("cat > notes.md <<'EOF' && git add notes.md"),
   ].filter((c) => !allow(c)), []);
-  // #4837 (PR 348, lead ruling): a message heredoc inside a substitution is read as code, so one whose text pairs unset with the seat
-  // variable's name is refused (the accepted cost; word the message without the pair, or write it to a file and pass -F)
+  // #4837 (PR 348) read a message heredoc inside a substitution as code, so one whose text paired unset with the seat variable's name
+  // was refused (the accepted cost). #7148 reverses that: it is text, as the same words in a quoted message always were
   assert.deepEqual([
     text(`git commit -m "$(cat <<'EOF'`, '\n)"'),
     text(`git add -A && git commit -m "$(cat <<'EOF'`, '\n)"'),
-  ].filter(allow), []);
+  ].filter((c) => !allow(c)), []);
 });
 
 // #4774: message text is dropped only where a shell runs the message command. In each of these the command, or the

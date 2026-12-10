@@ -127,6 +127,36 @@ test('a role with no capabilities reads and reports', () => {
   assert.equal(edit('watcher', 'none').allow, false);
 });
 
+test('#7450: a seat with no capabilities has a closed list of GitHub reads', () => {
+  for (const c of ['gh -R demo/app pr view 1', 'gh issue list', 'gh pr diff 1', 'gh pr checks 1',
+    'gh status', 'gh search prs example', 'gh auth status', 'which gh']) {
+    assert.equal(sh(c, 'watcher', 'none').allow, true, c);
+  }
+  for (const c of ['gh api user', 'gh co 1', 'gh run download 1', 'gh issue edit 1 --title list',
+    'gh pr view 1 && gh pr comment 1 --body hello', 'gh -R demo/app pr review 1 --approve']) {
+    assert.equal(sh(c, 'watcher', 'none').allow, false, c);
+  }
+  assert.equal(sh('gh pr review 1 --approve', 'auditor', 'research').allow, true);
+});
+
+test('#7450: a persistent shell refuses the helper setter before a later GitHub read', () => {
+  const seat = { tool: 'shell', shell: 'bash', role: 'watcher', caps: 'none', freshShell: false };
+  assert.equal(evaluate({ ...seat, command: 'export GH_PAGER=cat' }).allow, false);
+  assert.equal(evaluate({ ...seat, command: 'gh pr view 2' }).allow, true);
+});
+
+test('#7450: GitHub reads cannot select a helper program on a capability-free seat', () => {
+  for (const name of ['GH_PAGER', 'PAGER', 'GH_BROWSER', 'BROWSER', 'GH_EDITOR']) {
+    for (const command of [`${name}=cat gh pr diff 1`, `export ${name}=cat; gh pr view 1 --web`,
+      `export ${name}; gh pr view 1`, `$env:${name} = 'cat'; gh pr view 1`]) {
+      assert.equal(sh(command, 'watcher', 'none').allow, false, command);
+    }
+    assert.equal(sh(`gh search code '${name}'`, 'watcher', 'none').allow, true);
+    assert.equal(sh(`gh search code '${name}=cat'`, 'watcher', 'none').allow, true);
+  }
+  assert.equal(sh('GH_PAGER=cat gh pr view 1', 'reviewer').allow, true);
+});
+
 test('fail closed: a custom role without CB_CAPS, an unreadable CB_CAPS, a bad role name: every tool blocks', () => {
   for (const [role, caps] of [['tester', undefined], ['tester', 'fly'], ['builder', 'build,fly'], ['Bad Name', 'write'], ['x'.repeat(40), 'write']] as const) {
     const v = sh('ls', role, caps);

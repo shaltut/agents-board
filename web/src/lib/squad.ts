@@ -14,13 +14,13 @@ export type Role = string
 export type LibRole = { name: string; caps: string[]; scope: 'single' | 'project' | 'repo' | 'area'; letter: string | null
   model: string | null; agent?: string | null; builtin: boolean; squads?: string[] }
 const BUILTIN: readonly LibRole[] = [
-  { name: 'lead', caps: ['lead', 'merge', 'write'], scope: 'single', letter: null, model: 'opus', builtin: true },
-  { name: 'architect', caps: ['design', 'steer', 'write'], scope: 'project', letter: 'A', model: 'opus', builtin: true },
-  { name: 'owner', caps: ['design', 'write'], scope: 'area', letter: 'O', model: 'opus', builtin: true },
-  { name: 'builder', caps: ['build', 'write'], scope: 'repo', letter: 'B', model: 'sonnet', builtin: true },
-  { name: 'reviewer', caps: ['review'], scope: 'repo', letter: 'R', model: 'opus', builtin: true },
-  { name: 'qa', caps: ['qa'], scope: 'project', letter: 'Q', model: 'sonnet', builtin: true },
-  { name: 'investigator', caps: ['research'], scope: 'project', letter: 'I', model: 'opus', builtin: true },
+  { name: 'lead', caps: ['lead', 'merge', 'write', 'move', 'ask'], scope: 'single', letter: null, model: 'opus', builtin: true },
+  { name: 'architect', caps: ['design', 'steer', 'write', 'move', 'ask'], scope: 'project', letter: 'A', model: 'opus', builtin: true },
+  { name: 'owner', caps: ['design', 'write', 'move', 'ask'], scope: 'area', letter: 'O', model: 'opus', builtin: true },
+  { name: 'builder', caps: ['build', 'write', 'move', 'ask'], scope: 'repo', letter: 'B', model: 'sonnet', builtin: true },
+  { name: 'reviewer', caps: ['review', 'move', 'ask'], scope: 'repo', letter: 'R', model: 'opus', builtin: true },
+  { name: 'qa', caps: ['qa', 'move', 'ask'], scope: 'project', letter: 'Q', model: 'sonnet', builtin: true },
+  { name: 'investigator', caps: ['research', 'move', 'ask'], scope: 'project', letter: 'I', model: 'opus', builtin: true },
 ]
 let LIBRARY: readonly LibRole[] = BUILTIN
 /** null or an empty list (a board before #6854 slice 3): back to the built-ins. */

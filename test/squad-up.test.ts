@@ -107,7 +107,7 @@ test('orch@<machine> leading another project: this project\'s lead starts as <pr
   assert.deepEqual(was, { name: 'demo-orch@shaltoot', role: 'lead', repo: 'main', model: 'opus', machine: 'shaltoot', herdr: null,
     cwd: '/Users/me/Work/demo', workspace: 'demo-claude-lead-default', tabLabel: 'orch', settings: 'C:/b/kit/permissions/lead.json',
     prompt: 'cb iam demo-orch@shaltoot demo --role lead --model opus --effort default, then cb role lead, then cb next' });
-  assert.deepEqual({ seatKey, agent, board, env }, { seatKey: '1', agent: 'claude', board: 'C:/b', env: { CB_ROLE: 'lead', CB_CAPS: 'lead,merge,write', CB_AGENT: 'claude' } });
+  assert.deepEqual({ seatKey, agent, board, env }, { seatKey: '1', agent: 'claude', board: 'C:/b', env: { CB_ROLE: 'lead', CB_CAPS: 'lead,merge,write,move,ask', CB_AGENT: 'claude' } });
   // the next run: the alternate lead is live in demo, skipped as live like any squad name
   const again = planSquad('demo', squad, [{ actor: 'orch@shaltoot', machine: 'shaltoot', project: 'other', role: 'lead' },
     { actor: 'demo-orch@shaltoot', machine: 'shaltoot', project: 'demo', role: 'lead' }], {});
@@ -310,12 +310,12 @@ test('squad up: a quiet lead: no lead started, one line names it and how to fix 
   const quietRow = (min: number) => ({ actor: 'QO@shaltoot', project: 'demo', live: false, machine: 'shaltoot', role: 'lead', last_seen: ago(min) });
   const f = fake((c) => (c.args[1] === 'get' ? GONE : undefined));
   const out = await squadUp('demo', true, callFn([...rows([['orch@shaltoot', 'other', true, 'lead']]), quietRow(10)]), f.run);
-  assert.match(out, /^skip lead: QO@shaltoot leads demo but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write' --env 'CB_AGENT=claude', or cb iam <name> demo --role lead$/m);
+  assert.match(out, /^skip lead: QO@shaltoot leads demo but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write,move,ask' --env 'CB_AGENT=claude', or cb iam <name> demo --role lead$/m);
   assert.doesNotMatch(out, /start \S*orch/);
   assert.ok(!f.calls.some((c) => c.args[1] === 'get' && /orch/.test(c.args[2]!)));
   // squad up never starts it, so never gives it the protected list: the line says how (#3746)
   const prot = await squadUp('demo', true, async (fn: string) => (fn === 'squad_get' ? { ...squad, protected: ['development', 'releases/*'] } : [quietRow(10)]), fake(() => GONE).run);
-  assert.match(prot, /^skip lead: QO@shaltoot leads demo but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write' --env 'CB_AGENT=claude' --env 'CB_PROTECTED_BRANCHES=development,releases\/\*', or cb iam <name> demo --role lead$/m);
+  assert.match(prot, /^skip lead: QO@shaltoot leads demo but is not live \(last seen 10 min ago\): restart it by hand in a tab made with herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write,move,ask' --env 'CB_AGENT=claude' --env 'CB_PROTECTED_BRANCHES=development,releases\/\*', or cb iam <name> demo --role lead$/m);
   assert.match(await squadUp('demo', true, callFn([quietRow(125)]), fake(() => GONE).run), /\(last seen 2h 5m ago\)/);
   // #3779: the board's clock ahead of this one: never "last seen -3 min ago"
   assert.match(await squadUp('demo', true, callFn([quietRow(-3)]), fake(() => GONE).run), /\(last seen 0 min ago\)/);
@@ -821,7 +821,7 @@ const ROLE_ENV = ['builder', 'builder', 'reviewer', 'lead'].map((r) => ['--env',
 
 test('protected branches: tab create and workspace create each carry --env CB_PROTECTED_BRANCHES (#3746)', () => {
   const { f, launch } = launchFour({ ...wsSquad, protected: ['development', 'releases/*'] });
-  assert.deepEqual(launch('demo-B1@macbook').env, { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'claude', CB_PROTECTED_BRANCHES: 'development,releases/*' });
+  assert.deepEqual(launch('demo-B1@macbook').env, { CB_ROLE: 'builder', CB_CAPS: 'build,write,move,ask', CB_AGENT: 'claude', CB_PROTECTED_BRANCHES: 'development,releases/*' });
   f.calls.filter(paneMaker).forEach((c, i) => assert.deepEqual(c.args.slice(-8), [...ROLE_ENV[i]!, ...ENV], c.args.join(' ')));
   assert.ok(f.calls.filter((c) => !paneMaker(c)).every((c) => !c.args.includes('--env')), 'only the calls that make a pane');
 });
@@ -829,7 +829,7 @@ test('protected branches: tab create and workspace create each carry --env CB_PR
 test('protected branches: a squad without them, or with an empty list, passes no CB_PROTECTED_BRANCHES; CB_ROLE and CB_AGENT always (#3746, #4002)', () => {
   for (const s of [wsSquad, { ...wsSquad, protected: [] }]) {
     const { f, launch } = launchFour(s);
-    assert.deepEqual(launch('demo-B1@macbook').env, { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'claude' });
+    assert.deepEqual(launch('demo-B1@macbook').env, { CB_ROLE: 'builder', CB_CAPS: 'build,write,move,ask', CB_AGENT: 'claude' });
     f.calls.filter(paneMaker).forEach((c, i) => assert.deepEqual(c.args.slice(-6), ROLE_ENV[i], c.args.join(' ')));
     assert.ok(f.calls.every((c) => !c.args.some((a) => a.startsWith('CB_PROTECTED_BRANCHES'))));
     assert.ok(f.calls.filter((c) => !paneMaker(c)).every((c) => !c.args.includes('--env')), 'only the calls that make a pane');
@@ -883,7 +883,7 @@ test('seatSpec resolves per-seat overrides and non-Claude prompt includes --agen
   assert.equal(b3.agent, 'codex');
   assert.equal(b3.model, 'gpt-6.1-sol');
   assert.deepEqual(b3.fallback, [{ agent: 'opencode', model: 'anthropic/claude-opus-5-5' }]);
-  assert.deepEqual(b3.env, { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'codex' });
+  assert.deepEqual(b3.env, { CB_ROLE: 'builder', CB_CAPS: 'build,write,move,ask', CB_AGENT: 'codex' });
   assert.equal(b3.prompt, 'cb iam demo-B3@macbook demo --role builder --model gpt-6.1-sol --effort default --agent codex, then cb role builder, then cb next');
   // a Claude seat's override changes its model only: the prompt has no --agent
   assert.equal(launchFor('demo', MIXED, mixedWant('demo-B2@macbook'), 'resume').prompt, 'cb iam demo-B2@macbook demo --role builder --model opus --effort default, then cb role builder, then cb resume');
@@ -926,15 +926,15 @@ test('launchFor (#4429): a non-claude seat carries the launching machine\'s CB_M
   const prot = { ...MIXED, protected: ['main'] };
   // injected env: forwarded as mcpGateOk reads it (trimmed, lowercased), before CB_PROTECTED_BRANCHES, which stays last
   assert.deepEqual(launchFor('demo', prot, b3, 'next', { CB_MCP_GATE_OK: ' Codex, agy ' }).env,
-    { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'codex', CB_MCP_GATE_OK: 'codex,agy', CB_PROTECTED_BRANCHES: 'main' });
+    { CB_ROLE: 'builder', CB_CAPS: 'build,write,move,ask', CB_AGENT: 'codex', CB_MCP_GATE_OK: 'codex,agy', CB_PROTECTED_BRANCHES: 'main' });
   assert.deepEqual(Object.keys(launchFor('demo', prot, b3, 'next', { CB_MCP_GATE_OK: 'codex' }).env).at(-1), 'CB_PROTECTED_BRANCHES');
   assert.equal(launchFor('demo', MIXED, agy, 'next', { CB_MCP_GATE_OK: 'agy' }).env.CB_MCP_GATE_OK, 'agy');
   // agent names only: the restart hint single-quotes the value, so a quote or a command never travels
   assert.equal(launchFor('demo', MIXED, b3, 'next', { CB_MCP_GATE_OK: "codex,it's; rm -rf ~" }).env.CB_MCP_GATE_OK, 'codex');
   // never a default: unset, empty, only commas or no agent name give no key
-  for (const env of [{}, { CB_MCP_GATE_OK: '' }, { CB_MCP_GATE_OK: ' , ' }, { CB_MCP_GATE_OK: "it's; rm -rf ~,grok" }]) assert.deepEqual(launchFor('demo', MIXED, b3, 'next', env).env, { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'codex' });
+  for (const env of [{}, { CB_MCP_GATE_OK: '' }, { CB_MCP_GATE_OK: ' , ' }, { CB_MCP_GATE_OK: "it's; rm -rf ~,grok" }]) assert.deepEqual(launchFor('demo', MIXED, b3, 'next', env).env, { CB_ROLE: 'builder', CB_CAPS: 'build,write,move,ask', CB_AGENT: 'codex' });
   // a Claude seat: claude has no MCP gate, its launch stays byte-identical
-  assert.deepEqual(launchFor('demo', MIXED, b1, 'next', { CB_MCP_GATE_OK: 'codex' }).env, { CB_ROLE: 'builder', CB_CAPS: 'build,write', CB_AGENT: 'claude' });
+  assert.deepEqual(launchFor('demo', MIXED, b1, 'next', { CB_MCP_GATE_OK: 'codex' }).env, { CB_ROLE: 'builder', CB_CAPS: 'build,write,move,ask', CB_AGENT: 'claude' });
   // squad up (planSquad) and the supervisor (supervise-plan) pass no env: this process's is read, so the PC's or the Mac's
   // value rides on the herdr --env of a local or a --machine launch alike
   process.env.CB_MCP_GATE_OK = 'codex';
@@ -951,7 +951,7 @@ test('launchFor (#4429): a non-claude seat carries the launching machine\'s CB_M
     const lead = { ...squad, roles: { ...squad.roles, lead: { ...squad.roles.lead, agent: 'codex' } } };
     const out = await squadUp('demo', true, async (fn: string) => (fn === 'squad_get' ? lead
       : [{ actor: 'QO@shaltoot', project: 'demo', live: false, machine: 'shaltoot', role: 'lead', last_seen: ago(10) }]), fake(() => GONE).run);
-    assert.match(out, /herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write' --env 'CB_AGENT=codex' --env 'CB_MCP_GATE_OK=codex', or cb iam/);
+    assert.match(out, /herdr tab create --env 'CB_ROLE=lead' --env 'CB_CAPS=lead,merge,write,move,ask' --env 'CB_AGENT=codex' --env 'CB_MCP_GATE_OK=codex', or cb iam/);
   } finally { delete process.env.CB_MCP_GATE_OK; }
 });
 

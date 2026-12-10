@@ -16,9 +16,15 @@
 // --repo DIR      the git repository refs are read from, and what "." means (default: the repository this script is in)
 // --roles, --shells  what to ask each row as (default builder, reviewer, lead; bash, none, powershell; "none" is no shell named, no role is "-")
 // --show N         the first N looser rows per role (default 10); --json prints one JSON object; --fail-looser exits 1 when looser > 0
+// --scripts PATH   separate mode: judge .sh files in a directory tree or a newline-separated list (relative to the list).
+//                  Exit 1 for a new refusal or a head over 3 CPU seconds or twice the base, 3 for an incomplete run.
+// --transcripts HOURS  compare recent Claude Code and Codex shell calls (builder by default, or --roles).
+//                  Only counts and refusal categories are printed unless --show-commands is supplied.
+import { transcriptCommands } from './guard-transcripts.mjs';
 import { execFileSync } from 'node:child_process';
+import { closeSync, openSync, readSync } from 'node:fs';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -122,31 +128,140 @@ async function corpusOf() {
   return [...new Set(rows.filter((r) => typeof r === 'string' && r.length))];
 }
 
-const [A, B, corpus] = await Promise.all([load(base), load(head), corpusOf()]);
-const ask = (m, command, role, shell) => {
-  try { return m.mod.evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] }).allow === true ? 'allow' : 'refuse'; } catch { return 'error'; }
-};
-const tally = { baseSha: A.label, headSha: B.label, corpus: opt('corpus').length ? opt('corpus').join(',') + (flag('tests') ? ' + tests' : '') : 'tests', rows: corpus.length, asks: 0, looser: 0, stricter: 0, same: 0, errors: 0, byRole: {}, looserRows: {} };
-for (const command of corpus) for (const role of roles) for (const shell of shells) {
-  const a = ask(A, command, role, shell), b = ask(B, command, role, shell), r = role ?? '-';
-  const by = (tally.byRole[r] ??= { looser: 0, stricter: 0 });
-  tally.asks++;
-  if (a === 'error' || b === 'error') { tally.errors++; continue; }
-  if (a === 'refuse' && b === 'allow') {
-    tally.looser++; by.looser++;
-    const list = (tally.looserRows[r] ??= []);
-    if (list.length < show) list.push(`${shell ?? 'none'}: ${JSON.stringify(command).slice(0, 300)}`);
-  } else if (a === 'allow' && b === 'refuse') { tally.stricter++; by.stricter++; } else tally.same++;
+function scriptFiles(source) {
+  if (!source || !existsSync(source)) fail('--scripts needs a directory or a list of .sh paths');
+  if (statSync(source).isDirectory()) {
+    return readdirSync(resolve(source), { recursive: true, withFileTypes: true })
+      .filter(f => f.isFile() && f.name.endsWith('.sh')).map(f => join(f.parentPath, f.name)).sort();
+  }
+  if (!statSync(source).isFile() || source.endsWith('.sh')) fail('--scripts expects a list file or directory');
+  const files = readFileSync(source, 'utf8').split(/\r?\n/).filter(Boolean).map(f => resolve(dirname(source), f));
+  if (files.some(f => !f.endsWith('.sh') || !statSync(f, { throwIfNoEntry: false })?.isFile())) fail('invalid .sh path in script list');
+  return [...new Set(files)];
 }
-// a run that judged nothing, or in which one side threw, cannot certify a zero: exit 3, with or without --fail-looser
-const incomplete = tally.asks === 0 || tally.errors > 0;
-if (flag('json')) console.log(JSON.stringify({ base, head, incomplete, ...tally }));
-else {
-  console.log(`guard-diff: base ${base} = ${tally.baseSha}\n            head ${head} = ${tally.headSha}\n            corpus ${tally.corpus}: ${tally.rows} rows x ${roles.length} roles x ${shells.length} shells = ${tally.asks} asks`);
-  console.log(`looser ${tally.looser}, stricter ${tally.stricter}, same ${tally.same}, errors ${tally.errors} (one side threw)`);
-  if (incomplete) console.log(`INCOMPLETE: ${tally.asks === 0 ? 'no row was judged' : `${tally.errors} asks threw`}: this run certifies nothing`);
-  for (const [r, v] of Object.entries(tally.byRole)) console.log(`  ${r}: looser ${v.looser}, stricter ${v.stricter}`);
-  for (const [r, list] of Object.entries(tally.looserRows)) for (const row of list) console.log(`LOOSER ${r}/${row}`);
+
+function judgeCommand(core, request, requireReader = false) {
+  const start = process.cpuUsage();
+  let answer = 'error', reason = 'evaluation failed';
+  try {
+    const readScript = core.scriptReader?.(request.cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync }) ?? null;
+    if (requireReader && typeof readScript !== 'function') throw new Error('whole-script comparison requires a script reader');
+    const result = core.evaluate({ tool: 'shell', freshShell: true, ...request, readScript });
+    if (typeof result.allow === 'boolean' && !(result.kind === 'input' && /^guard error \(/.test(result.reason))) {
+      answer = result.allow ? 'allow' : 'refuse';
+      // Free-form guard reasons can quote source. Only print the guard's fixed refusal categories.
+      reason = result.allow ? 'allowed' : ['role', 'dangerous', 'input', 'ask'].includes(result.kind) ? result.kind : 'guard refusal';
+    }
+  } catch { /* Exception text can also contain script text. */ }
+  const { user, system } = process.cpuUsage(start);
+  return { answer, reason, cpuMs: (user + system) / 1000 };
 }
-if (incomplete) process.exit(3);
-if (flag('fail-looser') && tally.looser > 0) process.exit(1);
+
+async function compareScripts() {
+  if (opt('scripts').length !== 1 || ['roles', 'shells', 'corpus', 'tests', 'tests-dir'].some(flag))
+    fail('--scripts takes one source and judges all five roles as bash');
+  const files = scriptFiles(opt('scripts')[0]);
+  const [a, b] = await Promise.all([load(base), load(head)]);
+  const report = { baseSha: a.label, headSha: b.label, scripts: files.length, asks: 0, errors: 0, findings: [] };
+  let regression = false;
+  for (const file of files) for (const role of ['builder', 'reviewer', 'architect', 'qa', 'lead']) {
+    const request = { command: "bash '" + file.replaceAll("'", "'\\''") + "'", cwd: dirname(file), role, shell: 'bash',
+      protectedBranches: ['main', 'master'], hosts: [] };
+    const before = judgeCommand(a.mod, request, true), after = judgeCommand(b.mod, request, true);
+    report.asks++;
+    const error = before.answer === 'error' || after.answer === 'error';
+    if (error) report.errors++;
+    const slow = after.cpuMs > 3000 || after.cpuMs > 2 * before.cpuMs;
+    if (slow || error || before.answer !== after.answer) {
+      report.findings.push({ file, role, base: before, head: after, slow });
+      if (slow || after.answer === 'refuse' || flag('fail-looser')) regression = true;
+    }
+  }
+  const incomplete = !report.asks || report.errors > 0;
+  if (flag('json')) console.log(JSON.stringify({ base, head, incomplete, ...report }));
+  else {
+    console.log(`guard-diff: ${base} (${a.label}) to ${head} (${b.label}), ${report.scripts} scripts, ${report.asks} comparisons`);
+    for (const f of report.findings) console.log(`${JSON.stringify(f.file)} ${f.role}: ${f.base.answer} (${f.base.reason}) -> ${f.head.answer} (${f.head.reason}); CPU ${f.base.cpuMs} -> ${f.head.cpuMs} ms${f.slow ? ' SLOW' : ''}`);
+    if (incomplete) console.log(`INCOMPLETE: ${report.asks} comparisons, ${report.errors} errors`);
+  }
+  process.exitCode = incomplete ? 3 : regression ? 1 : 0;
+}
+
+async function compareTranscripts() {
+  const hours = Number(opt('transcripts')[0]);
+  if (opt('transcripts').length !== 1 || !Number.isFinite(hours) || hours <= 0 ||
+      ['scripts', 'tests', 'tests-dir', 'corpus', 'shells'].some(flag)) fail('--transcripts needs one positive number of hours and uses the recorded shell');
+  const [a, b] = await Promise.all([load(base), load(head)]);
+  const corpus = await transcriptCommands(hours);
+  const report = { baseSha: a.label, headSha: b.label, commands: 0, same: 0, looser: 0, stricter: 0,
+    missingCwd: corpus.missingCwd, errors: corpus.errors, slow: 0, byReason: {} };
+  if (flag('show-commands')) report.findings = [];
+  const env = process.env;
+  const shared = { protectedBranches: (env.CB_PROTECTED_BRANCHES ?? '').split(',').map(s => s.trim()).filter(Boolean),
+    caps: env.CB_CAPS, allowAsk: env.CB_ALLOW_ASK === '1', deployHost: env.VPS };
+  const host = hostname(), interfaces = networkInterfaces();
+  const oldHosts = a.mod.localHosts(host, interfaces), newHosts = b.mod.localHosts(host, interfaces);
+  for (const { command, cwd, tool } of corpus.rows) {
+    report.commands++;
+    const hook = tool === 'Codex'
+      ? { shell: process.platform === 'win32' ? 'powershell' : 'bash', stdin: true, agent: env.CB_AGENT?.trim() || null }
+      : { shell: tool === 'PowerShell' ? 'powershell' : 'bash', psTool: tool === 'PowerShell' };
+    for (const role of flag('roles') ? roles : ['builder']) {
+      const request = { ...shared, ...hook, command, cwd, role };
+      const old = judgeCommand(a.mod, { ...request, hosts: oldHosts });
+      const next = judgeCommand(b.mod, { ...request, hosts: newHosts });
+      if (next.cpuMs > 5000) report.slow++;
+      if (old.answer === 'error' || next.answer === 'error') { report.errors++; continue; }
+      if (old.answer === next.answer) report.same++;
+      else if (next.answer === 'allow') report.looser++;
+      else {
+        report.stricter++;
+        report.byReason[next.reason] = (report.byReason[next.reason] ?? 0) + 1;
+        report.findings?.push({ command, cwd, tool, shell: hook.shell, role, reason: next.reason });
+      }
+    }
+  }
+  if (flag('json')) console.log(JSON.stringify(report));
+  else {
+    for (const [k, v] of Object.entries(report)) {
+      if (k !== 'findings') console.log(k, JSON.stringify(v));
+    }
+    for (const row of report.findings ?? []) console.log(JSON.stringify(row));
+  }
+  process.exitCode = (!report.commands && !report.missingCwd) || report.errors ? 3 : report.stricter || (flag('fail-looser') && report.looser) ? 1 : 0;
+}
+
+if (flag('transcripts')) await compareTranscripts();
+else if (flag('scripts')) await compareScripts();
+else await compareLiterals();
+
+async function compareLiterals() {
+  const [A, B, corpus] = await Promise.all([load(base), load(head), corpusOf()]);
+  const ask = (m, command, role, shell) => {
+    try { return m.mod.evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] }).allow === true ? 'allow' : 'refuse'; } catch { return 'error'; }
+  };
+  const tally = { baseSha: A.label, headSha: B.label, corpus: opt('corpus').length ? opt('corpus').join(',') + (flag('tests') ? ' + tests' : '') : 'tests', rows: corpus.length, asks: 0, looser: 0, stricter: 0, same: 0, errors: 0, byRole: {}, looserRows: {} };
+  for (const command of corpus) for (const role of roles) for (const shell of shells) {
+    const a = ask(A, command, role, shell), b = ask(B, command, role, shell), r = role ?? '-';
+    const by = (tally.byRole[r] ??= { looser: 0, stricter: 0 });
+    tally.asks++;
+    if (a === 'error' || b === 'error') { tally.errors++; continue; }
+    if (a === 'refuse' && b === 'allow') {
+      tally.looser++; by.looser++;
+      const list = (tally.looserRows[r] ??= []);
+      if (list.length < show) list.push(`${shell ?? 'none'}: ${JSON.stringify(command).slice(0, 300)}`);
+    } else if (a === 'allow' && b === 'refuse') { tally.stricter++; by.stricter++; } else tally.same++;
+  }
+  // a run that judged nothing, or in which one side threw, cannot certify a zero: exit 3, with or without --fail-looser
+  const incomplete = tally.asks === 0 || tally.errors > 0;
+  if (flag('json')) console.log(JSON.stringify({ base, head, incomplete, ...tally }));
+  else {
+    console.log(`guard-diff: base ${base} = ${tally.baseSha}\n            head ${head} = ${tally.headSha}\n            corpus ${tally.corpus}: ${tally.rows} rows x ${roles.length} roles x ${shells.length} shells = ${tally.asks} asks`);
+    console.log(`looser ${tally.looser}, stricter ${tally.stricter}, same ${tally.same}, errors ${tally.errors} (one side threw)`);
+    if (incomplete) console.log(`INCOMPLETE: ${tally.asks === 0 ? 'no row was judged' : `${tally.errors} asks threw`}: this run certifies nothing`);
+    for (const [r, v] of Object.entries(tally.byRole)) console.log(`  ${r}: looser ${v.looser}, stricter ${v.stricter}`);
+    for (const [r, list] of Object.entries(tally.looserRows)) for (const row of list) console.log(`LOOSER ${r}/${row}`);
+  }
+  if (incomplete) process.exit(3);
+  if (flag('fail-looser') && tally.looser > 0) process.exit(1);
+}

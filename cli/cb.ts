@@ -23,6 +23,7 @@ import { refusalWords } from './relay-refusal.ts';
 import { readClaudeEndpoint, socketExists } from './agents/claude.ts';
 import { realRun, squadUp } from './squad-up.ts';
 import { currentPane, recordMove, rememberedPane, rememberPane, seatPane, type Self } from './pane-follow.ts';
+import { kindMismatchWords } from './relay-seat.ts';
 import { squadTrust } from './squad-trust.ts';
 import { modelDrift, quotaWords, squadShow } from './squad-show.ts';
 import { backupOn, mixWarnings } from './squad-mix.ts';
@@ -36,7 +37,7 @@ import { faultHook, commandIndex } from './fault-hook.ts';
 import { faultsCmd } from './faults.ts';
 import { triageCmd } from './triage.ts';
 import { stageWordsFor } from './stage-words.ts';
-import { splitRunArgs, runCmd, jobsCmd, endedCmd, jobCmd } from './jobs.ts';
+import { splitRunArgs, runCmd, jobsCmd, endedCmd, jobCmd, scheduleCmd } from './jobs.ts';
 import { usageCmd } from './usage.ts';
 import { cardBlock, formatPassReport, resumeText } from './resume-text.ts';
 import { help, unknownHelp, unknownCommand, COMMANDS, flagsOf, backWhy, reaskHint, flat, namesCommand } from './help.ts';
@@ -73,6 +74,7 @@ const OPTIONS = {
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
   report: { type: 'string' }, go: { type: 'boolean' },
   new: { type: 'boolean' }, // #6756: cb add / cb bug file it though an open card names the same test or job
+  at: { type: 'string' }, tz: { type: 'string' }, every: { type: 'string' }, // cb schedule add (#6648)
 } as const;
 
 // Text like "-5% latency" is text, not a flag: only --name, --name=x and -x look like options.
@@ -84,9 +86,10 @@ const unmark = (v: any): any => typeof v === 'string' ? v.replace(TEXT, '') : Ar
 const fault = faultHook(process.argv.slice(2), () => OPTIONS, () => sql);
 
 // cb run <recipe> --<param> <value>...: the free --<param> flags are split out before parseArgs, which would refuse them
+// (cb schedule add takes them too, #6648)
 const argv = process.argv.slice(2);
 const cmdPos = commandIndex(argv, OPTIONS);
-const split = argv[cmdPos] === 'run' ? splitRunArgs(argv.slice(cmdPos + 1), new Set(Object.keys(OPTIONS))) : null;
+const split = argv[cmdPos] === 'run' || (argv[cmdPos] === 'schedule' && argv[cmdPos + 1] === 'add') ? splitRunArgs(argv.slice(cmdPos + 1), new Set(Object.keys(OPTIONS))) : null;
 const runParams = split?.params ?? {};
 let parsed;
 try {
@@ -783,8 +786,9 @@ async function run(): Promise<unknown> {
     case 'relay': {
       if (!pane) throw new Error('cb relay needs a herdr pane ($HERDR_PANE_ID). Without a relay, run cb mine and cb pending between steps');
       // --agent, then $CB_AGENT, then the agent this pane is bound with, else claude
-      const agent: string = o.agent || process.env.CB_AGENT ||
-        (await call('session_binding', { machine: machine(), pane }).catch(() => []))[0]?.agent || 'claude';
+      const given = o.agent || process.env.CB_AGENT;
+      const bound = given ? undefined : (await call('session_binding', { machine: machine(), pane }).catch(() => []))[0];
+      const agent: string = given || bound?.agent || 'claude';
       // an agent cb cannot serve yet fails here, by name; an unknown name also says which input gave it (#6212)
       try { getAdapter(agent); } catch (e: any) {
         if (isAgentKind(agent)) throw e;
@@ -792,6 +796,12 @@ async function run(): Promise<unknown> {
       }
       if (agent === 'claude' && !claudeInbox()) throw new Error('no session inbox here (needs a Claude Code session, 2.1.234+). Without a relay, run cb mine and cb pending between steps');
       const here = await herePane(agent);
+      // #7507: the kind came from the binding, and herdr lists another kind in this pane (a seat moved from codex to agy): not "relay on"
+      if (!given) try {
+        const l = realRun(null, ['agent', 'list'], 10_000);
+        const words = l.status === 0 ? kindMismatchWords(JSON.parse(String(l.stdout ?? '')), here.pane, agent, bound?.actor) : null;
+        if (words) throw new Error(words);
+      } catch (e: any) { if (/^pane runs /.test(e?.message ?? '')) throw e; } // herdr unreadable: no check
       // through the path cb was started with, not its real one: a release flip then restarts the relay (started-as.ts)
       const relayFile = join(dirname(startedAs(process.argv[1], import.meta.filename)), 'relay.ts');
       const r = spawnSync(process.execPath, [relayFile, '--pane', here.pane, '--agent', agent, ...(o.restart ? ['--restart'] : [])], { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
@@ -1125,6 +1135,8 @@ ${body}`, json: pg };
     case 'run':
       // #6654: --agent is a cb option elsewhere (cb iam, cb relay), so the review job's agent parameter is taken from it here
       return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, low: !!o.low, train: o.train, params: o.agent !== undefined ? { ...runParams, agent: [o.agent] } : runParams, wait: !!o.wait, json: !!o.json, actor });
+    case 'schedule': // #6648: nightly recipe runs the board queues
+      return scheduleCmd(sql, args[0], args.slice(1), { at: o.at, tz: o.tz, ref: o.ref, every: o.every, repo: o.repo?.trim() || undefined, params: runParams, actor });
     case 'jobs': {
       const named = args[0] ?? o.project;
       // a card's jobs are found whatever project this session is bound to
@@ -1286,9 +1298,12 @@ ${body}`, json: pg };
       const opts = o.option ? options() : null;
       // one call, one transaction (cb.ask_post): never a question without its pictures, and a resend of one still open
       // returns it (#3331)
-      const { id, again } = await call('ask_post', { project: args[0], body, options: opts,
+      const receipt = await call('ask_post', { project: args[0], body, options: opts,
         multi: !!o.multi, blocking: !!o.blocking, task_id: o.task ?? null, context: context ?? null, reply_to, actor, to_user: o.to ?? null,
         parent: o.after ?? null, if_answer: o.if ?? null, images: pictures(pics) });
+      if (receipt.message_id != null)
+        return { out: `Question sent to ${receipt.to}. Expect a reply via cb tell.`, json: receipt };
+      const { id, again } = receipt;
       // #3331: the question is stored. Nothing after this may turn that into an error (a retry would ask it twice): the
       // reads below only shape the message, so a board that drops now costs their detail, never the exit code.
       const [f] = o.after ? await call('ask_parent', { id: Number(id) })

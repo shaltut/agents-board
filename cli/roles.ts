@@ -5,13 +5,13 @@ export type Scope = 'single' | 'project' | 'repo' | 'area';
 export type LibRole = { name: string; caps: readonly string[]; scope: Scope; letter: string | null; model: string | null; builtin?: boolean };
 
 export const BUILTIN_LIBRARY: readonly LibRole[] = Object.freeze([
-  { name: 'lead', caps: ['lead', 'merge', 'write'], scope: 'single', letter: null, model: 'opus', builtin: true },
-  { name: 'architect', caps: ['design', 'steer', 'write'], scope: 'project', letter: 'A', model: 'opus', builtin: true },
-  { name: 'owner', caps: ['design', 'write'], scope: 'area', letter: 'O', model: 'opus', builtin: true },
-  { name: 'builder', caps: ['build', 'write'], scope: 'repo', letter: 'B', model: 'sonnet', builtin: true },
-  { name: 'reviewer', caps: ['review'], scope: 'repo', letter: 'R', model: 'opus', builtin: true },
-  { name: 'qa', caps: ['qa'], scope: 'project', letter: 'Q', model: 'sonnet', builtin: true },
-  { name: 'investigator', caps: ['research'], scope: 'project', letter: 'I', model: 'opus', builtin: true },
+  { name: 'lead', caps: ['lead', 'merge', 'write', 'move', 'ask'], scope: 'single', letter: null, model: 'opus', builtin: true },
+  { name: 'architect', caps: ['design', 'steer', 'write', 'move', 'ask'], scope: 'project', letter: 'A', model: 'opus', builtin: true },
+  { name: 'owner', caps: ['design', 'write', 'move', 'ask'], scope: 'area', letter: 'O', model: 'opus', builtin: true },
+  { name: 'builder', caps: ['build', 'write', 'move', 'ask'], scope: 'repo', letter: 'B', model: 'sonnet', builtin: true },
+  { name: 'reviewer', caps: ['review', 'move', 'ask'], scope: 'repo', letter: 'R', model: 'opus', builtin: true },
+  { name: 'qa', caps: ['qa', 'move', 'ask'], scope: 'project', letter: 'Q', model: 'sonnet', builtin: true },
+  { name: 'investigator', caps: ['research', 'move', 'ask'], scope: 'project', letter: 'I', model: 'opus', builtin: true },
 ] as LibRole[]);
 
 let library: readonly LibRole[] = BUILTIN_LIBRARY;
