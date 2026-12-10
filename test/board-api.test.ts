@@ -95,8 +95,15 @@ test('board requests try IPv4 before an unusable IPv6 address', async () => {
       if (options.all) callback(null, ordered);
       else callback(null, ordered[0]!.address, ordered[0]!.family);
     };
-    assert.equal(await call('brief', {}, client(url, { lookup })), 'reached');
-    assert.deepEqual(lookupOrders, ['ipv4first']);
+    const board = client(url, { lookup });
+    assert.equal(await call('brief', {}, board), 'reached');
+    const stream = board.events([], () => {}, { retryMs: 20, silenceMs: 1000 });
+    const deadline = Date.now() + 1000;
+    while (s.seen.filter((r) => r.url.startsWith('/w/v1/events')).length < 2 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    stream.close();
+    assert.equal(s.seen.filter((r) => r.url.startsWith('/w/v1/events')).length >= 2, true);
+    assert.deepEqual(lookupOrders, ['ipv4first', 'ipv4first', 'ipv4first']);
   } finally {
     net.setDefaultAutoSelectFamily(family);
   }
