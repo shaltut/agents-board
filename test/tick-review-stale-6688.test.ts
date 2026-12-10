@@ -4,8 +4,10 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { freshDb } from './cb-run.ts';
+import { postgres, TEST_URL } from './helpers.ts';
 
-const clients: any[] = [];
+const github = postgres(TEST_URL, { connection: { application_name: 'cb-github/test' } });
+const clients: any[] = [github];
 after(() => Promise.all(clients.map((c) => c.end())));
 async function db() { const s = await freshDb(); clients.push(s); return s; }
 
@@ -74,12 +76,12 @@ test('#6688: what is not a reviewer holding a review card is left out', async ()
 
 test('#6688: a PR mirror card as the poller makes it (no label, no link, the repo in its events) held by a reviewer counts', async () => {
   const sql = await board();
-  const id = Number((await sql`select cb.task_add(project => 'p', title => 'GitHub PR #7: a fix', status => 'review', assignee => 'R1@m', actor => 'github') as id`)[0].id);
-  await sql`select cb.log('p', '[GitHub] octo PR #7 review comment: looks off', ${String(id)}, ${sql.json({ github: 'acme/app', pr: 7 })}, 'github')`;
+  const id = Number((await github`select cb.task_add(project => 'p', title => 'GitHub PR #7: a fix', status => 'review', assignee => 'R1@m', actor => 'github') as id`)[0].id);
+  await github`select cb.log('p', '[GitHub] octo PR #7 review comment: looks off', ${String(id)}, ${github.json({ github: 'acme/app', pr: 7 })}, 'github')`;
   await sql`update cb.events set at = at - interval '90 minutes' where task_id = ${id}`;
   assert.deepEqual(ids(await stale(sql)), [id]);
   // a GitHub comment arrives under the poller's own actor, shared by every login: no reviewer's word
-  await sql`select cb.log('p', '[GitHub] octo PR #7 comment: still looking', ${String(id)}, ${sql.json({ github: 'acme/app', pr: 7 })}, 'github')`;
+  await github`select cb.log('p', '[GitHub] octo PR #7 comment: still looking', ${String(id)}, ${github.json({ github: 'acme/app', pr: 7 })}, 'github')`;
   assert.deepEqual(ids(await stale(sql)), [id]);
   // the holder's verdict row of that PR (no card named) ends it; another PR's or another repo's does not
   await sql`select cb.verdict_add('NO-GO', 'acme/app', 8, ${SHA}, null, 'R1@m')`;
@@ -105,8 +107,8 @@ test('#6688: only the holder\'s own writing counts: another seat logging on the 
 
 test('#6688: a mirror-shaped title with a number past the integer range does not fail the tick, and the other cards are still listed', async () => {
   const sql = await board();
-  const huge = Number((await sql`select cb.task_add(project => 'p', title => 'GitHub PR #99999999999999999999: x', status => 'review', assignee => 'R1@m', actor => 'github') as id`)[0].id);
-  await sql`select cb.log('p', '[GitHub] octo PR #1 comment', ${String(huge)}, ${sql.json({ github: 'acme/app', pr: 1 })}, 'github')`;
+  const huge = Number((await github`select cb.task_add(project => 'p', title => 'GitHub PR #99999999999999999999: x', status => 'review', assignee => 'R1@m', actor => 'github') as id`)[0].id);
+  await github`select cb.log('p', '[GitHub] octo PR #1 comment', ${String(huge)}, ${github.json({ github: 'acme/app', pr: 1 })}, 'github')`;
   await sql`update cb.events set at = at - interval '2 hours' where task_id = ${huge}`;
   // a verdict row of the holder is what the title is compared with
   await sql`select cb.verdict_add('NO-GO', 'acme/app', 7, ${SHA}, null, 'R1@m')`;
