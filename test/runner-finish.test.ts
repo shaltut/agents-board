@@ -9,7 +9,7 @@ function fakeBoard(script: (Error | boolean)[]) {
   const calls: unknown[][] = [];
   const board = async (fn: string, a: Record<string, unknown>) => {
     assert.equal(fn, 'job_finish');
-    calls.push([a.id, a.runner, a.state, a.exit_code, a.summary]);
+    calls.push([a.id, a.runner, a.state, a.exit_code, a.summary, a.claim_no]);
     const next = script.shift();
     if (next instanceof Error) throw next;
     return next;
@@ -17,25 +17,26 @@ function fakeBoard(script: (Error | boolean)[]) {
   return { board, calls };
 }
 const R: Result = { state: 'failed', exit_code: 3, summary: '1 passed, 1 failed. Failing: breaks' };
+const CLAIMED = 1;
 
 test('a looks-like refusal is resent once with the summary withheld, the exit code kept', async () => {
   const { board, calls } = fakeBoard([pgError('P0001', 'the summary looks like an email; the board keeps no such text'), true]);
-  assert.equal(await finish(board, 'pc', 7, R, () => {}, 0), 'done');
+  assert.equal(await finish(board, 'pc', 7, CLAIMED, R, () => {}, 0), 'done');
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[1], [7, 'pc', 'failed', 3, 'summary withheld: see cb job log 7']);
+  assert.deepEqual(calls[1], [7, 'pc', 'failed', 3, 'summary withheld: see cb job log 7', CLAIMED]);
 });
 
 test('a board that is busy or restarting is retried, not a refusal: summary and exit code kept', async () => {
   const { board, calls } = fakeBoard([pgError('53300', 'sorry, too many clients already'), pgError('57P01', 'terminating connection due to administrator command'), true]);
-  assert.equal(await finish(board, 'pc', 7, R, () => {}, 0), 'done');
+  assert.equal(await finish(board, 'pc', 7, CLAIMED, R, () => {}, 0), 'done');
   assert.equal(calls.length, 3);
-  for (const c of calls) assert.deepEqual(c, [7, 'pc', 'failed', 3, R.summary]);
+  for (const c of calls) assert.deepEqual(c, [7, 'pc', 'failed', 3, R.summary, CLAIMED]);
 });
 
 test('an error the board will keep giving (function missing, no permission) is given up on, not retried forever', async () => {
   const { board, calls } = fakeBoard([pgError('42883', 'function cb.job_finish does not exist'), true]);
   const said: string[] = [];
-  assert.equal(await finish(board, 'pc', 7, R, (m) => said.push(m), 0), 'gave-up');
+  assert.equal(await finish(board, 'pc', 7, CLAIMED, R, (m) => said.push(m), 0), 'gave-up');
   assert.equal(calls.length, 1);
   assert.equal(said.length, 1);
 });
@@ -43,14 +44,14 @@ test('an error the board will keep giving (function missing, no permission) is g
 test('a job that already ended on the board (cancelled just before) is gone, not given up', async () => {
   const { board, calls } = fakeBoard([false]);
   const said: string[] = [];
-  assert.equal(await finish(board, 'pc', 7, R, (m) => said.push(m), 0), 'gone');
+  assert.equal(await finish(board, 'pc', 7, CLAIMED, R, (m) => said.push(m), 0), 'gone');
   assert.equal(calls.length, 1);
   assert.deepEqual(said, []);
 });
 
 test('a network error is retried', async () => {
   const { board, calls } = fakeBoard([Object.assign(new Error('read ECONNRESET'), { name: 'Error' }), true]);
-  assert.equal(await finish(board, 'pc', 7, R, () => {}, 0), 'done');
+  assert.equal(await finish(board, 'pc', 7, CLAIMED, R, () => {}, 0), 'done');
   assert.equal(calls.length, 2);
 });
 
@@ -69,11 +70,11 @@ test('handBack: queued means the job is back in the queue; cap, gone, a refusal 
     const calls: [string, Record<string, unknown>][] = [];
     const said: string[] = [];
     const board = async (fn: string, a: Record<string, unknown>) => { calls.push([fn, a]); if (answer instanceof Error) throw answer; return answer; };
-    return { back: await handBack(board, 'pc', 5, R2, (m) => said.push(m)), calls, said };
+    return { back: await handBack(board, 'pc', 5, 1, R2, (m) => said.push(m)), calls, said };
   };
   const q = await run('queued');
   assert.equal(q.back, true);
-  assert.deepEqual(q.calls, [['job_requeue', { id: 5, runner: 'pc', reason: msg }]]);
+  assert.deepEqual(q.calls, [['job_requeue', { id: 5, runner: 'pc', reason: msg, claim_no: 1 }]]);
   assert.match(q.said.join('\n'), /job #5.*back in the queue/);
   for (const a of ['cap', 'gone']) assert.equal((await run(a)).back, false, a);
   const cap = await run('cap');
@@ -91,9 +92,10 @@ test('handBack: a Docker hand-back tells the board why the job waits and sets no
   const calls: [string, Record<string, unknown>][] = [];
   const said: string[] = [];
   const board = async (fn: string, a: Record<string, unknown>) => { calls.push([fn, a]); return 'queued'; };
-  assert.equal(await handBack(board, 'pc', 9, R3, (m) => said.push(m)), true);
+  assert.equal(await handBack(board, 'pc', 9, 1, R3, (m) => said.push(m)), true);
   assert.equal(calls.length, 1);
   assert.equal(calls[0]![0], 'job_requeue');
+  assert.equal(calls[0]![1].claim_no, 1);
   assert.match(String(calls[0]![1].reason), /Docker was not running on the runner machine.*waits in the queue/);
   assert.match(said.join('\n'), /job #9.*back in the queue/);
   assert.doesNotMatch(said.join('\n'), /lane/);
