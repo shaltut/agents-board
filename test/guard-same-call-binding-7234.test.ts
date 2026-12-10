@@ -103,6 +103,9 @@ for (const command of [
   'for t in x y; do timeout 9 node d.mjs $t || echo "$t exit $?" >> o.txt; done; timeout 9 node d.mjs',
   'for t in x; do echo "$t exit $?"; done; (cd "a b"); timeout 9 node d.mjs',
   `node '^x'; for t in x; do [ "$t ok" ] && echo "$t no"; done`,
+  `node d.mjs | grep '^x'; for t in x y; do [ "$t" = "$u" ] && echo "$t ok" || echo "$t no"; done`,
+  `for t in x; do echo "$t exit $?"; done; (cd "a b"); timeout 9 node d.mjs "9 x $(grep 'y ' f.txt)"`,
+  'for t in x; do node "$t exit $?" f.txt; done; timeout 9 node d.mjs',
   'for d in "wt5 pr5"; do b=$(node x.mjs "$d"); echo "$b"; done',
   'for f in a b; do b=$(timeout 60 node t.mjs "$f"); echo "$b"; done',
   'S=/tmp/s; for p in 5 6; do echo "$p"; done; node $S/probe.mjs',
@@ -112,3 +115,15 @@ for (const command of [
     for (const role of ['builder', 'lead']) assert.equal(verdict(command, 'bash', true, role), true, role);
   });
 }
+
+test('#7009: the conservative control retains main’s refusal', () => {
+  const command = 'for t in x y; do timeout 9 node d.mjs "$t"; echo "$t exit $?"; done; timeout 9 node d.mjs';
+  assert.equal(verdict(command, 'bash', true), false);
+});
+
+test('#7009: a PowerShell display pipeline does not supply arguments to a later SSH command', () => {
+  const command = String.raw`Get-Content 'C:\t\bu0s0kjr6.output' | ? { $_ -notmatch 'now ALLOWED|^\s*(builder|lead|reviewer|qa) : $|^\s*(thr|refusedOld).*|^}$' } | % { $s=$_.ToString(); $s.Substring(0,[Math]::Min(200,$s.Length)) }
+ssh -o BatchMode=yes h 'bash -lc "cd ~/w/x && for r in builder lead; do node relgrp.mjs t-\$r.txt 2>&1 | head -5; done; grep -E \"scripts:\" o.txt"' 2>&1 | % { $s=$_.ToString(); $s.Substring(0,[Math]::Min(200,$s.Length)) }`;
+  const r = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, role: 'builder', command, freshShell: true } as never);
+  assert.equal(r.allow, true, r.reason);
+});
