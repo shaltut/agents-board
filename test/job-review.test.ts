@@ -14,14 +14,14 @@ const refusal = (re: RegExp) => (e: any) => { assert.match(String(e.message), re
 const PATTERN = '^(?:direct-claims-reviewer|international-claims-reviewer|ri-claims-reviewer)$';
 const REVIEW = { project: 'demo', recipe: 'review', params: { agent: { min: 1, max: 1, pattern: PATTERN, paths: false } }, db: false };
 
-async function setup(caps: string[] = ['pr', 'localmerge', 'review']) {
+async function setup(caps: string[] = ['pr', 'localmerge', 'review', 'claim_no']) {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
   await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('vps','p2','B1@vps','demo','builder')`;
   const card = (await sql`select cb.task_add(project => 'demo', title => 'claims change', actor => 'B1@vps') as id`)[0].id;
   const vps = conn('cb-runner/vps');
-  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW, { project: 'demo', recipe: 'test', params: {}, db: false }] as any)}, caps => ${vps.json(caps as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW, { project: 'demo', recipe: 'test', params: {}, db: false }] as any)}, caps => ${vps.json(caps.includes('claim_no') ? caps : [...caps, 'claim_no'] as any)})`;
   const session = conn('claude-session');
   const add = (o: { pr?: number | null; card?: number | null; agent?: string } = {}) =>
     session`select cb.job_add('demo', 'review', null, ${session.json({ agent: [o.agent ?? 'ri-claims-reviewer'] } as any)}, ${o.card === undefined ? card : o.card}, 'B1@vps', null, null, ${o.pr === undefined ? 9 : o.pr}) as r`.then((r: any) => r[0].r);
@@ -45,12 +45,12 @@ test('a review job needs a pull request and a card of its project, and only an a
 test('only a runner that says it runs reviews takes one; queued with none live, it is refused in words', async () => {
   const { sql, vps, add } = await setup(['pr', 'localmerge']);
   await assert.rejects(add(), refusal(/no live runner of demo runs review jobs yet/));
-  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'review'] as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'review', 'claim_no'] as any)})`;
   const r = await add();
   // an older runner (no review cap) that still offers a recipe called review never claims it
-  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge'] as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'claim_no'] as any)})`;
   assert.equal((await vps`select cb.job_claim('vps', true) as j`)[0].j, null);
-  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'review'] as any)})`;
+  await vps`select cb.runner_hello('vps', 'http://127.0.0.1:1', ${vps.json([REVIEW] as any)}, caps => ${vps.json(['pr', 'localmerge', 'review', 'claim_no'] as any)})`;
   assert.equal((await vps`select cb.job_claim('vps', true) as j`)[0].j.id, r.id, 'once it says so, it takes it');
 });
 

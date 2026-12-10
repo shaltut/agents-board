@@ -21,7 +21,7 @@ async function setup(caps: Record<string, string[] | null>) {
   const runners: Record<string, any> = {};
   for (const [name, c] of Object.entries(caps)) {
     const r = runners[name] = conn(`cb-runner/${name}`);
-    await r`select cb.runner_hello(${name}, 'http://127.0.0.1:1', ${r.json([{ project: 'demo', recipe: 'test', params: {}, db: false }] as any)}, caps => ${c ? r.json(c) : null})`;
+    await r`select cb.runner_hello(${name}, 'http://127.0.0.1:1', ${r.json([{ project: 'demo', recipe: 'test', params: {}, db: false }] as any)}, caps => ${c ? r.json([...c, 'claim_no']) : null})`;
   }
   const session = conn('claude-session');
   const addPr = (pr: number, pin: string | null = null) =>

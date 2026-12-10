@@ -14,7 +14,7 @@ async function setup() {
   await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
   const runner = conn('cb-runner/test');
-  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([{ project: 'demo', recipe: 'itest', params: {}, db: true }] as any)})`;
+  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([{ project: 'demo', recipe: 'itest', params: {}, db: true }] as any)}, caps => ${runner.json(['claim_no'])})`;
   const session = conn('claude-session');
   let n = 0; // #6802: each a check of its own (its own sha), or the board returns the queued one
   const add = () => session`select cb.job_add('demo', 'itest', ${'abcdef' + (++n).toString(16).padStart(4, '0')}, '{}'::jsonb, null, 'B1@mac') as r`.then((r: any) => Number(r[0].r.id));

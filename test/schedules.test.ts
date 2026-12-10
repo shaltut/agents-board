@@ -13,14 +13,14 @@ const refusal = (re: RegExp) => (e: any) => { assert.match(String(e.message), re
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // demo with a squad: a lead, an architect and a builder seat; one runner offering demo's test, that runs ref jobs
-async function setup(caps: string[] = ['pr', 'ref']) {
+async function setup(caps: string[] = ['pr', 'ref', 'claim_no']) {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
   await sql`update cb.projects set squad = '{"roles": {"builder": {}, "architect": {}}}'::jsonb where slug = 'demo'`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values
             ('mac','p1','L1@mac','demo','lead'), ('mac','p2','A1@mac','demo','architect'), ('mac','p3','B1@mac','demo','builder')`;
   const pc = conn('cb-runner/pc');
-  await pc`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${pc.json([{ project: 'demo', recipe: 'test', params: { files: { max: 3 } }, db: false }] as any)}, caps => ${pc.json(caps as any)})`;
+  await pc`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${pc.json([{ project: 'demo', recipe: 'test', params: { files: { max: 3 } }, db: false }] as any)}, caps => ${pc.json(caps.includes('claim_no') ? caps : [...caps, 'claim_no'] as any)})`;
   const session = conn('claude-session');
   const add = (actor: string, at = '02:00', more: { tz?: string; ref?: string; recipe?: string; every?: string; params?: object } = {}) =>
     session`select cb.schedule_add('demo', ${more.recipe ?? 'test'}, ${at}, ${more.tz ?? null}, ${more.ref ?? null}, ${more.every ?? null}, null,
@@ -70,7 +70,7 @@ test('the lead or an architect adds a schedule; a builder may not; list shows it
 test('a branch schedule cannot run review even when the runner offers it', async () => {
   const { pc, sql, add } = await setup();
   const recipes = [{ project: 'demo', recipe: 'review', params: { agent: { min: 1, max: 1 } }, db: false }];
-  await pc`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${pc.json(recipes)}, caps => ${pc.json(['pr', 'ref'])})`;
+  await pc`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${pc.json(recipes)}, caps => ${pc.json(['pr', 'ref', 'claim_no'])})`;
   await assert.rejects(add('L1@mac', '02:00', { recipe: 'review', params: { agent: ['reviewer'] } }),
     refusal(/a review runs on a pull request/));
   assert.equal((await sql`select id from cb.schedules`).length, 0);

@@ -8079,7 +8079,7 @@ alter table cb.jobs add column if not exists pin_told_at timestamptz;
 alter table cb.jobs add column if not exists requeues int not null default 0;
 alter table cb.jobs add column if not exists claim_no int not null default 0;
 -- Running rows predate the attempt counter: mark the attempt already in flight so any later reclaim advances beyond it.
-update cb.jobs set claim_no = 1 where state = 'running' and claim_no = 0;
+update cb.jobs set claim_no = 1 where claim_no = 0 and (state = 'running' or (state = 'queued' and requeues > 0));
 -- #6673: when the requester was told its DB job waits on a runner short of free memory (once a job; cb.runner_beat)
 alter table cb.jobs add column if not exists memory_told_at timestamptz;
 -- #6388: a pull request number: the runner runs it merged (#6652: refs/pull/<n>/head merged on the current origin main, built by the
@@ -8959,6 +8959,8 @@ begin
   select x.id, rr.db into jid, d from cb.jobs x
   join cb.runner_recipes rr on rr.runner = job_claim.runner and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe
   where x.state = 'queued' and (allow_db or not rr.db) and not exists (select 1 from cb.job_holds h where h.project = x.project)
+    -- #7524: an old runner can finish its first claim but cannot accept a requeued attempt without claim_no fencing.
+    and (x.claim_no = 0 or 'claim_no' = any(coalesce(rn.caps, '{}')))
     -- #6388: a pinned job is only this runner's, whoever else could run it
     and (x.pin is null or x.pin = job_claim.runner)
     -- #6388: a runner from before PR jobs reads the sha and ignores the PR: only one that says it runs them takes one. #6652: one that
