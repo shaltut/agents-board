@@ -7455,7 +7455,7 @@ const STANDS_ALONE = (s) => !/[\x22\x27\x60\\\n]|<<|\$\(/.test(s) && (s.match(/\
 // #7471: what an echo's quoted argument may hold to be no payload: variables and name=$var labels, blanks between
 const ECHO_VARIABLES = /^[ \t]*(?:(?:[\w.-]+=)?\$(?:\w+|\{\w+\}|[?#])(?:[ \t]+|$))+$/;
 const ECHO_PREFIX = /echo(?:[ \t]+-[neE]+)*[ \t]+(?=")/y;
-const ECHO_END = /[ \t]*(?:[;&\n]|\|\||(?![\s\S])|>(?!\())/y;
+const ECHO_END = /[ \t]*(?:[;&\n]|\|\||(?:\|[ \t]*wc[ \t]+-w[ \t]*)?(?![\s\S])|>(?!\())/y;
 // #7518: sed -n "ADDR,ADDRp" FILE: a print-only script whose addresses are digits, $name, ${name} or $((name+-digits)), the same
 // kind of quoted word as echo's variable. No e, w or r command can be spelled in it (what the names hold is the shell's, as for sed
 // alone); a word after the script is a file operand, and the command ends at ; & | or the end
