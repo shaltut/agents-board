@@ -5886,6 +5886,7 @@ const COMMAND_SOURCE = /\$\{?_\}?(?![\w.\[])|\$\{!|\$\^|\$\{?(?:BASH_COMMAND|BAS
 const READBACK_RUNNER = /\b(?:eval|iex|invoke-expression|trap|source|InvokeScript|NewScriptBlock|AddScript|CreateScriptBlock|GetScriptBlock|CreatePipeline|CreateNestedPipeline|AddCommand|Invoke-Command|Invoke-History|Add-Type|New-Module)\b|scriptblock\]::create|\benv[ \t]+(?:-S|--split-string)|\b(?:git[ \t]+bisect[ \t]+run|rebase\b[^;&|\n]{0,200}[ \t](?:--exec|-x))|(?:^|[;&|(\n])[ \t]*(?:r(?![\w.-])|[.$`][^\w]|\$[\w{])|(?<![&>\d])&(?![&>\d])[ \t]*[^\s&>]/i;
 const READBACK_TOOLS = new Set(['cmd', 'fish', 'source', 'eval', 'iex', 'fc', 'trap', 'xargs', 'make', 'gmake', 'sed', 'gsed', 'flock', 'watch', 'script', 'm4', 'dc', 'php', 'rscript', 'lua', 'tclsh', 'expect', 'osascript', 'ps', 'pgrep', 'pstree', 'top', 'nice', 'timeout']);
 const READBACK_REASON = 'a command can read a message back as code: send the message in a separate command';
+const READBACK_LITERAL_CALL = new RegExp(String.raw`^[ \t]*(?:nice[ \t]+)?(?:${MESSAGE_HEAD}|gh[ \t]+(?:issue|pr)[ \t]+(?:create|edit|comment|review)\b)(?:[ \t]+(?:[\w./:@=,+~-]+|""))*[ \t]*$`);
 
 // Inspect the code left outside the messages before judging any removed text. Running this at the
 // verdict boundary keeps scanCommands out of its own stripMessages call chain.
@@ -5894,8 +5895,14 @@ function messageReadback(command, judge, shell) {
   const bodies = new Set(), docs = [];
   const text = command.includes('<<') ? replaceHeredocs(command, (all, line, id, startsAt) => {
     if (!writesText(line, startsAt) && !ghBodyDoc(line)) return all;
-    if (!CAT.test(heredocSegment(line, line.indexOf('<<')).text)) {
+    const mark = line.indexOf('<<');
+    if (!CAT.test(heredocSegment(line, mark).text)) {
       bodies.add(all.slice(line.length + 1, all.lastIndexOf('\n')));
+      // The quoted stdin body ends at its delimiter. Keep any executable header syntax in the scan.
+      if (shell === 'bash' && /\bgh[ \t]+pr[ \t]+comment\b[^;&|]*--body-file[ \t]+-[ \t]*$/.test(line.slice(0, mark))
+        && /^<<[ \t]*(['"])\w+\1[^;&|<>$`\\]*$/.test(line.slice(mark))) return line.slice(0, mark);
+    } else if (shell === 'bash' && /^[ \t]*cat[ \t]*>{1,2}[ \t]*[\w./-]+[ \t]*<<[ \t]*(['"])\w+\1[ \t]*$/.test(line)) {
+      return '';
     }
     return line + '\n' + id;
   }, docs) : command;
@@ -5907,9 +5914,10 @@ function messageReadback(command, judge, shell) {
   // An independent file check or script that has finished before the first message cannot consume its output.
   const first = outside.search(READBACK_MESSAGE);
   const prefix = first > 0 ? outside.slice(0, first) : '';
-  const prior = /^[ \t]*(?:(?:cd[ \t]+[\w./][\w./-]*|node[ \t]+(?:--check[ \t]+)?[\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*)+$/.test(prefix)
+  const prior = /^\s*(?:(?:cd[ \t]+[\w./][\w./-]*|(?:timeout[ \t]+\d+[ \t]+)?node[ \t]+(?:--check[ \t]+)?[\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*)+$/.test(prefix)
     || (shell === 'powershell' && /^\s*\$env:CB_ACTOR='[\w.@-]+'[ \t]*(?:;|\r?\n)\s*$/i.test(prefix));
-  const active = prior ? outside.slice(first) : outside;
+  const remaining = prior ? outside.slice(first) : outside;
+  const active = shell === 'bash' ? remaining.replace(SEGMENT, seg => READBACK_LITERAL_CALL.test(seg) ? ' cb log ' : seg) : remaining;
   const stages = STAND_IN.test(active) ? active : active
     .replace(/^[ \t]*env[ \t]*\|[ \t]*sh[ \t]+-c[ \t]+'cat[ \t]*>[ \t]*\/dev\/null'[ \t]*;/, ';')
     .replace(/&&[ \t]*true[ \t]*\|[ \t]*sh[ \t]*(?![\s\S])/, '&& true');
@@ -5918,6 +5926,7 @@ function messageReadback(command, judge, shell) {
     if (i === 0 && raw?.[0] === 'node' && /^(?:\.\/)?cli\/cb\.ts$/.test(raw[1] ?? '') && READBACK_MESSAGE.test(words.seg)) return null;
     // A numeric print only displays lines. Keep dynamic arguments, scripts and other sed commands under the readback check.
     if (i === 0 && /^[ \t]*sed[ \t]+-n[ \t]+\d+p(?:[ \t]+[\w./][\w./-]*)?[ \t]*$/.test(words.seg)) return null;
+    if (shell === 'bash' && /^[ \t]*sed[ \t]*$/.test(words.seg)) return null;
     return true;
   },
     EVERY_QUOTED, (_w, names, i) => READBACK_TOOLS.has(names[i]) || INTERPRETER_NAME.test(names[i]) || POSIX_SHELLS.has(names[i]));
