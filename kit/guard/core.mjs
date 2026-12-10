@@ -9973,10 +9973,12 @@ function positionalCode(text, script = false, scope = null, inheritedSource = fa
   // An imported function or generated source carries its own code inside a data word.
   if (/\bBASH_FUNC_[^\s=]+%%=/.test(command)) return ARG_CODE;
   const generated = /(?:\bsource\b|(?:^|\s)\.)\s/i.test(command);
-  // A completed .NET method call has no function body. Its arguments still receive the ordinary role and stdin checks.
-  const definitionText = shell === 'powershell' ? command.replace(/\$[\w:]+(?:\.\w+)+\([ \t]*\)/g, ' ') : command;
+  // Neither a literal assignment nor a method call declares a function. Consumers still see the original text.
+  const definitionText = shell === 'powershell' ? command
+    .replace(/^[ \t]*\$[\w:]+[ \t]*=[ \t]*'(?:[^'\r\n‘-‟]|'')*'(?=[ \t]*(?:;|\r?\n|$))/, ' ')
+    .replace(/\$[\w:]+(?:\.\w+)+\([ \t]*\)/g, ' ') : command;
   const definition = scope ?? (STAND_IN.test(definitionText.includes(']::') ? definitionText.replace(/\[[\w.]+\]::\w+\([ \t]*\)(?=[ \t]*(?:;|$))/g, ' ') : definitionText)
-    || /\bfunction\b/i.test(command));
+    || /\bfunction\b/i.test(definitionText));
   if (!script && !generated && !definition) return null;
   const segments = [...command.matchAll(SEGMENT)];
   if (generated && !inheritedSource && (command.includes('|') || command.includes('<'))) {
