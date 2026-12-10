@@ -7553,7 +7553,14 @@ function fillSedProgram(token, before, args, loopBody, source, budget) {
   }
   // A pipeline producer supplies stdin in a separate process. A conditional predecessor can change shell bindings.
   if (/^(?:-[a-zA-Z]*e|--expression=)?"s[^\w\s\\]/.test(token) && /[|&][ \t]*$/.test(before)) {
-    const start = Math.max(before.lastIndexOf(';'), before.lastIndexOf('\n')) + 1;
+    let start = Math.max(before.lastIndexOf(';'), before.lastIndexOf('\n')) + 1;
+    if (start && /['"]/.test(before.slice(start))) {
+      const reader = bashReader(before, true);
+      reader.read(before.length);
+      if (!reader.unsure) {
+        while (start && !(reader.starts[start] && (before[start - 1] === ';' || before[start - 1] === '\n'))) start--;
+      }
+    }
     const prefix = before.slice(start);
     const stages = prefix.split(/&&|\|\||\|/);
     const inLoop = /^[ \t]*do[ \t]+/.test(stages[0]);
