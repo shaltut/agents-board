@@ -7392,6 +7392,9 @@ const SED_OUTPUT_ARGS = /^(?:[ \t]+(?:[\w./:%-]+|\$[A-Za-z_]\w*|"[\w ./:%$-]*"|'
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 function plainNamesBefore(before, args) {
+  // A standalone Python process cannot assign a shell variable in its parent.
+  if (before.includes('<<')) before = replaceHeredocs(before, (all, line) =>
+    /^[ \t]*python(?:3)?[ \t]+-[ \t]+<<[ \t]*'[\w]+'[ \t]*$/.test(line) ? '' : all);
   if (before.startsWith('#!')) before = before.replace(/^#![^\n]*\n/, '');
   if (before.includes('$(') && !redefinesNames(before)) {
     const literal = literalNames(before);
@@ -7466,14 +7469,6 @@ function plainNamesBefore(before, args) {
   return vars;
 }
 function fillSedProgram(token, before, args, loopBody) {
-  // A literal list can supply a pattern without a slash, or a decimal line address.
-  if (loopBody) {
-    const header = /(?:^|[;\n])[ \t]*for[ \t]+([a-zA-Z_]\w*)[ \t]+in((?:[ \t]+[\w.-]+)+)[ \t]*[;\n][ \t]*$/.exec(before);
-    if (header && plainNamesBefore(before.slice(0, header.index) + '\n', args) !== null) {
-      if (token === '"/$' + header[1] + '/p"') return '"/word/p"';
-      if (token === '"${' + header[1] + '}p"' && /^[\d \t]+$/.test(header[2])) return '"1p"';
-    }
-  }
   // Bash checks the expression separately (#7489). Only its numeric result reaches this sed address.
   if (/^"[\w$()+*,{} \t-]+[pd=]"$/.test(token)) {
     token = token.replace(SED_ARITH, '1');
@@ -7483,7 +7478,25 @@ function fillSedProgram(token, before, args, loopBody) {
   if (/^(?:-[a-zA-Z]*e|--expression=)?"s[^\w\s\\]/.test(token) && /[|&][ \t]*$/.test(before)) {
     const start = Math.max(before.lastIndexOf(';'), before.lastIndexOf('\n')) + 1;
     const stages = before.slice(start).split(/&&|\|\||\|/);
-    if (!stages.pop().trim() && stages.every(stage => /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true|git[ \t]+show)(?:[ \t]+(?:[\w./:-]+|"\^?\$[a-zA-Z_]\w*"))*[ \t]*$/.test(stage))) before = before.slice(0, start);
+    const inLoop = /^[ \t]*do[ \t]+/.test(stages[0]);
+    if (inLoop) stages[0] = stages[0].trimStart().slice(2);
+    if (!stages.pop().trim() && stages.every(stage => /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true|git[ \t]+show)(?:[ \t]+(?:[\w./:-]+|"\^?\$[a-zA-Z_]\w*"))*[ \t]*$/.test(stage))) {
+      before = before.slice(0, start);
+      loopBody ||= inLoop;
+    }
+  }
+  // A literal list can supply a pattern without a slash, or a decimal line address.
+  if (loopBody) {
+    const header = /(?:^|[;\n])[ \t]*for[ \t]+([a-zA-Z_]\w*)[ \t]+in((?:[ \t]+[\w.-]+)+)[ \t]*[;\n][ \t]*$/.exec(before);
+    if (header && plainNamesBefore(before.slice(0, header.index) + '\n', args) !== null) {
+      // Only pattern and replacement text receive a loop value; flags stay literal.
+      if (/^"s\/[^/"\\\r\n]*\/[^/"\\\r\n]*\/[gp0-9]*"$/.test(token)) {
+        const filled = token.replace(SED_FIELD, (field, braced, bare) => (braced ?? bare) === header[1] ? 'word' : field);
+        if (!SED_EXPANDS.test(filled)) return filled;
+      }
+      if (token === '"/$' + header[1] + '/p"') return '"/word/p"';
+      if (token === '"${' + header[1] + '}p"' && /^[\d \t]+$/.test(header[2])) return '"1p"';
+    }
   }
   const vars = plainNamesBefore(before, args);
   if (vars === null) return null;
