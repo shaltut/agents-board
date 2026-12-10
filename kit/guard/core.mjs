@@ -7389,6 +7389,8 @@ const SED_POSITIONAL_SET = /^([A-Za-z_]\w*)=("?)\$(?:([1-9])|\{([1-9]\d*)(?::-([
 const SED_OPTION_LINE = /^set(?:[ \t]+[-+][euxf]+)*(?:[ \t]+[-+][euxf]*o[ \t]+(?:pipefail|errexit|nounset|xtrace))?$/;
 // Simple output arguments have no substitutions, assignments, redirections or statement separators.
 const SED_OUTPUT_ARGS = /^(?:[ \t]+(?:[\w./:%-]+|\$[A-Za-z_]\w*|"[\w ./:%$-]*"|'[\w ./:%$-]*'))*[ \t]*$/;
+// Match complete producer words before considering a pipe as a stage separator.
+const SED_INPUT_PIPE = /^[ \t]*(?:do[ \t]+)?(?:[\w./-]+(?:[ \t]+(?:[\w./:-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*[ \t]*\|[ \t]*)+$/;
 // The names a sed program may be filled in from: plain assignments, and safe commands, joined by a ; or a newline. Any quote, pipe, ampersand, comment mark or backslash in
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 function plainNamesBefore(before, args) {
@@ -7478,19 +7480,16 @@ function fillSedProgram(token, before, args, loopBody) {
   if (/^(?:-[a-zA-Z]*e|--expression=)?"s[^\w\s\\]/.test(token) && /[|&][ \t]*$/.test(before)) {
     const start = Math.max(before.lastIndexOf(';'), before.lastIndexOf('\n')) + 1;
     const prefix = before.slice(start);
-    const pipeline = !/[&]|\|\|/.test(prefix);
     const stages = prefix.split(/&&|\|\||\|/);
     const inLoop = /^[ \t]*do[ \t]+/.test(stages[0]);
     if (inLoop) stages[0] = stages[0].trimStart().slice(2);
-    if (!stages.pop().trim() && stages.every(stage => {
-      if (pipeline) {
-        const command = /^[ \t]*[\w./-]+(?=[ \t]|$)/.exec(stage);
-        if (command && SED_OUTPUT_ARGS.test(stage.slice(command[0].length))) return true;
-      }
-      return /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true|git[ \t]+show)(?:[ \t]+(?:[\w./:-]+|"\^?\$[a-zA-Z_]\w*"))*[ \t]*$/.test(stage);
-    })) {
+    if (SED_INPUT_PIPE.test(prefix) || (!stages.pop().trim() && stages.every(stage =>
+      /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true|git[ \t]+show)(?:[ \t]+(?:[\w./:-]+|"\^?\$[a-zA-Z_]\w*"))*[ \t]*$/.test(stage)))) {
       before = before.slice(0, start);
       loopBody ||= inLoop;
+      // A single literal iteration has the same binding before and after a plain echo.
+      const iteration = /(^|[;\n])[ \t]*for[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+([\w./-]+)[ \t]*;[ \t]*do[ \t]+echo[ \t]+"[\w .:=$/-]*"[ \t]*;[ \t]*$/.exec(before);
+      if (iteration) before = before.slice(0, iteration.index) + iteration[1] + iteration[2] + '=' + iteration[3] + ';';
     }
   }
   // A literal list can supply a pattern without a slash, or a decimal line address.
