@@ -5,11 +5,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { scriptReader, startBound } from '../kit/guard/core.mjs';
+import { judgeBound, scriptReader, startBound } from '../kit/guard/core.mjs';
 import { checkWiring, installGuard } from '../kit/guard/install.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
@@ -103,11 +103,42 @@ for (const s of SHIMS) {
   });
 }
 
-test('the bound can be made shorter by CB_GUARD_BOUND_MS but never longer than 8 s', (t) => {
-  const s = SHIMS[0]!;
+test('a short hook keeps its eight-second judge cap even with a larger environment value', (t) => {
+  const s = SHIMS.find(s => s.name === 'agy')!;
   const r = run(folder(t, s.file), s, { CB_SYN: 'loop', CB_GUARD_BOUND_MS: '600000' });
   assert.match(JSON.stringify(answer(r)), /did not answer within 8000 ms/);
   assert.ok(r.ms < 15_000, `took ${r.ms} ms`);
+});
+
+test('#5300: a longer installed hook reserves ten seconds and refuses a judge past its cap', (t) => {
+  const s = SHIMS.find(s => s.name === 'codex')!;
+  const r = run(folder(t, s.file), s, { CB_SYN: 'loop', CB_GUARD_BOUND_MS: '600000' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(s.blocked(answer(r)), r.stdout);
+  assert.match(r.stdout, /did not answer within 20000 ms/);
+});
+
+test('#5300: a probe past its outer deadline fails staging and leaves the target absent', (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cb-probe-timeout-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const source = join(tmp, 'source');
+  const target = join(tmp, 'installed');
+  mkdirSync(source);
+  copyFileSync(join(GUARD, 'core.mjs'), join(source, 'core.mjs'));
+  const marker = JSON.stringify(join(tmp, 'first-probe'));
+  const slowFirstProbe = `import * as fixtureFs from 'node:fs';
+if (!fixtureFs.existsSync(${marker})) {
+  fixtureFs.writeFileSync(${marker}, '');
+  await new Promise(resolve => setTimeout(resolve, 40_000));
+}
+`;
+  const shim = 'shim-claude.mjs';
+  writeFileSync(join(source, shim), slowFirstProbe + readFileSync(join(GUARD, shim), 'utf8'));
+  const result = installGuard(source, target);
+  assert.equal(result.ok, false);
+  assert.equal(result.probes, 5);
+  assert.match(result.failures[0], /ls with tool_name omitted passes:.*ETIMEDOUT/);
+  assert.equal(existsSync(target), false);
 });
 
 test('a core.mjs with no runGuarded (an older copy) is judged in this process, as before', (t) => {
@@ -186,7 +217,7 @@ for (const s of SHIMS) {
 
 // #6412 (Q4158, Ahmed: "start-up gets its own bound"): on a loaded PC starting the judge process (node and the guard's modules)
 // took 5-33 s while judging took 2-5 ms, and the 8 s bound counted both, so ordinary commands were refused. The judge says
-// when it has loaded; the 8 s bound counts from there. Start-up has its own bound, counted from the hook process's own start
+// when it has loaded; the judging bound counts from there. Start-up has its own bound, counted from the hook process's own start
 // and kept under the agent's hook timeout (a hook that overruns is skipped, which allows), and it still refuses
 for (const s of SHIMS) {
   test(`${s.name}: a judge slow to start but quick to judge is not refused by the judging bound`, (t) => {
@@ -225,10 +256,12 @@ test('each shim answers inside its agent\'s hook timeout: start-up bound plus ma
     'shim-opencode.mjs': 15_000, 'shim-pi.mjs': 15_000 };
   for (const [file, timeout] of Object.entries(hook)) {
     const bound = startBound(file);
+    assert.equal(judgeBound(file), Math.max(8_000, timeout - 10_000), file);
     assert.ok(bound >= 12_000, `${file}: a start-up bound of ${bound} ms is no better than before`);
     assert.ok(bound + 3_000 <= timeout, `${file}: ${bound} ms leaves under 3 s before the ${timeout} ms hook timeout`);
   }
   assert.equal(startBound('shim-unknown.mjs'), 12_000, 'a shim not named here gets the shortest bound');
+  assert.equal(judgeBound('shim-unknown.mjs'), 8_000);
 });
 
 test('checkWiring refuses a Claude hook timeout under 35 s: the start-up bound (30 s) must fit under it', (t) => {

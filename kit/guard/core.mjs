@@ -16315,19 +16315,23 @@ function evaluateOne(req) {
 // Set, one huge split) and abort the whole process. The child gets this process's real environment (a copy made here
 // would be case-sensitive on Windows: cb_role is CB_ROLE there). `file` is the shim's path; makeBlock(reason) shapes the
 // block in the shim's own CLI format. CB_GUARD_BOUND_MS may only make the bound shorter.
-const GUARD_BOUND_MS = 8000;
-// #6412 (Q4158): the bound above counts the judging only, from the child's "loaded" (one blank it writes before it reads its input;
+// #6412 (Q4158): the judging bound starts at the child's "loaded" (one blank it writes before it reads its input;
 // JSON.parse skips it). Starting it (node and the guard's modules: 5-33 s on a loaded PC, against 2-5 ms of judging) has a bound of
 // its own, counted from this hook process's own start, so the whole answer stays under the agent's hook timeout, past which the
 // hook is skipped (allowed): Claude's default 60 s (checkWiring refuses an explicit one under 35 s), Codex and Cursor 30 s, agy and
 // the OpenCode and Pi plugins 15 s. A child that never says it loaded (an older shim) is held to this bound alone. Both refuse.
-const START_BOUND_MS = { 'shim-claude.mjs': 30_000, 'shim-codex.mjs': 25_000, 'shim-cursor.mjs': 25_000 };
-export const startBound = (file) => START_BOUND_MS[String(file).split(/[\\/]/).pop()] ?? 12_000;
+const HOOK_TIMEOUT_MS = new Map([['shim-claude.mjs', 35_000], ['shim-codex.mjs', 30_000], ['shim-cursor.mjs', 30_000]]);
+export const hookTimeoutMs = (file) => HOOK_TIMEOUT_MS.get(String(file).split(/[\\/]/).pop()) ?? 15_000;
+export const startBound = (file) => {
+  const timeout = hookTimeoutMs(file);
+  return timeout === 15_000 ? 12_000 : timeout - 5_000;
+};
+export const judgeBound = (file) => Math.max(8_000, hookTimeoutMs(file) - 10_000);
 const shorter = (value, most) => { const n = Number(value); return Number.isFinite(n) && n > 0 ? Math.min(n, most) : most; };
 export async function runGuarded(file, raw, makeBlock, env = process.env) {
   const { spawn } = await import('node:child_process');
   const { setPriority, constants } = await import('node:os');
-  const bound = shorter(env.CB_GUARD_BOUND_MS, GUARD_BOUND_MS);
+  const bound = shorter(env.CB_GUARD_BOUND_MS, judgeBound(file));
   const start = shorter(env.CB_GUARD_START_MS, startBound(file));
   return new Promise((done) => {
     let child = null, over = false, timer = null, out = '', loaded = false;
