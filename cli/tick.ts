@@ -328,7 +328,7 @@ export async function tick(project: string, actor: string) {
     const partHint = `only one part merged? cb edit ${t.id} --link ${q(`pr_part=${t.pr}`)}`;
     // a staged card is never closed with cb done: at merge the lead passes it, at any other stage its holder's stage command moves it
     if (open && pr.state === 'MERGED' && t.stage) {
-      if (t.stage === 'merge')
+      if ((t.stage_kind ?? (t.stage === 'merge' ? 'merge' : null)) === 'merge') // #7447: a merge step under any key; an older board sends no kind
         add('github', actor, `#${t.id} ${t.status} but PR #${n} merged`, SHA.test(pr.merge ?? '') ? `cb pass ${t.id} ${q(`PR #${n} merged`)} --commit ${pr.merge}` : t.finish, partHint);
     } else if (open && pr.state === 'MERGED') add('github', actor, `#${t.id} ${t.status} but PR #${n} merged`, `cb done ${t.id} ${q(`PR #${n} merged`)}`, partHint);
     else if (open && pr.state === 'CLOSED') add('github', actor, `#${t.id} ${t.status} but PR #${n} closed unmerged`, `cb move ${t.id} cancelled ${q(`PR #${n} closed unmerged`)}`);

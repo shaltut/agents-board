@@ -258,5 +258,6 @@ export const STAGE_WORDS: Record<Stage, string> = {
 export function StageChip({ stage, className }: { stage: Stage | null | undefined; className?: string }) {
   if (!stage) return null
   const wait = stage === 'approval'
-  return <span className={cn('inline-flex h-5 items-center rounded-[4px] bg-raised px-1.5 text-[11.5px] leading-none', wait ? 'font-medium text-lamp' : 'text-muted-foreground', className)}>{STAGE_WORDS[stage]}</span>
+  // #7447: a step of a saved flow under its own key has no words here (the page holds no flow yet): its key
+  return <span className={cn('inline-flex h-5 items-center rounded-[4px] bg-raised px-1.5 text-[11.5px] leading-none', wait ? 'font-medium text-lamp' : 'text-muted-foreground', className)}>{STAGE_WORDS[stage] ?? stage}</span>
 }

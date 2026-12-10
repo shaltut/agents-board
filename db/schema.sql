@@ -871,7 +871,7 @@ begin
     end if;
     -- review is the status of a card waiting at approval; any other staged card parked there would fall out of every list
     if new.status = 'review' and new.status is distinct from old.status and (cb._flow_step(new.project, new.stage) ->> 'kind') is distinct from 'approve' then
-      raise exception '#% is at %: finish it with %', old.id, cb._stage_words(old.stage), cb._finish_line(old, current_setting('cb.actor', true));
+      raise exception '#% is at %: finish it with %', old.id, cb._step_words(old.project, old.stage), cb._finish_line(old, current_setting('cb.actor', true));
     end if;
     if new.project is distinct from old.project and not cb._is_dashboard() then
       raise exception '#% is at %: a staged card stays in its project (Ahmed can move it from the board)', old.id, old.stage;
@@ -2085,7 +2085,7 @@ begin
     select t.id, t.project, t.title, t.priority, t.assignee, t.updated_at, t.blocked_on, t.rank, t.labels, t.type,
            t.epic_id, cb._waits_on(t.id) as waits_on,
            case when cb._pipeline(t.project) then t.stage end as stage,
-           case when cb._pipeline(t.project) and t.stage is not null then cb._stage_words(t.stage) end as stage_words,
+           case when cb._pipeline(t.project) and t.stage is not null then cb._step_words(t.project, t.stage) end as stage_words,
            -- #4454: why a Blocked card waits when no question or card holds it. block_note = the note given with
            -- cb move <id> blocked "<why>" on its newest move there, a restatement on a card already blocked included
            -- (a note event task_move marks with to; cb.tick's blocked list reads the same); null when that move had no
@@ -3628,6 +3628,8 @@ begin
         'pr_closed', coalesce(t.links ->> 'pr_closed' = t.links ->> 'pr', false),
         'pr_part', coalesce(t.links ->> 'pr_part' = t.links ->> 'pr', false),
         'stage', case when cb._pipeline(t.project) then t.stage end, 'finish', case when cb._pipeline(t.project) and t.stage is not null then cb._finish_line(t) end,
+        -- #7447: the kind of the card's step, so a merge step under any key gets the "PR merged: cb pass" line
+        'stage_kind', case when cb._pipeline(t.project) then cb._flow_step(t.project, t.stage) ->> 'kind' end,
         'review', cb._is_review(t.labels, t.title),
         'reviewed', case when t.status = 'done' and not cb._is_review(t.labels, t.title) then rd.id is not null end,
         'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO' and v.summary !~* 'withdr[ae]w', 'verdict', case when nw.newest then v.summary end,
@@ -5020,6 +5022,7 @@ drop function if exists cb.digests_due cascade;
 drop function if exists cb._parked_digest cascade;
 drop function if exists cb._parked cascade;
 drop function if exists cb._stage_words cascade;
+drop function if exists cb._step_words cascade;
 drop function if exists cb._held_parts cascade;
 drop function if exists cb._parts_words cascade;
 drop function if exists cb._finish_line cascade;
@@ -5704,6 +5707,7 @@ drop function if exists cb._flow_step cascade;
 drop function if exists cb._flow_next cascade;
 drop function if exists cb._flow_first cascade;
 drop function if exists cb._flow_kind_first cascade;
+drop function if exists cb._step_class cascade;
 create function cb._flow_step(project text, key text) returns jsonb language sql stable strict as $$
   select s from jsonb_array_elements(cb.flow_of(project) -> 'steps') s where s ->> 'key' = key limit 1
 $$;
@@ -5718,6 +5722,14 @@ $$;
 -- the first step of a kind (the design step a card goes back to, the build step a NO-GO returns to)
 create function cb._flow_kind_first(project text, kind text) returns text language sql stable as $$
   select s ->> 'key' from jsonb_array_elements(cb.flow_of(project) -> 'steps') with ordinality x(s, n) where s ->> 'kind' = kind order by n limit 1
+$$;
+-- #7447: the built-in stage a step of the project's flow stands for, so the readers that count and word work by the six stage
+-- names (the supervisor's demand, the digest, who takes it) read a step under any key: an approval is Ahmed's, any other step the
+-- stage of its capability. null: no such step, or a capability no stage has
+create function cb._step_class(project text, key text) returns text language sql stable as $$
+  select case when x.s ->> 'kind' = 'approve' then 'approval'
+              when x.s ->> 'cap' in ('design', 'build', 'review', 'merge', 'qa') then x.s ->> 'cap' end
+    from (select cb._flow_step(project, key) as s) x
 $$;
 -- who passes a step, by its capability, in the words the stages always used
 drop function if exists cb._cap_words cascade;
@@ -6255,7 +6267,10 @@ begin
   delete from cb.stage_nudges d where not exists (select 1 from cb.tasks t where t.id = d.task_id and t.stage is not null);
   for r in
     select t.id, t.project, left(t.title, 80) as title, t.assignee, t.status, t.stage, q.quiet_since, nd.nudged_at,
-           (t.stage = 'build' and cb._can(t.assignee, 'build') and cb._pr_no(t.links) is not null) as has_pr,
+           -- #7447: by the card's step in its project's flow, under any key
+           -- (review #2075: the step's own capability, not build: a change step may be given another one)
+           (cb._flow_step(t.project, t.stage) ->> 'kind' = 'change' and cb._can(t.assignee, cb._flow_step(t.project, t.stage) ->> 'cap')
+            and cb._pr_no(t.links) is not null) as has_pr,
            cb._pr_no(t.links) as pr_no,
            -- #6857: the project's minutes (defaults 30, 90, 24 h)
            cb._rule_min(t.project, 'nudge_after_min') as nudge_m, cb._rule_min(t.project, 'release_after_min') as release_m,
@@ -6269,7 +6284,7 @@ begin
                                           -- #4559: quiet time counts from the project's last enable (null: never changed)
                                           (select pr.state_at from cb.projects pr where pr.slug = t.project)) as quiet_since) q
       left join cb.stage_nudges nd on nd.task_id = t.id
-     where t.stage is not null and t.stage <> 'approval' and nullif(trim(t.assignee), '') is not null
+     where t.stage is not null and cb._step_class(t.project, t.stage) is distinct from 'approval' and nullif(trim(t.assignee), '') is not null
        and t.status in ('in_progress', 'next') and cb._pipeline(t.project)
        and cb._live(t.project)  -- #4559 (Q3017): a disabled project's held cards keep their holders: no nudge, no freeing
        and q.quiet_since <= now() - make_interval(mins => cb._rule_min(t.project, 'nudge_after_min'))
@@ -6307,9 +6322,9 @@ begin
       values ('board', r.project, r.id, 'message',
               case when r.has_pr and mins < r.grace_m
                 then format('#%s "%s" has PR #%s linked, with no update for %s at %s. Say where it stands (cb log %s "...").',
-                            r.id, r.title, r.pr_no, idle, cb._stage_words(r.stage), r.id)
+                            r.id, r.title, r.pr_no, idle, cb._step_words(r.project, r.stage), r.id)
                 else format('#%s "%s" has had no update for %s at %s. Say where it stands (cb log %s "...") or it goes back to the queue in %s.',
-                            r.id, r.title, idle, cb._stage_words(r.stage), r.id, back) end,
+                            r.id, r.title, idle, cb._step_words(r.project, r.stage), r.id, back) end,
               jsonb_build_object('to', r.assignee, 'nudge', true, 'stall', true));
       insert into cb.stage_nudges (task_id, nudged_at) values (r.id, now())
       on conflict (task_id) do update set nudged_at = excluded.nudged_at;
@@ -6362,9 +6377,9 @@ begin
       values ('board', r.project, r.id, 'message',
               case when r.has_pr and mins < r.grace_m
                 then format('#%s "%s" (part %s) has PR #%s linked, with no update for %s at %s. Say where it stands (cb log %s "...").',
-                            r.id, r.title, r.repo, r.pr_no, idle, cb._stage_words(r.stage), r.id)
+                            r.id, r.title, r.repo, r.pr_no, idle, cb._step_words(r.project, r.stage), r.id)
                 else format('#%s "%s" (part %s) has had no update for %s at %s. Say where it stands (cb log %s "...") or it goes back to the queue in %s.',
-                            r.id, r.title, r.repo, idle, cb._stage_words(r.stage), r.id, back) end,
+                            r.id, r.title, r.repo, idle, cb._step_words(r.project, r.stage), r.id, back) end,
               jsonb_build_object('to', r.assignee, 'nudge', true, 'stall', true, 'repo', r.repo));
       update cb.task_parts p set nudged_at = now() where p.task_id = r.id and p.repo = r.repo;
       n := n + 1;
@@ -6433,11 +6448,15 @@ create function cb.digest(project text, since timestamptz default now() - interv
 #variable_conflict use_variable
 declare p text := cb.read_project(project); head text; rest jsonb;
 begin
-  select format('Stages: design %s · waiting for Ahmed %s · build %s · review %s · merge %s · QA on dev %s',
-                count(*) filter (where t.stage = 'design'), count(*) filter (where t.stage = 'approval'),
-                count(*) filter (where t.stage = 'build'), count(*) filter (where t.stage = 'review'),
-                count(*) filter (where t.stage = 'merge'), count(*) filter (where t.stage = 'qa'))
-    into head from cb.tasks t where t.project = p and t.status not in ('done', 'cancelled');
+  -- #7447: each step of the project's flow in order, the six built-in keys in their old words, any other under its label
+  -- (review #2075: the old words only with no saved flow; a saved flow's steps by their labels, a reused built-in key included)
+  select 'Stages: ' || string_agg(format('%s %s', case when (cb.flow_of(p) ->> 'saved')::boolean then cb._step_words(p, x.s ->> 'key')
+                                                    else case x.s ->> 'key' when 'design' then 'design' when 'approval' then 'waiting for Ahmed'
+                                                    when 'build' then 'build' when 'review' then 'review' when 'merge' then 'merge'
+                                                    when 'qa' then 'QA on dev' end end,
+                                         (select count(*) from cb.tasks t where t.project = p and t.stage = x.s ->> 'key' and t.status not in ('done', 'cancelled'))),
+                                  ' · ' order by x.n)
+    into head from jsonb_array_elements(cb.flow_of(p) -> 'steps') with ordinality x(s, n);
   with items(grp, p0, id, line) as (
     -- 0 (#6704): no supervisor runs and this project has a squad: said in the digest whose window the outage began in
     select 0, false, 0::bigint,
@@ -6463,11 +6482,11 @@ begin
            format('%s designs wait for Ahmed''s approval, oldest %sh (#%s)', count(*),
                   floor(extract(epoch from now() - min(coalesce(t.stage_since, t.updated_at))) / 3600),
                   (array_agg(t.id order by coalesce(t.stage_since, t.updated_at)))[1])
-      from cb.tasks t where t.project = p and t.stage = 'approval' and t.status not in ('done', 'cancelled') having count(*) > 0
+      from cb.tasks t where t.project = p and cb._step_class(t.project, t.stage) = 'approval' and t.status not in ('done', 'cancelled') having count(*) > 0
     union all
     -- 4: reviewed, waiting for the lead to merge
     select 4, t.priority = 'P0', t.id, format('#%s reviewed: merge it, then cb pass %s "<what merged>" --commit <sha>', t.id, t.id)
-      from cb.tasks t where t.project = p and t.stage = 'merge' and t.status not in ('done', 'cancelled')
+      from cb.tasks t where t.project = p and cb._flow_step(t.project, t.stage) ->> 'kind' = 'merge' and t.status not in ('done', 'cancelled')
        and not exists (select 1 from cb.task_parts tp where tp.task_id = t.id)
     union all
     -- 4, a parts card (#3703): a line per part still to merge
@@ -6490,7 +6509,7 @@ begin
     select 6, t.priority = 'P0', t.id,
            format('#%s has no area owner (tags: %s): an architect takes it after 15 min, or cb tag %s <area>', t.id, array_to_string(t.labels, ', '), t.id)
       from cb.tasks t
-     where t.project = p and t.stage = 'design' and t.status = 'next' and nullif(trim(t.assignee), '') is null and cardinality(t.labels) > 0
+     where t.project = p and cb._step_class(t.project, t.stage) = 'design' and t.status = 'next' and nullif(trim(t.assignee), '') is null and cardinality(t.labels) > 0
        and not exists (select 1 from cb.sessions s where cb._role_can(s.role, 'design') and s.area is not null and s.project = p and s.area = any(t.labels)
                           and s.last_seen > now() - interval '10 minutes')
     union all
@@ -6546,19 +6565,19 @@ begin
         -- a hold by a live session whose role no longer fits the stage
         select t.id, t.priority = 'P0' as p0,
                format('#%s (held by %s, %s, at %s)', t.id, t.assignee,
-                      case when cb._role(t.assignee) is null then 'with no role' else 'a ' || cb._role(t.assignee) end, cb._stage_words(t.stage)) as what
+                      case when cb._role(t.assignee) is null then 'with no role' else 'a ' || cb._role(t.assignee) end, cb._step_words(t.project, t.stage)) as what
           from cb.tasks t
-         where t.project = p and t.stage is not null and t.stage <> 'approval' and t.status = 'next' and nullif(trim(t.assignee), '') is not null
+         where t.project = p and t.stage is not null and cb._step_class(t.project, t.stage) is distinct from 'approval' and t.status = 'next' and nullif(trim(t.assignee), '') is not null
            and exists (select 1 from cb.sessions s where s.actor = t.assignee and s.last_seen > now() - interval '10 minutes')
            and not cb._claimable(t, t.assignee)
         union all
         -- an unheld staged card no live session of the project could take, the design wait aside (aged stage_since copy)
-        select t.id, t.priority = 'P0', format('#%s (%s, %s)', t.id, cb._stage_words(t.stage),
+        select t.id, t.priority = 'P0', format('#%s (%s, %s)', t.id, cb._step_words(t.project, t.stage),
                case when cardinality(cb._for_agents(t.labels)) > 0 then 'waiting for ' || cb._agents_words(cb._for_agents(t.labels))
                          || case when cb._squad_lacks(p, cb._for_agents(t.labels)) then ': the squad has none' else ': none live can take it' end
                     else 'no live session can take it' end)
           from cb.tasks t
-         where t.project = p and t.stage is not null and t.stage <> 'approval' and t.status = 'next' and nullif(trim(t.assignee), '') is null
+         where t.project = p and t.stage is not null and cb._step_class(t.project, t.stage) is distinct from 'approval' and t.status = 'next' and nullif(trim(t.assignee), '') is null
            -- a parts card (#3703) whose parts at its stage are all held is in work, not waiting
            and not (exists (select 1 from cb.task_parts tp where tp.task_id = t.id and tp.stage = t.stage)
                     and not exists (select 1 from cb.task_parts tp where tp.task_id = t.id and tp.stage = t.stage and tp.assignee is null))
@@ -6689,6 +6708,12 @@ create function cb._stage_words(stage text) returns text language sql immutable 
     when 'build' then 'Building' when 'review' then 'In review' when 'merge' then 'Merging to dev'
     when 'qa' then 'Checking on dev against the design' else $1 end end
 $$;
+-- #7447: a card's step in words: with no saved flow the six stages' words as always; in a saved flow the step's label (else its
+-- key), a built-in key included, since a saved step may reuse one for other work (review #2075)
+create function cb._step_words(project text, key text) returns text language sql stable as $$
+  select case when key is null or not coalesce((cb.flow_of(project) ->> 'saved')::boolean, false) then cb._stage_words(key)
+              else coalesce(nullif(trim(cb._flow_step(project, key) ->> 'label'), ''), key) end
+$$;
 
 -- A part hold (#3703) counts exactly like a card's: the part has a holder and is not merged, its card is open and staged.
 create function cb._held_parts() returns setof cb.task_parts language sql stable as $$
@@ -6784,9 +6809,12 @@ $$;
 -- Who takes the card now: its holder by name, a parts card's parts in words (#3703), else the role the stage needs.
 create function cb._takes_it(t cb.tasks) returns text language sql stable as $$
   select coalesce(nullif(trim(t.assignee), ''),
-    case when cb._pipeline(t.project) and t.stage in ('build', 'review', 'merge') then cb._parts_words(t.id) end, case (case when cb._pipeline(t.project) then t.stage end) when 'design' then 'an owner or architect' when 'approval' then 'Ahmed'
+    case when cb._pipeline(t.project) and t.stage in ('build', 'review', 'merge') then cb._parts_words(t.id) end, case (case when cb._pipeline(t.project) then cb._step_class(t.project, t.stage) end) when 'design' then 'an owner or architect' when 'approval' then 'Ahmed'
     when 'build' then 'a builder' when 'review' then 'a reviewer' when 'merge' then 'the lead' when 'qa' then 'QA'
-    else 'the lead or a session without a role' end)
+    -- #7447 (review #2075): a staged card whose step names another capability, or none (no seat may claim it), is not unstaged work
+    else case when cb._pipeline(t.project) and t.stage is not null
+              then coalesce('a session that can ' || nullif(trim(cb._flow_step(t.project, t.stage) ->> 'cap'), ''), 'nobody (its step names no capability)')
+              else 'the lead or a session without a role' end end)
 $$;
 
 -- What cb pass, fail and stage print: where the card went and who takes it (a pipeline that is off leaves cards unstaged).
@@ -6798,7 +6826,7 @@ begin
   if not found then raise exception 'task % not found', id; end if;
   fin := t.status = 'done';
   st := case when cb._pipeline(t.project) then t.stage end;
-  return jsonb_build_object('id', t.id, 'stage', st, 'stage_words', case when fin then 'Done' else cb._stage_words(st) end,
+  return jsonb_build_object('id', t.id, 'stage', st, 'stage_words', case when fin then 'Done' else cb._step_words(t.project, st) end,
                             'takes_it', case when not fin then cb._takes_it(t) end);
 end $$;
 
@@ -6826,7 +6854,7 @@ begin
    || jsonb_build_object('actor', a, 'role', cb._role(a), 'area', s.area, 'model', s.model, 'agent', s.agent, 'project', s.project,
     'cards', coalesce((select jsonb_agg(jsonb_build_object(
         'id', t.id, 'title', t.title, 'stage', case when cb._pipeline(t.project) then (w.v).stage end,
-        'stage_words', cb._stage_words(case when cb._pipeline(t.project) then (w.v).stage end), 'status', (w.v).status,
+        'stage_words', cb._step_words(t.project, case when cb._pipeline(t.project) then (w.v).stage end), 'status', (w.v).status,
         'finish', cb._finish_line(w.v, a), 'page', cb._page_for(t, a),
         -- a parts card (#3703): the part this actor holds, and every part in words
         'part', case when hp.repo is not null then jsonb_build_object('repo', hp.repo, 'stage', hp.stage, 'pr', hp.pr) end,
@@ -9871,7 +9899,8 @@ begin
   -- an area is a name, or {name, repo} in a squad with repos
   areas := coalesce(array(select coalesce(e ->> 'name', e #>> '{}') from jsonb_array_elements(sq -> 'areas') e), '{}');
   with free as (
-    select t.* from cb.tasks t
+    -- #7447: cls, the built-in stage the card's step stands for (cb._step_class), so a step under any key is counted for its seat
+    select t.*, cb._step_class(p, t.stage) as cls from cb.tasks t
      where t.project = p and t.status = 'next' and nullif(trim(t.assignee), '') is null
        and cb._pipeline(p) -- waiting work is counted by stage; with no stages, unstaged below
        and not cb._gated(t) -- #6888: no seat is started for a parked card cb next would not hand out
@@ -9882,15 +9911,15 @@ begin
      where t.project = p and t.status = 'next' and nullif(trim(t.assignee), '') is null
        and not cb._pipeline(p) and not cb._gated(t)
   ), design as (
-    select f.*, owners and f.labels && areas as covered from free f where f.stage = 'design'
+    select f.*, owners and f.labels && areas as covered from free f where f.cls = 'design'
   ), repo_work as (
     -- build and review work per repo (#3703): a part counts under its repo when unheld at its card's stage; a card
     -- without parts under its first repo (one repo: the home repo); no repos named in a project of several: nobody's
-    select pt.repo, f.stage, f.labels from free f join cb.task_parts pt on pt.task_id = f.id
-     where f.stage in ('build', 'review') and pt.stage = f.stage and pt.status = 'next' and nullif(trim(pt.assignee), '') is null
+    select pt.repo, f.cls as stage, f.labels from free f join cb.task_parts pt on pt.task_id = f.id
+     where f.cls in ('build', 'review') and pt.stage = f.stage and pt.status = 'next' and nullif(trim(pt.assignee), '') is null
     union all
-    select case when cardinality(rs) > 1 then f.repos[1] else rs[1] end, f.stage, f.labels from free f
-     where f.stage in ('build', 'review') and not exists (select 1 from cb.task_parts pt where pt.task_id = f.id)
+    select case when cardinality(rs) > 1 then f.repos[1] else rs[1] end, f.cls, f.labels from free f
+     where f.cls in ('build', 'review') and not exists (select 1 from cb.task_parts pt where pt.task_id = f.id)
     union all
     select case when cardinality(rs) > 1 then u.repos[1] else rs[1] end, 'build', u.labels from unstaged u
   ), cw as (
@@ -9903,7 +9932,7 @@ begin
          where sq -> 'roles' ? x.name and not x.builtin and x.scope = 'area' and 'design' = any(x.caps)
         union all
         select x.name, x.scope, null, f.labels from cb.roles x join free f
-            on (f.stage = 'qa' and 'qa' = any(x.caps)) or (f.type = 'research' and 'research' = any(x.caps))
+            on (f.cls = 'qa' and 'qa' = any(x.caps)) or (f.type = 'research' and 'research' = any(x.caps))
          where sq -> 'roles' ? x.name and not x.builtin and x.scope in ('single', 'project')
         union all
         select x.name, x.scope, null, w.labels from cb.roles x join repo_work w
@@ -9932,7 +9961,7 @@ begin
     'waiting', jsonb_build_object(
       'builder', (select jsonb_object_agg(r, (select count(*) from repo_work w where w.stage = 'build' and w.repo = r)) from unnest(rs) r),
       'reviewer', (select jsonb_object_agg(r, (select count(*) from repo_work w where w.stage = 'review' and w.repo = r)) from unnest(rs) r),
-      'qa', (select count(*) from free f where f.stage = 'qa'),
+      'qa', (select count(*) from free f where f.cls = 'qa'),
       'investigator', (select count(*) from free f where f.type = 'research'),
       'architect', (select count(*) from design d where not d.covered or coalesce(d.stage_since, d.updated_at) < now() - make_interval(mins => cb._rule_min(p, 'architect_after_min'))),
       'owner', coalesce((select jsonb_object_agg(ar, (select count(*) from design d where ar = any(d.labels) and coalesce(d.stage_since, d.updated_at) >= now() - make_interval(mins => cb._rule_min(p, 'architect_after_min')))) from unnest(areas) ar), '{}')),
@@ -9941,7 +9970,7 @@ begin
     'kept', jsonb_build_object(
       'builder', (select coalesce(jsonb_object_agg(r, cb._kept((select jsonb_agg(to_jsonb(w.labels)) from repo_work w where w.stage = 'build' and w.repo = r))), '{}') from unnest(rs) r),
       'reviewer', (select coalesce(jsonb_object_agg(r, cb._kept((select jsonb_agg(to_jsonb(w.labels)) from repo_work w where w.stage = 'review' and w.repo = r))), '{}') from unnest(rs) r),
-      'qa', cb._kept((select jsonb_agg(to_jsonb(f.labels)) from free f where f.stage = 'qa')),
+      'qa', cb._kept((select jsonb_agg(to_jsonb(f.labels)) from free f where f.cls = 'qa')),
       'investigator', cb._kept((select jsonb_agg(to_jsonb(f.labels)) from free f where f.type = 'research')),
       'architect', cb._kept((select jsonb_agg(to_jsonb(d.labels)) from design d where not d.covered or coalesce(d.stage_since, d.updated_at) < now() - make_interval(mins => cb._rule_min(p, 'architect_after_min')))),
       'owner', coalesce((select jsonb_object_agg(ar, cb._kept((select jsonb_agg(to_jsonb(d.labels)) from design d where ar = any(d.labels) and coalesce(d.stage_since, d.updated_at) >= now() - make_interval(mins => cb._rule_min(p, 'architect_after_min'))))) from unnest(areas) ar), '{}')),
@@ -10737,7 +10766,7 @@ $$;
 
 -- cb show: the stage in words (#4512, with the project's pipeline on), a parts card's parts (#3703), and the latest pass report (#4355)
 create function cb.task_words(id bigint) returns table(stage_words text, parts text, pass_report jsonb) language sql stable as $$
-  select (select case when cb._pipeline(t.project) and t.stage is not null then cb._stage_words(t.stage) end
+  select (select case when cb._pipeline(t.project) and t.stage is not null then cb._step_words(t.project, t.stage) end
             from cb.tasks t where t.id = task_words.id),
          cb._parts_words(task_words.id),
          cb._pass_report_for(task_words.id)
@@ -10927,7 +10956,7 @@ $$;
 -- The stage words of a list of cards in one read (#4512): for each [project, stage] pair, in order, cb._stage_words while
 -- that project's pipeline is on, else null.
 create function cb.stage_words_for(pairs jsonb) returns jsonb language sql stable as $$
-  select coalesce(jsonb_agg(case when cb._pipeline(x.pair ->> 0) then cb._stage_words(x.pair ->> 1) end order by x.i), '[]'::jsonb)
+  select coalesce(jsonb_agg(case when cb._pipeline(x.pair ->> 0) then cb._step_words(x.pair ->> 0, x.pair ->> 1) end order by x.i), '[]'::jsonb)
     from jsonb_array_elements($1) with ordinality as x(pair, i)
 $$;
 
