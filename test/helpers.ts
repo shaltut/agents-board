@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { connect } from 'node:net';
 import { join } from 'node:path';
 import pgClient from 'postgres';
 import { testDbUrl, touchTestPg } from '../db/pg.ts';
@@ -64,7 +65,24 @@ export async function stranger(name: string) {
   return { pid: pid as number, end: () => sql.end() };
 }
 
-export async function freshDb() {
+/** #7277: why a test that needs the test database should skip here, or false. A runner recipe with no database (the Mac's guard sets) has no
+ *  Postgres at the test port, and only Windows starts a cluster of its own (db/setup.ts --test), so freshDb() fails there with ECONNREFUSED
+ *  where the test never meant to say anything about this machine. On Windows a refusal is a real failure, never a skip; CB_TEST_REQUIRE_DB=1
+ *  makes a missing database a failure anywhere (a runner that must have one). A skipped row says so in the run's summary. */
+export async function noTestDb(url: string = TEST_URL, platform: string = process.platform, env: Record<string, string | undefined> = process.env): Promise<string | false> {
+  if (platform === 'win32' || env.CB_TEST_REQUIRE_DB) return false;
+  const { hostname, port } = new URL(url);
+  const up = await new Promise<boolean>((ok) => {
+    const s = connect({ host: hostname, port: Number(port) || 5432 });
+    const done = (v: boolean) => { s.destroy(); ok(v); };
+    s.setTimeout(2000, () => done(false));
+    s.once('connect', () => done(true));
+    s.once('error', () => done(false));
+  });
+  return up ? false : `no test database answers at ${hostname}:${port} here (a runner recipe without one): this row runs where there is one`;
+}
+
+export async function freshDb(...seats: string[]) {
   if (!ready) {
     setupTestDb();
     ready = true;
@@ -83,6 +101,10 @@ export async function freshDb() {
   await loadRoleTexts(sql, join(import.meta.dirname, '..', 'prompts', 'roles'));
   // #6854: the role library's built-ins, which the wipe took with every other table
   await sql`select cb._seed_roles()`;
+  if (seats.length) await sql`
+    insert into cb.sessions (machine, pane, actor, last_seen)
+    select coalesce(nullif(split_part(a, '@', 2), ''), 'test'), a, a, now() - interval '1 day'
+    from unnest(${seats}::text[]) a`;
   return sql;
 }
 

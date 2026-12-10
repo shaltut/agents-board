@@ -1,6 +1,7 @@
 // #4835: a word that a shell (or git, or PowerShell) expands to a fenced path by a glob is that path. A glob that could match a
 // fenced file, with at least three literal characters of its name before the first wildcard, is judged as each fenced file it
 // matches. evaluate() only.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -32,9 +33,9 @@ test('reads of such globs, globs that match no fenced file and short globs stay 
 
 test('long runs of wildcards and many globs are judged in time', () => {
   for (const c of [`tee .claude/${'*'.repeat(60000)}`, `cp x ${'.cl*/[a-z]*/'.repeat(8000)}`, `tee ${'open*.json '.repeat(30000)}`, `rm ${'.claude/set*[x]? '.repeat(20000)}`, `tee ${'[a'.repeat(40000)}`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });
 
@@ -50,9 +51,9 @@ test('inner quotes, a folder before the fenced name, git pathspec stars across /
 test('many stars are judged in linear time, and more matches than the cap are refused, not left unjudged', () => {
   for (const n of [20, 200, 5000, 100000]) {
     for (const c of [`tee .git/${'*'.repeat(n)}x`, `cp x .claude/${'*a'.repeat(Math.min(n, 5000))}x`, `rm .cl${'?*'.repeat(Math.min(n, 5000))}x`]) {
-      const t = process.hrtime.bigint();
+      const t = cpuNow();
       run('builder', c);
-      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 3000, `${n} ${c.slice(0, 30)}`);
+      assert.ok(cpuNow() - t < 3000, `${n} ${c.slice(0, 30)}`);
     }
   }
   // many different globs that each match a fenced name: past the cap the command is refused
@@ -80,8 +81,8 @@ test('a long wildcard word is refused only when a fenced name starts a path segm
 test('many one-letter-class words are read in linear time', () => {
   const words = Array.from({ length: 6000 }, (_, i) => `file${i}[x]`).join(' ');
   for (const c of [`echo ${words}`, `${'echo a[b]c '.repeat(20000)}`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 4000, c.slice(0, 30));
+    assert.ok(cpuNow() - t < 4000, c.slice(0, 30));
   }
 });

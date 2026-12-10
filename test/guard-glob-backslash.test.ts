@@ -1,5 +1,6 @@
 // #5255: in bash a backslash in a glob word is an escape (\c is c), so .\claude/set* is .claude/set*; PowerShell reads it as a
 // separator. A word holding a backslash is judged both ways. evaluate() only.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -38,8 +39,8 @@ test('a bash or sh run from a PowerShell seat keeps the escape reading', () => {
 
 test('many backslash words are judged in linear time', () => {
   for (const c of [`ls ${'a\\b*c '.repeat(30000)}`, `ls ${'.\\[x]y '.repeat(30000)}`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 4000, c.slice(0, 20));
+    assert.ok(cpuNow() - t < 4000, c.slice(0, 20));
   }
 });

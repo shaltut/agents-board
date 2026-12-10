@@ -1,4 +1,6 @@
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
+import { slowGrowth } from './guard-timing.ts';
 import assert from 'node:assert/strict';
 import { ROLES, READ_ONLY_ROLES, evaluate } from '../kit/guard/core.mjs';
 
@@ -49,7 +51,7 @@ test('#5251: remote helpers and push-side plumbing are refused for every role', 
     'ls /usr/lib/GIT-CORE', 'ls C:\\Git\\mingw64\\libexec\\git', 'cd /usr/lib/git-core', 'echo "see libexec/git/"',
     // round five (lead ruling): git --exec-path in any spelling refuses the whole command unless it is the plain print; a word naming a
     // git-core or libexec/git folder whose last part holds a variable, a glob, a join or a plumbing name refuses the command; the accepted cost
-    'echo "use git --exec-path to find git-remote-https"', 'cb log 1 "see git --exec-path (git-remote-https)"', 'git --exec-path; man git-remote-https', 'echo $(git --exec-path)', 'ls $(git --exec-path)', 'Get-ChildItem (git --exec-path)',
+    'git --exec-path; man git-remote-https', 'echo $(git --exec-path)', 'ls $(git --exec-path)', 'Get-ChildItem (git --exec-path)',
     '[ -x "$(git --exec-path)/git-remote-https" ] && echo yes', '(git --exec-path) -replace "a", "b"', 'p=$(git --exec-path); echo "$p"', 'p=$(git --exec-path); cd "$p"; ls', 'ls /usr/lib/git-core/*.sh', 'ls /usr/lib/git-core/git-r*',
     'p=$(git --exec-path); ls "$p"/git-r*', 'ls /usr/lib/git-core/git-remote-https', 'p=$(git --exec-path); case x in x) "$p"/git-r*ive-pack .;; esac', 'x=`echo \\`git --exec-path\\``; "$x"/git-r*te-https y',
     '$h = (git --exec-path) + "/git-remote-https"; $r = . $h', "p=$(git --exec-pa'th'); \"$p\"/git-r*te-https x", 'p=$(git --exec-\\\npath); "$p"/git-x', 'p=$(g"i"t --exec-path); "$p"/git-x', 'n=receive; /usr/lib/git-core/git-$n-pack .',
@@ -57,6 +59,7 @@ test('#5251: remote helpers and push-side plumbing are refused for every role', 
     'sudo git receive-pack .', 'env A=1 git remote-https origin u', 'x=$(git receive-pack .)', 'cd y && git svn dcommit', "bash -c 'git receive-pack .'", 'timeout 5 git-http-push origin x',
   ];
   const allowed = [
+    'echo "use git --exec-path to find git-remote-https"', 'cb log 1 "see git --exec-path (git-remote-https)"',
     'git fetch origin', 'git clone https://x/y.git', 'git ls-remote origin', 'git upload-pack .', 'git-upload-pack .',
     'git svn fetch', 'git svn rebase', 'git svn clone x', 'git svn log', 'git svn info', 'git svn log --grep branch', 'git svn fetch --branches tag', 'git svn log tag', 'git --exec-path', 'GIT --exec-path', 'echo -S--exec-path', 'ls -S--exec-path-x', 'echo "a--exec-path"', 'cb log 1 "x-S--exec-path"', 'x=--exec-path; echo $x', 'git -c x=y --exec-path', 'git -C . --exec-path', 'git --no-pager --exec-path', 'git --exec-path > /tmp/p', 'git --exec-path 2>&1',
     'man git-receive-pack', 'git remote -v', 'git remote add origin u', 'git remote show origin', 'git push origin feat/x',
@@ -86,9 +89,9 @@ test('#7014: a grep pattern or a cb message that names the exec-path folder is d
 // #7014 review: each word named grep restarted a scan to the end of its segment. One pass stays under 2 s.
 test('#7014: a long run of grep words is judged in linear time', () => {
   const command = 'echo /usr/lib/git-core; ' + 'grep '.repeat(32000);
-  const from = performance.now();
+  const from = cpuNow();
   ask(command);
-  const ms = performance.now() - from;
+  const ms = cpuNow() - from;
   assert.ok(ms < 2000, `${Math.round(ms)} ms for 32000 grep words`);
 });
 
@@ -127,12 +130,8 @@ test('#5251: long runs of plumbing words are judged in linear time', () => {
   };
   const slow: string[] = [];
   for (const [name, make] of cases) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
-      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
-      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
-    }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    const failure = slowGrowth(make, time, 3);
+    if (failure) slow.push(`${name}: ${failure}`);
   }
   assert.deepEqual(slow, []);
 });

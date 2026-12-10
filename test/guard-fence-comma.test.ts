@@ -1,5 +1,6 @@
 // #5125: PowerShell takes a comma list of paths, so a fenced name followed by a comma is as much that file as one followed by
 // a blank. Rows asked of evaluate() only (nothing is run).
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -29,8 +30,8 @@ test('reads of a list that holds a fenced path, and a comma in another word, sta
 
 test('a long run of commas is judged in time', () => {
   for (const c of [`Remove-Item ${'a,'.repeat(100000)}x`, `Remove-Item ${','.repeat(200000)} .claude/settings.json`, `echo ${'.claude,'.repeat(25000)}`]) {
-    const t = process.hrtime.bigint();
+    const t = cpuNow();
     run('builder', c);
-    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+    assert.ok(cpuNow() - t < 5000, c.slice(0, 40));
   }
 });

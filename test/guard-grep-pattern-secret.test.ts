@@ -2,6 +2,7 @@
 // secret-file rule read s.key in the pattern as a private-key file. Only a plain quoted pattern right after the search command and its
 // value-less flags is let off; a name anywhere else (a file, a -f or -e value, a substitution) is still judged. Pure: every string is only
 // asked of the guard.
+import { cpuNow } from './guard-timing.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -61,8 +62,8 @@ test('#6861 (PR 495 review): the allowed shapes stay allowed under PowerShell, w
 });
 
 test('#6861: a long run of patterns and flags is judged in time', () => {
-  const t = Date.now();
+  const t = cpuNow();
   ask(`grep ${'-n '.repeat(20000)}"s.key" db`, 'builder');
   ask(`grep -n ${'"s.key" '.repeat(5000)}db`, 'builder');
-  assert.ok(Date.now() - t < 8000, `took ${Date.now() - t} ms`);
+  assert.ok(cpuNow() - t < 8000, `took ${cpuNow() - t} ms`);
 });

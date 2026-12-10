@@ -68,10 +68,11 @@ test('a tell inside one project is unchanged: any role to any role, no mark', as
   assert.deepEqual({ ...(await s`select data from cb.events where id = ${id}`)[0].data }, { to: 'BA@m' });
 });
 
-test('ahmed, the board and a name with no session still tell any session: only a seat bound to a project is fenced', async () => {
+test('the owner and an unbound sender can tell across projects, while reserved sender names are refused', async () => {
   const s = await db();
-  for (const from of ['ahmed', 'board', 'runner', 'nobody@m']) await tell(s, 'BB@m', 'hi', from);
-  assert.equal((await s`select count(*)::int n from cb.events where kind = 'message'`)[0].n, 4);
+  for (const from of ['ahmed', 'nobody@m']) await tell(s, 'BB@m', 'hi', from);
+  for (const from of ['board', 'runner']) await assert.rejects(tell(s, 'BB@m', 'hi', from), /is the board's own name/);
+  assert.equal((await s`select count(*)::int n from cb.events where kind = 'message'`)[0].n, 2);
 });
 
 test('cb tell from the CLI: the refusal has today\'s words, a lead gets through and the line says who sent it', async () => {

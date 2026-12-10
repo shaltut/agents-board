@@ -57,3 +57,45 @@ test('#7006: an unquoted body, a body another command reads, and a file run afte
   ]) for (const shell of SHELLS) if (ask(c, shell).allow) open.push(`${shell ?? 'unnamed'}: ${JSON.stringify(c)}`);
   assert.deepEqual(open, []);
 });
+
+// #6954, lead's ruling B: other commands in the same command line do not make the written body code. The body stays data
+// to the built-name rule when no other word of the command names the written file. Any mention of it keeps the
+// refusal: a run of it (node or python included), the name without its extension, the name split by quotes or a
+// backslash, a glob, a $ or backtick that may spell it, or a mention before the heredoc (a loop runs it after the write)
+const GLUED = 'git${s:="$(id)"}';
+const WRITE = (body: string) => `cat > /tmp/x/editrows.mjs <<'EOF'\n${body}\nEOF`;
+test('#6954: a data heredoc written to a file stays data when no other word of the command names that file', () => {
+  const shut: string[] = [];
+  for (const body of [BODY, GLUED]) for (const c of [
+    `${WRITE(body)}\ngit status`,
+    `${WRITE(body)}\npython3 other.py`,
+    `${WRITE(body)}\nnode other.mjs && cb log 1 done`,
+    `git status\n${WRITE(body)}`,
+    `tee /tmp/x/editrows.mjs <<'EOF'\n${body}\nEOF\ngit diff --stat`,
+  ]) for (const shell of SHELLS) { const r = ask(c, shell); if (!r.allow) shut.push(`${shell ?? 'unnamed'}: ${JSON.stringify(c)} -> ${r.reason}`); }
+  assert.deepEqual(shut, []);
+});
+
+test('#6954: any other word that names the written file keeps the body judged', () => {
+  const open: string[] = [];
+  for (const body of [BODY, GLUED]) for (const c of [
+    `${WRITE(body)}\nnode /tmp/x/editrows.mjs`,
+    `${WRITE(body)}\ncd /tmp/x && node editrows.mjs`,
+    `${WRITE(body)}\nbash /tmp/x/editrows.mjs`,
+    `${WRITE(body)}\nnode /tmp/x/editrows`,
+    `${WRITE(body)}\nnode /tmp/x/EditRows.mjs`,
+    `${WRITE(body)}\nnode /tmp/x/edit''rows.mjs`,
+    `${WRITE(body)}\nnode /tmp/x/edit\\rows.mjs`,
+    `${WRITE(body)}\nnode /tmp/x/*.mjs`,
+    `${WRITE(body)}\nnode /tmp/x/edit?ows.mjs`,
+    `${WRITE(body)}\nnode /tmp/x/{editrows,b}.mjs`,
+    `${WRITE(body)}\nnode "$F"`,
+    `${WRITE(body)}\nnode \`ls /tmp/x | head -1\``,
+    `${WRITE(body)}\nbash <<'X'\nnode /tmp/x/editrows.mjs\nX`,
+    `node /tmp/x/editrows.mjs\n${WRITE(body)}\ngit status`,
+    `tee /tmp/x/a1.txt /tmp/x/editrows.mjs <<'EOF'\n${body}\nEOF\nnode /tmp/x/editrows.mjs`,
+    // a written name the guard cannot know: a glob (bash expands a redirect target that matches one file)
+    `cat > /tmp/x/edit*.mjs <<'EOF'\n${body}\nEOF\ngit status`,
+  ]) for (const shell of SHELLS) if (ask(c, shell).allow) open.push(`${shell ?? 'unnamed'}: ${JSON.stringify(c)}`);
+  assert.deepEqual(open, []);
+});

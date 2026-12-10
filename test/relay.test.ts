@@ -27,13 +27,16 @@ const spawn = (cmd: string, args: string[], o: SpawnOptions) =>
   spawnChild(cmd, args, onKey && args[0] === 'cli/relay.ts' ? { ...o, env: { ...(o.env ?? process.env), ...onKey } } : o);
 
 const clients: any[] = [];
+// #7314: a named runner or supervisor is refused from any connection but theirs, so the notices these tests fabricate come from such connections
+const asApp = (app: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: app } }); clients.push(c); return c; };
+const fromRunner = asApp('cb-runner/test'), fromSupervisor = asApp('cb-supervisor/test'), fromGithub = asApp('cb-github/test');
 after(async () => {
   await Promise.all(clients.map((c) => c.end()));
   await worker?.close();
   fs.rmSync(KEYS, { recursive: true, force: true });
 });
-async function db() {
-  const s = await freshDb(); clients.push(s);
+async function db(...seats: string[]) {
+  const s = await freshDb(...seats); clients.push(s);
   // freshDb wipes the keys too: each test's relays get a new one
   if (worker) onKey = worker.env((await s`select cb.key_issue('testbox', 'machine') as key`)[0]!.key, KEYS, 'machine');
   return s;
@@ -66,7 +69,7 @@ test('inbox: my answered questions and others\' changes to my tasks', async () =
   await sql`select cb.iam('macbook', 'w1:p3', 'W1')`;
   await sql`select cb.task_add(project => 'demo', title => 'T', status => 'in_progress', actor => 'W1')`;
   await sql`select cb.ask(project => 'demo', body => 'which?', task_id => '1', reply_to => ${sql.json({ machine: 'MacBook', pane: 'w1:p3' })}, actor => 'W1')`;
-  await sql`select cb.ask(project => 'demo', body => 'not mine', reply_to => ${sql.json({ machine: 'macbook', pane: 'w2:p1' })})`;
+  await sql`select cb.ask(project => 'demo', body => 'not mine', reply_to => ${sql.json({ machine: 'macbook', pane: 'w2:p1' })}, actor => 'ahmed')`;
   const [{ start }] = await sql`select coalesce(max(id), 0) as start from cb.events`;
   await sql`select cb.answer('1', 'A')`;
   await sql`select cb.answer('2', 'B')`;
@@ -96,8 +99,31 @@ function fakeInbox(path: string, token: string) {
   return { got, ready, close: () => new Promise((r) => server.close(r)) };
 }
 
+// #7329: on the worker API a relay connects to its board and to nothing else. The check is what the relay process itself connects to
+// (test/connect-probe.cjs, preloaded into it), not a count of cb-relay connections on the Postgres server: another run's relay is on the same server
+// and may start or reconnect at any moment, and a wrong connect() of the relay goes to the configured or default database, not the test's.
+const PROBE = resolve('test/connect-probe.cjs').replace(/\\/g, '/');
+const probeEnv = (file: string) => ({ NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${PROBE}"`.trim(), CB_PROBE_FILE: file });
+const probed = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
+
+test('#7329: the connection probe records what its own process connects to, and nothing a neighbour does', async () => {
+  const server = net.createServer((c) => c.end());
+  after(() => { server.close(); });
+  await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+  const port = (server.address() as net.AddressInfo).port, file = join(tmpdir(), `cb-probe-unit-${process.pid}.txt`);
+  fs.rmSync(file, { force: true });
+  const neighbour = await stranger('cb-relay/59ac4fe'); // another run's relay, connecting while the probed process runs
+  after(() => neighbour.end());
+  // not spawnSync: the server above is in this process and must answer while the child connects
+  const child = spawnChild(process.execPath, ['-e', `require('node:net').connect(${port}, '127.0.0.1').on('connect', function () { this.end(); })`],
+    { env: { ...process.env, ...probeEnv(file) }, stdio: 'ignore', timeout: 30_000 });
+  assert.equal(await new Promise((done) => child.on('exit', done)), 0);
+  assert.deepEqual(probed(file), [`127.0.0.1:${port}`]);
+  fs.rmSync(file, { force: true });
+});
+
 test('relay pushes an answer into its session and marks it delivered', { timeout: 90_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const waitFor = async (cond: () => boolean | Promise<boolean>, ms = 15_000) => {
     const deadline = Date.now() + ms;
     while (!(await cond()) && Date.now() < deadline) await wait(100);
@@ -109,17 +135,21 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
   // a previous relay of this session exited and left an empty lock (pid 0 must not count as running)
   rmSeat(pane);
   fs.writeFileSync(seatFiles(pane).lock, '');
-  const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_MACHINE: 'testbox', HERDR_PANE_ID: pane, CB_AGENT: '',
+  const probe = join(tmpdir(), `cb-probe-${process.pid}.txt`);
+  fs.rmSync(probe, { force: true });
+  after(() => fs.rmSync(probe, { force: true }));
+  const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_MACHINE: 'testbox', HERDR_PANE_ID: pane, CB_AGENT: '', ...probeEnv(probe),
                 CLAUDE_CODE_MESSAGING_SOCKET: path, CLAUDE_CODE_MESSAGING_TOKEN: 'tok' };
-  let relay = spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env });
-  const other = await stranger('cb-relay/0000000'); // #3772: another run's relay, on its own database
+  const other = await stranger('cb-relay/59ac4fe'); // #3772, #7329: another run's relay, on its own database, named like a real one (a version of its own)
   after(() => other.end());
+  let relay = spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env });
   try {
     await waitFor(() => fs.existsSync(seatFiles(pane).bridge)); // relay is listening
     // every session runs one: it names its connections, and holds no more than its LISTEN and one for queries
-    // on the worker API: none on any database of this server (the stand-in for another run's relay aside)
-    const names = (await sql`select application_name as n from pg_stat_activity where (${API} or datname = current_database()) and application_name like 'cb-relay%' and application_name <> 'cb-relay/0000000' and pid <> pg_backend_pid()`).map((r: any) => r.n);
-    if (API) assert.deepEqual(names, [], 'on the worker API a relay opens no database connection');
+    // on the worker API: it connects to its board only (#7329: what this relay process itself connects to, on any address)
+    const names = API ? [] : (await sql`select application_name as n from pg_stat_activity where datname = current_database() and application_name like 'cb-relay%' and pid <> pg_backend_pid()`).map((r: any) => r.n);
+    // exactly one address, the board's: present (the probe is loaded in the relay) and exclusive
+    if (API) assert.deepEqual([...new Set(probed(probe))], [new URL(onKey!.CB_BOARD_URL!).host], 'on the worker API a relay connects to its board and to nothing else');
     else assert.ok(names.length >= 1 && names.length <= 2, `cb-relay connections: ${names.length}`);
     // named with its code's version: a rollout is checked with one query (2026-11-18: a monitor guessed wrong)
     for (const n of names) assert.match(n, /^cb-relay\/[0-9a-f]{7}$/);
@@ -145,7 +175,7 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
     await new Promise((r) => setTimeout(r, 1200));
     assert.equal(inbox.got.length, 2, 'message must not be pushed twice');
     // the job runner's messages (#3600) carry no reply hint: nobody reads replies to it. They wait for the window (#3221)
-    await sql`select cb.tell(${me}, 'job #4 test at abcdef1: passed (exit 0). 1 passed', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #4 test at abcdef1: passed (exit 0). 1 passed', 'runner')`;
     await waitFor(async () => (await sql`select hold_at from cb.sessions where machine = 'testbox' and pane = ${pane}`)[0]?.hold_at != null);
     assert.equal(inbox.got.length, 2, 'a job result waits');
     ({ relay } = await expireHold(sql, pane, relay, env));
@@ -153,7 +183,7 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
     assert.match(inbox.got.at(-1).message.content, /Message from runner: job #4/);
     assert.doesNotMatch(inbox.got.at(-1).message.content, /cb tell runner/);
     // nor do the supervisor's (#3601)
-    await sql`select cb.tell(${me}, 'sv-B1@macbook waits on a startup dialog', 'supervisor')`;
+    await fromSupervisor`select cb.tell(${me}, 'sv-B1@macbook waits on a startup dialog', 'supervisor')`;
     await waitFor(() => /startup dialog/.test(inbox.got.at(-1)?.message.content ?? ''));
     assert.match(inbox.got.at(-1).message.content, /Message from supervisor: sv-B1@macbook waits/);
     assert.doesNotMatch(inbox.got.at(-1).message.content, /cb tell supervisor/);
@@ -298,7 +328,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
   try {
     await wait(1500);
     // three job results: held, not pushed; then one push at the window's end, still one line per job (Q2996)
-    for (const n of [1, 2, 3]) await sql`select cb.tell(${me}, ${`job #${n} test at abcdef1: passed (exit 0).`}, 'runner')`;
+    for (const n of [1, 2, 3]) await fromRunner`select cb.tell(${me}, ${`job #${n} test at abcdef1: passed (exit 0).`}, 'runner')`;
     assert.ok(await upTo(async () => (await held()) !== null, 5000), 'the hold is on the board');
     assert.equal(inbox.got.length, 0, `runner results must wait: ${JSON.stringify(pushes())}`);
     ({ relay, exited } = await expireHold(sql, pane, relay, env));
@@ -308,7 +338,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
     assert.equal(pushes()[0]!.match(/^Message from runner: job #\d test/gm)?.length, 3, 'one line per job');
     assert.ok(await cleared(), 'the hold ends with the push');
     // a GitHub line and a teammate's memory change wait; a teammate's tell goes at once and takes both, in order
-    await sql`select cb.tell(${me}, '[GitHub · untrusted] widgets: 1 update', 'github')`;
+    await fromGithub`select cb.tell(${me}, '[GitHub · untrusted] widgets: 1 update', 'github')`;
     await sql`select cb.mem_add(project => 'demo', title => 'First held fact', kind => 'fact', actor => 'W5@pc')`;
     await wait(1500);
     assert.equal(inbox.got.length, 1, `low items wait: ${JSON.stringify(pushes().slice(1))}`);
@@ -320,7 +350,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
     // a restart mid-hold: the new relay finds the hold on the board, reads the held items again (the memory change from
     // the hold's cursor), keeps the window's clock (12 s left here), and its own timer pushes them once when it ends:
     // nothing else arrives to wake it, and its 30 s poll is later
-    await sql`select cb.tell(${me}, 'job #9 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #9 lint at abcdef1: passed (exit 0).', 'runner')`;
     await sql`select cb.mem_add(project => 'demo', title => 'Second look fact', kind => 'fact', actor => 'W5@pc')`;
     assert.ok(await upTo(async () => (await held()) !== null, 5000), 'the hold is on the board');
     assert.equal(inbox.got.length, 2);
@@ -356,7 +386,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
     assert.match(pushes()[3]!, /stall nudge[\s\S]*back with you at build/);
     // review I1: a teammate's note on my card (with no settle window here, it goes at once) takes a held job result
     // along; handing the card on after it loses nothing
-    await sql`select cb.tell(${me}, 'job #10 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #10 lint at abcdef1: passed (exit 0).', 'runner')`;
     await wait(1200);
     assert.equal(inbox.got.length, 4, 'a job result waits');
     await sql`select cb.log('demo', 'careful: the fixture is broken', '1', '{}', 'orch')`;
@@ -364,7 +394,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
     assert.match(pushes()[4]!, /Message from runner: job #10 lint[\s\S]*orch noted on #1 "mine" \(now in_progress\): careful: the fixture is broken/);
     assert.ok(await cleared());
     // review M1: the lead cancelling my card goes at once
-    await sql`select cb.tell(${me}, 'job #11 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #11 lint at abcdef1: passed (exit 0).', 'runner')`;
     await wait(1200);
     assert.equal(inbox.got.length, 5, 'a job result waits');
     await sql`select cb.task_move('1', 'cancelled', 'duplicate of #7', 'orch')`;
@@ -658,7 +688,7 @@ test('the hold ends right after the push, before the bookkeeping; a bind to anot
     await sql`create or replace function public.slow_deliver() returns trigger language plpgsql as $$ begin perform pg_sleep(4); return new; end $$`;
     await sql`create trigger slow_deliver before update on cb.questions for each row when (new.status = 'delivered') execute function public.slow_deliver()`;
     const [{ q }] = await sql`select cb.ask(project => 'demo', body => 'which one?', reply_to => ${sql.json({ machine: 'testbox', pane })}, actor => ${me}) as q`;
-    await sql`select cb.tell(${me}, 'job #1 test at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #1 test at abcdef1: passed (exit 0).', 'runner')`;
     await wait(1500);
     assert.equal(inbox.got.length, 0, 'the job result waits');
     assert.notEqual(await held(), null);
@@ -672,7 +702,7 @@ test('the hold ends right after the push, before the bookkeeping; a bind to anot
     await sql`drop trigger slow_deliver on cb.questions`;
     // I1, the rename case: a job result held for W9, then the pane is bound to another name (its mark starts again,
     // the hold is cleared); the next read, as the new name, pushes what was held for the old one, once
-    await sql`select cb.tell(${me}, 'job #2 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell(${me}, 'job #2 lint at abcdef1: passed (exit 0).', 'runner')`;
     await wait(1500);
     assert.equal(inbox.got.length, 1, 'the job result waits');
     await sql`select cb.iam('testbox', ${pane}, 'R9@testbox', 'demo')`;
@@ -704,7 +734,7 @@ test('the hold ends right after the push, before the bookkeeping; a bind to anot
 });
 
 test('a changed answer is pushed again as CHANGED, with the old one; the orchestrator copy says so too (#1346)', { timeout: 30_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const path = process.platform === 'win32' ? String.raw`\\.\pipe\cb-relay-chg-` + process.pid : join(tmpdir(), `cb-relay-chg-${process.pid}.sock`);
   const inbox = fakeInbox(path, 'tok');
   const pane = `p-relay-chg-${process.pid}`;
@@ -934,7 +964,7 @@ test('a session stays in its project: no pulling or messaging across, filing a t
 });
 
 test('sessions overview: who exists, what each is doing, live relay, questions', async () => {
-  const sql = await db();
+  const sql = await db('W6@macbook');
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;
   await sql`select cb.task_add(project => 'board', title => 'seed2')`;
   await sql`select cb.iam('pc', 'w2:p2', 'orch', 'iris')`;
@@ -1203,7 +1233,7 @@ async function stopSeat(pane: string, relay?: ReturnType<typeof spawn>) {
 const watchdogFalses = (pane: string) => { try { return (fs.readFileSync(seatFiles(pane).log, 'utf8').match(/watchdog: agent not alive/g) ?? []).length; } catch { return 0; } };
 
 test('external seat relay starts without CLAUDE_CODE_MESSAGING_SOCKET in its own env and delivers via endpoint file', { timeout: 30_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-ext-${process.pid}`, path = sockPath('ext'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1264,7 +1294,7 @@ test('dead Claude socket stops heartbeating and exits cleanly on the second isAl
 });
 
 test('one transient isAlive false (the endpoint briefly names a missing socket) does not stop the relay', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-blip-${process.pid}`, path = sockPath('blip'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1292,7 +1322,7 @@ test('one transient isAlive false (the endpoint briefly names a missing socket) 
 });
 
 test('two concurrent seat relays on one machine share zero lock, bridge or endpoint files and never cross-deliver', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const panes = [`p-conc-a-${process.pid}`, `p-conc-b-${process.pid}`], paths = [sockPath('conc-a'), sockPath('conc-b')];
   panes.forEach(rmSeat);
   const boxes = paths.map((p) => fakeInbox(p, 'tok'));
@@ -1345,7 +1375,7 @@ test('a --child seeds a stale endpoint file from its env before it exits on a li
 });
 
 test('same pane, new Claude: the endpoint rewritten to a second live socket as the first dies leaves a relay serving the second', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-hand-${process.pid}`, first = sockPath('hand-a'), second = sockPath('hand-b'), f = seatFiles(pane);
   rmSeat(pane);
   const boxA = fakeInbox(first, 'tok'), boxB = fakeInbox(second, 'tok2');
@@ -1422,7 +1452,7 @@ test('a new agent session mid-hold gets the held notices once it binds under the
   try {
     assert.ok(await until(() => fs.existsSync(f.bridge), 10_000), 'relay up');
     assert.ok(await sidIs('S1'));
-    await sql`select cb.tell('W1@test', 'job #5 test at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell('W1@test', 'job #5 test at abcdef1: passed (exit 0).', 'runner')`;
     assert.ok(await until(async () => (await held()) !== null, 5000), 'hold recorded');
     assert.equal(boxA.got.length, 0, 'held');
     // a new Claude in the pane: the row starts again under the seat's own name, the hold cleared
@@ -1437,7 +1467,7 @@ test('a new agent session mid-hold gets the held notices once it binds under the
     await wait(1200);
     assert.equal(text(boxB).match(/job #5 test/g)?.length, 1, 'once');
     // again, but the next session binds under another name: dropped, and the log says how many, never what
-    await sql`select cb.tell('W1@test', 'job #6 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell('W1@test', 'job #6 lint at abcdef1: passed (exit 0).', 'runner')`;
     assert.ok(await until(async () => (await held()) !== null, 5000), 'hold recorded for job #6');
     assert.ok(!text(boxB).includes('job #6'), 'held');
     writeClaudeEndpoint(M, pane, { socket: third, token: 'tok3', sessionId: 'S3' });
@@ -1450,7 +1480,7 @@ test('a new agent session mid-hold gets the held notices once it binds under the
     assert.ok(!text(boxC).includes('job #6'), 'not pushed to another name');
     // round 3 R1, #4630: the agent dies mid-hold: the relay leaves its copy in the seat's held file for the next relay in
     // the pane, logging how many, never what
-    await sql`select cb.tell('R1@test', 'job #7 lint at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell('R1@test', 'job #7 lint at abcdef1: passed (exit 0).', 'runner')`;
     assert.ok(await until(async () => (await held()) !== null, 5000), 'hold recorded for job #7');
     assert.ok(!text(boxC).includes('job #7'), 'held');
     await boxC.close();
@@ -1466,7 +1496,7 @@ test('a new agent session mid-hold gets the held notices once it binds under the
 // #3222 S1b: the relay reads through cb.inbox_ping, which a board older than this code does not have. It says what to
 // do in its log, and delivers once the board has it, with no restart.
 test('a relay on a board without cb.inbox_ping says to deploy the board first, and delivers once it has it', { timeout: 60_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-old-${process.pid}`, path = sockPath('old-board'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1547,7 +1577,7 @@ renameSync(out + '.tmp', out);
 // outlasted the 10 s this test gave the relay to come up
 const HOOK_RELAY_MS = process.platform === 'win32' ? 45_000 : 10_000;
 test('hooks/claude-endpoint.mjs starts the seat relay when none runs; it serves that seat', { timeout: HOOK_RELAY_MS + 30_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-hook-up-${process.pid}`, path = sockPath('hook-up'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
@@ -1619,7 +1649,7 @@ test('F2 on POSIX: a --child whose env socket file has no listener does not writ
 });
 
 test('a nested session never takes the seat: its hook and launcher leave a live first session\'s endpoint, which keeps getting the board', { timeout: 40_000 }, async () => {
-  const sql = await db();
+  const sql = await db('W9');
   const pane = `p-nest-${process.pid}`, first = sockPath('nest-a'), nested = sockPath('nest-b'), f = seatFiles(pane);
   rmSeat(pane);
   const boxA = fakeInbox(first, 'tok'), boxB = fakeInbox(nested, 'tok2');
@@ -1778,7 +1808,7 @@ test('held notices survive a relay restart: the old agent dies, its relay leaves
   try {
     assert.ok(await until(() => fs.existsSync(f.bridge), 10_000), 'relay up');
     await wait(1500);
-    await sql`select cb.tell('W1@test', 'job #7 test at abcdef1: passed (exit 0).', 'runner')`;
+    await fromRunner`select cb.tell('W1@test', 'job #7 test at abcdef1: passed (exit 0).', 'runner')`;
     assert.ok(await until(async () => (await sql`select hold_at from cb.sessions where machine = ${M} and pane = ${pane}`)[0]?.hold_at != null, 5000), 'hold recorded');
     assert.equal(boxA.got.length, 0, 'held');
     await boxA.close(); // the old Claude dies; its endpoint still names its socket

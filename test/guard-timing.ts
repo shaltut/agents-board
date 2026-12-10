@@ -2,7 +2,9 @@
 // machine's own pace, the load beside a slow run, and growth against the same case at a quarter of the size.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluate } from '../kit/guard/core.mjs';
 
@@ -86,6 +88,25 @@ export function withinBudget(name: string, run: (again: number) => unknown, base
 export const GROWTH_BOUND = 5, GROWTH_CEILING = 1.5;
 export const textLength = new WeakMap<object, number>();
 export const sized = <T extends (again: number) => unknown>(run: T, command: string): T => (textLength.set(run, command.length), run);
+function shrinks(full: object, quarter: object) {
+  const big = textLength.get(full), small = textLength.get(quarter);
+  return big !== undefined && small !== undefined && small * 3 <= big;
+}
+
+// For two-size rows, a full run under 300 ms already meets the assertion.
+export function slowGrowth(make: (size: number) => string, time: (command: string) => number, attempts: number) {
+  const full = make(2);
+  let big = time(full);
+  if (big < 300) return null;
+  const half = make(1);
+  let small = time(half);
+  for (let again = 1; again < attempts && big >= 300 && big / Math.max(small, 20) > 3.2; again++) {
+    const suffix = ' '.repeat(again);
+    small = Math.min(small, time(half + suffix));
+    big = Math.min(big, time(full + suffix));
+  }
+  return big < 300 || big / Math.max(small, 20) <= 3.2 ? null : `${Math.round(small)} ms, ${Math.round(big)} ms at twice the size`;
+}
 // The CPU clock moves in steps (15.6 ms on Windows). A reading of a few steps is mostly rounding, so a pair whose smaller run is
 // under MIN_STEPS steps is not measurable and is never excused: the ratio of two such readings ranged from 3.0 to 6.0 for the same
 // linear work. The step is measured, not assumed: spin until the clock moves, then time the next move.
@@ -132,9 +153,9 @@ export function grownLike(full: (again: number) => unknown, quarter: (again: num
   const seen = Array.from({ length: pairs }, () => ({ a: bestRun(full, 1, now, () => 0), b: bestWindow(quarter, now) }))
     .sort((x, y) => x.a.ms / Math.max(x.b.ms, 1) - y.a.ms / Math.max(y.b.ms, 1));
   const { a, b } = seen[seen.length >> 1];
-  const ratio = a.ms / Math.max(b.ms, 1), big = textLength.get(full), small = textLength.get(quarter);
+  const ratio = a.ms / Math.max(b.ms, 1);
   const measurable = ('window' in b ? b.window : b.ms) >= MIN_STEPS * clockStep(now);
-  const shrunk = big !== undefined && small !== undefined && small * 3 <= big; // read off the registered text, not the clock
+  const shrunk = shrinks(full, quarter);
   return { big: a.ms, small: b.ms, ratio, measurable, shrunk, fine: measurable && shrunk && ratio < GROWTH_BOUND };
 }
 // the verdict for a row over its budget, as a pure function of what was measured (the proof rows feed it the mutations)
@@ -144,26 +165,45 @@ export function withinBudgetOrGrowth(name: string, run: (again: number) => unkno
   const said = `${name} took ${Math.round(ms)} ms at best (budget ${budget} ms; this machine's own ${base} ms, load reference ${Math.round(load)} ms)`;
   if (ms >= base) console.log(`over this machine's own budget: ${said}`);
   if (ms < budget) return;
-  const g = quarter ? grownLike(run, quarter, cpuNow, PAIRS) : null;
+  assert.ok(quarter && shrinks(run, quarter), `${said}; no sufficiently smaller registered input`);
+  assert.ok(ms <= GROWTH_CEILING * budget, `${said}; exceeds the growth ceiling ${Math.round(GROWTH_CEILING * budget)} ms`);
+  const g = grownLike(run, quarter, cpuNow, PAIRS);
   if (g && !g.measurable) console.log(`over budget and not measurable by growth: ${name}: the quarter-size run took ${Math.round(g.small)} ms, under ${MIN_STEPS} steps of the CPU clock`);
   console.log(`over budget, judged by growth: ${name}: ${g ? `${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size (ratio ${g.ratio.toFixed(1)}; ceiling ${Math.round(GROWTH_CEILING * budget)} ms)` : 'no smaller form'}`);
   assert.ok(g && excused({ ms, fine: g.fine }, budget), `${said}; and it is not excused by growth${g ? ` (${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size, ratio ${g.ratio.toFixed(1)}; excused only up to ${Math.round(GROWTH_CEILING * budget)} ms and under a ratio of ${GROWTH_BOUND})` : ''}`);
 }
 
 // Seat hooks load the guard per command. Keep unrelated rows' JIT history out of this row's CPU measurements.
-export function timeFreshGuard(name: string, full: string, quarter: string, branch: string, base: number) {
-  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
-    input: JSON.stringify({ name, full, quarter, branch, base }), encoding: 'utf8',
-  });
-  if (child.error) throw child.error;
-  if (child.stdout) process.stdout.write(child.stdout);
-  assert.equal(child.status, 0, child.stderr || `${name} timing child exited with ${child.signal ?? child.status}`);
+// #7464: the row goes in a temp file the worker is given by path, not on stdin: on the MacBook a worker stood in its blocking read
+// of stdin for 7 minutes, the end of the input never reaching it. And the worker has a timeout: a row's worst honest path is 18
+// full-size runs (3 in bestRun, 3 in each of PAIRS growth pairs), each at most GROWTH_CEILING times a budget of at most 2 base,
+// so 60 base and 30 s for Node's start leave room on a loaded runner, while a hang is a red row in minutes, not a lost hour.
+// worker and timeoutMs: for the test of this (guard-timing-hang-7464)
+export function runTimingRow(row: TimingRow, o: { worker?: string; timeoutMs?: number } = {}) {
+  const worker = o.worker ?? fileURLToPath(new URL('./guard-timing-worker.ts', import.meta.url));
+  const timeoutMs = o.timeoutMs ?? 60 * row.base + 30_000;
+  const dir = mkdtempSync(join(tmpdir(), 'cb-timing-row-'));
+  try {
+    const file = join(dir, 'row.json');
+    writeFileSync(file, JSON.stringify(row));
+    const child = spawnSync(process.execPath, [worker, file], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL' });
+    if ((child.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') {
+      if (child.stdout) process.stdout.write(child.stdout);
+      throw new Error(`${row.name}: the timing worker did not end within ${timeoutMs} ms and was killed${child.stderr ? `: ${child.stderr}` : ''}`);
+    }
+    if (child.error) throw child.error;
+    if (child.stdout) process.stdout.write(child.stdout);
+    assert.equal(child.status, 0, child.stderr || `${row.name} timing child exited with ${child.signal ?? child.status}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { name, full, quarter, branch, base } = JSON.parse(readFileSync(0, 'utf8'));
-  const run = (command: string) => sized((again: number) => evaluate({
-    tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: [branch],
-  }), command);
-  withinBudgetOrGrowth(name, run(full), run(quarter), base);
+export type TimingRow = { name: string; base: number } & (
+  { kind: 'long' } |
+  { kind: 'shell'; full: string | string[]; quarter: string | string[]; branch?: string; freshBash?: true }
+);
+
+export function timeFreshGuard(name: string, full: string | string[], quarter: string | string[], branch: string | undefined, base: number) {
+  runTimingRow({ kind: 'shell', name, full, quarter, branch, base });
 }
