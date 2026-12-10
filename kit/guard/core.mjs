@@ -12386,19 +12386,24 @@ const pipedToReaders = (line) => !line.includes('$((') && [...line.matchAll(/(?<
 // and the heredoc's own command, found with main's map of where commands start (isStart: quotes and separators read as bash
 // reads them), must be a reader: bash <<'EOF', bash -c '..; cat' <<'EOF' and python3 x && bash <<'EOF' keep their bodies
 // at: the header's own offset, as main's parser placed it (a later '<<EOF' in quotes on the line is no header)
-function readerHeredoc(line, at, isStart) {
+function heredocReaderStart(line, at, isStart) {
   let k = at - 1;
   while (k >= 0 && !isStart(k)) k--;
-  if (k < 0) return false;
+  if (k < 0) return -1;
   SUB_READER_AT.lastIndex = k;
-  return SUB_READER_AT.test(line);
+  return SUB_READER_AT.test(line) ? k : -1;
 }
 function heredocBodiesBlanked(text, bashEscapes) {
   if (!text.includes('<<')) return text;
   let messageFeedsCode;
   return replaceHeredocs(text, (all, line, id, isStart, _s, at) => {
-    if (!all.startsWith(line) || !all.endsWith(id) || !readerHeredoc(line, at, isStart)) return all;
-    if (!pipedToReaders(line)) {
+    const reader = heredocReaderStart(line, at, isStart);
+    if (!all.startsWith(line) || !all.endsWith(id) || reader < 0) return all;
+    // A prior stage cannot receive a later cat's file output. Keep every stage after the redirect.
+    const file = /^[ \t]*cat[ \t]*(>>?[ \t]*[\w./:@+,%-]+)[ \t]*$/.exec(line.slice(reader, at));
+    const pipeline = file && redirectAt(file[1], 0, true) === file[1].length && writesText(line, isStart)
+      ? line.slice(reader) : line;
+    if (!pipedToReaders(pipeline)) {
       // The message reader follows the owning command's output, including any enclosing group.
       if (!MESSAGE_READER.test(heredocSegment(line, at).text) || !writesText(line, isStart) ||
           (messageFeedsCode ??= fedOf(text))) return all;
