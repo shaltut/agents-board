@@ -14501,11 +14501,36 @@ function printedCommandWords(text) {
   return parts.length ? parts.join('') + text.slice(from) : text;
 }
 
+// Read the released whole-word echo forms alongside the original command. A glued
+// name, an unknown binding or a computed launcher still needs the substitution check.
+function literalPrintedInvocation(text) {
+  if (!text.includes('$(') && !text.includes('\x60')) return null;
+  const { end, values } = printedBindings(text);
+  let command = text.slice(end);
+  const wrapper = /^((?:bash|sh) -c )"([^"\\]*)"$/.exec(command);
+  if (wrapper) command = wrapper[2];
+  const print = /^(?:\$\((echo[ \t]+[^()\x60]+)\)|\x60(echo[ \t]+[^()\x60]+)\x60)((?:[ \t]+[\w./-]+)*)$/.exec(command);
+  if (!print) return null;
+  const printer = print[1] ?? print[2];
+  const vars = PRINTED_VARS.exec(printer);
+  const words = vars
+    ? vars[2].split(/[ \t]+/).map(w => values.get(w[1] === '{' ? w.slice(2, -1) : w.slice(1)))
+    : printer.split(/[ \t]+/).slice(1);
+  if (!words.every(w => typeof w === 'string' && /^[\w./-]+(?:[ \t]+[\w./-]+)*$/.test(w))) return null;
+  const output = words.join(' ');
+  const program = output.split(/[ \t]/, 1)[0].replace(/^\/(?:usr\/)?bin\//, '');
+  if (!NO_STDIN_CODE.has(program)) return null;
+  const resolved = output + print[3];
+  return text.slice(0, end) + (wrapper ? wrapper[1] + '"' + resolved + '"' : resolved);
+}
+
 function readings(text, shell, smart = shell === 'powershell') {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
   if (shell !== 'powershell') {
     const printed = printedCommandWords(text);
     if (printed !== text) read.push(printed);
+    const literal = literalPrintedInvocation(text);
+    if (literal !== null && literal !== printed) read.push(literal);
   }
   // #5250, #5252: and with each heredoc body that holds a quote left out (PowerShell has no heredoc: its line is read as written)
   if (shell !== 'powershell' && text.includes('<<')) read.push(...read.flatMap((r) => withoutQuotedBodies(r).slice(1)));
@@ -16997,6 +17022,7 @@ function evaluateOne(req) {
       if (role && !can(role, 'merge')) for (const text of substitutionCommands) {
         const joined = text.replace(/\\\r?\n/g, '');
         const bashEscapes = shell === 'bash' && text === req.command;
+        if (literalPrintedInvocation(text) !== null) continue; // readings() also judged the actual words
         if (substitutionBuildsCommand(text, 0, bashEscapes) || (joined !== text && substitutionBuildsCommand(joined, 0, bashEscapes))) return block('role', SUB_BUILT);
       }
       if (role && !can(role, 'merge')) for (const text of substitutionCommands) if (evalRunsUnread(text)) return block('role', EVAL_UNREAD); // #7201
