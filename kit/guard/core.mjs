@@ -7404,7 +7404,8 @@ const SED_SETUP_END = String.raw`[ \t]*(?:[;\n]|&&|\|\|?|$)`;
 const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|([a-z][\w-]*)\(\)[ \t]*\{[ \t]*echo[ \t]+"\$@";[ \t]*\}|alias[ \t]+([a-z][\w-]*)='[^'\r\n]*')${SED_SETUP_END})`, 'y');
 const SED_SETUP_PROGRAM = String.raw`(?:[a-zA-Z_][\w-]*|(?:/|\.{1,2}/)[\w./-]+|\[|\})`;
 const SED_SETUP_COMMAND = new RegExp(String.raw`[ \t\n]*(?:(?:if|then|else|elif|while|until|do|\{)[ \t]+)*(?:(${SED_SETUP_NAME})=[\w./:-]+[ \t]+)?(?:(builtin|command)[ \t]+)?(${SED_SETUP_PROGRAM})(${SED_REPORT_ARGS})(?:[ \t]+\])?(?:[ \t]+(?:>>?[ \t]*[\w./-]+|>&[12]))?${SED_SETUP_END}`, 'y');
-const SED_SETUP_CHILD = new RegExp(String.raw`[ \t\n]*(?:(${SED_SETUP_NAME})=\$)?\(${SED_SETUP_PROGRAM}${SED_REPORT_ARGS}\)${SED_SETUP_END}`, 'y');
+const SED_SETUP_CHILD = new RegExp(String.raw`[ \t\n]*(?:(${SED_SETUP_NAME})=\$)?\((?!\()`, 'y');
+const SED_CHILD_END = new RegExp(SED_SETUP_END, 'y');
 
 // A child process cannot assign a name in its parent. Builtins that can write shell state need an operand check.
 const BASH_INTERNAL = new Set(('. : [ alias bg bind break builtin caller cd command compgen complete compopt continue declare dirs disown echo enable eval exec exit export false fc fg getopts hash help history jobs kill let local logout mapfile popd printf pushd pwd read readarray readonly return set shift shopt source suspend test times trap true type typeset ulimit umask unalias unset wait ' +
@@ -7446,6 +7447,7 @@ function sedSetupCommand(cmd, args, writes, external) {
     (external !== null && !BASH_INTERNAL.has(cmd) && !external.has(cmd));
 }
 function sedBindingPrefix(text, start, writes, defined, external) {
+  let reader;
   while (start < text.length) {
     SED_LOOP_SETUP.lastIndex = start;
     const init = SED_LOOP_SETUP.exec(text);
@@ -7463,8 +7465,16 @@ function sedBindingPrefix(text, start, writes, defined, external) {
     SED_SETUP_CHILD.lastIndex = start;
     const child = SED_SETUP_CHILD.exec(text);
     if (child) {
+      // Only a complete child group is isolated. Its assignment destination belongs to the parent.
+      reader ??= bashReader(text, true);
+      reader.skip(SED_SETUP_CHILD.lastIndex - 1);
+      do { reader.read(reader.at() + 1); }
+      while (!reader.unsure && reader.open.length && reader.at() < text.length);
+      if (reader.unsure || reader.open.length || text[reader.at() - 1] !== ')') return -1;
+      SED_CHILD_END.lastIndex = reader.at();
+      if (!SED_CHILD_END.test(text)) return -1;
       if (child[1]) writes.add(child[1]);
-      start = SED_SETUP_CHILD.lastIndex;
+      start = SED_CHILD_END.lastIndex;
       continue;
     }
     SED_SETUP_COMMAND.lastIndex = start;
