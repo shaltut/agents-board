@@ -7064,6 +7064,20 @@ const INTERP_CODE_OPT = {
   python: /^-[A-Za-z]*[cm]$/, py: /^-[A-Za-z]*[cm]$/, pypy: /^-[A-Za-z]*[cm]$/, node: /^(?:-[A-Za-z]*[epc]|--eval|--print|--check)$/, nodejs: /^(?:-[A-Za-z]*[epc]|--eval|--print|--check)$/,
   perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, php: /^-[A-Za-z]*[rRBEF]$/, lua: /^-[A-Za-z]*e$/, luajit: /^-[A-Za-z]*e$/, deno: /^(?:-[A-Za-z]*e|--eval)$/, bun: /^(?:-[A-Za-z]*e|--eval)$/,
 };
+// its stdin is a file, a heredoc or a here-string, not the pipe. A redirect from the stdin device (/dev/stdin, /dev/fd/0, /proc/self/fd/0), a duplicated descriptor (<&0) or a process
+// substitution (< <(curl x): the fetched text itself) is the pipe again
+const STDIN_DEVICE = /^(?:\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0|\/dev\/fd\/\.\.?\/.*|\/proc\/self\/fd\/\.\.?\/.*)$/;
+function stdinIsAFile(rest) {
+  for (let k = 0; k < rest.length; k++) {
+    const m = /^0?<(<<?|&|\()?(.*)$/s.exec(rest[k]);
+    if (!m) continue;
+    if (m[1] === '<<' || m[1] === '<') return true; // << heredoc, <<< here-string
+    if (m[1] === '&' || m[1] === '(') continue; // <&0 is the pipe, <( is a process substitution
+    const target = (m[2] || (rest[k + 1] ?? '')).replace(/\/+/g, '/').replace(/\/\.(?=\/)/g, '');
+    if (target && !STDIN_DEVICE.test(target) && !/^<?\(|^&/.test(target)) return true;
+  }
+  return false;
+}
 function readsProgramFromStdin(seg) {
   const w = seg.match(GIT_TOKEN) ?? [];
   const i = commandStart(w);
@@ -7071,18 +7085,17 @@ function readsProgramFromStdin(seg) {
   if (!INTERP_STDIN.test(name)) return false;
   const code = INTERP_CODE_OPT[name.toLowerCase().replace(/(?:\.exe|[\d.]+)$/, '')];
   const rest = w.slice(i + 1).map(unquote);
-  // its stdin is a file or a heredoc, not the pipe; a process substitution (< <(curl x)) is the fetched text itself
-  if (rest.some((x, k) => /^0?<(?!\()/.test(x) && !(x === '<' && /^<?\(/.test(rest[k + 1] ?? '')))) return false;
+  if (stdinIsAFile(rest)) return false;
   for (let j = i + 1; j < w.length; j++) {
     const a = unquote(w[j]);
-    if (/^\d*>/.test(a)) continue;
+    if (/^\d*[<>]/.test(a)) { if (/^\d*[<>]{1,3}&?$/.test(a)) j++; continue; } // a redirect: a bare operator takes the next word as its target, which is no operand
     if (a === '-') return true;
     if (a === '--') return j + 1 >= w.length || unquote(w[j + 1]) === '-';
     if (code?.test(a)) return false;
     if (/^-[WXQI]$/.test(a)) { j++; continue; } // python's options with a value in the next word
     if (a.startsWith('-')) continue;
     if (/^(?:run|x|repl)$/.test(a) && /^(?:deno|bun)/i.test(name)) continue; // deno run - / bun run -: the subcommand
-    return false; // the first operand is a script file
+    return STDIN_DEVICE.test(a.replace(/\/+/g, '/').replace(/\/\.(?=\/)/g, '')); // the first operand is a script file, unless it is the stdin device (what <( ) is rewritten to)
   }
   return !/^(?:deno|bun)/i.test(name); // no operand: it reads its program from stdin (deno and bun need run -)
 }
