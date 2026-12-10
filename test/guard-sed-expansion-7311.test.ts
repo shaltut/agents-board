@@ -61,6 +61,24 @@ for (const body of [
   });
   test('#7311: script sed edit: ' + body, () => assert.equal(scriptAllows(body), true, body));
 }
+test('#7311: only statements that preserve the report bindings may precede the loop or its sed', () => {
+  for (const [statement, allowed] of [
+    ['ls -la', true], ['echo ok | cat', true], ['./report-helper', true],
+    ['(read d)', true], ['x=$(date)', true], ['read other', true],
+    ['d=other', false], ['d+=suffix', false], ['d=other ls', false], ['read d', false],
+    ['mapfile d', false], ['getopts f d', false], ['printf -v d value', false],
+    ['declare d', false], ['export d', false], ['unset d', false], ['unset IFS', false],
+    ['source settings', false], ['eval true', false], ['trap true EXIT', false],
+    ['builtin read d', false], ['command unset d', false],
+    ['run() { echo "$@"; }; run hello', false], ["alias show='echo'; show ok", false],
+  ] as const) {
+    for (const command of [statement + '\n' + pathLoop + report + '\ndone',
+      pathLoop + statement + '\n' + report + '\ndone']) {
+      assert.equal(ask(command, 'builder'), allowed, command);
+      assert.equal(scriptAllows(command), allowed, command);
+    }
+  }
+});
 test('#7311: unresolved script bindings stay unread', () => {
   for (const setup of ['IFS=x', 'IFS=: true', 'export IFS=/', 'declare IFS=/', 'readonly d=old', 'readonly a=old']) {
     const body = setup + '\n' + pathLoop + report + '\ndone';
