@@ -7470,7 +7470,52 @@ function plainNamesBefore(before, args) {
   }
   return vars;
 }
-function fillSedProgram(token, before, args, loopBody) {
+// Return one representative only after every possible program has passed the literal sed grammar.
+function checkSedChoices(token, choices) {
+  const bindings = new Map();
+  let count = 1;
+  for (const [name, values] of choices) {
+    bindings.set(name, { values, stride: count });
+    count *= values.length;
+    if (count > 8) return null;
+  }
+  let filled;
+  for (let i = 0; i < count; i++) {
+    let bad = false, size = token.length;
+    filled = token.replace(SED_FIELD, (field, braced, bare) => {
+      if (field.startsWith('\\')) return field;
+      const binding = bindings.get(braced ?? bare);
+      if (!binding) { bad = true; return ''; }
+      const value = binding.values[Math.floor(i / binding.stride) % binding.values.length];
+      size += value.length;
+      if (size > MAX_ARRAY_FILL) { bad = true; return ''; }
+      return value;
+    });
+    if (bad || !sedPlainList(unquote(filled))) return null;
+  }
+  return filled;
+}
+
+function conditionalSedChoices(before) {
+  const choices = new Map();
+  for (const part of before.trim().split(/[;\n]/)) {
+    const statement = part.trim();
+    if (!statement) continue;
+    const match = /^(?:(\[[ \t]+-[nz][ \t]+"\$[A-Za-z_]\w*"[ \t]+\])[ \t]*&&[ \t]*)?([A-Za-z_]\w*)=([\w./-]+)$/.exec(statement);
+    if (!match) return null;
+    const [, condition, name, value] = match;
+    if (!condition) choices.set(name, [value]);
+    else {
+      const values = choices.get(name);
+      if (!values) return null;
+      if (!values.includes(value)) values.push(value);
+      if (values.length > 8) return null;
+    }
+  }
+  return choices;
+}
+
+function fillSedProgram(token, before, args, loopBody, finalUse) {
   // Bash checks the expression separately (#7489). Only its numeric result reaches this sed address.
   if (/^"[\w$()+*,{} \t-]+[pd=]"$/.test(token)) {
     token = token.replace(SED_ARITH, '1');
@@ -7493,6 +7538,19 @@ function fillSedProgram(token, before, args, loopBody) {
     }
   }
   // A literal list can supply a pattern without a slash, or a decimal line address.
+  if (token.startsWith('"s#')) {
+    const loop = /^[ \t]*for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+[\w./-]+)+)[ \t]*;[ \t]*(?:do[ \t]+([A-Za-z_]\w*)=([\w./-]*)\$([A-Za-z_]\w*)([\w./-]*)[ \t]*;[ \t]*)?$/.exec(before.trim());
+    if (loop && (loop[3] ? loop[5] === loop[1] : loopBody)) {
+      const values = [...new Set(loop[2].trim().split(/[ \t]+/))];
+      if (values.length > 8) return null;
+      const choices = loop[3] ? values.map(value => loop[4] + value + loop[6]) : values;
+      return checkSedChoices(token, [[loop[3] ?? loop[1], choices]]);
+    }
+  }
+  if (finalUse && before.includes('&&') && before.includes('[')) {
+    const choices = conditionalSedChoices(before);
+    if (choices) return checkSedChoices(token, choices);
+  }
   if (loopBody) {
     const header = /(?:^|[;\n])[ \t]*for[ \t]+([a-zA-Z_]\w*)[ \t]+in((?:[ \t]+[\w.-]+)+)[ \t]*[;\n][ \t]*$/.exec(before);
     if (header && plainNamesBefore(before.slice(0, header.index) + '\n', args) !== null) {
@@ -7619,7 +7677,8 @@ function filterPayloads(command, positionalArgs, scriptSedFields = false) {
               // (the text before this sed's own segment: a nested or unplaced command has none, and its program stays unread)
               const loopBody = i === 1 && words[0] === 'do';
               const directArgs = (i === 0 || loopBody) && words.scanned === command ? positionalArgs : null;
-              const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at), directArgs, loopBody);
+              const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at), directArgs, loopBody,
+                words.scanned === command && !/[;&|\n]/.test(command.slice(words.at)));
               if (filledToken === null) return FILTER_UNREAD;
               script = unquote(filledToken.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
               literal = true;
