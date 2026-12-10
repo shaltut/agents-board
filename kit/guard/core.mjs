@@ -7399,7 +7399,7 @@ const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(
 function plainNamesBefore(before, args) {
   // A standalone Python process cannot assign a shell variable in its parent.
   if (before.includes('<<')) before = replaceHeredocs(before, (all, line) =>
-    /^[ \t]*python(?:3)?[ \t]+-[ \t]+<<[ \t]*'[\w]+'[ \t]*$/.test(line) ? '' : all);
+    /^[ \t]*(?:cd[ \t]+\/[\w./-]*[ \t]*&&[ \t]*)?python(?:3)?[ \t]+-[ \t]+<<[ \t]*'[\w]+'[ \t]*$/.test(line) ? '' : all);
   if (before.startsWith('#!')) before = before.replace(/^#![^\n]*\n/, '');
   if ((before.includes('$(') || before.includes('>')) && !redefinesNames(before)) {
     before = before.replace(/^[ \t]*cd[ \t]+[\w./-]+[ \t]*;/, '');
