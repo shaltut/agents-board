@@ -70,15 +70,16 @@ export function apiBoard(o: ApiOpts) {
   const lib = secure ? https : http;
   // one connection for a command's calls; an idle one is dropped before the server drops it under us (5 s)
   const resolve = o.lookup ?? dns.lookup;
+  const lookup = (hostname: string, options: any, callback: any) => resolve(hostname, { ...options, order: 'ipv4first' }, callback);
   const agent = new lib.Agent({ keepAlive: true, timeout: 4000,
     // The PC has no IPv6 route; try available IPv4 addresses first and leave IPv6 as a fallback.
-    lookup: (hostname, options: any, callback: any) => resolve(hostname, { ...options, order: 'ipv4first' }, callback) });
+    lookup });
 
   function send(method: string, path: string, via: http.Agent | false, body?: string): http.ClientRequest {
     // read first: for any other board than the key's (#4929) this throws, and nothing is connected
     const key = readKey(o.keyFile, base + path);
     const req = lib.request(base + path, {
-      method, agent: via,
+      method, agent: via, lookup,
       headers: {
         authorization: `Bearer ${key}`, 'x-cb-proto': '1', 'x-cb-code': o.code,
         ...(body === undefined ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }),
