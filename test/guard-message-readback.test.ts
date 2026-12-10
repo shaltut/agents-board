@@ -8,6 +8,14 @@ import { evaluate } from '../kit/guard/core.mjs';
 const run = (role: string, command: string) => evaluate({ tool: 'shell', role, command } as never);
 const ROLES = ['builder', 'lead', 'architect', 'reviewer'];
 
+test('#7334: a quoted pull request comment stays text when tail displays the result', () => {
+  const command = "gh pr comment 5 --body-file - <<'EOF' | tail -1\n- `$(x -y)`\nEOF";
+  for (const role of ROLES) {
+    const result = evaluate({ tool: 'shell', shell: 'bash', role, freshShell: true, command });
+    assert.equal(result.allow, true, result.reason);
+  }
+});
+
 test('#7334: PowerShell assignments leave subsequent board message bodies as text', () => {
   const commands = [
     "$env:CB_ACTOR='w1@m'\ncb add demo 'title' -b 'Seen in cb (and the ledger).'",
