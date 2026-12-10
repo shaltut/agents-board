@@ -13,6 +13,7 @@ import { call } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { loadConfig } from './recipes.ts';
 import { portHeld } from './runner-drain.ts';
+import { RUNNER_BEAT_STALE_MS } from './runner-beat.ts';
 import { classifyAgentGet, find, herdrJson, herdrName, launchFor, launchSpec, promptCommand, realRun, runsOn, seatSpec, startOne, wantList, START_MAX_MS, type Launch, type Runner } from './squad-up.ts';
 import { emptyInputPrompt } from './agents/screen.ts';
 import { MAC_CAP } from './squad-limits.ts';
@@ -27,7 +28,7 @@ export const TICK_MS = 20 * 60_000;
 // #4895: the lease is renewed only while the main thread speaks (each tick, each herdr call, so each step of a seat
 // start). Silent longer than the longest start, it is hung: the renewal stops and another supervisor can take over
 export const SILENT_MS = START_MAX_MS + 5 * 60_000;
-const MAC = 'macbook', STARTS_PER_TICK = 3, RUNNER_STALE = 3 * 60_000, RUNNER_RETRY = 10 * 60_000, HOUR = 3_600_000, CLOSE_WAIT = 60_000, POLL = 5_000,
+const MAC = 'macbook', STARTS_PER_TICK = 3, RUNNER_STALE = RUNNER_BEAT_STALE_MS, RUNNER_RETRY = 10 * 60_000, HOUR = 3_600_000, CLOSE_WAIT = 60_000, POLL = 5_000,
   CLOSE_RETRY = 10 * 60_000;
 const BOARD = join(import.meta.dirname, '..'); // the board checkout on this PC: the runner tab's folder
 
@@ -710,7 +711,7 @@ const probe = portHeld;
 
 if (import.meta.main) {
   const dryRun = process.argv.includes('--dry-run'), once = process.argv.includes('--once');
-  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'lease.ts', 'lease-worker.ts', 'board.ts', 'transport.ts', 'squad-up.ts', 'agents/index.ts', 'agents/screen.ts', 'agents/claude.ts', 'agents/codex.ts', 'agents/agy.ts', 'agents/opencode.ts', 'agents/opencode2.ts', 'agents/opencode2-launch.ts', 'agents/pi.ts', 'agents/cursor.ts']
+  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'lease.ts', 'lease-worker.ts', 'board.ts', 'transport.ts', 'runner-beat.ts', 'squad-up.ts', 'agents/index.ts', 'agents/screen.ts', 'agents/claude.ts', 'agents/codex.ts', 'agents/agy.ts', 'agents/opencode.ts', 'agents/opencode2.ts', 'agents/opencode2-launch.ts', 'agents/pi.ts', 'agents/cursor.ts']
     .map((f) => readFileSync(join(import.meta.dirname, f), 'utf8')).join('\0')).digest('hex').slice(0, 7);
   const app = `cb-supervisor/${version}`;
   // #4958: to the board as every worker goes (transport.ts): the worker API with this machine's supervisor key

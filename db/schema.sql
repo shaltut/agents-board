@@ -8170,6 +8170,7 @@ drop function if exists cb.job_supersede cascade;
 drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
+drop function if exists cb.jobs_requeue_stale cascade;
 drop function if exists cb.job_pins_due cascade;
 drop function if exists cb.runner_memory cascade;
 drop function if exists cb.runner_docker cascade;
@@ -8785,6 +8786,26 @@ begin
   return 'superseded';
 end $$;
 
+-- Jobs held by a runner that has missed three minutes of beats return to the queue. The minute poller handles a quiet runner;
+-- runner_hello calls this before refreshing last_seen, so a restart gets the same hand-back before its normal restart cleanup.
+create function cb.jobs_requeue_stale(runner text default null) returns int language plpgsql as $$
+#variable_conflict use_variable
+declare j cb.jobs; n int := 0;
+begin
+  for j in select x.* from cb.jobs x left join cb.runners r on r.name = x.runner
+           where x.state = 'running' and (jobs_requeue_stale.runner is null or x.runner = jobs_requeue_stale.runner)
+             and (r.name is null or r.last_seen < now() - interval '3 minutes')
+           order by x.id for update of x skip locked loop
+    update cb.jobs x set state = 'queued', runner = null, started_at = null,
+      summary = format('returned to queue: runner %s missed its heartbeat for 3 minutes', j.runner),
+      merge_base = null, merge_head = null
+    where x.id = j.id;
+    perform pg_notify('cb_jobs', j.id::text);
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
 -- slots, db_lanes (#4527): what this runner runs at once, as it started (the board setting, else runner.json); a runner
 -- from before passes neither and the page says "not reported yet". setting_refused: why it could not run the board's
 -- setting (null: it ran it). A restart ends a drain; a pause stays (Q2983).
@@ -8796,6 +8817,7 @@ declare j cb.jobs; n int := 0; r jsonb;
 begin
   perform cb._runner_only();
   if jsonb_typeof(coalesce(recipes, '[]'::jsonb)) is distinct from 'array' then raise exception 'recipes must be a list'; end if;
+  perform cb.jobs_requeue_stale(runner_hello.runner);
   insert into cb.runners (name, log_url, started_at, last_seen, slots, db_lanes, setting_refused, caps)
   values (runner, log_url, now(), now(), slots, db_lanes, left(setting_refused, 300), coalesce(case when jsonb_typeof(runner_hello.caps) = 'array' then array(select jsonb_array_elements_text(runner_hello.caps)) end, '{}'))
   on conflict (name) do update set log_url = excluded.log_url, started_at = now(), last_seen = now(),

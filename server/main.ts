@@ -500,6 +500,7 @@ export async function start() {
     setInterval(() => { void sql`select cb.schedules_due()`.catch((e) => console.error(`schedules: ${e?.message}`)) }, 60_000).unref()
     // #6411: a pinned job whose runner went away or dropped the recipe: its requester is told once
     setInterval(() => { void sql`select cb.job_pins_due()`.catch((e) => console.error(`pins: ${e?.message}`)) }, 60_000).unref()
+    setInterval(() => { void sql`select cb.jobs_requeue_stale()`.catch((e) => console.error(`stale runner jobs: ${e?.message}`)) }, 60_000).unref()
     // the digest runs after the stalls resolve: a freed card committed on this tick is in the same tick's digest
     setInterval(() => { void sql`select cb.stage_stalls_due()`.catch((e) => console.error(`stalls: ${e?.message}`)).then(() => sql`select cb.digests_due()`).catch((e) => console.error(`digest: ${e?.message}`)) }, 60_000).unref()
   });

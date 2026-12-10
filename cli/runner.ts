@@ -20,6 +20,7 @@ import { settleOrphans } from './runner-settle.ts';
 import { freeMemoryMb, gb, memoryHeld, minFreeMbFor, needMb } from './free-memory.ts';
 import { fillSlots } from './runner-claim.ts';
 import { dockerGate, dockerProbe } from './runner-docker.ts';
+import { createBeatWatch, RUNNER_BEAT_MS, RUNNER_BEAT_STALE_MS } from './runner-beat.ts';
 
 const say = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
 // #3902: once up, a dropped board connection is logged and outlived, not an exit (anything else still exits); before
@@ -78,9 +79,10 @@ await new Promise<void>((ok) => {
 // next job in the same slot. On a signal, owned jobs finish their own cleanup through the child handles instead.
 const STATE = join(HOME, 'state');
 // Set before asynchronous signal cleanup: no new job may start while the old roots are being reaped.
-let stopping = false;
+let stopping = false, beatStale = false;
 // slot number → job; a DB job also holds one of this runner's private lanes.
 const slots = new Map<number, { id: number; lane?: number; stop: AbortController }>();
+let claiming = false, again = false, lostClaim = false, asideSaid = false;
 // #6233: the processes of jobs a stop aborted may still be dying at the first start after it, so look again for a while
 const unreaped = () => readdirSync(STATE).some((name) => name.endsWith('.pids'));
 const settled = await settleOrphans({ reap: () => reap(STATE, say), left: unreaped, say, waitMs: 30_000, everyMs: 3_000 });
@@ -105,7 +107,7 @@ setInterval(() => { if (existsSync(DRAIN)) drain.request('drain requested'); }, 
 
 // the version covers all of the runner's own code
 const VERSION = createHash('sha1')
-  .update([import.meta.filename, ...['runner-job.ts', 'runner-docker.ts', 'runner-reap.ts', 'process-output.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts', 'free-memory.ts', 'runner-claim.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
+  .update([import.meta.filename, ...['runner-job.ts', 'runner-docker.ts', 'runner-reap.ts', 'process-output.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts', 'free-memory.ts', 'runner-claim.ts', 'runner-beat.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
   .digest('hex').slice(0, 7);
 // #3222 S4: a board address with this machine's runner key (cli/transport.ts) puts the runner on the worker API, and
 // then it opens no database connection; else it connects to the database as before. The job env never gets either.
@@ -131,6 +133,13 @@ if (api) {
 const hello = await boardHello(board, NAME, `http://${cfg.log.host}:${cfg.log.port}`, configText, cfg, say);
 cfg = hello.cfg;
 const fromBoard = hello.fromBoard;
+const beatWatch = createBeatWatch({ onStale: () => {
+  beatStale = stopping = true;
+  say(`no successful board heartbeat for ${RUNNER_BEAT_STALE_MS / 60_000} minutes; stopping jobs and exiting for restart`);
+  for (const slot of slots.values()) slot.stop.abort();
+  if (!slots.size && !claiming) process.exit(1);
+  setTimeout(() => process.exit(1), 15_000);
+} });
 // #6673: no DB-lane job starts while free memory is under this (runner.json minFreeMb; else 16 GB, or a quarter of the
 // machine's memory when that is less; 0: no check, as for a runner with no DB recipe). Read at each claim that could take a DB
 // job, and again in its stack turn
@@ -220,11 +229,13 @@ function start(slot: number, j: any, lane: number | undefined) {
       say(`job #${j.id} ${r.superseded ? 'superseded' : r.state}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${done === 'gone' ? '; the job had already ended on the board' : done === 'gave-up' ? '; the board did not take its end, the next start ends it' : ''}`);
     })
     .catch((e) => say(`job #${j.id}: ${e?.message ?? e}`))
-    .finally(() => { slots.delete(slot); drain.ended(); claim(); });
+    .finally(() => {
+      slots.delete(slot); drain.ended(); claim();
+      if (beatStale && !slots.size && !claiming) process.exit(1);
+    });
 }
 
 // One claim loop at a time: a notice, the beat and a job's end can all ask at once.
-let claiming = false, again = false, lostClaim = false, asideSaid = false;
 // #6673: whether DB jobs are held for memory (said once per stretch), what the board last took (whole GB, so a few MB up or
 // down is no news) and the last error telling it (said once: a board from before cb.runner_memory refuses every call)
 let memSaid = false, memTold: string | null = null, memErr = '';
@@ -285,6 +296,7 @@ async function claim() {
   } finally {
     claiming = false;
     drain.ended();
+    if (beatStale && !slots.size) process.exit(1);
   }
 }
 
@@ -309,7 +321,10 @@ const follow = (listening: () => void) => {
     setTimeout(() => follow(listening), 30_000);
   } });
 };
-if (sql) await sql.listen('cb_jobs', tick, tick);
+if (sql) {
+  // A black-holed LISTEN must not keep the runner from installing its heartbeat loop.
+  void sql.listen('cb_jobs', tick, tick).catch((e: any) => say(`notice listener failed: ${e?.message ?? e}; polling continues`));
+}
 else {
   // Never waited for: a proxy may fail or buffer /w/v1/events while every call works, and the runner then still beats
   // and looks for work every 30 s. The client retries without a word, so say it here.
@@ -320,8 +335,8 @@ else {
   }, 10_000);
 }
 setInterval(() => {
-  board('runner_beat', { runner: NAME }).catch((e: any) => say(`beat failed: ${e?.message ?? e}`));
+  board('runner_beat', { runner: NAME }).then(() => beatWatch.beat()).catch((e: any) => say(`beat failed: ${e?.message ?? e}`));
   tick();
-}, 30_000);
+}, RUNNER_BEAT_MS);
 say(`runner ${NAME} up (cb-runner/${VERSION}${api ? ', on the worker API' : ''}), ${cfg.slots} slots and ${cfg.dbLanes} DB lane(s)${fromBoard ? ' (the board\'s setting)' : ''}, test stacks ${stackGap} s apart, ${MIN_FREE_MB > 0 ? `DB jobs start while ${gb(MIN_FREE_MB)} GB of memory is free` : 'no free-memory check for DB jobs'}, logs on http://${cfg.log.host}:${cfg.log.port}`);
 survival.ready();

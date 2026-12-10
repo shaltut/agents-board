@@ -254,6 +254,35 @@ test('jobs_list shows queued and running jobs and the runner\'s last beat', asyn
   assert.ok(Date.now() - new Date(l.runners[0].last_seen).getTime() < 60_000);
 });
 
+test('a runner with no beat for three minutes hands its jobs back to the queue', async () => {
+  const { sql, add, runner } = await setup();
+  const other = runnerConn();
+  await other`select cb.runner_hello('pc2', 'http://127.0.0.1:2', ${other.json(RECIPES as any)})`;
+  const a = await add('B1@mac'), b = await add('B1@mac'), c = await add('B1@mac');
+  assert.equal((await runner`select cb.job_claim('pc', false) as j`)[0].j.id, a.id);
+  assert.equal((await runner`select cb.job_claim('pc', false) as j`)[0].j.id, b.id);
+  assert.equal((await other`select cb.job_claim('pc2', false) as j`)[0].j.id, c.id);
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 0, 'a beating runner keeps its jobs');
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
+  assert.equal((await sql`select cb.jobs_requeue_stale() as n`)[0].n, 2);
+  const jobs = await sql`select id, state, runner, started_at from cb.jobs where id in (${a.id}, ${b.id}, ${c.id}) order by id`;
+  assert.deepEqual(jobs.slice(0, 2).map((j: any) => [j.state, j.runner, j.started_at]), [['queued', null, null], ['queued', null, null]]);
+  assert.equal(jobs[2]!.state, 'running');
+  assert.equal(jobs[2]!.runner, 'pc2');
+  assert.ok(jobs[2]!.started_at);
+  assert.equal((await other`select cb.job_claim('pc2', false) as j`)[0].j.id, a.id, 'another live runner can claim a handed-back job');
+});
+
+test('a runner restart after a missed beat requeues its old jobs instead of ending them', async () => {
+  const { sql, add, runner } = await setup();
+  const { id } = await add('B1@mac');
+  await runner`select cb.job_claim('pc', false)`;
+  await sql`update cb.runners set last_seen = now() - interval '4 minutes' where name = 'pc'`;
+  assert.equal((await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json(RECIPES as any)}) as n`)[0].n, 0);
+  const [job] = await sql`select state, runner, started_at from cb.jobs where id = ${id}`;
+  assert.deepEqual({ ...job }, { state: 'queued', runner: null, started_at: null });
+});
+
 // #3703: a project of several repos; the runner publishes its recipes per repo
 const ZED = [
   { project: 'zed', repo: 'api', recipe: 'test', params: {}, db: false },
