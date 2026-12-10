@@ -7103,6 +7103,9 @@ function stdinIsAFile(raw) {
 }
 function readsProgramFromStdin(seg) {
   const w = seg.match(GIT_TOKEN) ?? [];
+  // the last word of a stage inside $( ) carries the ) that closes it: python3) is python3, node -) is node - (R2 on 581c0261)
+  while (w.length > 1 && /^[)}`"']+$/.test(w[w.length - 1])) w.pop(); // (the tokenizer may cut it off as a word of its own)
+  if (w.length > 0 && !/^["']/.test(w[w.length - 1])) w[w.length - 1] = w[w.length - 1].replace(/[)}`]+["']*$/, '');
   const i = commandStart(w);
   const name = cmdName((w[i] ?? '').replace(/^[({!]+/, ''));
   if (!INTERP_STDIN.test(name)) return false;
@@ -7295,9 +7298,21 @@ function commandStart(w) {
 function readsPane(words, i) {
   return cmdName(words[i] ?? '') === 'herdr' && bareWord(words[i + 1] ?? '') === 'agent' && bareWord(words[i + 2] ?? '') === 'read';
 }
+// a stage that opens a substitution (echo "$(curl x) is also the stage curl x: its output goes down the pipe the substitution holds (R2 on ee232460). The stage as
+// written is read first and each nested reading is added to it (from every marker on), so a marker inside an argument (curl -d '$(x)' url) cannot hide the producer
+// (R4 on 581c0261). More markers than FED_NESTED_MAX is read as a producer: a stage that opens that many substitutions is not worth reading further
+const FED_NESTED_MAX = 16;
 function feedsUnread(seg) {
-  // a stage that opens a substitution (echo "$(curl x) is the stage curl x: its output goes down the pipe the substitution holds (R2 on ee232460)
-  const w = (seg.includes('$(') ? seg.slice(seg.lastIndexOf('$(') + 2) : seg).match(GIT_TOKEN) ?? [];
+  if (feedsUnreadAt(seg)) return true;
+  let at = seg.indexOf('$('), count = 0;
+  for (; at >= 0; at = seg.indexOf('$(', at + 2)) {
+    if (++count > FED_NESTED_MAX) return true;
+    if (feedsUnreadAt(seg.slice(at + 2))) return true;
+  }
+  return false;
+}
+function feedsUnreadAt(seg) {
+  const w = seg.match(GIT_TOKEN) ?? [];
   const i = commandStart(w);
   const name = cmdName((w[i] ?? '').replace(/^[({!]+/, ''));
   if (FED_SOURCE_ALWAYS.has(name) || readsPane(w, i)) return true;

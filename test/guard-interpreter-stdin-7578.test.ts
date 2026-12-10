@@ -91,3 +91,10 @@ test('#7578: PowerShell text that only mentions a fetch piped into an interprete
 test('#7578: an interpreter with its own code or script, a filter, another pipeline and a file that is only read stay allowed', () => {
   assert.deepEqual(misjudged(allowed, true), []);
 });
+
+// feedsUnread reads each substitution marker of a stage once, up to a cap, so a stage of thousands of them stays linear
+test('#7578: a stage with thousands of substitution markers is judged in linear time', () => {
+  const t = Date.now();
+  for (const n of [1000, 4000]) ask(`echo ${'"$(a)"'.repeat(n)} | node -`, 'builder');
+  assert.ok(Date.now() - t < 3000, `took ${Date.now() - t} ms`);
+});
