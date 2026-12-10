@@ -8381,7 +8381,8 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
       if (out.length >= 32) throw new Error(TOO_MANY_SCRIPTS);
       // #7046: bash file.sh is bash text whatever shell the hook named, including none.
       // PR 618 review: checkOnly marks a script a shell is given with -n (bash -n x.sh): read, never run
-      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, ...(via === 'bash' ? { shell: 'bash' } : {}), ...(checkOnly ? { checkOnly } : {}), ...(soft ? { soft } : {}) });
+      // (#7355, R4: explicit = the language of the interpreter the command named for the file, 'shell' or 'powershell'; shell: 'bash' is only the quoting flag above)
+      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, ...(via === 'bash' ? { shell: 'bash' } : {}), ...(via ? { explicit: via === 'pwsh' ? 'powershell' : 'shell' } : {}), ...(checkOnly ? { checkOnly } : {}), ...(soft ? { soft } : {}) });
     };
     let i = 0;
     for (;;) {
@@ -8411,7 +8412,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
       continue;
     }
     if (FEEDS.has(n)) { feed = a.filter((x) => !x.startsWith('-')).map((p) => ({ path: scriptPath(cwd, p), cwd, deployHost: vps })); continue; }
-    if (n === 'source' || n === '.' || n === 'call') { add(a[0], undefined, false, raw[i + 1]); continue; }
+    if (n === 'source' || n === '.' || n === 'call') { add(a[0], n === 'call' ? undefined : n, false, raw[i + 1]); continue; } // (source and . name a shell too, #7355)
     if (SCRIPT_SHELLS.has(n)) {
       if (piped) { out.push(...feed); feed = []; }
       // #7390: only a redirect outside the quotes is the shell's own input. One inside the quoted program of -c belongs to the commands in it
@@ -8434,7 +8435,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0, unread = null) {
       }
     } else if (n === 'pwsh' || n === 'powershell') {
       const f = a.findIndex((x) => /^[-/]f(?:ile)?$/i.test(x));
-      if (f >= 0) add(a[f + 1]); else if (a[0] && SCRIPT_EXT.test(a[0])) add(a[0]);
+      if (f >= 0) add(a[f + 1], 'pwsh'); else if (a[0] && SCRIPT_EXT.test(a[0])) add(a[0]); // (-File names PowerShell for any file name: pwsh tries other extensions off Windows, #7355)
     } else if (n === 'cmd') {
       const c = a.findIndex((x) => /^\/[ck]$/i.test(x));
       if (c >= 0 && a[c + 1] && SCRIPT_EXT.test(a[c + 1])) add(a[c + 1]);
@@ -8631,7 +8632,32 @@ const JQ_FILTER = new RegExp(String.raw`(${JQ_AT}(?:jq(?:[ \t]{1,16}-{1,2}[A-Za-
 const JQ_REDEFINED = /\b(?:jq|gh)[ \t]*\(|\bfunction[ \t]+(?:jq|gh)\b|\b(?:alias|hash|enable)\b/;
 const blankJqFilters = (t) => (t.includes("'") && /jq|-q/.test(t) ? t.replace(JQ_FILTER, "$1'.'") : t); // (no line end inside a match)
 const jqBlanked = (t) => (JQ_REDEFINED.test(t) ? t : blankJqFilters(t));
-const matchesFence = (t, relativeUnknown, cwd) => forms(dropGitSshCommand(jqBlanked(t))).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+const matchesFenceOnce = (t, relativeUnknown, cwd) => forms(dropGitSshCommand(t)).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+// #7355: a long text (a script file's) is asked line by line, each line once per command: the fence reads the whole text a few hundred
+// times (each reading, each fill of its variables), and those passes differ in few lines. No pattern above crosses a line end but two,
+// whose text keeps the whole reading: SYSTEM_FENCE's blanks after $env:ProgramData (-ChildPath on the next line), and a quoted ssh
+// command over several lines (dropGitSshCommand). The cache is emptied for each command (evaluate) and when it grows past its bytes.
+// #7388's jq filters: whether jq or gh may be another program is the whole text's to say; the filters are then blanked line by line
+const FENCE_LINES = new Map(), FENCE_LINES_BYTES = 32e6, FENCE_LINES_FROM = 2000;
+const LINE_UNSAFE = /programdata|allusersprofile|GIT_SSH_COMMAND|sshCommand|\b(?:scp|sftp|rsync)\b/i;
+let fenceLinesBytes = 0;
+const fenceLinesClear = () => { FENCE_LINES.clear(); fenceLinesBytes = 0; };
+const matchesFence = (t, relativeUnknown, cwd) => {
+  if (t.length < FENCE_LINES_FROM || LINE_UNSAFE.test(t)) return matchesFenceOnce(jqBlanked(t), relativeUnknown, cwd);
+  if (fenceLinesBytes > FENCE_LINES_BYTES) fenceLinesClear();
+  // each line once: whether it may make jq or gh another program (JQ_REDEFINED crosses no line end either), and its answers
+  const lines = t.split('\n').map((line) => {
+    let seen = FENCE_LINES.get(line);
+    if (!seen) { FENCE_LINES.set(line, (seen = { line, redefines: JQ_REDEFINED.test(line), hits: new Map() })); fenceLinesBytes += line.length; }
+    return seen;
+  });
+  const keep = lines.some((l) => l.redefines), how = `${relativeUnknown ? 1 : 0}${keep ? 1 : 0}${cwd ?? ''}`;
+  return lines.some((l) => {
+    let hit = l.hits.get(how);
+    if (hit === undefined) { l.hits.set(how, (hit = matchesFenceOnce(keep ? l.line : blankJqFilters(l.line), relativeUnknown, cwd))); fenceLinesBytes += how.length; }
+    return hit;
+  });
+};
 const fencePath = (t) => matchesFence(t, false);
 // also: a relative name that is in the fence from where the shell is
 function redirects(seg, anyTarget, guardedPath, also = null) {
@@ -11645,6 +11671,15 @@ function nestedPowerShell(req) {
 // fromScript: command is a string a script may hand to a shell (#6629), not a line the seat typed
 // #7238 comes last: a rule that names the command (cb merge-green --go, gh pr merge, a push) says so first, and a script the guard cannot read is
 // refused only when no other rule had a better reason. PowerShell's . $c is no bash source: its own rules read it
+// #7355: a script file's text held to the fence as the same text typed inline is: a shell's as a bash -c string (fenceWrite), a
+// PowerShell file's as pwsh -c's. Only what a fence rule already reads. Other languages' files are not read here (#7026's reader)
+// explicit: the command named bash for the file (bash x.txt), so it is shell text whatever its name (R4, #2550); the name and shebang only decide when no interpreter was named
+function scriptFence(path, text, shell, cwd, explicit = null) {
+  if (!RAW_HINT.test(text) && !standing(cwd)) return null;
+  if (explicit === 'powershell') return fenceWrite(text, cwd, 'powershell');
+  if (explicit || shellScript(path, text)) return fenceWrite(text, cwd, shell === 'powershell' ? 'bash' : shell);
+  return /\.ps1$/i.test(path) ? fenceWrite(text, cwd, 'powershell') : null;
+}
 export function checkRole(command, role, options = {}) {
   const why = checkRoleRules(command, role, options);
   if (why || !role || options.fromScript || options.shell === 'powershell' || can(role, 'merge')) return why;
@@ -11662,13 +11697,13 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
   const rgConfig = ripgrepConfigSet(String(command ?? '')); // #6956
   if (rgConfig) return rgConfig;
   if (typeof readScript === 'function') {
-    const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
+    const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set(), seatCwd = cwd;
     let bytes = 0;
     scriptText = true; // #6657
     try {
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
-      const { path: p, cwd, deployHost: vps, checkOnly, soft } = pending[i], key = `${cwd}\n${p}\n${vps}\n${checkOnly === true}\n${soft === true}`;
+      const { path: p, cwd, deployHost: vps, checkOnly, soft } = pending[i], key = `${cwd}\n${p}\n${vps}\n${checkOnly === true}\n${soft === true}\n${pending[i].explicit ?? ''}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const text = readScript(p);
@@ -11698,6 +11733,9 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
         if (why === TOO_MANY_STRINGS) return `running ${p.slice(0, 120)}: ${why}`;
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
+      // #7355: and to the fence, as the same text typed inline is; bash -n only reads it
+      const fenced = checkOnly ? null : scriptFence(p, text, bodyShell, seatCwd, pending[i].explicit ?? null);
+      if (fenced) return `running ${p.slice(0, 120)}, whose text writes: ${fenced}`;
       // other languages quote their own way, so only a shell's script is held to this
       if (shellScript(p, text) && read.some((r) => unplacedRedirect(r, bodyShell))) return `running ${p.slice(0, 120)}: ${UNPLACED}`;
       // the scripts it runs, as read without them, so a CRLF script's calls count once; with a CR alone (PowerShell ends
@@ -14070,7 +14108,7 @@ const outputOnly = (redirect) => (/^(?:\d+|\*|&|\{\w+\})?>/.test(redirect) ? ' '
 function calledIn(text, cwd, deployHost) {
   const calls = scriptCalls(text, cwd, deployHost), [, ...bare] = unredirected(text);
   if (bare.length === 0) return calls;
-  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}\n${c.checkOnly === true}`, listed = new Set(calls.map(key));
+  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}\n${c.checkOnly === true}\n${c.explicit ?? ''}`, listed = new Set(calls.map(key));
   for (const call of bare.flatMap((b) => scriptCalls(b, cwd, deployHost))) {
     if (listed.has(key(call))) continue;
     listed.add(key(call));
@@ -15633,6 +15671,7 @@ function scriptBodyGh(req, first) {
   return evaluateBase({ ...req, command: req.command.slice(0, at) + masked + req.command.slice(at + body.body.length) });
 }
 export function evaluate(req) {
+  fenceLinesClear(); // #7355: each command is judged cold, as the hook does
   const first = scriptBodyGh(req, evaluateBase(req));
   if (!first.allow || req?.tool !== 'shell' || typeof req.command !== 'string' || !/pwsh|powershell/i.test(req.command)) return first;
   const nested = nestedPowerShell(req);
