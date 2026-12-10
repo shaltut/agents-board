@@ -2,6 +2,7 @@
 // The shapes here are the contract agreed with the server side (#4911). Every key is made up on the spot.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import dns from 'node:dns';
 import http from 'node:http';
 import net from 'node:net';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -80,6 +81,20 @@ test('the key is read for every call, so a new one takes effect at once; calls s
   await call('brief', { project: 'demo' }, board);
   assert.deepEqual(s.seen.map((r) => r.headers.authorization), [`Bearer ${KEY}`, `Bearer ${next}`]);
   assert.equal(s.connections(), 1);
+});
+
+test('board requests try IPv4 before an unusable IPv6 address', async () => {
+  const order = dns.getDefaultResultOrder(), family = net.getDefaultAutoSelectFamily();
+  const s = await stub(() => ok('reached'));
+  try {
+    dns.setDefaultResultOrder('ipv6first');
+    net.setDefaultAutoSelectFamily(false);
+    const url = `http://localhost:${new URL(s.url).port}`;
+    assert.equal(await call('brief', {}, client(url)), 'reached');
+  } finally {
+    dns.setDefaultResultOrder(order);
+    net.setDefaultAutoSelectFamily(family);
+  }
 });
 
 test('a time or bytes come back as such where the board marks them: the one value, or a row\'s own column', async () => {
