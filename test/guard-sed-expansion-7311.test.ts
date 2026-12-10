@@ -25,6 +25,8 @@ function scriptAllows(body: string, command = 'bash ./s.sh', freshShell = false)
 }
 const pathLoop = 'for a in x y; do\n  d=apps/$a/; [ $a = y ] && d=apps/z/\n';
 const report = 'grep "^$d" l.txt | sed "s#^$d##"';
+const helperReport = pathLoop + report + ' | while read -r f; do run $f; done > o.txt\ndone';
+const localReportHelper = 'run() { local o; o=$(ls "$@"); echo "$o"; }';
 for (const body of [
     'r=x; echo a | sed "s/^$r://"',
     'r=x; echo a | sed "s#^$r:##"',
@@ -37,7 +39,8 @@ for (const body of [
     'for a in x y; do\n d=apps/$a/; [ $a = y ] && d=apps/z/; grep "^$d" l.txt | sed "s#^$d##"; done',
     'for a in x y; do d=apps/$a/; [ $a = y ] && d=apps/z/\n grep "^$d" l.txt | sed "s#^$d##"; done',
     'for a in x y; do\n d=apps/$a/\n grep "^$d" l.txt | sed "s#^$d##"\ndone',
-    'run() { echo "$@"; }\n' + pathLoop + report + ' | while read -r f; do run $f; done > o.txt\ndone',
+    'run() { echo "$@"; }\n' + helperReport,
+    localReportHelper + '\n' + helperReport,
     pathLoop + report + ' > o.txt\n' + report + ' >> o.txt\ndone',
     'x=""\n' + pathLoop + report + ' > o.txt\n  x="$x $(sort < o.txt)"\ndone',
     'p=$1; c=$3\n' + pathLoop + 'grep "^$d" $c | sed "s#^$d##" > $p.txt\ndone',
@@ -90,6 +93,11 @@ test('#7311: unresolved script bindings stay unread', () => {
   }
   for (const setup of ['read d', 'unset IFS', '. ./settings', 'run() { echo "$@"; }; run hello']) {
     assert.equal(scriptAllows(setup + '\n' + pathLoop + report + '\ndone'), false, setup);
+  }
+  for (const setup of [localReportHelper + '; run hello', 'run() { d=$(cat g); }', 'run() { local IFS; }']) {
+    const body = setup + '\n' + helperReport;
+    assert.equal(ask(body, 'builder'), false, setup);
+    assert.equal(scriptAllows(body), false, setup);
   }
   assert.equal(scriptAllows('declare -n d=other\n' + pathLoop + report + '\ndone'), false);
   assert.equal(scriptAllows(pathLoop + report + ' > o.txt\nread d\n' + report + ' >> o.txt\ndone'), false);
