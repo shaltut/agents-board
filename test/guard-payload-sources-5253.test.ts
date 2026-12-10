@@ -139,7 +139,17 @@ const SAME_PIPELINE = [
 ];
 // (a file the line wrote is not followed: a name that spells an earlier file is no read of it. Following files and variables along a line made false
 // refusals; it is its own card, with R3's counterexamples as rows.)
-const FILE_CONTROLS = ['base64 -d f > x; echo x | bash', 'base64 -d f > x; printf x | sh', 'base64 -d f > x; echo "x" | bash', "base64 -d f > x; echo 'x y' | bash", 'zcat f.gz > out; echo out | sh', 'base64 -d f | tee x > /dev/null; echo x | bash', 'base64 -d f > x; grep x f | bash', 'base64 -d f > x; cat g | tee x | bash', 'base64 -d f > x; cat x | bash', 'base64 -d f > x; bash < x', 'base64 -d f > x; bash x', 'base64 -d f > x; sh ./x', 'base64 -d f > x && . ./x', 'cat x | bash', 'ls > x; cat x | bash', 'date > x; bash x', 'base64 -d f > x; cat x | wc -c', 'base64 -d f > x; bash -c "cat x"', 'base64 -d f > x; y=1; date | bash'];
+const FILE_CONTROLS = ['base64 -d f > x; echo x | bash', 'base64 -d f > x; printf x | sh', 'base64 -d f > x; echo "x" | bash', "base64 -d f > x; echo 'x y' | bash", 'zcat f.gz > out; echo out | sh', 'base64 -d f | tee x > /dev/null; echo x | bash', 'base64 -d f > x; grep x f | bash', 'base64 -d f > x; cat g | tee x | bash', 'base64 -d f > x; cat x | bash', 'cat x | bash', 'ls > x; cat x | bash', 'date > x; bash x', 'base64 -d f > x; cat x | wc -c', 'base64 -d f > x; bash -c "cat x"', 'base64 -d f > x; y=1; date | bash'];
+
+// #7578, the lead's ruling of 10 Dec 2026 (note on #7578): a file this command writes from a decoder and runs in the same command is refused for every role. These four rows were
+// pinned allowed above (a file the line wrote is not followed) as known gaps of #4852 (#5348); that was not a decision that downloads and decoded text may run
+test('#7578: a file written from a decoder and run by the same command is refused (flips four rows pinned allowed by #5253)', () => {
+  const bad: string[] = [];
+  for (const role of ['builder', 'reviewer', 'qa', 'architect', 'lead']) for (const c of ['base64 -d f > x; bash < x', 'base64 -d f > x; bash x', 'base64 -d f > x; sh ./x', 'base64 -d f > x && . ./x', 'zcat f.gz > x; bash x']) {
+    if (ask(c, role, 'bash')) bad.push(`must refuse ${role}: ${JSON.stringify(c)}`);
+  }
+  assert.deepEqual(bad, []);
+});
 
 test('#5253 (R3 #1542): a decoder in one pipeline is no feed of a shell in another, and a decoder that does reach the shell is refused', () => {
   const bad: string[] = [];

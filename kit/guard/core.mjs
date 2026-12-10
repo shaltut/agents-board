@@ -7075,13 +7075,59 @@ function runsStdin(segment) {
   const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(segment) || sshReadsStdin(segment);
   return shell && !SEARCHES.has(names[0]) && !runsOwnCode(segment.match(GIT_TOKEN) ?? []);
 }
+// #7578: an interpreter that reads its PROGRAM from its stdin: node -, python3 -, a bare python3 / perl / ruby / php / lua, deno run -, bun run -. Its own code (-c, -e, -m,
+// -r and the like) or a script file means the pipe is data. A redirect of its stdin (< file, a heredoc) is no pipe. Run after a stage that fetches or decodes text, it runs outside text
+const INTERP_STDIN = /^(?:python[\d.]*|py|pypy[\d.]*|node|nodejs|perl|ruby|php|lua|luajit|deno|bun)(?:\.exe)?$/i;
+const INTERP_CODE_OPT = {
+  python: /^-[A-Za-z]*[cm]$/, py: /^-[A-Za-z]*[cm]$/, pypy: /^-[A-Za-z]*[cm]$/, node: /^(?:-[A-Za-z]*[epc]|--eval|--print|--check)$/, nodejs: /^(?:-[A-Za-z]*[epc]|--eval|--print|--check)$/,
+  perl: /^-[A-Za-z]*[eE]$/, ruby: /^-[A-Za-z]*e$/, php: /^-[A-Za-z]*[rRBEF]$/, lua: /^-[A-Za-z]*e$/, luajit: /^-[A-Za-z]*e$/, deno: /^(?:-[A-Za-z]*e|--eval)$/, bun: /^(?:-[A-Za-z]*e|--eval)$/,
+};
+// its stdin is a file, a heredoc or a here-string, not the pipe. A redirect from the stdin device (/dev/stdin, /dev/fd/0, /proc/self/fd/0), a duplicated descriptor (<&0) or a process
+// substitution (< <(curl x): the fetched text itself) is the pipe again
+const STDIN_DEVICE = /^(?:\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0|\/dev\/fd\/\.\.?\/.*|\/proc\/self\/fd\/\.\.?\/.*)$/;
+function stdinIsAFile(raw) {
+  // redirects are applied in order, so the last one that sets the interpreter's stdin decides (R4 #2621): node - < f.js < /dev/stdin reads the pipe, node - < /dev/stdin < f.js reads f.js.
+  // <&0 leaves stdin as it is; any other <&N is a descriptor the guard cannot follow, so it counts as the pipe
+  let file = false;
+  for (let k = 0; k < raw.length; k++) {
+    const m = /^0?<(<<?|&|\()?(.*)$/s.exec(raw[k]); // the operator is read from the word as written, the target from its value
+    if (!m) continue;
+    if (m[1] === '<<' || m[1] === '<') { file = true; continue; } // << heredoc, <<< here-string
+    const target = unquote(m[2] || (m[1] === '(' ? '' : raw[k + 1] ?? '')).replace(/\/+/g, '/').replace(/\/\.(?=\/)/g, '');
+    if (m[1] === '&') { if (target !== '0') file = false; continue; }
+    if (m[1] === '(') { file = false; continue; } // < ( is a process substitution
+    // (a < the segment ends on: the & of <&0 or <&3 cut the statement and the descriptor is not known, so it is not a file)
+    file = !!target && !STDIN_DEVICE.test(target) && !/^<?\(|^&/.test(target);
+  }
+  return file;
+}
+function readsProgramFromStdin(seg) {
+  const w = seg.match(GIT_TOKEN) ?? [];
+  const i = commandStart(w);
+  const name = cmdName((w[i] ?? '').replace(/^[({!]+/, ''));
+  if (!INTERP_STDIN.test(name)) return false;
+  const code = INTERP_CODE_OPT[name.toLowerCase().replace(/(?:\.exe|[\d.]+)$/, '')];
+  if (stdinIsAFile(w.slice(i + 1))) return false; // the words as written: a quoted < is an argument, not a redirect (R4 #2623)
+  for (let j = i + 1; j < w.length; j++) {
+    const a = unquote(w[j]);
+    if (/^\d*[<>]/.test(w[j])) { if (/^\d*[<>]{1,3}&?$/.test(w[j])) j++; continue; } // a redirect: a bare operator takes the next word as its target, which is no operand
+    if (a === '-') return true;
+    if (a === '--') return j + 1 >= w.length || unquote(w[j + 1]) === '-';
+    if (code?.test(a)) return false;
+    if (/^-[WXQ]$/.test(a)) { j++; continue; } // python's options with a value in the next word (-I, isolated mode, is a switch: python3 -I x.py runs x.py)
+    if (a.startsWith('-')) continue;
+    if (/^(?:run|x|repl)$/.test(a) && /^(?:deno|bun)/i.test(name)) continue; // deno run - / bun run -: the subcommand
+    return STDIN_DEVICE.test(a.replace(/\/+/g, '/').replace(/\/\.(?=\/)/g, '')); // the first operand is a script file, unless it is the stdin device (what <( ) is rewritten to)
+  }
+  return !/^(?:deno|bun)/i.test(name); // no operand: it reads its program from stdin (deno and bun need run -)
+}
 function stdinFed(raw, segments, psStatements = false) {
   const runs = new Set();
   // #5253: start[k] is where segment k's pipeline begins (a segment piped into continues the one before it); codeFeeds are the segments whose
   // output reaches a shell that takes its CODE from stdin (the stages before it in its pipeline, or a here-string's own stage); stdinShells are the
   // shells that do (piped into, or fed a here-string)
   let lastPiped = 0, pending = false, end = 0, stdinCode = false, pipeStart = 0, added = 0, cut = false;
-  const start = [], codeFeeds = new Set(), stdinShells = new Set();
+  const start = [], codeFeeds = new Set(), stdinShells = new Set(), interps = new Set();
   for (const [k, m] of segments.entries()) {
     // #7403: a script block's closing brace continues the stage only until the statement ends.
     if (pending && psStatements && raw[end] === '}') {
@@ -7099,6 +7145,7 @@ function stdinFed(raw, segments, psStatements = false) {
     if (!m[0].trim()) continue;
     const here = m[0].includes('<<<');
     if (!pending && !here) continue;
+    if (pending && readsProgramFromStdin(m[0])) interps.add(k); // #7578: a stage a pipe feeds
     // script runs a shell on its input; further on in a stage the word is only a name (tee script)
     // (and source or . of the stdin device, which runs what it is given)
     if (scriptPart(runsStdin, m[0])) {
@@ -7115,7 +7162,7 @@ function stdinFed(raw, segments, psStatements = false) {
     pending &&= /[<>]$/.test(m[0]) || raw[end] === '{' || raw[end] === '}';
   }
   const fed = (k) => k < lastPiped || runs.has(k);
-  Object.assign(fed, { stdinCode, start, codeFeeds, stdinShells });
+  Object.assign(fed, { stdinCode, start, codeFeeds, stdinShells, interps });
   return fed;
 }
 // the command lines a fed segment hands over: each quoted word, each here-string word (quoted or not), and what echo or
@@ -7595,7 +7642,7 @@ function decoderReachesShell(segments, fed) {
   for (const [k, m] of segments.entries()) {
     if (!m[0].trim()) continue;
     if (fed.start[k] === k) carrying = false;
-    if (fed.stdinShells.has(k) && carrying) return true;
+    if ((fed.stdinShells.has(k) || fed.interps.has(k)) && carrying) return true;
     if (feedsUnread(m[0])) carrying = true;
   }
   return false;
@@ -7610,7 +7657,7 @@ function fedPayloadsOf(typed, strict = true, shellPayloads) { // strict: a seat 
   const out = [];
   // #5253: only where a shell takes its code from the pipe or the here-string (bash x.sh and bash -c "ls" ignore them), and only for what is in
   // that shell's own pipeline (R3: another pipeline of the line is no feed)
-  if (strict && fed.stdinCode && decoderReachesShell(segments, fed)) return null;
+  if (strict && (fed.stdinCode || fed.interps.size > 0) && decoderReachesShell(segments, fed)) return null;
   for (const [k, m] of segments.entries()) {
     if (!fed(k)) continue;
     const here = strict && fed.codeFeeds.has(k);
@@ -14895,7 +14942,7 @@ function redirectsOf(seg) {
 function statementOf(seg, pipedText) {
   const { targets, rest } = redirectsOf(seg);
   const words = rest.trim().split(/[ \t]+/).filter(Boolean);
-  const out = { writes: [], runs: [], producesText: false, usesDefaultMakefile: false, changesDirectory: false };
+  const out = { writes: [], runs: [], interpRuns: [], outside: false, producesText: false, usesDefaultMakefile: false, changesDirectory: false };
   // command position, past assignments and wrappers with their option values
   let i = 0, wrapped = false;
   for (; i < words.length; i++) {
@@ -14936,14 +14983,36 @@ function statementOf(seg, pipedText) {
     }
     return out; // a redirect on the run's own statement is never the writer
   }
+  // #7578: a run by an interpreter (node x.js, python3 x.py) is held only for a file this command wrote from outside text (the lead's ruling on #7578): the file of a literal write
+  // that an interpreter runs stays unheld (#4669), as above
+  if (INTERP_WORDS.test(name) && !PS_HOSTS.test(name)) {
+    for (const m of words.slice(i + 1).join(' ').replace(/"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g, ' ').matchAll(PATH_TOKEN)) {
+      if (m[0].startsWith('-') || m[0].length > 400) continue;
+      out.interpRuns.push(m[0]);
+      if (/[.\\/]/.test(m[0])) break;
+    }
+    return out;
+  }
   if (scriptPath) {
     out.runs.push(first);
     return out;
   }
   const add = (t) => { if (t && !NOT_A_FILE.test(t) && !UNREADABLE.test(t)) out.writes.push(t); };
   out.producesText = TEXT_WRITERS.test(lower) || readsPane(words, i) || (pipedText && lower === 'head');
+  // #7578 (the lead's ruling): what a program prints that the guard cannot read, a download, a decoder, gh or cb output, is text a file can hold; the file counts as written from outside text
+  out.outside = feedsUnread(seg);
+  out.producesText ||= out.outside;
   if (out.producesText) targets.forEach(add);
   if (lower === 'tee') words.slice(i + 1).filter((a) => !a.startsWith('-')).forEach(add);
+  // curl -o FILE (also -so FILE, --output FILE) and wget -O FILE (-qO FILE, --output-document FILE) write what they fetch into the file
+  if (lower === 'curl' || lower === 'wget') {
+    const flag = lower === 'curl' ? /^-[A-Za-z]*o$/ : /^-[A-Za-z]*O$/, long = lower === 'curl' ? '--output' : '--output-document';
+    for (let j = i + 1; j < words.length; j++) {
+      const a = words[j].replace(/^["']|["']$/g, '');
+      if (flag.test(a) || a === long) add(words[j + 1]?.replace(/^["']|["']$/g, ''));
+      else if (a.startsWith(long + '=')) add(a.slice(long.length + 1));
+    }
+  }
   return out;
 }
 // #7571: what opens a function body, a brace group or a subshell, taken off the front of a statement before it is read: in f() { echo "$1" > x.sh the
@@ -14960,7 +15029,7 @@ function expandsPositional(body) {
 function writtenAndRun(command) {
   const none = { bodies: [], refuse: null };
   const text = String(command ?? '');
-  if (!/>|<<|\btee\b/.test(text)) return none;
+  if (!/>|<<|\btee\b|\b(?:curl|wget)\b/.test(text)) return none;
   const lines = text.split('\n'), bodies = [], outside = [];
   let definesFn; // the command-wide function check, made once and only where a heredoc body expands a parameter
   const scripts = new Set(scriptRuns(text.replace(SH_CHECK_ONLY, ' ')).map(BASE_OF)); // a cd is not followed: names only
@@ -14989,7 +15058,7 @@ function writtenAndRun(command) {
   }
   // in order: only a statement after the write runs what was written (a file the heredoc wrote and >> adds to is no longer
   // the body judged, and counts as written)
-  const written = new Set();
+  const written = new Set(), fromOutside = new Set(); // fromOutside: the files written from text the guard cannot read (#7578)
   const segments = quotedBlank(outside.join('\n')).replace(/>\|/g, '> ').replace(/&>/g, '> ').split(/(&&|\|\||\|&|[;&|\n])/);
   let pipedText = false, localMakefile;
   for (let i = 0; i < segments.length; i += 2) {
@@ -14998,13 +15067,14 @@ function writtenAndRun(command) {
     pipedText = st.producesText && (segments[i + 1] === '|' || segments[i + 1] === '|&');
     // Across a directory change keep the existing conservative basename match.
     if (st.changesDirectory && !localMakefile) localMakefile = ['makefile', 'gnumakefile'].find((name) => written.has(name));
-    const ran = st.runs.find((r) => written.has(BASE_OF(r))) ?? (st.usesDefaultMakefile ? localMakefile : undefined);
+    const ran = st.runs.find((r) => written.has(BASE_OF(r))) ?? st.interpRuns.find((r) => fromOutside.has(BASE_OF(r))) ?? (st.usesDefaultMakefile ? localMakefile : undefined);
     if (ran !== undefined) {
       return { bodies, refuse: `${ran.slice(0, 120)} is written and run by the same command: the guard reads a script before the command runs, so it cannot see this one's text. Write the file in one command and run it in the next, or use your file editing tool` };
     }
     for (const w of st.writes) {
       const base = BASE_OF(w);
       written.add(base);
+      if (st.outside) fromOutside.add(base);
       if ((base === 'makefile' || base === 'gnumakefile') && normalPath(FILE_WORD(w)).toLowerCase() === base) localMakefile = w;
     }
   }
