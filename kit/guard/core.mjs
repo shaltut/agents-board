@@ -3450,37 +3450,53 @@ function gitHides(w, i, j, role, text) {
 const GH_API_LONG_VALUE = new Set(['--header', '--jq', '--template', '--hostname', '--cache', '--preview']);
 const GH_API_LONG_BOOL = new Set(['--paginate', '--slurp', '--include', '--silent', '--verbose', '--allow-escape-sequences', '--help']);
 const GH_WRITES = 'gh api that writes (a method other than GET, or -f/-F/--input fields, which make gh POST) can merge, move a branch or commit past the merge rule: read with GET, comment with gh pr comment or gh pr review, and ' + LEAD_MERGES;
-function ghApiWrites(w, j) {
-  let method = null, body = false, unseen = false, endpoint = null;
+function ghApiWrites(w, j, watcherRead = false) {
+  let method = null, methodSeen = false, body = false, unseen = false, endpoint = null, endpointAt = -1, extraEndpoint = false;
   const fields = [];
+  const unquotedGlob = (value, at) => {
+    const raw = w.raw?.[at] ?? value;
+    const literal = raw.startsWith('--') && raw.includes('=') ? raw.slice(raw.indexOf('=') + 1)
+      : /^-[A-Za-z]/.test(raw) ? raw.slice(2).replace(/^=/, '') : raw;
+    return /[*?\[\]]/.test(value) && !/^(?:"(?:\\.|[^"\\])*"|'[^']*')$/.test(literal);
+  };
   for (let k = j + 1; k < w.length; k++) {
     const x = w[k];
     if (/^\d*[<>]/.test(x)) continue; // a redirection
     if (x.startsWith('--')) {
       const eq = x.indexOf('='), name = eq < 0 ? x : x.slice(0, eq);
-      const val = () => (eq < 0 ? (w[++k] ?? '') : x.slice(eq + 1));
-      if (name === '--method') method = val();
+      const val = () => {
+        const at = eq < 0 ? k + 1 : k, value = eq < 0 ? (w[++k] ?? '') : x.slice(eq + 1);
+        return watcherRead && (!value || unquotedGlob(value, at)) ? null : value;
+      };
+      if (watcherRead && !['--method', '--hostname', '--jq', '--template', '--paginate'].includes(name)) return true;
+      if (name === '--method') { if (watcherRead && methodSeen) return true; method = val(); if (watcherRead && method === null) return true; methodSeen = true; }
       else if (name === '--field' || name === '--raw-field') { body = true; fields.push(val()); }
       else if (name === '--input') { body = true; unseen = true; val(); }
-      else if (GH_API_LONG_VALUE.has(name)) val();
+      else if (GH_API_LONG_VALUE.has(name)) { if (watcherRead && val() === null) return true; else if (!watcherRead) val(); }
+      else if (watcherRead && name === '--paginate' && eq >= 0) return true;
       else if (!GH_API_LONG_BOOL.has(name)) return true;
       continue;
     }
     if (x.startsWith('-') && x.length > 1) {
       for (let c = 1; c < x.length; c++) {
         const letter = x[c];
+        if (watcherRead && !'Xqt'.includes(letter)) return true;
         if (letter === 'i') continue; // --include, the one boolean short flag
         const rest = x.slice(c + 1).replace(/^=/, '');
-        const val = rest !== '' ? rest : (w[++k] ?? '');
-        if (letter === 'X') method = val;
+        const at = rest !== '' ? k : k + 1, val = rest !== '' ? rest : (w[++k] ?? '');
+        if (watcherRead && (!val || unquotedGlob(val, at))) return true;
+        if (letter === 'X') { if (watcherRead && methodSeen) return true; method = val; methodSeen = true; }
         else if (letter === 'f' || letter === 'F') { body = true; fields.push(val); }
         else if (!'Hqtp'.includes(letter)) return true;
         break;
       }
       continue;
     }
-    endpoint ??= x;
+    if (endpoint === null) { endpoint = x; endpointAt = k; }
+    else extraEndpoint = true;
   }
+  if (watcherRead && (endpoint === null || extraEndpoint || endpoint.toLowerCase() === 'graphql' || body
+      || (method !== null && !/^get$/i.test(method)) || w.grouped?.has(endpointAt) || /[$@`{}]/.test(endpoint) || unquotedGlob(endpoint, endpointAt))) return true;
   if (/^(?:https?:\/\/[^/]+(?:\/api)?)?\/?graphql$/i.test(endpoint ?? '')) {
     // a read only with its query readable here: given inline (not a file or stdin), not a value the shell fills in (no
     // { in it), and no mutation anywhere
@@ -4038,9 +4054,11 @@ const GH_READ_VERBS = new Map(Object.entries({ pr: /^(?:view|list|ls|diff|checks
   extensions: /^(?:list|ls|search)$/, ext: /^(?:list|ls|search)$/ })); // alias and extension lists read this machine's own setup
 const GH_READ_COMMANDS = /^(?:search|api|co|status|help|version|completion|accessibility|actions|environment)$/; // co: gh pr checkout, which changes nothing on GitHub
 // #7450: seats without capabilities use only the named reads within the existing command/verb pairs.
-function ghSeatRead(w, i, j) {
+function ghSeatRead(w, i, j, role) {
   const sub = w[j];
-  if (ghStrayOpt(w, i + 1) >= 0 || w.grouped?.has(j)) return false;
+  if (w.grouped?.has(j)) return false;
+  if (sub === 'api') return role === 'watcher' && !ghApiWrites(w, j, true);
+  if (ghStrayOpt(w, i + 1) >= 0) return false;
   if (sub === 'status') return true;
   if (ghStrayOpt(w, j + 1) >= 0) return false;
   const at = pastOpts(w, j + 1, GH_OPT_ARG), verb = w[at];
@@ -12303,7 +12321,7 @@ function leadOnlyRules(command, role, shell, psForeachValue = false) {
     let j = pastOpts(w, i + 1, GH_OPT_ARG);
     const runs = ghRuns(w, i, j); // #4661 L2
     if (runs) return runs;
-    if (noCaps && ghMayRun(w, i) && !ghSeatRead(w, i, j)) return 'this seat can only read GitHub; ask the lead to post or make a change';
+    if (noCaps && ghMayRun(w, i) && !ghSeatRead(w, i, j, role)) return 'this seat can only read GitHub; ask the lead to post or make a change';
     if (w[j] === 'api') return ghApiWrites(w, j) ? GH_WRITES : null; // #4638
     if (w[j] === 'alias' && /^(?:set|import)$/.test(w[pastOpts(w, j + 1, GH_OPT_ARG)] ?? '')) return `gh alias ${w[pastOpts(w, j + 1, GH_OPT_ARG)]} renames a gh command past the merge rule: ${LEAD_MERGES}`;
     // #6928 (R2): a word the shell fills in where pr or merge stands, a PowerShell expression (gh pr ('mer'+'ge') 5, $('merge'),
