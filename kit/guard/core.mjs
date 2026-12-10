@@ -7399,9 +7399,10 @@ function plainNamesBefore(before, args) {
     /^[ \t]*python(?:3)?[ \t]+-[ \t]+<<[ \t]*'[\w]+'[ \t]*$/.test(line) ? '' : all);
   if (before.startsWith('#!')) before = before.replace(/^#![^\n]*\n/, '');
   if (before.includes('$(') && !redefinesNames(before)) {
+    before = before.replace(/^[ \t]*cd[ \t]+[\w./-]+[ \t]*;/, '');
     const literal = literalNames(before);
     const binding = /[ \t\n]*([A-Za-z_]\w*)=/y;
-    const separator = /[ \t]*(?:[;\n]|&&[ \t]*$)/y;
+    const separator = /[ \t]*(?:[;\n]|&&[ \t]*$|&&[ \t]*grep[ \t]+-n[ \t]+[\w.-]+[ \t]+\$[A-Za-z_]\w*[ \t]*;)/y;
     const prefix = [];
     const cd = /^[ \t]*cd[ \t]+[\w./-]+[ \t]*&&/.exec(before);
     let at = cd?.[0].length ?? 0;
@@ -7471,7 +7472,7 @@ function plainNamesBefore(before, args) {
   return vars;
 }
 // Return one representative only after every possible program has passed the literal sed grammar.
-function checkSedChoices(token, choices) {
+function checkSedChoices(token, choices, budget) {
   const bindings = new Map();
   let count = 1;
   for (const [name, values] of choices) {
@@ -7479,12 +7480,13 @@ function checkSedChoices(token, choices) {
     count *= values.length;
     if (count > 8) return null;
   }
+  if ((budget.remaining -= count) < 0) return null;
   let filled;
   for (let i = 0; i < count; i++) {
     let bad = false, size = token.length;
     filled = token.replace(SED_FIELD, (field, braced, bare) => {
       if (field.startsWith('\\')) return field;
-      const binding = bindings.get(braced ?? bare);
+      const binding = bindings.get(braced ?? bare ?? field.slice(1));
       if (!binding) { bad = true; return ''; }
       const value = binding.values[Math.floor(i / binding.stride) % binding.values.length];
       size += value.length;
@@ -7515,8 +7517,19 @@ function conditionalSedChoices(before) {
   return choices;
 }
 
-function fillSedProgram(token, before, args, loopBody, source) {
+function fillSedProgram(token, before, args, loopBody, source, budget) {
   const at = before.length;
+  const positional = /^for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+"[\w./ -]+")+);[ \t]*do[ \t]+set[ \t]+--[ \t]+\$([A-Za-z_]\w*);[ \t]*$/.exec(before.trimStart());
+  if (positional) {
+    if (!source || positional[1] !== positional[3] || /\bIFS\b/.test(source)) return null;
+    let filled;
+    for (const [, word] of positional[2].matchAll(/"([^"]+)"/g)) {
+      const values = word.trim().split(/ +/);
+      filled = checkSedChoices(token, values.map((value, i) => [String(i + 1), [value]]), budget);
+      if (filled === null) return null;
+    }
+    return filled;
+  }
   // Bash checks the expression separately (#7489). Only its numeric result reaches this sed address.
   if (/^"[\w$()+*,{} \t-]+[pd=]"$/.test(token)) {
     token = token.replace(SED_ARITH, '1');
@@ -7529,7 +7542,8 @@ function fillSedProgram(token, before, args, loopBody, source) {
     const stages = prefix.split(/&&|\|\||\|/);
     const inLoop = /^[ \t]*do[ \t]+/.test(stages[0]);
     if (inLoop) stages[0] = stages[0].trimStart().slice(2);
-    if (SED_INPUT_PIPE.test(prefix) || (!stages.pop().trim() && stages.every(stage =>
+    const sedAddressPipe = /^[ \t]*do[ \t]+sed[ \t]+-n[ \t]+"[0-9A-Za-z_$()+, -]+p"[ \t]+[\w./-]+[ \t]*\|[ \t]*$/.test(prefix);
+    if (sedAddressPipe || SED_INPUT_PIPE.test(prefix) || (!stages.pop().trim() && stages.every(stage =>
       /^[ \t]*(?:echo|cat|head|tail|grep|wc|sort|pwd|true|git[ \t]+show)(?:[ \t]+(?:[\w./:-]+|"\^?\$[a-zA-Z_]\w*"))*[ \t]*$/.test(stage)))) {
       before = before.slice(0, start);
       loopBody ||= inLoop;
@@ -7539,18 +7553,23 @@ function fillSedProgram(token, before, args, loopBody, source) {
     }
   }
   // A literal list can supply a pattern without a slash, or a decimal line address.
-  if (token.startsWith('"s#')) {
-    const loop = /^[ \t]*for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+[\w./-]+)+)[ \t]*;[ \t]*(?:do[ \t]+([A-Za-z_]\w*)=([\w./-]*)\$([A-Za-z_]\w*)([\w./-]*)[ \t]*;[ \t]*)?$/.exec(before.trim());
+  if (token.startsWith('"s#') || loopBody) {
+    const loop = /^[ \t]*for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+[\w./-]+)+)[ \t]*;[ \t]*(?:do[ \t]+([A-Za-z_]\w*)=([\w./-]*)\$([A-Za-z_]\w*)([\w./-]*)[ \t]*;[ \t]*(?:\[[ \t]+\$([A-Za-z_]\w*)[ \t]+=[ \t]+[\w./-]+[ \t]*\][ \t]*&&[ \t]*([A-Za-z_]\w*)=([\w./-]+)[ \t]*;[ \t]*)?)?$/.exec(before.trim());
     if (loop && (loop[3] ? loop[5] === loop[1] : loopBody)) {
-      const values = [...new Set(loop[2].trim().split(/[ \t]+/))];
-      if (values.length > 8) return null;
-      const choices = loop[3] ? values.map(value => loop[4] + value + loop[6]) : values;
-      return checkSedChoices(token, [[loop[3] ?? loop[1], choices]]);
+      if (loop[7] && (loop[7] !== loop[1] || loop[8] !== loop[3])) return null;
+      let filled;
+      for (const word of loop[2].trim().split(/[ \t]+/)) {
+        const values = [loop[3] ? loop[4] + word + loop[6] : word];
+        if (loop[9]) values.push(loop[9]);
+        filled = checkSedChoices(token, [[loop[3] ?? loop[1], values]], budget);
+        if (filled === null) return null;
+      }
+      return filled;
     }
   }
   if (source && before.includes('&&') && before.includes('[')) {
     const choices = conditionalSedChoices(before);
-    if (choices && !/[;&|\n]/.test(source.slice(at))) return checkSedChoices(token, choices);
+    if (choices && !/[;&|\n]/.test(source.slice(at))) return checkSedChoices(token, choices, budget);
   }
   if (loopBody) {
     const header = /(?:^|[;\n])[ \t]*for[ \t]+([a-zA-Z_]\w*)[ \t]+in((?:[ \t]+[\w.-]+)+)[ \t]*[;\n][ \t]*$/.exec(before);
@@ -7648,6 +7667,7 @@ function filterPayloads(command, positionalArgs, scriptSedFields = false) {
   if (scriptSedFields && !/[$\x60]/.test(command)) return [];
   if (!/(?:awk|sed)/i.test(command.replace(/["'\\\x60^]/g, ''))) return [];
   const out = [];
+  const budget = { remaining: 64 };
   const unread = scanCommands(command, TEXT_FILTERS, (words, i, raw) => {
     if (!isCommandWord(words, i)) return null;
     const sed = cmdName(words[i]) === 'sed', programs = [], args = words.slice(i + 1);
@@ -7679,7 +7699,7 @@ function filterPayloads(command, positionalArgs, scriptSedFields = false) {
               const loopBody = i === 1 && words[0] === 'do';
               const directArgs = (i === 0 || loopBody) && words.scanned === command ? positionalArgs : null;
               const filledToken = words.scanned === undefined ? null : fillSedProgram(token, words.scanned.slice(0, words.at), directArgs, loopBody,
-                words.scanned === command ? command : null);
+                words.scanned === command ? command : null, budget);
               if (filledToken === null) return FILTER_UNREAD;
               script = unquote(filledToken.replace(/^(?:-[a-zA-Z]*e|--expression=)/, ''));
               literal = true;
