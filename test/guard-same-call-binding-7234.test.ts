@@ -154,3 +154,16 @@ test('#7009: a quoted display word does not declare a PowerShell function', () =
   assert.equal(check("$sql | ssh h\necho 'a function name'"), check('$sql | ssh h'));
   assert.equal(check('function Send-Report { param($sql) $sql | ssh h }'), false);
 });
+
+for (const display of [
+  "cb tell r 'give it its own function name'",
+  "cb tell r 'give it its own function name' 2>&1 | Select-Object -First 1",
+  "echo 'give it its own function name' | Select-Object -First 1",
+  "cb tell r 'it''s its own function name'",
+]) {
+  test(`#7009: a quoted operand stays data in ${display}`, () => {
+    const command = `foreach ($d in 'x','y') { $sql | ssh h "psql -d $d" }\n${display}`;
+    const r = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, role: 'builder', command, freshShell: true } as never);
+    assert.equal(r.allow, true, r.reason);
+  });
+}
