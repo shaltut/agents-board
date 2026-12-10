@@ -28,6 +28,8 @@ const refused = [
   `f() { cat > x.sh <<EOF\n$1\nEOF\nbash x.sh; }; f "gh pr merge 5"`, `f() { cat > x.sh <<EOF\n$@\nEOF\nbash x.sh; }; f gh pr merge 5`,
   `f() { cat > x.sh <<EOF\necho hi; \${1}\nEOF\nsh x.sh; }; f "gh pr merge 5"`, `f() {\n cat > x.sh <<EOF\n$*\nEOF\n bash x.sh\n}\nf gh pr merge 5`,
   `function f { cat > x.sh <<-EOF\n\t$1\nEOF\nbash x.sh; }; f "gh pr merge 5"`, `f() { cat > x.sh <<EOF\n$1\nEOF\n}; f "gh pr merge 5"; bash x.sh`,
+  // R4 #2588: an escaped backslash does not escape the dollar after it (an even run of backslashes), an odd run does
+  `f() { cat > x.sh <<EOF\n\\\\$1\nEOF\nbash x.sh; }; f "gh pr merge 5"`, `f() { cat > x.sh <<EOF\n\\\\\\\\$@\nEOF\nbash x.sh; }; f gh pr merge 5`,
   // a brace group and a subshell are the same
   `{ echo "$1" > x.sh; bash x.sh; }`, `( echo "$1" > x.sh; bash x.sh )`, `{ echo 'gh pr merge 5' > x.sh; }; bash x.sh`,
   // a nested group, a function in a function
@@ -48,6 +50,8 @@ const allowed = [
   // a quoted heredoc is not expanded: its $1 stays text, as at the top level; an unquoted one with nothing to expand; nothing runs the file
   `f() { cat > x.sh <<'EOF'\n$1\nEOF\nbash x.sh; }; f "gh pr merge 5"`, `f() { cat > x.sh <<"EOF"\n$@\nEOF\nbash x.sh; }; f`,
   `f() { cat > x.sh <<EOF\necho hi\nEOF\ncat x.sh; }; f`, `f() { cat > out.txt <<EOF\n$1\nEOF\ncat out.txt; }; f "gh pr merge 5"`,
+  // the dollar escaped by an odd run of backslashes is text, in the heredoc as at the top level
+  `f() { cat > x.sh <<EOF\n\\$1\nEOF\nbash x.sh; }; f "gh pr merge 5"`, `f() { cat > x.sh <<EOF\n\\\\\\$1\nEOF\nbash x.sh; }; f 'gh pr merge 5'`,
   // the group words in other places
   `echo "f() { echo hi > x.sh; bash x.sh; }"`, `f() { :; }; f`, `x=$(echo hi); echo "$x"`,
 ];
@@ -65,4 +69,16 @@ test('#7571: a long run of function definitions is judged in linear time', () =>
   const t = Date.now();
   ask(`${many}\nf1 a`, 'builder');
   assert.ok(Date.now() - t < 5000, `took ${Date.now() - t} ms`);
+});
+
+test('#7571: many heredocs that write a run file are judged in linear time, with or without a function and with long backslash runs', () => {
+  const body = (i: number, pad: string) => `cat > x${i}.sh <<EOF\n${pad}echo hi\nEOF`;
+  for (const [label, text] of [
+    ['no function', `${Array.from({ length: 1500 }, (_, i) => body(i, '')).join('\n')}\nbash x0.sh`],
+    ['backslash runs', `f() { :; }\n${Array.from({ length: 40 }, (_, i) => body(i, '\\\\'.repeat(2000))).join('\n')}\nbash x0.sh`],
+  ] as const) {
+    const t = Date.now();
+    ask(text, 'builder');
+    assert.ok(Date.now() - t < 5000, `${label}: took ${Date.now() - t} ms`);
+  }
 });
