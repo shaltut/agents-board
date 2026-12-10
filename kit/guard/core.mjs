@@ -8126,15 +8126,16 @@ function scriptPayloads(command, shell, fresh = false, outer = false, separate) 
     for (const part of quotedSegments(text)) {
       const start = text.indexOf(part, offset);
       offset = start + part.length;
-      const file = FILE_PROGRAM.test(part.trimStart());
-      if (file ? text[start - 1] === '|' : SCRIPT_LANG.test(part.replace(/["']/g, ''))) { hasFile = false; break; }
-      hasFile ||= file;
-      parts.push({ part, start, file });
+      const program = SCRIPT_LANG.test(part.replace(/["']/g, ''));
+      // Input piped into an interpreter belongs with its consumer. Keep that pipeline's full reading.
+      if (program && text[start - 1] === '|' && text[start - 2] !== '|') { hasFile = false; break; }
+      hasFile ||= FILE_PROGRAM.test(part.trimStart());
+      parts.push({ part, start, program });
     }
   }
   if (hasFile) {
-    for (const { part, start, file } of parts) {
-      if (!scriptStringsOf(part, 3, file ? out : separate, room, true, null, echoQuotes, start)) return null;
+    for (const { part, start, program } of parts) {
+      if (!scriptStringsOf(part, 3, program ? out : separate, room, true, null, echoQuotes, start)) return null;
     }
     for (const value of out) separate.delete(value);
     if (out.size + separate.size > SCRIPT_STRINGS_MAX) return null;
