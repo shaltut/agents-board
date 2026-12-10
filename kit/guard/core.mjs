@@ -7399,8 +7399,9 @@ const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)${
 const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*(?:[ \t]+>[ \t]*(?:/|\$[A-Za-z_]\w*/)[\w./-]+)?[ \t]*[;\n]`, 'y');
 // Consume whole setup statements. Only a newline can end a shell comment.
 const SED_SETUP_NAME = String.raw`(?!IFS\b)[A-Za-z_]\w*`;
-const SED_LOOP_INIT = String.raw`(?:(export|declare|readonly)[ \t]+)?(${SED_SETUP_NAME})=(?:""|\$[1-9]|[\w./-]+)|export[ \t]+${SED_SETUP_NAME}`;
-const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|echo(?:[ \t]+[\w./-]+)+|[a-z][\w-]*\(\)[ \t]*\{[ \t]*echo[ \t]+"\$@";[ \t]*\})[ \t]*[;\n])`, 'y');
+const SED_LOOP_INIT = String.raw`(?:(export|declare|readonly)[ \t]+)?(${SED_SETUP_NAME})=(?:""|\$[1-9]|[\w./:-]+)|export[ \t]+${SED_SETUP_NAME}`;
+const SED_LOOP_TRUE = String.raw`(?:${SED_SETUP_NAME}=[\w./:-]+[ \t]+)?true`;
+const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|${SED_LOOP_TRUE}|echo(?:[ \t]+[\w./-]+)+|[a-z][\w-]*\(\)[ \t]*\{[ \t]*echo[ \t]+"\$@";[ \t]*\})[ \t]*[;\n])`, 'y');
 const SED_LOOP_REPORT = new RegExp(String.raw`[ \t]*grep${SED_REPORT_ARGS}[ \t]*\|[ \t]*sed${SED_REPORT_ARGS}[ \t]*>>?[ \t]*[\w./-]+[ \t]*[;\n][ \t\n]*`, 'y');
 function onlySedLoopReports(text, start) {
   SED_LOOP_REPORT.lastIndex = start;
