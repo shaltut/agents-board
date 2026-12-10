@@ -5890,7 +5890,7 @@ const READBACK_LITERAL_CALL = new RegExp(String.raw`^[ \t]*(?:nice[ \t]+)?(?:${M
 
 // Inspect the code left outside the messages before judging any removed text. Running this at the
 // verdict boundary keeps scanCommands out of its own stripMessages call chain.
-function messageReadback(command, judge, shell) {
+function messageReadback(command, judge, shell, readScript) {
   if (!/[;\n&|()]/.test(command) || !READBACK_MESSAGE.test(command)) return null;
   const bodies = new Set(), docs = [];
   const text = command.includes('<<') ? replaceHeredocs(command, (all, line, id, startsAt) => {
@@ -5914,7 +5914,11 @@ function messageReadback(command, judge, shell) {
   // An independent file check or script that has finished before the first message cannot consume its output.
   const first = outside.search(READBACK_MESSAGE);
   const prefix = first > 0 ? outside.slice(0, first) : '';
-  const prior = /^\s*(?:(?:cd[ \t]+[\w./][\w./-]*|(?:timeout[ \t]+\d+[ \t]+)?node[ \t]+(?:--check[ \t]+)?[\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*)+$/.test(prefix)
+  // An earlier process still sees its parent's command line. Only discard a run when its input proves it merely prints data.
+  const file = /^\s*(?:timeout[ \t]+\d+[ \t]+)?node[ \t]+([\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*$/.exec(prefix);
+  const script = file && readScript?.(file[1]);
+  const printed = typeof script === 'string' && /^\s*console\.log\(\s*(?:"[^"\\\r\n]*"|'[^'\\\r\n]*')\s*\)\s*;?\s*$/.test(script);
+  const prior = printed || /^\s*(?:(?:cd[ \t]+[\w./][\w./-]*|node[ \t]+--check[ \t]+[\w./][\w./-]*\.[cm]?js)[ \t]*(?:&&|;|\r?\n)\s*)+$/.test(prefix)
     || (shell === 'powershell' && /^\s*\$env:CB_ACTOR='[\w.@-]+'[ \t]*(?:;|\r?\n)\s*$/i.test(prefix));
   const remaining = prior ? outside.slice(first) : outside;
   const active = shell === 'bash' ? remaining.replace(SEGMENT, seg => READBACK_LITERAL_CALL.test(seg) ? ' cb log ' : seg) : remaining;
@@ -16318,7 +16322,7 @@ function evaluateOne(req) {
       const verdict = judge(command, 0);
       if (verdict) return verdict;
       if (role) {
-        const readback = messageReadback(command, judge, shell);
+        const readback = messageReadback(command, judge, shell, readScript);
         if (readback) return readback;
       }
       stripShell = typedShell;
