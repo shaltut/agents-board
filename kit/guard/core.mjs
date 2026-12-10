@@ -7398,7 +7398,9 @@ const SED_REPORT_ARGS = String.raw`(?:[ \t]+(?:[\w./:^*-]+|\$[A-Za-z_]\w*|'[^'\r
 const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)${SED_REPORT_ARGS}`;
 const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*(?:[ \t]+>[ \t]*(?:/|\$[A-Za-z_]\w*/)[\w./-]+)?[ \t]*[;\n]`, 'y');
 // Consume whole setup statements. Only a newline can end a shell comment.
-const SED_LOOP_SETUP = /[ \t\n]*(?:#[^\0\r\n]*\n|(?:[a-z][a-z0-9_]*=(?:""|\$[1-9]|[\w./-]+)|echo(?:[ \t]+[\w./-]+)+|[a-z][\w-]*\(\)[ \t]*\{[ \t]*echo[ \t]+"\$@";[ \t]*\})[ \t]*[;\n])/y;
+const SED_SETUP_NAME = String.raw`(?!IFS\b)[A-Za-z_]\w*`;
+const SED_LOOP_INIT = String.raw`(?:(export|declare|readonly)[ \t]+)?(${SED_SETUP_NAME})=(?:""|\$[1-9]|[\w./-]+)|export[ \t]+${SED_SETUP_NAME}`;
+const SED_LOOP_SETUP = new RegExp(String.raw`[ \t\n]*(?:#[^\0\r\n]*\n|(?:${SED_LOOP_INIT}|echo(?:[ \t]+[\w./-]+)+|[a-z][\w-]*\(\)[ \t]*\{[ \t]*echo[ \t]+"\$@";[ \t]*\})[ \t]*[;\n])`, 'y');
 const SED_LOOP_REPORT = new RegExp(String.raw`[ \t]*grep${SED_REPORT_ARGS}[ \t]*\|[ \t]*sed${SED_REPORT_ARGS}[ \t]*>>?[ \t]*[\w./-]+[ \t]*[;\n][ \t\n]*`, 'y');
 function onlySedLoopReports(text, start) {
   SED_LOOP_REPORT.lastIndex = start;
@@ -7599,11 +7601,15 @@ function fillSedProgram(token, before, args, loopBody, source, budget) {
   // A literal list can supply a pattern without a slash, or a decimal line address.
   if (token.startsWith('"s#') || loopBody) {
     let start = 0;
+    const readonly = new Set();
     SED_LOOP_SETUP.lastIndex = 0;
-    while (SED_LOOP_SETUP.test(before)) start = SED_LOOP_SETUP.lastIndex;
+    for (let m; (m = SED_LOOP_SETUP.exec(before)); start = SED_LOOP_SETUP.lastIndex) {
+      if (m[1] === 'readonly') readonly.add(m[2]);
+    }
     const body = before.slice(start).trimStart();
     const loop = /^for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+[\w./-]+)+)[ \t]*[;\n][ \t\n]*(?:do[ \t\n]+([A-Za-z_]\w*)=([\w./-]*)\$([A-Za-z_]\w*)([\w./-]*)[ \t]*[;\n][ \t\n]*(?:\[[ \t]+\$([A-Za-z_]\w*)[ \t]+=[ \t]+[\w./-]+[ \t]*\][ \t]*&&[ \t]*([A-Za-z_]\w*)=([\w./-]+)[ \t]*[;\n][ \t\n]*)?)?/.exec(body);
     if (loop && (loop[3] ? loop[5] === loop[1] : loopBody) && onlySedLoopReports(body, loop[0].length)) {
+      if (readonly.has(loop[1]) || readonly.has(loop[3])) return null;
       if (loop[7] && (loop[7] !== loop[1] || loop[8] !== loop[3])) return null;
       let filled;
       for (const word of loop[2].trim().split(/[ \t]+/)) {
