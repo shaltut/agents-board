@@ -79,9 +79,9 @@ test('a job handed back to the queue forgets the merge it recorded (so its next 
   await pc`select cb.job_set_merge(${j.id}, 'pc', ${B}, ${H})`;
   assert.equal((await pc`select cb.job_requeue(${j.id}, 'pc', 'lane port taken') as r`)[0].r, 'queued');
   assert.deepEqual({ ...(await sql`select merge_base, merge_head from cb.jobs where id = ${j.id}`)[0] }, { merge_base: null, merge_head: null });
-  await pc`select cb.job_claim('pc', true)`;
+  const retry = (await pc`select cb.job_claim('pc', true) as j`)[0].j;
   await pc`select cb.job_set_merge(${j.id}, 'pc', ${B}, ${H})`;
-  await pc`select cb.job_finish(${j.id}, 'pc', 'passed', 0, 'ok')`;
+  await pc`select cb.job_finish(${j.id}, 'pc', 'passed', 0, 'ok', false, ${retry.claim_no})`;
   const n = (await sql`select cb.job_retry(${j.id}::bigint, 'ahmed') as n`)[0].n;
   assert.deepEqual({ ...(await sql`select merge_base, merge_head from cb.jobs where id = ${n.id}`)[0] }, { merge_base: null, merge_head: null });
 });

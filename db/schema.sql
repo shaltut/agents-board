@@ -8078,6 +8078,8 @@ alter table cb.jobs add column if not exists pin_told_at timestamptz;
 -- #6368: how many times a runner handed the job back to the queue (a DB lane's host port was taken)
 alter table cb.jobs add column if not exists requeues int not null default 0;
 alter table cb.jobs add column if not exists claim_no int not null default 0;
+-- Running rows predate the attempt counter: mark the attempt already in flight so any later reclaim advances beyond it.
+update cb.jobs set claim_no = 1 where state = 'running' and claim_no = 0;
 -- #6673: when the requester was told its DB job waits on a runner short of free memory (once a job; cb.runner_beat)
 alter table cb.jobs add column if not exists memory_told_at timestamptz;
 -- #6388: a pull request number: the runner runs it merged (#6652: refs/pull/<n>/head merged on the current origin main, built by the

@@ -384,10 +384,10 @@ test('the runner records the commit a ref job resolved to, once, for its own run
   assert.equal((await sql`select sha from cb.jobs where id = ${j.id}`)[0].sha, full);
   assert.equal((await pc`select cb.job_requeue(${j.id}, 'pc', 'try again') as r`)[0].r, 'queued');
   assert.equal((await sql`select sha from cb.jobs where id = ${j.id}`)[0].sha, '0'.repeat(40));
-  await pc`select cb.job_claim('pc', true)`;
+  const [{ j: retry }] = await pc`select cb.job_claim('pc', true) as j`;
   const next = 'fedcba' + full.slice(6);
   assert.equal((await pc`select cb.job_resolved(${j.id}, 'pc', ${next}) as ok`)[0].ok, true);
-  await pc`select cb.job_finish(${j.id}::bigint, 'pc', 'passed', 0, 'ok')`;
+  await pc`select cb.job_finish(${j.id}::bigint, 'pc', 'passed', 0, 'ok', false, ${retry.claim_no})`;
   const [m] = await sql`select summary from cb.events where kind = 'message' and summary like ${`job #${j.id} %`}`;
   assert.match(m.summary, new RegExp(`^job #${j.id} test at main \\(fedcba1\\): passed`));
   // run again: the branch as it is then, so the commit is read again
