@@ -7395,7 +7395,7 @@ const SED_INPUT_PIPE = /^[ \t]*(?:do[ \t]+)?(?:[\w./-]+(?:[ \t]+(?:[\w./:-]+|\$[
 // the text before the sed and the shell may read it another way (a ; in a quote, an assignment behind || or in a pipeline stage that never reaches this shell, #7311): null, unread.
 // Match complete report commands, including quoted arguments, before treating a separator as the end of a statement.
 const SED_REPORT_STAGE = String.raw`(?:cd|grep|head|tail|cut|git|sed|sort|cat)(?:[ \t]+(?:[\w./:^*-]+|\$[A-Za-z_]\w*|'[^'\r\n]*'|"(?:[^"\\$\x60\r\n]|\\[^\r\n]|\$[A-Za-z_]\w*)*"))*`;
-const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*[ \t]*[;\n]`, 'y');
+const SED_REPORT_END = new RegExp(String.raw`[ \t]*${SED_REPORT_STAGE}(?:[ \t]*(?:&&|\|)[ \t]*${SED_REPORT_STAGE})*(?:[ \t]+>[ \t]*/[\w./-]+)?[ \t]*[;\n]`, 'y');
 function plainNamesBefore(before, args) {
   // A standalone Python process cannot assign a shell variable in its parent.
   if (before.includes('<<')) before = replaceHeredocs(before, (all, line) =>
@@ -7538,6 +7538,10 @@ function fillSedProgram(token, before, args, loopBody, source, budget) {
     return filled;
   }
   // Bash checks the expression separately (#7489). Only its numeric result reaches this sed address.
+  if (token.startsWith('"$((') && SED_DQ_WORD.test(token)) {
+    const simple = token.replace(SED_ARITH, (field, at) => token[at - 1] === '\\' ? field : '1');
+    if (!SED_EXPANDS.test(simple) && sedPlainList(unquote(simple))) return simple;
+  }
   if (/^"[\w$()+*,{} \t-]+[pd=]"$/.test(token)) {
     token = token.replace(SED_ARITH, '1');
     if (/^"\d+(?:,\d+)?[pd=]"$/.test(token)) return token;
