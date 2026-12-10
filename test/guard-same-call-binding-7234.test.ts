@@ -136,3 +136,12 @@ ssh -o BatchMode=yes h 'bash -lc "cd ~/w/x && for r in builder lead; do node rel
   const r = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, role: 'builder', command, freshShell: true } as never);
   assert.equal(r.allow, true, r.reason);
 });
+
+test('#7009: a SQL literal supplies data to a remote database client in a PowerShell loop', () => {
+  const command = `$sql = 'drop function if exists f(a, b);'
+foreach ($d in 'x','y') { $sql | ssh h "psql -d $d" }`;
+  for (const role of ['builder', 'lead']) {
+    const r = evaluate({ tool: 'shell', shell: 'powershell', psTool: true, role, command, freshShell: true } as never);
+    assert.equal(r.allow, true, r.reason);
+  }
+});
