@@ -8079,7 +8079,7 @@ alter table cb.jobs add column if not exists pin_told_at timestamptz;
 alter table cb.jobs add column if not exists requeues int not null default 0;
 alter table cb.jobs add column if not exists claim_no int not null default 0;
 -- Running rows predate the attempt counter: mark the attempt already in flight so any later reclaim advances beyond it.
-update cb.jobs set claim_no = 1 where claim_no = 0 and (state = 'running' or (state = 'queued' and requeues > 0));
+update cb.jobs set claim_no = 1 where claim_no = 0 and (state = 'running' or (state = 'queued' and (requeues > 0 or summary is not null)));
 -- #6673: when the requester was told its DB job waits on a runner short of free memory (once a job; cb.runner_beat)
 alter table cb.jobs add column if not exists memory_told_at timestamptz;
 -- #6388: a pull request number: the runner runs it merged (#6652: refs/pull/<n>/head merged on the current origin main, built by the

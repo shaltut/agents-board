@@ -331,7 +331,7 @@ test('schema reapply marks legacy running claims, then a reclaim fences their de
   await runner`select cb.job_claim('pc', false)`;
   await runner`select cb.job_claim('pc', false)`;
   await sql`update cb.jobs set claim_no = 0 where id in (${a.id}, ${b.id})`;
-  await sql`update cb.jobs set requeues = 1 where id = ${queued.id}`;
+  await sql`update cb.jobs set summary = 'legacy counted-false memory handback' where id = ${queued.id}`;
   execFileSync('node', ['db/setup.ts', '--test'], { encoding: 'utf8', env: { ...process.env, CB_TEST_DB: new URL(TEST_URL).pathname.slice(1) } });
   assert.deepEqual((await sql`select claim_no from cb.jobs where id in (${a.id}, ${b.id}) order by id`).map((j: any) => j.claim_no), [1, 1]);
   assert.equal((await sql`select claim_no from cb.jobs where id = ${queued.id}`)[0].claim_no, 1, 'a pre-upgrade requeued job also needs a capable runner');
