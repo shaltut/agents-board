@@ -11836,10 +11836,17 @@ function checkRoleRules(command, role, { readScript = null, hosts = [], deployHo
       scopes?.forEach((part, i) => {
         for (const view of readings(part, bodyShell)) views.push({ view, remote: i > 0 });
       });
+      const seenReadings = new Set(), seenInputs = new Set();
       for (const { view, remote } of views) for (const r of unredirected(view)) {
+        const key = remote ? 'remote:' + r : 'local:' + r;
+        if (seenReadings.has(key)) continue;
+        seenReadings.add(key);
         const inner = innerCommands(stripMessages(r));
         if (inner.length > MAX_SPLIT_STRINGS) return `running ${p.slice(0, 120)}: ${TOO_MANY_STRINGS}`;
         for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
+          const inputKey = remote ? 'remote:' + t : 'local:' + t;
+          if (seenInputs.has(inputKey)) continue;
+          seenInputs.add(inputKey);
           const why = positionalCode(t, true, remote ? true : null);
           if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
         }
